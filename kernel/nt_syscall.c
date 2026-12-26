@@ -24,6 +24,7 @@
 #include "nt_abi.h"
 #include "nt_ps.h"
 #include "nt_system_info.h"
+#include "nt_pagefile.h"
 #include "nt_topology.h"
 #include "nt_syscall.h"
 #include "driver_host.h"
@@ -539,6 +540,8 @@ NTSTATUS gb_svc_NtQuerySystemInformation(const u64 *a)
 					 len, (u32 *)(uintptr_t)a[3]);
 	if (gb_sysinfo_handles_class(info_class))
 		return gb_sysinfo_query_user(a);
+	if (info_class == GB_SYSINFO_PAGEFILE || info_class == GB_SYSINFO_PAGEFILE_EX)
+		return gb_pagefile_query(a[1], len, a[3], info_class == GB_SYSINFO_PAGEFILE_EX);
 	switch (info_class) {
 	case 5: /* SystemProcessInformation */
 		return gb_ps_query_system_process_info(a);

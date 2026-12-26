@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -545,6 +546,176 @@ static void test_file_locks(const char *dir)
 }
 
 /* A trailing backslash asks for a folder, as measured on Windows 11 */
+#define FILE_NO_BUFFERING    0x00000008U
+#define DATATYPE_MISALIGNED  0xC00002C5U
+#define ACCESS_VIOLATION     0xC0000005U
+#define INVALID_PARAMETER    0xC000000DU
+#define PAGE                 4096U
+#define SECTOR               512U
+
+/* Status, and the outcome in the status block: 0xSSSSSSSS_IIIIIIII, or only the status when it fails at once */
+static uint64_t scatter(int write, uint64_t h, const uint64_t *pages, uint32_t bytes, int64_t offset, uint64_t event)
+{
+	struct iosb io = { UNTOUCHED, UNTOUCHED };
+	uint64_t args[11] = { h, event, 0, 0, (uintptr_t)&io, (uintptr_t)pages, bytes, (uintptr_t)&offset };
+	uint32_t st = svc_call(svc_lookup(write ? "NtWriteFileGather" : "NtReadFileScatter"), args);
+
+	if (st != STATUS_PENDING)
+		return io.status == UNTOUCHED ? st : ~0ULL;
+	return (uint64_t)(uint32_t)io.status << 32 | (uint32_t)io.info;
+}
+
+static uint32_t file_mode(uint64_t h)
+{
+	struct iosb io;
+	uint32_t mode = UNTOUCHED;
+	uint64_t args[11] = { h, (uintptr_t)&io, (uintptr_t)&mode, sizeof(mode), 16 };
+
+	svc_call(svc_lookup("NtQueryInformationFile"), args);
+	return mode;
+}
+
+/* As measured on Windows 11. The database engine of Windows (ESE) moves its pages this way. */
+static void test_scattered_transfers(const char *dir)
+{
+	uint8_t *mem = mmap(NULL, 8 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	uint8_t *fixed = mmap(NULL, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	uint8_t *none = mmap(NULL, PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	uint64_t h = open_scratch(dir, "scatter.bin", FILE_ALL_ACCESS, FILE_NO_BUFFERING | FILE_DELETE_ON_CLOSE);
+	uint64_t buffered = open_scratch(dir, "scatter.bin", FILE_ALL_ACCESS, 0);
+	uint64_t waiting = open_scratch(dir, "scatter.bin", FILE_ALL_ACCESS, FILE_NO_BUFFERING | FILE_SYNCHRONOUS_IO_NONALERT);
+	uint64_t reader = open_scratch(dir, "scatter.bin", 0x100001, FILE_NO_BUFFERING);
+	uint64_t event = 0, args[11] = { (uintptr_t)&event, 0x1F0003, 0, 0, 0 };
+	int64_t now = 0;
+	struct iosb io;
+	unsigned int i;
+
+	check(h && buffered && waiting && reader && mem != MAP_FAILED && fixed != MAP_FAILED && none != MAP_FAILED,
+	      "scattered transfers: files and memory");
+	for (i = 0; i < 8; i++)
+		memset(mem + i * PAGE, 'A' + i, PAGE);
+#define P(n) ((uintptr_t)(mem + (n) * PAGE))
+	check(scatter(1, h, (uint64_t[]){ P(2), P(0) }, 2 * PAGE, 0, 0) == 2 * PAGE, "write pages C and A");
+	check(scatter(0, h, (uint64_t[]){ P(5), P(7) }, 2 * PAGE, 0, 0) == 2 * PAGE &&
+	      mem[5 * PAGE] == 'C' && mem[8 * PAGE - 1] == 'A', "read them into two other pages");
+	check(scatter(1, h, (uint64_t[]){ P(1), P(3) }, PAGE + 4 * SECTOR, 2 * PAGE, 0) == PAGE + 4 * SECTOR,
+	      "the last page may be cut short");
+	check(scatter(0, h, (uint64_t[]){ P(5), P(6), P(7) }, 3 * PAGE, 3 * PAGE, 0) == 4 * SECTOR &&
+	      mem[5 * PAGE] == 'D' && mem[6 * PAGE] == 'G', "read over the end of the file");
+	check(scatter(0, h, (uint64_t[]){ P(5) }, PAGE, 16 * PAGE, 0) == (uint64_t)STATUS_END_OF_FILE << 32,
+	      "read behind it: the error comes later");
+	check(scatter(0, h, (uint64_t[]){ P(5) }, 0, 0, 0) == 0 && scatter(1, h, (uint64_t[]){ P(5) }, 0, 0, 0) == 0,
+	      "nothing to move");
+	check(scatter(1, h, (uint64_t[]){ P(4) }, SECTOR, -1, 0) == SECTOR, "write at the end");
+	check(scatter(0, h, (uint64_t[]){ P(5), P(5) }, 2 * PAGE, 0, 0) == 2 * PAGE && mem[5 * PAGE] == 'A',
+	      "the same page twice");
+
+	check(scatter(1, h, (uint64_t[]){ P(1) }, 100, 0, 0) == INVALID_PARAMETER &&
+	      scatter(1, h, (uint64_t[]){ P(1) }, PAGE, 100, 0) == INVALID_PARAMETER &&
+	      scatter(0, h, (uint64_t[]){ P(1) }, PAGE, -2, 0) == INVALID_PARAMETER &&
+	      scatter(0, h, (uint64_t[]){ P(1) }, PAGE, -1, 0) == INVALID_PARAMETER, "only whole sectors");
+	check(scatter(0, h, (uint64_t[]){ P(1) + SECTOR }, PAGE, 0, 0) == INVALID_PARAMETER, "only whole pages");
+	check(scatter(0, h, NULL, PAGE, 0, 0) == ACCESS_VIOLATION &&
+	      scatter(0, h, (uint64_t[]){ P(5), 0 }, 2 * PAGE, 0, 0) == ACCESS_VIOLATION &&
+	      scatter(0, h, (uint64_t[]){ 0xFFFF800000000000ULL }, PAGE, 0, 0) == ACCESS_VIOLATION, "missing pages");
+	check(scatter(0, h, (const uint64_t *)(P(1) + 4), PAGE, 0, 0) == DATATYPE_MISALIGNED, "a list that is not aligned");
+	check(scatter(0, h, (uint64_t[]){ (uintptr_t)fixed }, PAGE, 0, 0) == ACCESS_VIOLATION &&
+	      scatter(1, h, (uint64_t[]){ (uintptr_t)fixed }, PAGE, 0, 0) == PAGE, "a read-only page is only a source");
+	check(scatter(0, h, (uint64_t[]){ (uintptr_t)none }, PAGE, 0, 0) == ACCESS_VIOLATION &&
+	      scatter(1, h, (uint64_t[]){ (uintptr_t)none }, PAGE, 0, 0) == ACCESS_VIOLATION, "a page without access");
+	check(scatter(0, buffered, (uint64_t[]){ P(5) }, PAGE, 0, 0) == INVALID_PARAMETER &&
+	      scatter(1, buffered, (uint64_t[]){ P(5) }, PAGE, 0, 0) == INVALID_PARAMETER, "not for buffered files");
+	check(scatter(0, waiting, (uint64_t[]){ P(5) }, PAGE, 0, 0) == INVALID_PARAMETER, "not for synchronous files");
+	check(scatter(1, reader, (uint64_t[]){ P(5) }, PAGE, 0, 0) == 0xC0000022U, "not without the right");
+
+	check(!svc_call(svc_lookup("NtCreateEvent"), args) && event, "an event");
+	scatter(0, h, (uint64_t[]){ P(5) }, PAGE, 16 * PAGE, event);
+	check(!svc_call(svc_lookup("NtWaitForSingleObject"), (uint64_t[11]){ event, 0, (uintptr_t)&now }),
+	      "it is set, also by an error");
+	check(!lock_file(buffered, 0, PAGE, 0, 1, 0, 0, &io), "a lock of another handle");
+	check(scatter(0, h, (uint64_t[]){ P(5) }, PAGE, 0, 0) == (uint64_t)FILE_LOCK_CONFLICT << 32 &&
+	      scatter(1, h, (uint64_t[]){ P(5) }, PAGE, 0, 0) == (uint64_t)FILE_LOCK_CONFLICT << 32, "is respected");
+	check(file_mode(reader) == FILE_NO_BUFFERING && file_mode(buffered) == 0 &&
+	      file_mode(waiting) == (FILE_NO_BUFFERING | FILE_SYNCHRONOUS_IO_NONALERT), "file modes");
+#undef P
+	close_handle(event);
+	close_handle(reader);
+	close_handle(waiting);
+	close_handle(buffered);
+	close_handle(h);
+	munmap(mem, 8 * PAGE);
+	munmap(fixed, PAGE);
+	munmap(none, PAGE);
+}
+
+static uint32_t create_paging_file(const char *path, int64_t minimum, int64_t maximum, uint32_t flags)
+{
+	uint16_t wide[192];
+	struct ustr us;
+	uint64_t args[11] = { (uintptr_t)&us, (uintptr_t)&minimum, (uintptr_t)&maximum, flags };
+
+	make_ustr(&us, wide, path);
+	return svc_call(svc_lookup("NtCreatePagingFile"), args);
+}
+
+static uint32_t query_paging_files(uint32_t info_class, void *buf, uint32_t room, uint32_t *need)
+{
+	uint64_t args[11] = { info_class, (uintptr_t)buf, room, (uintptr_t)need };
+
+	return svc_call(svc_lookup("NtQuerySystemInformation"), args);
+}
+
+/* Lengths, sizes and refusals as on Windows 11. The module remembers the file until it is unloaded. */
+static void test_paging_files(void)
+{
+	static const char path[] = "\\??\\C:\\gb-paging-test.sys";
+	const uint32_t name = 2 * (sizeof(path) - 1), named = (name + 2 + 7) & ~7U;
+	const int64_t mb = 1 << 20;
+	uint8_t buf[4096];
+	struct {
+		uint32_t next, total, in_use, peak;
+		uint16_t length, room;
+		uint32_t pad;
+		uint64_t text;
+		uint32_t minimum, maximum;
+	} *info = (void *)buf;
+	struct __attribute__((packed)) {
+		uint32_t count;
+		uint64_t luid;
+		uint32_t attributes;
+	} right = { 1, 15 /* SeCreatePagefilePrivilege */, 2 /* SE_PRIVILEGE_ENABLED */ };
+	uint32_t need = 0;
+	uint64_t token = 0;
+
+	check(create_paging_file(path, mb - 1, mb, 0) == 0xC0000061U, "nobody makes paging files without the privilege");
+	svc_call(svc_lookup("NtOpenProcessToken"), (uint64_t[11]){ ~0ULL, 0x28, (uintptr_t)&token });
+	svc_call(svc_lookup("NtAdjustPrivilegesToken"), (uint64_t[11]){ token, 0, (uintptr_t)&right });
+	close_handle(token);
+	check(create_paging_file(path, mb - 1, 4 * mb, 0) == 0xC00000F0U, "a paging file has at least 1 MB");
+	check(create_paging_file(path, 2 * mb, mb, 0) == 0xC00000F1U, "its maximum is not below its minimum");
+	check(create_paging_file("", 2 * mb, 4 * mb, 0) == 0xC0000033U, "it has a name");
+	check(create_paging_file(path, 2 * mb, 4 * mb, 1) == 0xC00000F2U, "and no unknown flags");
+	check(create_paging_file(path, 2 * mb, 4 * mb, 0) == STATUS_SUCCESS, "create a paging file");
+	check(query_paging_files(18, buf, 0x1F, &need) == 0xC0000004U && need == 0x20, "first the structure");
+	check(query_paging_files(18, buf, 0x20, &need) == 0xC0000004U && need == 0x20 + named, "then with the name");
+	check(query_paging_files(18, buf, sizeof(buf), &need) == STATUS_SUCCESS && need == 0x20 + named && !info->next &&
+	      info->total == 512 && !info->in_use && info->length == name && info->room == name + 2 &&
+	      info->text == (uintptr_t)buf + 0x20 && utf16_eq_ascii((uint16_t *)(buf + 0x20), name, path),
+	      "SystemPageFileInformation");
+	check(query_paging_files(144, buf, 0x27, &need) == 0xC0000004U && need == 0x28, "the longer one");
+	check(query_paging_files(144, buf, sizeof(buf), &need) == STATUS_SUCCESS && need == 0x28 + named &&
+	      info->minimum == 512 && info->maximum == 1024 && info->text == (uintptr_t)buf + 0x28,
+	      "SystemPageFileInformationEx");
+	check(create_paging_file(path, mb, 4 * mb, 0) == 0xC00000F0U &&
+	      create_paging_file(path, 2 * mb, 3 * mb, 0) == 0xC00000F1U, "a paging file does not shrink");
+	check(create_paging_file(path, 3 * mb, 8 * mb, 0) == STATUS_SUCCESS &&
+	      query_paging_files(144, buf, sizeof(buf), &need) == STATUS_SUCCESS && info->total == 768 &&
+	      info->maximum == 2048, "but it grows");
+	check(create_paging_file("\\??\\C:\\gb-swap-test.sys", 2 * mb, 4 * mb, 0x40000000) == STATUS_SUCCESS &&
+	      query_paging_files(18, buf, sizeof(buf), &need) == STATUS_SUCCESS && !info->next,
+	      "the file for working sets is not listed");
+}
+
 static void test_trailing_backslash(void)
 {
 	static const struct {
@@ -1112,6 +1283,8 @@ int main(void)
 	test_mount_queries();
 	test_trailing_backslash();
 	test_file_locks(dir_nt);
+	test_scattered_transfers(dir_nt);
+	test_paging_files();
 
 	/* 6. NtQueryDirectoryFile wildcard enumeration */
 	{

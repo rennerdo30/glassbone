@@ -44,6 +44,8 @@ struct gb_ke_io_apc {
 #define GB_KE_MAX_WAIT_NS         (100ULL * 365ULL * 86400ULL * NSEC_PER_SEC)
 /* Inline wait blocks on stack before falling back to kmalloc */
 #define GB_KE_INLINE_BLOCKS       4
+/* Waits of drivers and of the kernel are idle time: no load, no "hung task" */
+#define GB_KERNEL_WAIT_STATE      (TASK_KILLABLE | TASK_NOLOAD)
 
 struct gb_ke_waiter;
 
@@ -844,7 +846,7 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 			break;
 		}
 
-		set_current_state(mode == UserMode ? TASK_INTERRUPTIBLE : TASK_KILLABLE);
+		set_current_state(mode == UserMode ? TASK_INTERRUPTIBLE : GB_KERNEL_WAIT_STATE);
 		spin_unlock_irqrestore(&gb_ke_lock, flags);
 
 		if (has_timeout) {
@@ -941,7 +943,7 @@ NTSTATUS gb_ke_delay(KPROCESSOR_MODE mode, bool alertable, s64 interval)
 			break;
 		}
 
-		set_current_state(mode == UserMode ? TASK_INTERRUPTIBLE : TASK_KILLABLE);
+		set_current_state(mode == UserMode ? TASK_INTERRUPTIBLE : GB_KERNEL_WAIT_STATE);
 		spin_unlock_irqrestore(&gb_ke_lock, flags);
 
 		{

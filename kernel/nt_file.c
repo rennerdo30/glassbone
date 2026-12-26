@@ -29,10 +29,12 @@
 #include <linux/uaccess.h>
 #include <linux/mm.h>
 #include <linux/shmem_fs.h>
+#include <linux/pagemap.h>
 #include <linux/sizes.h>
 
 #include "nt_file.h"
 #include "nt_lock.h"
+#include "nt_pagefile.h"
 #include "driver_host.h"
 #include "nt_afd.h"
 #include "nt_audio.h"
@@ -73,10 +75,13 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_FILE_EXISTS                4U
 
 #define GB_FILE_DIRECTORY_FILE        0x00000001U
+#define GB_FILE_NO_INTERMEDIATE_BUFFERING 0x00000008U
 #define GB_FILE_SYNCHRONOUS_IO_ALERT  0x00000010U
 #define GB_FILE_SYNCHRONOUS_IO_NONALT 0x00000020U
 #define GB_FILE_NON_DIRECTORY_FILE    0x00000040U
 #define GB_FILE_DELETE_ON_CLOSE       0x00001000U
+/* FileModeInformation: write through, sequential, no buffering, synchronous */
+#define GB_FILE_MODE_OPTIONS          0x0000003EU
 
 #define GB_FILE_ATTR_READONLY         0x00000001U
 #define GB_FILE_ATTR_DIRECTORY        0x00000010U
@@ -2872,7 +2877,7 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 				if (!NT_SUCCESS(st))
 					goto device_fail;
 			}
-			f->mode = create_opts & 0x30U;
+			f->mode = create_opts & GB_FILE_MODE_OPTIONS;
 			f->sync_io = (create_opts & (GB_FILE_SYNCHRONOUS_IO_ALERT |
 						     GB_FILE_SYNCHRONOUS_IO_NONALT)) != 0;
 			st = gb_ob_create_handle(obj, f->granted_access,
@@ -3170,7 +3175,7 @@ open_have_filp:
 		}
 	}
 	f->granted_access = desired_access ? desired_access : GB_FILE_ALL_ACCESS;
-	f->mode = create_opts & 0x30U;
+	f->mode = create_opts & GB_FILE_MODE_OPTIONS;
 	f->is_dir = is_dir;
 	f->is_volume = is_volume;
 	if (is_volume) {
@@ -4768,6 +4773,172 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 #define GB_FILE_READ_DATA     0x0001U
 #define GB_FILE_WRITE_DATA    0x0002U
 #define GB_FILE_APPEND_DATA   0x0004U
+
+#define GB_FILE_SECTOR_SIZE   512U
+#define GB_SEGMENT_PAGES      32U /* moved at once */
+#define GB_STATUS_MISALIGNED  ((NTSTATUS)0xC00002C5L) /* STATUS_DATATYPE_MISALIGNMENT_ERROR */
+
+/* The list of pages of a scattered transfer, checked before anything is moved */
+static NTSTATUS gb_file_read_segments(u64 list, u32 count, bool write, u64 **out)
+{
+	u64 *pages;
+	u32 i;
+
+	*out = NULL;
+	if (list & 7)
+		return GB_STATUS_MISALIGNED;
+	if (!count)
+		return STATUS_SUCCESS;
+	pages = kvmalloc_array(count, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	if (copy_from_user(pages, (const void __user *)(uintptr_t)list, count * sizeof(*pages)))
+		goto fault;
+	for (i = 0; i < count; i++) {
+		char __user *page = (char __user *)(uintptr_t)pages[i];
+
+		if (pages[i] & ~PAGE_MASK) {
+			kvfree(pages);
+			return STATUS_INVALID_PARAMETER;
+		}
+		if (!pages[i] || (write ? fault_in_readable(page, PAGE_SIZE) :
+					  fault_in_safe_writeable(page, PAGE_SIZE)))
+			goto fault;
+	}
+	*out = pages;
+	return STATUS_SUCCESS;
+fault:
+	kvfree(pages);
+	return STATUS_ACCESS_VIOLATION;
+}
+
+static NTSTATUS gb_file_move_pages(struct gb_file *f, const u64 *pages, u32 len, loff_t pos,
+				   bool write, u64 *moved)
+{
+	const u32 most = GB_SEGMENT_PAGES * PAGE_SIZE;
+	const u32 room = len < most ? round_up(len, PAGE_SIZE) : most;
+	u8 *buf = kvmalloc(room, GFP_KERNEL);
+	u32 done = 0;
+
+	if (!buf)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	while (done < len) {
+		const u32 part = min(len - done, room);
+		ssize_t n = part;
+		u32 at;
+
+		if (!write)
+			n = gb_file_kread_safe(f->filp, buf, part, &pos);
+		for (at = 0; n > 0 && at < n; at += PAGE_SIZE) {
+			void __user *page = (void __user *)(uintptr_t)pages[(done + at) / PAGE_SIZE];
+			const size_t bytes = min_t(size_t, n - at, PAGE_SIZE);
+
+			if (write ? copy_from_user(buf + at, page, bytes) :
+				    copy_to_user(page, buf + at, bytes)) {
+				kvfree(buf);
+				return STATUS_ACCESS_VIOLATION;
+			}
+		}
+		if (write)
+			n = gb_file_kwrite_safe(f->filp, buf, part, &pos);
+		if (n < 0) {
+			kvfree(buf);
+			return n == -ENOSPC ? GB_STATUS_DISK_FULL : STATUS_UNSUCCESSFUL;
+		}
+		done += n;
+		if (n < part)
+			break;
+	}
+	kvfree(buf);
+	*moved = done;
+	return !write && len && !done ? GB_STATUS_END_OF_FILE : STATUS_SUCCESS;
+}
+
+/*
+ * NtReadFileScatter, NtWriteFileGather(File, Event, ApcRoutine, ApcCtx, Iosb, Segments, Len, ByteOff, Key):
+ * one page per list element. As measured on Windows 11: only for asynchronous files without
+ * buffering, whole sectors, and the outcome always comes later. Only the last page may be cut short.
+ */
+static NTSTATUS gb_file_move_segments(const u64 *a, bool write)
+{
+	const u64 iosb_ptr = a[4], apc_ctx = a[3];
+	const u32 len = (u32)a[6];
+	HANDLE ev_h = (HANDLE)((uintptr_t)a[1] & ~(uintptr_t)1U);
+	PVOID obj = NULL, ev_obj = NULL;
+	ACCESS_MASK access = 0;
+	struct gb_file *f;
+	u64 *pages = NULL, moved = 0;
+	loff_t pos;
+	s64 offset;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_io_file_object_type, &obj, &access);
+	if (!NT_SUCCESS(st))
+		return st;
+	f = obj;
+	if (!f->filp) {
+		st = GB_STATUS_INVALID_DEV_REQ;
+		goto out;
+	}
+	if (!(access & (write ? GB_FILE_WRITE_DATA | GB_FILE_APPEND_DATA : GB_FILE_READ_DATA)) ||
+	    (!f->is_dir && !(f->filp->f_mode & (write ? FMODE_WRITE : FMODE_READ)))) {
+		st = STATUS_ACCESS_DENIED;
+		goto out;
+	}
+	st = STATUS_INVALID_PARAMETER;
+	if (f->sync_io || !(f->mode & GB_FILE_NO_INTERMEDIATE_BUFFERING) || !a[7])
+		goto out;
+	if (copy_from_user(&offset, (const void __user *)(uintptr_t)a[7], sizeof(offset))) {
+		st = STATUS_ACCESS_VIOLATION;
+		goto out;
+	}
+	if (len % GB_FILE_SECTOR_SIZE ||
+	    (!(write && offset == GB_WRITE_TO_END) && (offset < 0 || offset % GB_FILE_SECTOR_SIZE)))
+		goto out;
+	st = gb_file_read_segments(a[5], DIV_ROUND_UP(len, PAGE_SIZE), write, &pages);
+	if (!NT_SUCCESS(st))
+		goto out;
+	if (ev_h) {
+		st = gb_ob_reference_by_handle(ev_h, gb_ke_event_type, &ev_obj, NULL);
+		if (!NT_SUCCESS(st))
+			goto out;
+		gb_ke_unsignal_object((DISPATCHER_HEADER *)ev_obj);
+	}
+
+	if (f->is_dir) {
+		st = GB_STATUS_INVALID_DEV_REQ;
+	} else {
+		mutex_lock(&f->io_lock);
+		pos = offset == GB_WRITE_TO_END ? i_size_read(file_inode(f->filp)) : offset;
+		st = gb_file_io_is_locked(f, a[8], pos, len, write) ? GB_STATUS_FILE_LOCK_CONFLICT :
+		     len ? gb_file_move_pages(f, pages, len, pos, write, &moved) : STATUS_SUCCESS;
+		mutex_unlock(&f->io_lock);
+	}
+	gb_file_write_iosb_user(iosb_ptr, st, moved);
+	if (ev_obj)
+		gb_ke_signal_object((DISPATCHER_HEADER *)ev_obj);
+	if (f->iocp_obj && apc_ctx && !(a[1] & 1))
+		gb_iocp_post(f->iocp_obj, f->iocp_key, apc_ctx, st, moved);
+	if (a[2])
+		gb_ke_queue_user_apc(gb_ps_current_thread(), a[2], apc_ctx, iosb_ptr, 0, false);
+	st = STATUS_PENDING;
+out:
+	if (ev_obj)
+		gb_ob_dereference(ev_obj);
+	kvfree(pages);
+	gb_ob_dereference(obj);
+	return st;
+}
+
+NTSTATUS gb_svc_NtReadFileScatter(const u64 *a)
+{
+	return gb_file_move_segments(a, false);
+}
+
+NTSTATUS gb_svc_NtWriteFileGather(const u64 *a)
+{
+	return gb_file_move_segments(a, true);
+}
 
 /* Copies up to `len` bytes between two files; ends early at the end of the source. */
 static NTSTATUS gb_file_copy_range(struct gb_file *src, struct gb_file *dst, u32 len,
@@ -7800,6 +7971,7 @@ int gb_file_init(void)
 void gb_file_exit(void)
 {
 	gb_lock_exit();
+	gb_pagefile_exit();
 	gb_umd_files_exit();
 	gb_npfs_dir_cleanup_all();
 	gb_condrv_stop();

@@ -2095,7 +2095,7 @@ static int gb_w32_await_request(struct gb_w32_frame *frame)
 						frame->caller_tgid, (u32)(uintptr_t)gb_ps_thread_id(frame->caller_ethread),
 						task_pid_vnr(frame->worker_task), frame->ssn,
 						READ_ONCE(frame->cb_count), READ_ONCE(frame->cb_api_num));
-		ready = wait_for_completion_killable(&frame->caller_wait);
+		ready = wait_for_completion_state(&frame->caller_wait, TASK_KILLABLE | TASK_NOLOAD);
 	}
 	if (ready >= 0)
 		return 0;
@@ -2618,7 +2618,7 @@ static NTSTATUS NTAPI rt_KeUserModeCallback(ULONG api_num, PVOID in_buf, ULONG i
 	 * cleaned the thread up (struct gb_w32_exit).
 	 */
 	do
-		wait_for_completion(&frame->worker_resume);
+		wait_for_completion_state(&frame->worker_resume, TASK_IDLE);
 	while (READ_ONCE(frame->in_callback) && !READ_ONCE(frame->aborted));
 	if (READ_ONCE(frame->aborted)) {
 		/* A dead caller can never supply the output required by the driver.
@@ -3547,6 +3547,7 @@ static ULONG NTAPI rt_PsGetSiloMonitorContextSlot(PVOID mon_ptr)
 
 #define GB_ATOM_BASE  0xC000U
 #define GB_ATOM_MAX   0x3FFFU
+#define GB_ATOM_PINNED 1U /* RTL_ATOM_PINNED */
 
 struct gb_atom_entry {
 	bool used;
@@ -3588,37 +3589,25 @@ static size_t gb_wstr_len(const WCHAR *s)
 	return n;
 }
 
+/* An integer atom, by its number or as "#number". Numbers that are none give atom 0. */
 static ULONG NTAPI rt_RtlGetIntegerAtom(const WCHAR *name, u16 *out_atom)
 {
-	u64 val = 0;
 	const WCHAR *p;
+	u64 val = 0;
 
-	if (!name)
-		return 0;
 	if (((uintptr_t)name >> 16) == 0) {
-		u16 v = (u16)(uintptr_t)name;
-
-		if (v == 0 || v >= GB_ATOM_BASE)
+		val = (uintptr_t)name;
+	} else {
+		if (name[0] != '#' || !name[1])
 			return 0;
-		if (out_atom)
-			*out_atom = v;
-		return 1;
+		for (p = name + 1; *p; p++) {
+			if (*p < '0' || *p > '9')
+				return 0;
+			val = min_t(u64, val * 10 + (u64)(*p - '0'), GB_ATOM_BASE);
+		}
 	}
-	if (name[0] != '#')
-		return 0;
-	p = name + 1;
-	if (*p < '0' || *p > '9')
-		return 0;
-	while (*p >= '0' && *p <= '9') {
-		val = val * 10 + (u64)(*p - '0');
-		if (val >= GB_ATOM_BASE)
-			return 0;
-		p++;
-	}
-	if (*p != 0 || val == 0)
-		return 0;
 	if (out_atom)
-		*out_atom = (u16)val;
+		*out_atom = val < GB_ATOM_BASE ? (u16)val : 0;
 	return 1;
 }
 
@@ -3671,9 +3660,11 @@ static NTSTATUS NTAPI rt_RtlAddAtomToAtomTableEx(PVOID tbl_ptr, const WCHAR *nam
 	size_t nchars;
 	u32 i, free_idx = U32_MAX;
 
-	if (!t || !name)
+	if (!t)
 		return STATUS_INVALID_PARAMETER;
 	if (rt_RtlGetIntegerAtom(name, &int_atom)) {
+		if (!int_atom)
+			return STATUS_INVALID_PARAMETER;
 		if (out_atom)
 			*out_atom = int_atom;
 		return STATUS_SUCCESS;
@@ -3744,16 +3735,18 @@ static NTSTATUS NTAPI rt_RtlLookupAtomInAtomTable(PVOID tbl_ptr, const WCHAR *na
 	size_t nchars;
 	u32 i;
 
-	if (!t || !name)
+	if (!t)
 		return STATUS_INVALID_PARAMETER;
 	if (rt_RtlGetIntegerAtom(name, &int_atom)) {
+		if (!int_atom)
+			return STATUS_INVALID_PARAMETER;
 		if (out_atom)
 			*out_atom = int_atom;
 		return STATUS_SUCCESS;
 	}
 	nchars = gb_wstr_len(name);
 	if (nchars == 0 || nchars > 255)
-		return STATUS_OBJECT_NAME_NOT_FOUND;
+		return STATUS_OBJECT_NAME_INVALID;
 
 	mutex_lock(&t->lock);
 	for (i = 0; i < t->cap; i++) {
@@ -3809,61 +3802,217 @@ static NTSTATUS NTAPI rt_RtlPinAtomInAtomTable(PVOID tbl_ptr, u16 atom)
 	return STATUS_SUCCESS;
 }
 
+/* The name with its end, or as much of it as fits; `room` and the result are in bytes. */
+static NTSTATUS gb_atom_copy_name(const WCHAR *name, u32 chars, WCHAR *out, PULONG room)
+{
+	u32 bytes = chars * sizeof(WCHAR);
+
+	if (!room)
+		return STATUS_SUCCESS;
+	if (out) {
+		if (*room < 2 * sizeof(WCHAR))
+			return STATUS_BUFFER_TOO_SMALL;
+		bytes = min_t(u32, bytes, (*room & ~1U) - sizeof(WCHAR));
+		memcpy(out, name, bytes);
+		out[bytes / sizeof(WCHAR)] = 0;
+	}
+	*room = bytes;
+	return STATUS_SUCCESS;
+}
+
 static NTSTATUS NTAPI rt_RtlQueryAtomInAtomTable(PVOID tbl_ptr, u16 atom, PULONG out_ref,
-						 PULONG out_pin, WCHAR *out_name, PULONG name_len)
+						 PULONG out_flags, WCHAR *out_name, PULONG name_len)
 {
 	struct gb_atom_table *t = tbl_ptr;
+	const struct gb_atom_entry *e;
+	NTSTATUS st;
 	u32 idx;
 
-	if (!t)
+	if (!t || !atom)
 		return STATUS_INVALID_PARAMETER;
 	if (atom < GB_ATOM_BASE) {
-		char tmp[16];
-		int n = snprintf(tmp, sizeof(tmp), "#%u", (u32)atom);
-		u32 bytes = (u32)(n * 2);
+		char digits[8];
+		WCHAR wide[8];
+		int i, n = snprintf(digits, sizeof(digits), "#%u", (u32)atom);
 
+		for (i = 0; i < n; i++)
+			wide[i] = (WCHAR)digits[i];
 		if (out_ref)
 			*out_ref = 1;
-		if (out_pin)
-			*out_pin = 1;
-		if (name_len) {
-			u32 cap = *name_len;
-
-			*name_len = bytes;
-			if (out_name && cap >= bytes + 2) {
-				int j;
-
-				for (j = 0; j < n; j++)
-					out_name[j] = (WCHAR)(unsigned char)tmp[j];
-				out_name[n] = 0;
-			}
-		}
-		return STATUS_SUCCESS;
+		if (out_flags)
+			*out_flags = GB_ATOM_PINNED;
+		return gb_atom_copy_name(wide, (u32)n, out_name, name_len);
 	}
 	idx = atom - GB_ATOM_BASE;
 	mutex_lock(&t->lock);
-	if (idx >= t->cap || !t->entries[idx].used) {
+	e = idx < t->cap ? &t->entries[idx] : NULL;
+	if (!e || !e->used) {
 		mutex_unlock(&t->lock);
 		return STATUS_INVALID_HANDLE;
 	}
 	if (out_ref)
-		*out_ref = t->entries[idx].refcount;
-	if (out_pin)
-		*out_pin = t->entries[idx].pinned ? 1 : 0;
-	if (name_len) {
-		u32 bytes = (u32)t->entries[idx].name_chars * 2;
-		u32 cap = *name_len;
+		*out_ref = e->refcount;
+	if (out_flags)
+		*out_flags = e->flags | (e->pinned ? GB_ATOM_PINNED : 0);
+	st = gb_atom_copy_name(e->name, e->name_chars, out_name, name_len);
+	mutex_unlock(&t->lock);
+	return st;
+}
 
-		*name_len = bytes;
-		if (out_name && cap >= 2) {
-			u32 copy_chars = min_t(u32, t->entries[idx].name_chars, (cap / 2) - 1);
+/* ---- Global atoms: NtAddAtom and its relatives ---- */
 
-			memcpy(out_name, t->entries[idx].name, copy_chars * 2);
-			out_name[copy_chars] = 0;
-		}
+#define GB_W32_CALLOUT_ATOM_TABLE 2U
+#define GB_ATOM_MAX_NAME_BYTES    0x1FEU
+#define GB_ATOM_VALID_FLAGS       2U /* RTL_ATOM_GLOBAL_FLAG */
+#define GB_ATOM_INFO_BASIC        0U
+#define GB_ATOM_INFO_TABLE        1U
+
+struct gb_atom_basic_info {
+	u16 count, flags, name_bytes;
+	WCHAR name[];
+};
+
+/* win32k owns the table: programs share the one of their window station. */
+static struct gb_atom_table *gb_atom_global_table(void)
+{
+	PVOID callout_fn = gb_ps_get_win32_callouts();
+	struct gb_w32_callout_params params = { };
+	u64 args[3] = { 0, GB_W32_CALLOUT_ATOM_TABLE, (u64)(uintptr_t)&params };
+
+	if (!callout_fn)
+		return NULL;
+	gb_win64_call_varargs_uac(callout_fn, args, ARRAY_SIZE(args));
+	gb_uac_restore_if_active();
+	return params.object;
+}
+
+/* `name` has room for the longest name and its end. */
+static NTSTATUS gb_atom_read_name(u64 user, u32 bytes, WCHAR *name)
+{
+	if (bytes > GB_ATOM_MAX_NAME_BYTES)
+		return STATUS_INVALID_PARAMETER;
+	memset(name, 0, GB_ATOM_MAX_NAME_BYTES + 2);
+	if (bytes && (user & 1))
+		return (NTSTATUS)0x80000002L; /* STATUS_DATATYPE_MISALIGNMENT */
+	return copy_from_user(name, (const void __user *)(uintptr_t)user, bytes & ~1U) ?
+	       STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_atom_by_name(const u64 *a, bool add, u32 flags)
+{
+	struct gb_atom_table *t = gb_atom_global_table();
+	WCHAR name[GB_ATOM_MAX_NAME_BYTES / 2 + 1];
+	const WCHAR *given = a[0] ? name : NULL;
+	u16 atom = 0;
+	NTSTATUS st;
+
+	if (!t)
+		return STATUS_ACCESS_DENIED;
+	st = gb_atom_read_name(a[0], a[0] || (u32)a[1] > GB_ATOM_MAX_NAME_BYTES ? (u32)a[1] : 0, name);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = add ? rt_RtlAddAtomToAtomTableEx(t, given, &atom, flags) :
+		   rt_RtlLookupAtomInAtomTable(t, given, &atom);
+	if (NT_SUCCESS(st) && a[2] && put_user(atom, (u16 __user *)(uintptr_t)a[2]))
+		return STATUS_ACCESS_VIOLATION;
+	return st;
+}
+
+/* NtAddAtom(PCWSTR Name, ULONG Bytes, PRTL_ATOM Atom) */
+NTSTATUS gb_svc_NtAddAtom(const u64 *a)
+{
+	return gb_atom_by_name(a, true, 0);
+}
+
+/* NtAddAtomEx(PCWSTR Name, ULONG Bytes, PRTL_ATOM Atom, ULONG Flags) */
+NTSTATUS gb_svc_NtAddAtomEx(const u64 *a)
+{
+	if ((u32)a[3] & ~GB_ATOM_VALID_FLAGS)
+		return STATUS_INVALID_PARAMETER;
+	return gb_atom_by_name(a, true, (u32)a[3]);
+}
+
+/* NtFindAtom(PCWSTR Name, ULONG Bytes, PRTL_ATOM Atom) */
+NTSTATUS gb_svc_NtFindAtom(const u64 *a)
+{
+	return gb_atom_by_name(a, false, 0);
+}
+
+/* NtDeleteAtom(RTL_ATOM Atom) */
+NTSTATUS gb_svc_NtDeleteAtom(const u64 *a)
+{
+	struct gb_atom_table *t = gb_atom_global_table();
+
+	return t ? rt_RtlDeleteAtomFromAtomTable(t, (u16)a[0]) : STATUS_ACCESS_DENIED;
+}
+
+/* AtomTableInformation: how many atoms there are, then each of them */
+static NTSTATUS gb_atom_list(struct gb_atom_table *t, u64 out, u32 len, u32 *need)
+{
+	u32 i, count = 0, room;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	*need = sizeof(u32);
+	if (len < sizeof(u32))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	room = (len - sizeof(u32)) / sizeof(u16);
+	mutex_lock(&t->lock);
+	for (i = 0; i < t->cap; i++) {
+		if (!t->entries[i].used)
+			continue;
+		if (count < room && put_user((u16)(GB_ATOM_BASE + i),
+					     (u16 __user *)(uintptr_t)(out + sizeof(u32)) + count))
+			st = STATUS_ACCESS_VIOLATION;
+		count++;
 	}
 	mutex_unlock(&t->lock);
-	return STATUS_SUCCESS;
+	if (put_user(count, (u32 __user *)(uintptr_t)out))
+		return STATUS_ACCESS_VIOLATION;
+	if (count > room)
+		return STATUS_INFO_LENGTH_MISMATCH;
+	*need += count * sizeof(u16);
+	return st;
+}
+
+/* NtQueryInformationAtom(RTL_ATOM Atom, ATOM_INFORMATION_CLASS, PVOID Buffer, ULONG Length, PULONG Needed) */
+NTSTATUS gb_svc_NtQueryInformationAtom(const u64 *a)
+{
+	const u32 head = sizeof(struct gb_atom_basic_info);
+	struct gb_atom_table *t = gb_atom_global_table();
+	u32 len = (u32)a[3], need = 0, count = 0, flags = 0, bytes;
+	struct gb_atom_basic_info *info;
+	NTSTATUS st;
+
+	if (!t)
+		return STATUS_ACCESS_DENIED;
+	if ((u32)a[1] == GB_ATOM_INFO_TABLE) {
+		if (len < sizeof(u32))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		st = gb_atom_list(t, a[2], len, &need);
+	} else if ((u32)a[1] == GB_ATOM_INFO_BASIC) {
+		if (len < head)
+			return STATUS_INFO_LENGTH_MISMATCH;
+		bytes = min_t(u32, len - head, GB_ATOM_MAX_NAME_BYTES + sizeof(WCHAR));
+		info = kzalloc(head + bytes + sizeof(WCHAR), GFP_KERNEL);
+		if (!info)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		need = head;
+		st = rt_RtlQueryAtomInAtomTable(t, (u16)a[0], &count, &flags, info->name, &bytes);
+		if (NT_SUCCESS(st)) {
+			info->count = (u16)count;
+			info->flags = (u16)flags;
+			info->name_bytes = (u16)bytes;
+			need += bytes + sizeof(WCHAR);
+			if (copy_to_user((void __user *)(uintptr_t)a[2], info, need))
+				st = STATUS_ACCESS_VIOLATION;
+		}
+		kfree(info);
+	} else {
+		st = STATUS_INVALID_INFO_CLASS;
+	}
+	if (a[4] && put_user(need, (u32 __user *)(uintptr_t)a[4]))
+		return STATUS_ACCESS_VIOLATION;
+	return st;
 }
 
 /* ---- 6. Kernel Heaps (RtlCreateHeap / RtlAllocateHeap / RtlFreeHeap / RtlDestroyHeap) ---- */

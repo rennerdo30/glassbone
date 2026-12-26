@@ -248,8 +248,10 @@ for csrss. The stages without that dependency go first:
   and K6b `FileCompletionInformation` IOCP posting), `NtFlushBuffersFile[Ex]`,
   `NtQueryDirectoryFile[Ex]`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`, and
   `NtDeleteFile`, `NtDeviceIoControlFile`, `NtFsControlFile` (not for pipes), `NtLockFile` and
-  `NtUnlockFile` (`nt_lock.c`; reads and writes respect the locks), and delegates Ring-0 `ZwCreateFile`/`ZwReadFile`/`ZwWriteFile`/
-  `ZwQueryInformationFile` to the same kernel objects.
+  `NtUnlockFile` (`nt_lock.c`; reads and writes respect the locks), `NtReadFileScatter` and
+  `NtWriteFileGather`, and delegates Ring-0 `ZwCreateFile`/`ZwReadFile`/`ZwWriteFile`/
+  `ZwQueryInformationFile` to the same kernel objects. `NtCreatePagingFile` (`nt_pagefile.c`)
+  makes the file and reports it, but Linux alone decides where pages go.
 - `gbexec` routes regular filesystem file/directory syscalls (`nt_syscalls/kernel_file.rs`)
   and pagefile/file-backed section syscalls (`nt_syscalls/kernel_section.rs`) to
   `glassbone.ko` (with `NtCreateSection(SEC_IMAGE)` reading PE bytes via `NtReadFile` from

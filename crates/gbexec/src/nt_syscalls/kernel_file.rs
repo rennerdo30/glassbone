@@ -170,6 +170,8 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         "NtReadFile"
         | "NtWriteFile"
         | "NtCopyFileChunk"
+        | "NtReadFileScatter"
+        | "NtWriteFileGather"
         | "NtQueryInformationFile"
         | "NtSetInformationFile"
         | "NtFlushBuffersFile"

@@ -8996,7 +8996,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             STATUS_SUCCESS
         }
         // Files are kernel objects (nt_lock.c); pipes and devices have no ranges to lock.
-        "NtLockFile" | "NtUnlockFile" => STATUS_INVALID_DEVICE_REQUEST,
+        "NtLockFile" | "NtUnlockFile" | "NtReadFileScatter" | "NtWriteFileGather" => {
+            STATUS_INVALID_DEVICE_REQUEST
+        }
         "NtNotifyChangeDirectoryFile" | "NtNotifyChangeDirectoryFileEx" => STATUS_NOT_SUPPORTED,
         "NtDeviceIoControlFile" | "NtFsControlFile" => {
             let h = args[0];
@@ -11209,6 +11211,12 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             invoke_kernel_nt_syscall(glassbone_uapi::NT_SSN_QUERY_SYSTEM_INFORMATION, *args)
         }
         "NtQuerySystemInformationEx"
+        | "NtCreatePagingFile"
+        | "NtAddAtom"
+        | "NtAddAtomEx"
+        | "NtFindAtom"
+        | "NtDeleteAtom"
+        | "NtQueryInformationAtom"
         | "NtRegisterThreadTerminatePort"
         | "NtCreatePrivateNamespace"
         | "NtOpenPrivateNamespace"
@@ -11693,17 +11701,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         }
         "NtManageHotPatch" => STATUS_NOT_SUPPORTED,
         "NtSetInformationKey" | "NtApphelpCacheControl" => STATUS_SUCCESS,
-        "NtAddAtom" | "NtAddAtomEx" => {
-            let out_atom = args[2] as *mut u16;
-            static NEXT_ATOM: AtomicU32 = AtomicU32::new(0xC001);
-            let a = (NEXT_ATOM.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16;
-            if !out_atom.is_null() {
-                unsafe { *out_atom = a.max(0xC000) };
-            }
-            STATUS_SUCCESS
-        }
-        "NtFindAtom" => STATUS_OBJECT_NAME_NOT_FOUND,
-        "NtDeleteAtom" => STATUS_SUCCESS,
         "NtPowerInformation" => {
             if let Some(id) = crate::runtime::kernel_service(name) {
                 return crate::runtime::kernel_service_call(id, args);
