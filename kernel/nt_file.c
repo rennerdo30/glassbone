@@ -8608,6 +8608,7 @@ int gb_file_init(void)
 		return -ENOMEM;
 	gb_lock_init();
 	gb_host_register_builtin_fs_driver("Mup");
+	gb_host_register_builtin_driver("nsiproxy"); /* \Device\Nsi, see gb_file_nsi_ioctl */
 	return gb_afd_init();
 }
 
@@ -8620,6 +8621,7 @@ void gb_file_exit(void)
 	gb_condrv_stop();
 	gb_cmnotify_exit();
 	gb_afd_exit();
+	gb_host_unregister_builtin_driver("nsiproxy");
 	gb_host_unregister_builtin_driver("Mup");
 	gb_io_file_object_type = NULL;
 }
