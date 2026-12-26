@@ -10348,10 +10348,12 @@ unsafe extern "win64" fn adapter_get_caps(_hadapter: usize, p_data: *const u8) -
     let hr = match cap_type {
         // D3D11DDICAPS_3DPIPELINESUPPORT (0x82 = 130) & legacy alias (1051):
         // Bits 0..3 = 10_0(1), 10_1(2), 11_0(4), 11_1(8); bits 4..6 = 9_1(0x10), 9_2(0x20), 9_3(0x40).
-        // Both nibbles must be contiguous low bits ((x & (x+1)) == 0): 0x7F = 9_1..9_3 + 10_0..11_1.
+        // Both nibbles must be contiguous low bits ((x & (x+1)) == 0): 0x77 = 9_1..9_3 + 10_0..11_0.
+        // 11_1 demands target-independent rasterization (ForcedSampleCount), which is not
+        // implemented. Direct2D uses it for every shape as soon as 11_1 is claimed.
         130 | 1051 => {
             if !out.is_null() && sz >= 4 {
-                unsafe { *(out as *mut u32) = 0x0000_007F };
+                unsafe { *(out as *mut u32) = 0x0000_0077 };
             }
             S_OK
         }
@@ -11553,7 +11555,7 @@ mod presentation_tests {
         };
         let mut fl = [0u32; 1];
         assert_eq!(query_caps(130, &mut fl), S_OK);
-        assert_eq!(fl, [0x7F]);
+        assert_eq!(fl, [0x77]);
         let mut opts = [0xDEAD_BEEFu32; 2];
         assert_eq!(query_caps(131, &mut opts), S_OK);
         assert_eq!(opts, [1, 0]);
