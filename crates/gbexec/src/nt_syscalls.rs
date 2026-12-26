@@ -10485,6 +10485,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_SUCCESS
         }
+        "NtQueryObject" | "NtSetInformationObject" if args[0] == 0 => STATUS_INVALID_HANDLE,
         "NtQueryObject" if kernel_sync::routes(name, args) => kernel_sync::call(name, args),
         "NtQueryObject" => {
             let h = args[0];

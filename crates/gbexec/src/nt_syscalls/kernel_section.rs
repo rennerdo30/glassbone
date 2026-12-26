@@ -14,6 +14,7 @@ use super::{
 };
 use crate::runtime::{kernel_service, kernel_service_call};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const SEC_IMAGE: u32 = 0x0100_0000;
 const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
@@ -84,6 +85,7 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         "NtCreateSection" | "NtCreateSectionEx" => {
             let alloc_attrs = args[5] as u32;
             let file_h = args[6];
+            let mut own_error = false;
             if crate::runtime::TRACE_SYSCALLS.load(core::sync::atomic::Ordering::Relaxed) != 0 {
                 let oa_ptr = args[2] as *const ObjectAttributes;
                 let (root_h, raw) = if !oa_ptr.is_null() {
@@ -95,6 +97,7 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                     "[gbexec-sec] {name} protection={:#x} attributes={alloc_attrs:#x} file={file_h:#x} root={root_h:#x} name='{raw}'",
                     args[4]
                 );
+                own_error = raw.contains(WINRT_ERROR);
             }
             // PE image sections stay on gbexec's PE loader; legacy gbexec File handles
             // fall back while kernel File handles (K7b) and pagefile sections run in kernel.
@@ -106,6 +109,9 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             let st = call_with_resolved_oa(name, args, 2)?;
             if st == STATUS_NOT_IMPLEMENTED {
                 return None;
+            }
+            if own_error && st == STATUS_SUCCESS {
+                OWN_ERROR.store(unsafe { *(args[0] as *const u64) }, Ordering::Relaxed);
             }
             Some(st)
         }
@@ -138,7 +144,7 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                         "[gbexec-sec] NtOpenSection(root={root_h:#x}, '{raw}', acc={:#x}) -> {st:#x}",
                         args[1]
                     );
-                    if st == STATUS_SUCCESS && raw.contains("RestrictedErrorObject-") {
+                    if st == STATUS_SUCCESS && raw.contains(WINRT_ERROR) {
                         trace_winrt_error(unsafe { *(args[0] as *const u64) });
                     }
                 }
@@ -184,6 +190,11 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             Some(st)
         }
         "NtUnmapViewOfSection" | "NtUnmapViewOfSectionEx" => {
+            // It is complete once the program has unmapped it.
+            let error = OWN_ERROR.swap(0, Ordering::Relaxed);
+            if error != 0 {
+                trace_winrt_error(error);
+            }
             let base = args[1] as usize;
             // Fixed-base DBWIN_BUFFER stays mapped for the process debug capture hook.
             if self_handle(args[0])
@@ -221,6 +232,10 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         _ => None,
     }
 }
+
+const WINRT_ERROR: &str = "RestrictedErrorObject-";
+/// With a trace: the section of an error that this program is about to report
+static OWN_ERROR: AtomicU64 = AtomicU64::new(0);
 
 /// WinRT passes an error from program to program in a section: its numbers and the readable texts.
 fn trace_winrt_error(section: u64) {
