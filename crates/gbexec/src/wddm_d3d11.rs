@@ -2481,6 +2481,9 @@ fn upload_subresource_to_gl(
     }
 }
 
+/// The first texture unit behind those of the shader stages (compute shares those of pixels)
+const UPLOAD_TEX_UNIT: u32 = VS_TEX_UNIT_BASE + 16;
+
 fn sync_resource_to_gl(gl: &Gl11Backend, res: &mut D3d11Resource) {
     if res.is_buffer() {
         let Some(sr) = res.subresources.first_mut() else {
@@ -2511,6 +2514,9 @@ fn sync_resource_to_gl(gl: &Gl11Backend, res: &mut D3d11Resource) {
         }
     } else {
         let fi = dxgi_format_to_gl(res.format, res.bind_flags);
+        // An upload binds the texture. On the active unit that would replace what a draw call in
+        // preparation has bound there for its previous slot.
+        unsafe { (gl.active_texture)(GL_TEXTURE0 + UPLOAD_TEX_UNIT) };
         if res.gl_tex == 0 {
             let is_msaa = res.sample_count > 1 && res.dim == 3;
             let target = match res.dim {
