@@ -61,6 +61,8 @@
 /* ACE types & flags */
 #define GB_ACCESS_ALLOWED_ACE_TYPE          0U
 #define GB_ACCESS_DENIED_ACE_TYPE           1U
+#define GB_SYSTEM_AUDIT_ACE_TYPE            2U
+#define GB_SYSTEM_ALARM_ACE_TYPE            3U
 #define GB_ACCESS_ALLOWED_OBJECT_ACE_TYPE   5U
 #define GB_ACCESS_DENIED_OBJECT_ACE_TYPE    6U
 #define GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE        9U
@@ -2022,43 +2024,56 @@ void gb_se_release_state_sd(struct gb_se_captured_sd *sd)
 	}
 }
 
-/* Reject unsupported ACE forms instead of silently ignoring conditions or
- * treating a malformed ACL as absent. Evaluate only the captured copy. */
+/*
+ * RtlValidAcl's rules, as measured on Windows 11: revision 2 to 4, every entry inside the list and
+ * a multiple of four bytes long, the SID inside its entry. Room behind the entries, spare bytes in
+ * an entry and entries that do not take part in an access check are fine. Forms whose meaning
+ * would be lost are refused: object entries, and conditions that cannot be evaluated.
+ * Evaluate only the captured copy.
+ */
 static NTSTATUS gb_se_validate_state_acl(const struct gb_se_captured_sd *sd)
 {
 	const ACL *acl = (const ACL *)sd->dacl;
+	const u32 sid_off = sizeof(ACE_HEADER) + sizeof(ACCESS_MASK);
 	u32 off = sizeof(*acl), i;
 
 	if (!acl)
 		return STATUS_SUCCESS; /* An explicit NULL or absent DACL grants access. */
-	if (acl->AclSize != sd->len || (sd->len & 3) ||
-	    (acl->AclRevision != ACL_REVISION && acl->AclRevision != 4))
+	if (acl->AclSize != sd->len || acl->AclRevision < ACL_REVISION || acl->AclRevision > 4)
 		return STATUS_INVALID_ACL;
 	for (i = 0; i < acl->AceCount; i++) {
 		const ACE_HEADER *ah = (const ACE_HEADER *)(sd->dacl + off);
 		struct gb_se_sid sid;
-		bool is_cb;
 
-		if (sd->len - off < sizeof(*ah) || ah->AceSize < 16 || (ah->AceSize & 3) ||
-		    ah->AceSize > sd->len - off)
+		if (sd->len - off < sizeof(*ah) || ah->AceSize < sizeof(*ah) ||
+		    (ah->AceSize & 3) || ah->AceSize > sd->len - off)
 			return STATUS_INVALID_ACL;
-		is_cb = (ah->AceType == GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE ||
-			 ah->AceType == GB_ACCESS_DENIED_CALLBACK_ACE_TYPE);
-		if (!is_cb &&
-		    ah->AceType != GB_ACCESS_ALLOWED_ACE_TYPE &&
-		    ah->AceType != GB_ACCESS_DENIED_ACE_TYPE)
-			return STATUS_NOT_SUPPORTED;
-		if (!gb_se_sid_from_buf(sd->dacl + off + 8, ah->AceSize - 8, &sid))
-			return STATUS_INVALID_ACL;
-		if (is_cb) {
-			u32 app_off = 8U + sid.len;
-
-			if (ah->AceSize < app_off ||
-			    !gb_se_validate_cond_expr(sd->dacl + off + app_off,
-						      ah->AceSize - app_off))
+		switch (ah->AceType) {
+		case GB_ACCESS_ALLOWED_ACE_TYPE:
+		case GB_ACCESS_DENIED_ACE_TYPE:
+		case GB_SYSTEM_AUDIT_ACE_TYPE:
+		case GB_SYSTEM_ALARM_ACE_TYPE:
+			if (ah->AceSize <= sid_off ||
+			    !gb_se_sid_from_buf(sd->dacl + off + sid_off, ah->AceSize - sid_off,
+						&sid))
 				return STATUS_INVALID_ACL;
-		} else if (ah->AceSize != 8 + sid.len) {
-			return STATUS_INVALID_ACL;
+			break;
+		case GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
+		case GB_ACCESS_DENIED_CALLBACK_ACE_TYPE:
+			if (ah->AceSize <= sid_off ||
+			    !gb_se_sid_from_buf(sd->dacl + off + sid_off, ah->AceSize - sid_off,
+						&sid) ||
+			    !gb_se_validate_cond_expr(sd->dacl + off + sid_off + sid.len,
+						      ah->AceSize - sid_off - sid.len))
+				return STATUS_INVALID_ACL;
+			break;
+		case GB_ACCESS_ALLOWED_OBJECT_ACE_TYPE:
+		case GB_ACCESS_DENIED_OBJECT_ACE_TYPE:
+		case GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE:
+		case GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE:
+			return STATUS_NOT_SUPPORTED;
+		default:
+			break;
 		}
 		off += ah->AceSize;
 	}
@@ -2076,11 +2091,11 @@ static NTSTATUS gb_se_state_label(struct gb_se_captured_sd *sd, const u8 *data, 
 	const u8 *sid;
 
 	if (size < sizeof(*acl) || acl->AclSize > size || acl->AclSize < sizeof(*acl) ||
-	    (acl->AclRevision != ACL_REVISION && acl->AclRevision != 4))
+	    acl->AclRevision < ACL_REVISION || acl->AclRevision > 4)
 		return STATUS_INVALID_ACL;
 	if (acl->AceCount != 1)
 		return STATUS_NOT_SUPPORTED;
-	if (acl->AclSize != sizeof(*acl) + 20)
+	if (acl->AclSize < sizeof(*acl) + 20)
 		return STATUS_INVALID_ACL;
 	ace = (const ACCESS_ALLOWED_ACE *)(data + sizeof(*acl));
 	if (ace->Header.AceType != 0x11 || ace->Header.AceFlags)
@@ -2388,6 +2403,8 @@ static bool gb_se_state_restricted_access(const struct gb_se_captured_sd *sd,
 			 ace->Header.AceType == GB_ACCESS_DENIED_CALLBACK_ACE_TYPE);
 		is_deny = (ace->Header.AceType == GB_ACCESS_DENIED_ACE_TYPE ||
 			   ace->Header.AceType == GB_ACCESS_DENIED_CALLBACK_ACE_TYPE);
+		if (!is_deny && !is_cb && ace->Header.AceType != GB_ACCESS_ALLOWED_ACE_TYPE)
+			continue; /* audit entries and unknown ones grant nothing */
 		for (j = 0; j < tok->restricted_sid_count; j++) {
 			u32 mask;
 

@@ -140,6 +140,48 @@ static void check_security(int32_t create, int32_t query, int32_t update, int32_
 	sd.ace_size = 24;
 	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&sd)) == (int32_t)0xc0000077,
 	      "ACE extending past the captured ACL is invalid");
+	/* Lists Windows 11 accepts: room behind the entries, spare bytes in one, revision 3 */
+	{
+		struct {
+			struct test_sd base;
+			uint8_t spare[8];
+		} roomy = { .base = test_access };
+		int i;
+
+		for (i = 0; i < 4; i++) {
+			roomy.base = test_access;
+			if (i == 0)
+				roomy.base.acl_size += 8;
+			else if (i == 1)
+				roomy.base.acl_size += 1; /* not a multiple of four */
+			else if (i == 2)
+				roomy.base.acl_size += 4, roomy.base.ace_size += 4;
+			else
+				roomy.base.acl_revision = 3;
+			name = 0;
+			CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&roomy)) == 0 && name,
+			      "An access list Windows accepts is accepted");
+			CHECK(svc_call7(update, PTR(&name), PTR(&value), 4, 0, 0, 0, 0) == 0,
+			      "and grants what its entry says");
+			svc_call7(remove, PTR(&name), 0, 0, 0, 0, 0, 0);
+		}
+	}
+	/* Audit entries and unknown ones are accepted, but they must not grant anything */
+	{
+		static const uint8_t kinds[2] = { 2, 0x40 };
+		int i;
+
+		for (i = 0; i < 2; i++) {
+			sd = test_access;
+			sd.kind = kinds[i];
+			name = 0;
+			CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&sd)) == 0 && name,
+			      "An entry that is neither allow nor deny is accepted");
+			CHECK(svc_call7(update, PTR(&name), PTR(&value), 4, 0, 0, 0, 0) ==
+			      (int32_t)0xc0000022, "but grants nothing");
+		}
+	}
+	name = 0;
 	sd = test_access;
 	sd.kind = 5;
 	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&sd)) == (int32_t)0xc00000bb,
@@ -389,6 +431,64 @@ static void check_labels(int32_t create, int32_t query, int32_t update, int32_t 
 	CHECK(!svc_call7(remove, PTR(&name), 0, 0, 0, 0, 0, 0), "Remove labeled state");
 }
 
+/* A restricted caller needs a second grant, to one of its restricting SIDs. Only an allow entry is one. */
+static void check_restricted(int32_t create, int32_t update, int32_t remove)
+{
+	static const struct {
+		uint8_t kind;
+		int32_t status;
+		const char *what;
+	} cases[] = {
+		{ 0, 0, "An allow entry for the restricting SID lets the restricted caller in" },
+		{ 2, ACCESS_DENIED, "An audit entry for the restricting SID grants nothing" },
+		{ 0x40, ACCESS_DENIED, "An unknown entry for the restricting SID grants nothing" },
+	};
+	const uint32_t n = sizeof(cases) / sizeof(cases[0]);
+	uint8_t restricted[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0 }; /* S-1-5-12 */
+	struct {
+		uint32_t count, pad;
+		uint64_t sid;
+		uint32_t attrs, pad2;
+	} sids = { .count = 1, .sid = PTR(restricted) };
+	struct {
+		struct test_sd everyone;
+		uint8_t second[20];
+	} obj = { .everyone = test_access };
+	uint32_t qos[3] = { sizeof(qos), 2 }, value = 7, i;
+	uint64_t oa[6] = { sizeof(oa), 0, 0, 0, 0, PTR(qos) };
+	uint64_t names[sizeof(cases) / sizeof(cases[0])] = { 0 };
+	uint64_t primary = 0, copy = 0, token = 0, none = 0;
+	int32_t set_thread = svc_lookup("NtSetInformationThread");
+
+	memcpy(obj.second, (const uint8_t *)&test_access + 28, sizeof(obj.second));
+	memcpy(obj.second + 8, restricted, sizeof(restricted));
+	obj.everyone.acl_size += sizeof(obj.second);
+	obj.everyone.count = 2;
+	for (i = 0; i < n; i++) {
+		obj.second[0] = cases[i].kind;
+		CHECK(!svc_call7(create, PTR(&names[i]), 3, 0, 0, 0, 4, PTR(&obj)) && names[i],
+		      "Create a name with an entry for the restricting SID");
+	}
+	CHECK(!svc_call7(svc_lookup("NtOpenProcessToken"), UINT64_MAX, 0x8e, PTR(&primary), 0, 0, 0, 0) &&
+	      primary, "Open a token to restrict");
+	CHECK(!svc_call7(svc_lookup("NtDuplicateToken"), primary, 0x8e, PTR(oa), 0, 2, PTR(&copy), 0) &&
+	      copy, "Duplicate it as an impersonation token");
+	CHECK(!svc_call7(svc_lookup("NtFilterToken"), copy, 0, 0, 0, PTR(&sids), PTR(&token), 0) &&
+	      token, "Add a restricting SID");
+	CHECK(!svc_call7(set_thread, UINT64_MAX - 1, 5, PTR(&token), sizeof(token), 0, 0, 0),
+	      "Use the restricted caller");
+	for (i = 0; i < n; i++)
+		CHECK(svc_call7(update, PTR(&names[i]), PTR(&value), 4, 0, 0, 0, 0) == cases[i].status,
+		      cases[i].what);
+	CHECK(!svc_call7(set_thread, UINT64_MAX - 1, 5, PTR(&none), sizeof(none), 0, 0, 0),
+	      "Restore the original subject");
+	for (i = 0; i < n; i++)
+		CHECK(!svc_call7(remove, PTR(&names[i]), 0, 0, 0, 0, 0, 0), "Remove the name");
+	close_handle(token);
+	close_handle(copy);
+	close_handle(primary);
+}
+
 static void check_creator_exit(int32_t create, int32_t info, int32_t remove, int32_t sub, int32_t wait1)
 {
 	int ready[2], finish[2], status;
@@ -480,6 +580,7 @@ int main(void)
 	check_security(s_create, s_query, s_update, s_del_data, s_del_name, s_sub);
 	check_explicit_scope(s_create, s_query, s_update, s_del_data, s_del_name, s_info);
 	check_labels(s_create, s_query, s_update, s_del_name, s_sub);
+	check_restricted(s_create, s_update, s_del_name);
 	check_creator_exit(s_create, s_info, s_del_name, s_sub, s_wait1);
 
 	/* 1. Create system-scoped temporary state name + update/query/CAS/delete */
