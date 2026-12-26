@@ -11,6 +11,7 @@
  *     TppWorkerThread pool directly in Ring 0)
  */
 #include <linux/kernel.h>
+#include <linux/hash.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/list.h>
@@ -117,6 +118,9 @@ struct gb_iocp_obj {
 	struct list_head packets;
 	u32 depth;
 	u32 max_concurrency;
+	struct gb_wf_group *starters; /* who starts threads for the factories of this port */
+	bool many_starters;           /* its factories belong to several programs */
+	atomic_t idle_workers;        /* threads of those factories that wait for a packet */
 };
 
 struct gb_wait_pkt_obj {
@@ -248,10 +252,20 @@ static void gb_wait_pkt_delete(PVOID obj)
 /* No callback can run in the task which happened to queue the packet.
  * The launcher blocks here and only creates the Linux thread. The factory
  * chooses its entry point, accounts for starts and owns all dispatch policy.
- * Factory list -> factory lock. No port lock or user access under either. */
-static DEFINE_SPINLOCK(gb_factory_lock);
-static LIST_HEAD(gb_factories);
-static DECLARE_WAIT_QUEUE_HEAD(gb_factory_wq);
+ * Group lock -> factory lock. No port lock or user access under either.
+ *
+ * Every program has a thread that waits here to start others. With one list and one queue for all,
+ * every packet on any port woke the threads of all programs, and each one looked through the
+ * factories of all: with 150 programs that was nearly the whole time of eight processors. */
+#define GB_WF_GROUP_BITS 8
+
+struct gb_wf_group {
+	spinlock_t lock;
+	struct list_head factories;
+	wait_queue_head_t wq;
+};
+
+static struct gb_wf_group gb_wf_groups[1 << GB_WF_GROUP_BITS];
 static atomic64_t gb_next_worker = ATOMIC64_INIT(0);
 static atomic_t gb_joined_workers = ATOMIC_INIT(0);
 
@@ -262,34 +276,49 @@ struct gb_factory_worker {
 	bool starting;
 };
 
+static struct gb_wf_group *gb_wf_group_of(const struct pid *program)
+{
+	return &gb_wf_groups[hash_ptr(program, GB_WF_GROUP_BITS)];
+}
+
 static bool gb_wf_ours(const struct gb_wf_obj *wf)
 {
 	return wf->owner == task_tgid(current) && wf->mm == current->mm;
 }
 
 /* Hold at most one outstanding start per factory, even with multiple
- * waiters. Never submit another start for data an idle thread can consume. */
+ * waiters. Never submit another start for data an idle thread can consume.
+ * The caller holds the factory's lock. */
+static bool gb_wf_needs_thread(const struct gb_wf_obj *wf)
+{
+	const struct gb_iocp_obj *port = wf->iocp_obj;
+	u32 limit = wf->max_threads;
+
+	if (wf->soft_max)
+		limit = min(limit, max(wf->soft_max, wf->min_threads));
+	return !wf->shutdown && !wf->ticket && !wf->starting && wf->total_workers < limit &&
+	       (wf->total_workers < wf->min_threads ||
+		max(READ_ONCE(port->depth), wf->pending_releases) > wf->waiting_workers);
+}
+
+/* After a change of a factory, without its lock */
+static void gb_wf_wake_starter(const struct gb_wf_obj *wf)
+{
+	wake_up_interruptible(&gb_wf_group_of(wf->owner)->wq);
+}
+
 static bool gb_wf_take(struct gb_worker_start *req)
 {
+	struct gb_wf_group *group = gb_wf_group_of(task_tgid(current));
 	struct gb_wf_obj *wf;
 	unsigned long flags;
 
-	spin_lock_irqsave(&gb_factory_lock, flags);
-	list_for_each_entry(wf, &gb_factories, node) {
-		struct gb_iocp_obj *port = wf->iocp_obj;
-		u32 limit, demand;
-
+	spin_lock_irqsave(&group->lock, flags);
+	list_for_each_entry(wf, &group->factories, node) {
 		if (!gb_wf_ours(wf))
 			continue;
 		spin_lock(&wf->lock);
-		limit = wf->max_threads;
-		if (wf->soft_max)
-			limit = min(limit, max(wf->soft_max, wf->min_threads));
-		demand = max(READ_ONCE(port->depth), wf->pending_releases);
-		if (!wf->shutdown && !wf->ticket && !wf->starting &&
-		    wf->total_workers < limit &&
-		    (wf->total_workers < wf->min_threads ||
-		     demand > wf->waiting_workers)) {
+		if (gb_wf_needs_thread(wf)) {
 			wf->ticket = atomic64_inc_return(&gb_next_worker);
 			req->ticket = wf->ticket;
 			req->flags = wf->creation_flags;
@@ -300,12 +329,13 @@ static bool gb_wf_take(struct gb_worker_start *req)
 		}
 		spin_unlock(&wf->lock);
 	}
-	spin_unlock_irqrestore(&gb_factory_lock, flags);
+	spin_unlock_irqrestore(&group->lock, flags);
 	return req->ticket != 0;
 }
 
 static int gb_wf_finish(u64 ticket, bool join)
 {
+	struct gb_wf_group *group = gb_wf_group_of(task_tgid(current));
 	struct gb_factory_worker *worker = NULL;
 	struct gb_wf_obj *wf;
 	unsigned long flags;
@@ -316,8 +346,8 @@ static int gb_wf_finish(u64 ticket, bool join)
 		if (!worker)
 			return -ENOMEM;
 	}
-	spin_lock_irqsave(&gb_factory_lock, flags);
-	list_for_each_entry(wf, &gb_factories, node) {
+	spin_lock_irqsave(&group->lock, flags);
+	list_for_each_entry(wf, &group->factories, node) {
 		if (!gb_wf_ours(wf))
 			continue;
 		spin_lock(&wf->lock);
@@ -348,10 +378,10 @@ static int gb_wf_finish(u64 ticket, bool join)
 		spin_unlock(&wf->lock);
 		break;
 	}
-	spin_unlock_irqrestore(&gb_factory_lock, flags);
+	spin_unlock_irqrestore(&group->lock, flags);
 	kfree(worker);
 	if (!join || rc)
-		wake_up_interruptible(&gb_factory_wq);
+		wake_up_interruptible(&group->wq);
 	return rc;
 }
 
@@ -374,7 +404,8 @@ int gb_iocp_worker_start(unsigned long arg)
 			if (!gb_wf_take(&req))
 				return -EAGAIN;
 		} else {
-			rc = wait_event_interruptible(gb_factory_wq, gb_wf_take(&req));
+			rc = wait_event_interruptible(gb_wf_group_of(task_tgid(current))->wq,
+						      gb_wf_take(&req));
 			if (rc)
 				return rc;
 		}
@@ -406,6 +437,7 @@ static void gb_wf_forget(struct gb_wf_obj *wf, struct gb_factory_worker *worker)
 
 void gb_iocp_worker_exit(struct task_struct *task)
 {
+	struct gb_wf_group *group = gb_wf_group_of(task_tgid(task));
 	struct gb_factory_worker *worker, *next;
 	struct gb_wf_obj *wf;
 	unsigned long flags;
@@ -413,8 +445,8 @@ void gb_iocp_worker_exit(struct task_struct *task)
 
 	if (!atomic_read(&gb_joined_workers))
 		return;
-	spin_lock_irqsave(&gb_factory_lock, flags);
-	list_for_each_entry(wf, &gb_factories, node) {
+	spin_lock_irqsave(&group->lock, flags);
+	list_for_each_entry(wf, &group->factories, node) {
 		if (wf->owner != task_tgid(task))
 			continue;
 		spin_lock(&wf->lock);
@@ -426,9 +458,9 @@ void gb_iocp_worker_exit(struct task_struct *task)
 		}
 		spin_unlock(&wf->lock);
 	}
-	spin_unlock_irqrestore(&gb_factory_lock, flags);
+	spin_unlock_irqrestore(&group->lock, flags);
 	if (changed)
-		wake_up_interruptible(&gb_factory_wq);
+		wake_up_interruptible(&group->wq);
 }
 
 static void gb_wf_close(PEPROCESS process, PVOID obj, ULONG count)
@@ -449,14 +481,15 @@ static void gb_wf_close(PEPROCESS process, PVOID obj, ULONG count)
 static void gb_wf_delete(PVOID obj)
 {
 	struct gb_wf_obj *wf = obj;
+	struct gb_wf_group *group = gb_wf_group_of(wf->owner);
 	struct gb_factory_worker *worker, *next;
 	unsigned long flags;
 
-	spin_lock_irqsave(&gb_factory_lock, flags);
+	spin_lock_irqsave(&group->lock, flags);
 	list_del_init(&wf->node);
 	list_for_each_entry_safe(worker, next, &wf->workers, node)
 		gb_wf_forget(wf, worker);
-	spin_unlock_irqrestore(&gb_factory_lock, flags);
+	spin_unlock_irqrestore(&group->lock, flags);
 	put_pid(wf->owner);
 	mmdrop(wf->mm);
 	if (wf->iocp_obj) {
@@ -482,11 +515,27 @@ static const struct gb_ob_native_procs gb_wf_procs = {
 
 static void gb_iocp_enqueue_locked(struct gb_iocp_obj *iocp, struct gb_iocp_packet *pkt)
 {
+	size_t i;
+
 	list_add_tail(&pkt->node, &iocp->packets);
 	iocp->depth++;
 	gb_ke_update_signal_state(&iocp->header, (LONG)iocp->depth);
 	wake_up_interruptible(&iocp->wq);
-	wake_up_interruptible(&gb_factory_wq);
+	if (!iocp->starters)
+		return;
+	/*
+	 * An idle thread takes this packet. One that stops waiting instead looks again whether another
+	 * thread is needed: it sees the packet, or this sees one idle thread less.
+	 */
+	smp_mb();
+	if (iocp->depth <= (u32)atomic_read(&iocp->idle_workers))
+		return;
+	if (likely(!iocp->many_starters)) {
+		wake_up_interruptible(&iocp->starters->wq);
+		return;
+	}
+	for (i = 0; i < ARRAY_SIZE(gb_wf_groups); i++)
+		wake_up_interruptible(&gb_wf_groups[i].wq);
 }
 
 NTSTATUS gb_iocp_post(PVOID iocp_obj, u64 key_ctx, u64 apc_ctx,
@@ -1330,10 +1379,17 @@ NTSTATUS gb_svc_NtCreateWorkerFactory(const u64 *a)
 		} else {
 			unsigned long flags;
 
-			spin_lock_irqsave(&gb_factory_lock, flags);
-			list_add_tail(&wf->node, &gb_factories);
-			spin_unlock_irqrestore(&gb_factory_lock, flags);
-			wake_up_interruptible(&gb_factory_wq);
+			struct gb_wf_group *group = gb_wf_group_of(wf->owner);
+			struct gb_iocp_obj *port = wf->iocp_obj;
+
+			spin_lock_irqsave(&port->lock, flags);
+			port->many_starters |= port->starters && port->starters != group;
+			port->starters = group;
+			spin_unlock_irqrestore(&port->lock, flags);
+			spin_lock_irqsave(&group->lock, flags);
+			list_add_tail(&wf->node, &group->factories);
+			spin_unlock_irqrestore(&group->lock, flags);
+			wake_up_interruptible(&group->wq);
 		}
 	}
 	gb_ob_dereference(wf_obj);
@@ -1348,6 +1404,7 @@ NTSTATUS gb_svc_NtReleaseWorkerFactoryWorker(const u64 *a)
 	struct gb_wf_obj *wf;
 	struct gb_iocp_obj *iocp;
 	unsigned long flags;
+	bool needs_thread;
 	NTSTATUS st;
 
 	st = gb_ob_reference_user_granted(wf_h, gb_wf_type, GB_WF_RELEASE_WORKER, &obj);
@@ -1358,11 +1415,13 @@ NTSTATUS gb_svc_NtReleaseWorkerFactoryWorker(const u64 *a)
 
 	spin_lock_irqsave(&wf->lock, flags);
 	wf->pending_releases++;
+	needs_thread = gb_wf_needs_thread(wf);
 	spin_unlock_irqrestore(&wf->lock, flags);
 
 	if (iocp)
 		wake_up_interruptible(&iocp->wq);
-	wake_up_interruptible(&gb_factory_wq);
+	if (needs_thread)
+		gb_wf_wake_starter(wf);
 	gb_ob_dereference(obj);
 	return STATUS_SUCCESS;
 }
@@ -1564,7 +1623,7 @@ NTSTATUS gb_svc_NtSetInformationWorkerFactory(const u64 *a)
 			pr_info_ratelimited("glassbone[wf]: class=%u value=%u status=%08x\n",
 					    info_class, v, (u32)st);
 		if (NT_SUCCESS(st))
-			wake_up_interruptible(&gb_factory_wq);
+			gb_wf_wake_starter(wf);
 	}
 out:
 	gb_ob_dereference(obj);
@@ -1646,6 +1705,7 @@ NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a)
 	struct gb_iocp_entry_u stack_entries[16];
 	struct gb_iocp_entry_u *entries = stack_entries;
 	unsigned long flags;
+	bool needs_thread;
 	u32 n = 0;
 	NTSTATUS st;
 
@@ -1678,6 +1738,7 @@ NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a)
 
 	spin_lock_irqsave(&wf->lock, flags);
 	wf->waiting_workers++;
+	atomic_inc(&iocp->idle_workers);
 	if (wf->starting) {
 		struct gb_factory_worker *worker;
 
@@ -1689,8 +1750,10 @@ NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a)
 			}
 		}
 	}
+	needs_thread = gb_wf_needs_thread(wf);
 	spin_unlock_irqrestore(&wf->lock, flags);
-	wake_up_interruptible(&gb_factory_wq);
+	if (needs_thread)
+		gb_wf_wake_starter(wf);
 
 	for (;;) {
 		int rc;
@@ -1736,8 +1799,12 @@ NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a)
 	spin_lock_irqsave(&wf->lock, flags);
 	if (wf->waiting_workers > 0)
 		wf->waiting_workers--;
+	atomic_dec(&iocp->idle_workers);
+	smp_mb__after_atomic(); /* see gb_iocp_enqueue_locked() */
+	needs_thread = gb_wf_needs_thread(wf);
 	spin_unlock_irqrestore(&wf->lock, flags);
-	wake_up_interruptible(&gb_factory_wq);
+	if (needs_thread)
+		gb_wf_wake_starter(wf);
 
 	if (unlikely(gb_trace_session))
 		pr_info_ratelimited("glassbone[wf]: wait flags=%u count=%u got=%u key=%u apc=%u info=%u status=%08x\n",
@@ -1773,6 +1840,13 @@ int gb_iocp_init(void)
 	};
 	struct gb_object_type_initializer init;
 	NTSTATUS st;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(gb_wf_groups); i++) {
+		spin_lock_init(&gb_wf_groups[i].lock);
+		INIT_LIST_HEAD(&gb_wf_groups[i].factories);
+		init_waitqueue_head(&gb_wf_groups[i].wq);
+	}
 
 	memset(&init, 0, sizeof(init));
 	init.Length = sizeof(init);
