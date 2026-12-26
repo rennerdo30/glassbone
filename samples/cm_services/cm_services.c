@@ -237,7 +237,7 @@ static void check_writes(const char *phase)
 		check(created + slack > now && created < now + slack,
 		      "a created key's LastWriteTime is the creation time");
 		open_key("\\Registry\\Machine\\Software", 0, &software);
-		check(key_time(software) >= created, "creating a subkey updates the parent's time");
+		check(key_time(software) == created, "creating a subkey gives its time to the parent");
 		close_handle(software);
 		check(set_dword(key, "Answer", TEST_DWORD) == STATUS_SUCCESS, "NtSetValueKey");
 		changed = key_time(key);

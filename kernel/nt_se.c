@@ -19,6 +19,7 @@
 
 #include "../include/glassbone_uapi.h"
 #include "nt_se.h"
+#include "nt_cm.h"
 #include "nt_file.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
@@ -72,7 +73,12 @@
 #define GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE  12U
 #define GB_SYSTEM_MANDATORY_LABEL_ACE_TYPE         0x11U
 #define GB_ACE_FLAG_CI                             0x02U
+#define GB_OBJECT_INHERIT_ACE                      0x01U
+#define GB_CONTAINER_INHERIT_ACE                   0x02U
+#define GB_NO_PROPAGATE_INHERIT_ACE                0x04U
 #define GB_INHERIT_ONLY_ACE                        0x08U
+#define GB_INHERITED_ACE                           0x10U
+#define GB_SE_ACE_SID                              8U /* where the SID of a simple entry is */
 #define GB_ACE_FLAG_OICIIO                         0x0BU
 #define GB_SYSTEM_MANDATORY_LABEL_NO_WRITE_UP      0x00000001U
 
@@ -213,6 +219,9 @@ static const u8 gb_sid_all_restr_app_packages[16] = {
 };
 static const u8 gb_sid_restricted_code[12] = {
 	1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0
+};
+static const u8 gb_sid_creator_group[12] = {
+	1, 1, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0
 };
 static const u8 gb_sid_creator_owner[12] = {
 	1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0
@@ -7078,11 +7087,14 @@ static NTSTATUS gb_se_parse_user_sd_set(u64 sd_ptr, u32 sec_info,
 	return STATUS_SUCCESS;
 }
 
-/* A file's descriptor is stored with the file, any other object carries its own. */
+/* The descriptors of keys and files are stored with them, any other object carries its own. */
 static NTSTATUS gb_se_load_sd(PVOID object, u8 **sd, u32 *len)
 {
-	const NTSTATUS st = gb_file_load_security(object, sd, len);
+	NTSTATUS st;
 
+	if (gb_cm_is_key_object(object))
+		return gb_cm_load_security(object, sd, len);
+	st = gb_file_load_security(object, sd, len);
 	return NT_SUCCESS(st) && !*sd ? gb_ob_get_security_desc(object, sd, len) : st;
 }
 
@@ -7232,15 +7244,13 @@ out_free:
 	return st;
 }
 
-/* Stores a self-relative descriptor made of these parts as the object's own. */
-static NTSTATUS gb_se_store_sd(PVOID object, u16 ctrl, const struct gb_se_sid *owner,
-			       const struct gb_se_sid *group, const u8 *dacl, u32 dacl_len,
-			       const u8 *sacl, u32 sacl_len)
+/* A self-relative descriptor made of these parts */
+static u8 *gb_se_pack_sd(u16 ctrl, const struct gb_se_sid *owner, const struct gb_se_sid *group,
+			 const u8 *dacl, u32 dacl_len, const u8 *sacl, u32 sacl_len, u32 *len)
 {
 	u32 owner_off = 0, group_off = 0, dacl_off = 0, sacl_off = 0;
 	u32 total = sizeof(struct gb_sd_relative_u);
 	struct gb_sd_relative_u *hdr;
-	NTSTATUS st;
 	u8 *packed;
 
 	if (owner && owner->len >= 8) {
@@ -7262,7 +7272,7 @@ static NTSTATUS gb_se_store_sd(PVOID object, u16 ctrl, const struct gb_se_sid *o
 
 	packed = kzalloc(total, GFP_KERNEL);
 	if (!packed)
-		return STATUS_NO_MEMORY;
+		return NULL;
 	hdr = (struct gb_sd_relative_u *)packed;
 	hdr->revision = SECURITY_DESCRIPTOR_REVISION;
 	hdr->control = ctrl;
@@ -7278,12 +7288,82 @@ static NTSTATUS gb_se_store_sd(PVOID object, u16 ctrl, const struct gb_se_sid *o
 		memcpy(packed + dacl_off, dacl, dacl_len);
 	if (sacl_off)
 		memcpy(packed + sacl_off, sacl, sacl_len);
+	*len = total;
+	return packed;
+}
 
-	st = gb_file_store_security(object, packed, total);
-	if (NT_SUCCESS(st))
-		st = gb_ob_set_security_desc(object, packed, total);
+/* Stores a descriptor made of these parts as the object's own. */
+static NTSTATUS gb_se_store_sd(PVOID object, u16 ctrl, const struct gb_se_sid *owner,
+			       const struct gb_se_sid *group, const u8 *dacl, u32 dacl_len,
+			       const u8 *sacl, u32 sacl_len)
+{
+	u32 total;
+	u8 *packed = gb_se_pack_sd(ctrl, owner, group, dacl, dacl_len, sacl, sacl_len, &total);
+	NTSTATUS st;
+
+	if (!packed)
+		return STATUS_NO_MEMORY;
+	if (gb_cm_is_key_object(object)) {
+		st = gb_cm_store_security(object, packed, total);
+	} else {
+		st = gb_file_store_security(object, packed, total);
+		if (NT_SUCCESS(st))
+			st = gb_ob_set_security_desc(object, packed, total);
+	}
 	kfree(packed);
 	return st;
+}
+
+static bool gb_se_ace_has_mask(u8 type)
+{
+	switch (type) {
+	case GB_ACCESS_ALLOWED_ACE_TYPE:
+	case GB_ACCESS_DENIED_ACE_TYPE:
+	case GB_ACCESS_ALLOWED_OBJECT_ACE_TYPE:
+	case GB_ACCESS_DENIED_OBJECT_ACE_TYPE:
+	case GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
+	case GB_ACCESS_DENIED_CALLBACK_ACE_TYPE:
+	case GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE:
+	case GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Turns the masks of an access list into the ones an object of this type stores: generic rights
+ * become the type's own, and rights its GENERIC_ALL does not include go. Entries that are only
+ * there to be inherited stay as they are.
+ */
+static void gb_se_map_acl(u8 *acl_bytes, u32 len, const struct gb_generic_mapping *map)
+{
+	const u32 generic = GB_GENERIC_READ | GB_GENERIC_WRITE | GB_GENERIC_EXECUTE |
+			    GB_GENERIC_ALL;
+	u32 off = sizeof(ACL), i;
+
+	for (i = 0; i < ((const ACL *)acl_bytes)->AceCount && off + 8U <= len; i++) {
+		const ACE_HEADER *ace = (const ACE_HEADER *)(acl_bytes + off);
+		u32 size = ace->AceSize, mask, own;
+
+		if (size < 8U || off + size > len)
+			return;
+		if (gb_se_ace_has_mask(ace->AceType) && !(ace->AceFlags & GB_INHERIT_ONLY_ACE)) {
+			memcpy(&mask, acl_bytes + off + sizeof(*ace), sizeof(mask));
+			own = mask & ~generic;
+			if (mask & GB_GENERIC_READ)
+				own |= map->generic_read;
+			if (mask & GB_GENERIC_WRITE)
+				own |= map->generic_write;
+			if (mask & GB_GENERIC_EXECUTE)
+				own |= map->generic_execute;
+			if (mask & GB_GENERIC_ALL)
+				own |= map->generic_all;
+			own &= map->generic_all | GB_ACCESS_SYSTEM_SECURITY;
+			memcpy(acl_bytes + off + sizeof(*ace), &own, sizeof(own));
+		}
+		off += size;
+	}
 }
 
 /* NtSetSecurityObject(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR) */
@@ -7396,6 +7476,10 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 
 	/* DACL */
 	if (set_dacl) {
+		struct gb_generic_mapping map;
+
+		if (new_dacl && gb_ob_generic_mapping(obj, &map))
+			gb_se_map_acl(new_dacl, new_dacl_len, &map);
 		out_ctrl |= new_ctrl & (SE_DACL_PRESENT | SE_DACL_DEFAULTED |
 					GB_SE_DACL_AUTO_INHERITED | GB_SE_DACL_PROTECTED);
 		if (sec_info & GB_PROTECTED_DACL_SECURITY_INFORMATION)
@@ -7472,58 +7556,6 @@ out_deref:
 	return st;
 }
 
-static bool gb_se_ace_has_mask(u8 type)
-{
-	switch (type) {
-	case GB_ACCESS_ALLOWED_ACE_TYPE:
-	case GB_ACCESS_DENIED_ACE_TYPE:
-	case GB_ACCESS_ALLOWED_OBJECT_ACE_TYPE:
-	case GB_ACCESS_DENIED_OBJECT_ACE_TYPE:
-	case GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
-	case GB_ACCESS_DENIED_CALLBACK_ACE_TYPE:
-	case GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE:
-	case GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE:
-		return true;
-	default:
-		return false;
-	}
-}
-
-/*
- * Turns the masks of an access list into the ones an object of this type stores: generic rights
- * become the type's own, and rights its GENERIC_ALL does not include go. Entries that are only
- * there to be inherited stay as they are.
- */
-static void gb_se_map_acl(u8 *acl_bytes, u32 len, const struct gb_generic_mapping *map)
-{
-	const u32 generic = GB_GENERIC_READ | GB_GENERIC_WRITE | GB_GENERIC_EXECUTE |
-			    GB_GENERIC_ALL;
-	u32 off = sizeof(ACL), i;
-
-	for (i = 0; i < ((const ACL *)acl_bytes)->AceCount && off + 8U <= len; i++) {
-		const ACE_HEADER *ace = (const ACE_HEADER *)(acl_bytes + off);
-		u32 size = ace->AceSize, mask, own;
-
-		if (size < 8U || off + size > len)
-			return;
-		if (gb_se_ace_has_mask(ace->AceType) && !(ace->AceFlags & GB_INHERIT_ONLY_ACE)) {
-			memcpy(&mask, acl_bytes + off + sizeof(*ace), sizeof(mask));
-			own = mask & ~generic;
-			if (mask & GB_GENERIC_READ)
-				own |= map->generic_read;
-			if (mask & GB_GENERIC_WRITE)
-				own |= map->generic_write;
-			if (mask & GB_GENERIC_EXECUTE)
-				own |= map->generic_execute;
-			if (mask & GB_GENERIC_ALL)
-				own |= map->generic_all;
-			own &= map->generic_all | GB_ACCESS_SYSTEM_SECURITY;
-			memcpy(acl_bytes + off + sizeof(*ace), &own, sizeof(own));
-		}
-		off += size;
-	}
-}
-
 /*
  * The descriptor in a caller's OBJECT_ATTRIBUTES becomes the new object's own. An owner, group or
  * access list it leaves out comes from the caller's token. Without a descriptor the object keeps
@@ -7586,6 +7618,275 @@ out:
 	kfree(dacl);
 	kfree(sacl);
 	return st;
+}
+
+/* ---- The security of a new object below another one, as SeAssignSecurity makes it ---- */
+
+struct gb_se_creator {
+	bool             has_sd, has_owner, has_group, has_dacl, has_sacl;
+	u16              control;
+	struct gb_se_sid owner, group; /* the descriptor's, or the token's defaults */
+	u8              *dacl, *sacl;
+	u32              dacl_len, sacl_len;
+	u8              *default_dacl;
+	u32              default_dacl_len;
+};
+
+void gb_se_free_creator(struct gb_se_creator *c)
+{
+	if (!c)
+		return;
+	kfree(c->dacl);
+	kfree(c->sacl);
+	kfree(c->default_dacl);
+	kfree(c);
+}
+
+bool gb_se_creator_has_sd(const struct gb_se_creator *c)
+{
+	return c && c->has_sd;
+}
+
+NTSTATUS gb_se_capture_creator(u64 sd_ptr, struct gb_se_creator **out)
+{
+	struct gb_se_creator *c = kzalloc(sizeof(*c), GFP_KERNEL);
+	struct gb_se_token *tok = NULL;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	*out = NULL;
+	if (!c)
+		return STATUS_NO_MEMORY;
+	if (sd_ptr) {
+		st = gb_se_parse_user_sd_set(sd_ptr,
+					     GB_OWNER_SECURITY_INFORMATION |
+					     GB_GROUP_SECURITY_INFORMATION |
+					     GB_DACL_SECURITY_INFORMATION |
+					     GB_SACL_SECURITY_INFORMATION,
+					     &c->control, &c->owner, &c->has_owner, &c->group,
+					     &c->has_group, &c->has_dacl, &c->dacl, &c->dacl_len,
+					     &c->has_sacl, &c->sacl, &c->sacl_len);
+		c->has_sd = true;
+	}
+	if (NT_SUCCESS(st))
+		st = gb_se_ref_token_handle(GB_CURRENT_EFFECTIVE_TOKEN_HANDLE, &tok, NULL);
+	if (NT_SUCCESS(st)) {
+		down_read(&tok->lock);
+		if (!c->has_owner)
+			c->owner = tok->owner;
+		if (!c->has_group)
+			c->group = tok->primary_group;
+		if (tok->default_dacl && tok->default_dacl_len) {
+			c->default_dacl = kmemdup(tok->default_dacl, tok->default_dacl_len,
+						  GFP_KERNEL);
+			c->default_dacl_len = tok->default_dacl_len;
+			if (!c->default_dacl)
+				st = STATUS_NO_MEMORY;
+		}
+		up_read(&tok->lock);
+		gb_ob_dereference(tok);
+	}
+	if (NT_SUCCESS(st))
+		*out = c;
+	else
+		gb_se_free_creator(c);
+	return st;
+}
+
+static u32 gb_se_map_mask(u32 mask, const struct gb_generic_mapping *map)
+{
+	u32 own = mask & ~(GB_GENERIC_READ | GB_GENERIC_WRITE | GB_GENERIC_EXECUTE | GB_GENERIC_ALL);
+
+	if (mask & GB_GENERIC_READ)
+		own |= map->generic_read;
+	if (mask & GB_GENERIC_WRITE)
+		own |= map->generic_write;
+	if (mask & GB_GENERIC_EXECUTE)
+		own |= map->generic_execute;
+	if (mask & GB_GENERIC_ALL)
+		own |= map->generic_all;
+	return own;
+}
+
+/* Both as on Windows 11: ntoskrnl!CmpHiveRootSecurityDescriptor, and measured for app hives. */
+u8 *gb_se_new_hive_sd(bool is_app, u32 *len)
+{
+	static const u8 restricted[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0 };
+	/* The capability "registryRead" of app packages, S-1-15-3-1024-1065365936-... */
+	static const u8 registry_read[48] = {
+		1, 10, 0, 0, 0, 0, 0, 15, 3, 0, 0, 0, 0x00, 0x04, 0x00, 0x00,
+		0xb0, 0x31, 0x80, 0x3f, 0x6c, 0xbc, 0x63, 0x4c, 0x3c, 0xe0, 0x50, 0xd1, 0x97, 0x0c, 0xa1, 0x62,
+		0x0f, 0x01, 0xcb, 0x19, 0x7e, 0x7a, 0xa6, 0xc0, 0xfa, 0xe6, 0x97, 0xf1, 0x19, 0xa3, 0x0c, 0xce,
+	};
+	static const u8 low_label[12] = { 1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x10, 0, 0 };
+	static const struct gb_se_ace_spec named[] = {
+		{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_CONTAINER_INHERIT_ACE, 0x000F003FU,
+		  gb_sid_local_system, sizeof(gb_sid_local_system) },
+		{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_CONTAINER_INHERIT_ACE, 0x000F003FU,
+		  gb_sid_administrators, sizeof(gb_sid_administrators) },
+		{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_CONTAINER_INHERIT_ACE, 0x00020019U,
+		  gb_sid_everyone, sizeof(gb_sid_everyone) },
+		{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_CONTAINER_INHERIT_ACE, 0x00020019U,
+		  restricted, sizeof(restricted) },
+		{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_CONTAINER_INHERIT_ACE, 0x00020019U,
+		  gb_sid_all_app_packages, sizeof(gb_sid_all_app_packages) },
+		{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_CONTAINER_INHERIT_ACE, 0x00020019U,
+		  registry_read, sizeof(registry_read) },
+	};
+	static const struct gb_se_ace_spec app[] = {
+		{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_CONTAINER_INHERIT_ACE, 0x000F003FU,
+		  gb_sid_everyone, sizeof(gb_sid_everyone) },
+		{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_CONTAINER_INHERIT_ACE, 0x000F003FU,
+		  gb_sid_all_app_packages, sizeof(gb_sid_all_app_packages) },
+		{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_CONTAINER_INHERIT_ACE, 0x000F003FU,
+		  restricted, sizeof(restricted) },
+	};
+	static const struct gb_se_ace_spec label[] = {
+		{ GB_SYSTEM_MANDATORY_LABEL_ACE_TYPE, 0, GB_SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+		  low_label, sizeof(low_label) },
+	};
+	struct gb_se_token *tok = NULL;
+	struct gb_se_sid user;
+
+	if (!is_app)
+		return gb_se_pack_sd_specs(gb_sid_administrators, sizeof(gb_sid_administrators),
+					   gb_sid_local_system, sizeof(gb_sid_local_system),
+					   0, named, ARRAY_SIZE(named), NULL, 0, len);
+	if (!NT_SUCCESS(gb_se_ref_token_handle(GB_CURRENT_EFFECTIVE_TOKEN_HANDLE, &tok, NULL)))
+		return NULL;
+	down_read(&tok->lock);
+	user = tok->user;
+	up_read(&tok->lock);
+	gb_ob_dereference(tok);
+	return gb_se_pack_sd_specs(user.bytes, user.len, user.bytes, user.len, 0,
+				   app, ARRAY_SIZE(app), label, ARRAY_SIZE(label), len);
+}
+
+/* Appends an entry with these flags, rights and, if not NULL, this SID in the place of its own. */
+static u32 gb_se_put_ace(u8 *acl, u32 at, const u8 *ace, u8 flags, u32 mask, bool has_mask,
+			 const struct gb_se_sid *sid)
+{
+	ACE_HEADER *to = (ACE_HEADER *)(acl + at);
+	u32 size = ((const ACE_HEADER *)ace)->AceSize;
+
+	memcpy(to, ace, size);
+	if (sid) {
+		size = GB_SE_ACE_SID + sid->len;
+		memcpy((u8 *)to + GB_SE_ACE_SID, sid->bytes, sid->len);
+	}
+	if (has_mask)
+		memcpy((u8 *)to + sizeof(*to), &mask, sizeof(mask));
+	to->AceFlags = flags;
+	to->AceSize = (USHORT)size;
+	((ACL *)acl)->AceCount++;
+	return at + size;
+}
+
+/*
+ * The entries of a parent's list that a new container gets, NULL if there are none. They keep their
+ * inheritance flags and are not marked as inherited (measured on Windows 11). An entry that means
+ * something else for the new object itself than for what comes below it (CREATOR OWNER, generic
+ * rights) becomes two.
+ */
+static u8 *gb_se_inherit_acl(const u8 *parent, u32 len, const struct gb_se_creator *c,
+			     const struct gb_generic_mapping *map, u32 *out_len)
+{
+	const u8 below = GB_OBJECT_INHERIT_ACE | GB_CONTAINER_INHERIT_ACE |
+			 GB_NO_PROPAGATE_INHERIT_ACE | GB_INHERIT_ONLY_ACE;
+	u32 off = sizeof(ACL), used = sizeof(ACL), i;
+	size_t room;
+	u8 *acl;
+
+	if (!parent || len < sizeof(ACL))
+		return NULL;
+	room = 2 * (size_t)len + ((const ACL *)parent)->AceCount * (size_t)GB_SE_MAX_SID_LEN;
+	acl = kzalloc(room, GFP_KERNEL);
+	if (!acl)
+		return NULL;
+	((ACL *)acl)->AclRevision = ((const ACL *)parent)->AclRevision;
+	for (i = 0; i < ((const ACL *)parent)->AceCount && off + GB_SE_ACE_SID <= len; i++) {
+		const u8 *ace = parent + off;
+		const ACE_HEADER *h = (const ACE_HEADER *)ace;
+		const u8 flags = h->AceFlags & ~GB_INHERITED_ACE;
+		const bool has_mask = gb_se_ace_has_mask(h->AceType);
+		const struct gb_se_sid *sid = NULL;
+		u32 mask, own;
+
+		if (h->AceSize < GB_SE_ACE_SID || off + h->AceSize > len)
+			break;
+		off += h->AceSize;
+		memcpy(&mask, ace + sizeof(*h), sizeof(mask));
+		if (!(flags & GB_CONTAINER_INHERIT_ACE)) {
+			/* Only for leaves further down */
+			if ((flags & GB_OBJECT_INHERIT_ACE) && !(flags & GB_NO_PROPAGATE_INHERIT_ACE))
+				used = gb_se_put_ace(acl, used, ace, flags | GB_INHERIT_ONLY_ACE,
+						     mask, has_mask, NULL);
+			continue;
+		}
+		own = has_mask ? gb_se_map_mask(mask, map) : mask;
+		if (h->AceType <= GB_ACCESS_DENIED_ACE_TYPE &&
+		    h->AceSize == GB_SE_ACE_SID + sizeof(gb_sid_creator_owner)) {
+			if (!memcmp(ace + GB_SE_ACE_SID, gb_sid_creator_owner,
+				    sizeof(gb_sid_creator_owner)))
+				sid = &c->owner;
+			else if (!memcmp(ace + GB_SE_ACE_SID, gb_sid_creator_group,
+					 sizeof(gb_sid_creator_group)))
+				sid = &c->group;
+		}
+		if (flags & GB_NO_PROPAGATE_INHERIT_ACE) {
+			used = gb_se_put_ace(acl, used, ace, flags & ~below, own, has_mask, sid);
+		} else if (own == mask && !sid) {
+			used = gb_se_put_ace(acl, used, ace, flags & ~GB_INHERIT_ONLY_ACE, own,
+					     has_mask, NULL);
+		} else {
+			used = gb_se_put_ace(acl, used, ace, flags & ~below, own, has_mask, sid);
+			used = gb_se_put_ace(acl, used, ace, flags | GB_INHERIT_ONLY_ACE, mask,
+					     has_mask, NULL);
+		}
+	}
+	if (used == sizeof(ACL) || used > U16_MAX) {
+		kfree(acl);
+		return NULL;
+	}
+	((ACL *)acl)->AclSize = (USHORT)used;
+	*out_len = used;
+	return acl;
+}
+
+u8 *gb_se_new_container_sd(const u8 *parent, u32 parent_len, const struct gb_se_creator *c,
+			   const struct gb_generic_mapping *map, u32 *len)
+{
+	const u8 *dacl = c->dacl, *sacl = c->sacl;
+	u32 dacl_len = c->dacl_len, sacl_len = c->sacl_len;
+	u16 ctrl = SE_SELF_RELATIVE | SE_DACL_PRESENT;
+	u8 *own_dacl = NULL, *own_sacl = NULL, *sd;
+	struct gb_se_rel_sd_view v = { 0 };
+
+	if (parent)
+		gb_se_parse_rel_sd(parent, parent_len, &v);
+	if (c->has_dacl) {
+		ctrl |= c->control & GB_SE_DACL_PROTECTED;
+	} else {
+		own_dacl = gb_se_inherit_acl(v.dacl, v.dacl_len, c, map, &dacl_len);
+		dacl = own_dacl;
+		if (!dacl) {
+			dacl = c->default_dacl;
+			dacl_len = c->default_dacl_len;
+		}
+	}
+	if (c->has_sacl) {
+		ctrl |= GB_SE_SACL_PRESENT | (c->control & GB_SE_SACL_PROTECTED);
+	} else {
+		own_sacl = gb_se_inherit_acl(v.sacl, v.sacl_len, c, map, &sacl_len);
+		sacl = own_sacl;
+		if (sacl)
+			ctrl |= GB_SE_SACL_PRESENT;
+	}
+	sd = gb_se_pack_sd(ctrl, &c->owner, &c->group, dacl, dacl_len, sacl, sacl_len, len);
+	kfree(own_dacl);
+	kfree(own_sacl);
+	if (sd && gb_se_parse_rel_sd(sd, *len, &v) && v.dacl)
+		gb_se_map_acl((u8 *)v.dacl, v.dacl_len, map);
+	return sd;
 }
 
 /* NtSetUuidSeed(PUCHAR Seed) */

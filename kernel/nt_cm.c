@@ -1791,6 +1791,129 @@ static void gb_cm_key_delete_proc(PVOID object)
 	gb_cm_loaded_release(((struct gb_cm_key *)object)->from);
 }
 
+/* ---- Security of keys ---- */
+
+static u8 *gb_cm_file_security(const u8 *sd, u32 *len);
+
+static const struct gb_generic_mapping gb_cm_key_mapping = {
+	.generic_read = 0x00020019U,
+	.generic_write = 0x00020006U,
+	.generic_execute = 0x00020019U,
+	.generic_all = 0x000F003FU,
+};
+
+/* Under gb_cm_lock: the key's own descriptor, set since the hive was written or from the hive. */
+static const u8 *gb_cm_own_sd(const struct gb_cm_key *k, u32 *len)
+{
+	const u8 *sd = gb_cmo_key_security(k->path, k->chars, len);
+
+	return sd || k->cell == GB_HCELL_NIL ? sd : gb_hive_key_security(k->hive, k->cell, len);
+}
+
+/*
+ * As above, or that of the next key above which has one: keys that were created before
+ * descriptors were kept have none. NULL above the hives.
+ */
+static const u8 *gb_cm_key_sd(const struct gb_cm_key *k, u32 *len)
+{
+	const u8 *sd = gb_cm_own_sd(k, len);
+	struct gb_cm_key *up;
+	size_t n = k->chars;
+
+	if (sd || !k->hive)
+		return sd;
+	up = kmalloc(sizeof(*up), GFP_KERNEL);
+	while (up && !sd) {
+		while (n && k->path[n - 1] != '\\')
+			n--;
+		if (n < 2 || gb_cm_resolve_opts(k->path, --n, true, up) || !up->hive)
+			break;
+		sd = gb_cm_own_sd(up, len);
+	}
+	kfree(up);
+	return sd;
+}
+
+bool gb_cm_is_key_object(PVOID object)
+{
+	return object && gb_ob_is_object(object) && gb_ob_type_of(object) == gb_cm_key_type;
+}
+
+NTSTATUS gb_cm_load_security(PVOID object, u8 **out, u32 *out_len)
+{
+	const struct gb_cm_key *key = object;
+	struct gb_cm_key *cur = kzalloc(sizeof(*cur), GFP_KERNEL);
+	const u8 *sd = NULL;
+	NTSTATUS st;
+	u32 len = 0;
+
+	*out = NULL;
+	*out_len = 0;
+	if (!cur)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	down_read(&gb_cm_lock);
+	st = gb_cm_resolve_opts(key->path, key->chars, true, cur) ? STATUS_KEY_DELETED :
+								     STATUS_SUCCESS;
+	if (!st)
+		sd = gb_cm_key_sd(cur, &len);
+	if (sd) {
+		*out = gb_cm_file_security(sd, &len);
+		*out_len = len;
+		if (!*out)
+			st = STATUS_INSUFFICIENT_RESOURCES;
+	}
+	up_read(&gb_cm_lock);
+	kfree(cur);
+	return st;
+}
+
+NTSTATUS gb_cm_store_security(PVOID object, const u8 *sd, u32 len)
+{
+	const struct gb_cm_key *key = object;
+	struct gb_cm_key *cur = kzalloc(sizeof(*cur), GFP_KERNEL);
+	NTSTATUS st;
+
+	if (!cur)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	down_write(&gb_cm_lock);
+	st = gb_cm_resolve_opts(key->path, key->chars, true, cur) ? STATUS_KEY_DELETED :
+								     STATUS_SUCCESS;
+	/* Nobody changes the security in an app hive (measured on Windows 11). */
+	if (!st && ((cur->from && cur->from->is_app) || !cur->hive))
+		st = STATUS_ACCESS_DENIED;
+	if (!st)
+		st = gb_cmo_set_security(cur->path, cur->chars, sd, len, cur->is_volatile, false);
+	up_write(&gb_cm_lock);
+	if (!st)
+		gb_cm_notify_watches(cur->path, cur->chars, GB_REG_NOTIFY_CHANGE_SECURITY);
+	kfree(cur);
+	return st;
+}
+
+/* Under gb_cm_lock (write): a new key gets its security from its parent and its creator. */
+static NTSTATUS gb_cm_new_key_security(const struct gb_cm_key *key, const struct gb_cm_key *parent,
+				       const struct gb_se_creator *creator)
+{
+	u32 above_len = 0, len = 0;
+	const u8 *above = gb_cm_key_sd(parent, &above_len);
+	u8 *sd = NULL;
+	NTSTATUS st;
+
+	/* In an app hive all keys have the root's; the kernel's own keys take the parent's. */
+	if (above && (!creator || (parent->from && parent->from->is_app))) {
+		len = above_len;
+		sd = kmemdup(above, len, GFP_KERNEL);
+	} else if (creator) {
+		sd = gb_se_new_container_sd(above, above_len, creator, &gb_cm_key_mapping, &len);
+	} else {
+		return STATUS_SUCCESS;
+	}
+	st = sd ? gb_cmo_set_security(key->path, key->chars, sd, len, key->is_volatile, true) :
+		  STATUS_INSUFFICIENT_RESOURCES;
+	kfree(sd);
+	return st;
+}
+
 /* A key object's path never changes. */
 static size_t gb_cm_key_query_name(PVOID object, WCHAR *buf, size_t buf_chars)
 {
@@ -1859,10 +1982,12 @@ NTSTATUS gb_cm_open_key(HANDLE root, const WCHAR *name, size_t chars, ULONG attr
 static NTSTATUS gb_cm_create_key_access(HANDLE root, const WCHAR *name, size_t chars,
 					ACCESS_MASK desired_access, ULONG attributes,
 					const u8 *class_data, u16 class_len, ULONG options,
-					PHANDLE out, ULONG *disposition)
+					PHANDLE out, ULONG *disposition,
+					const struct gb_se_creator *creator)
 {
 	struct gb_cm_key *key = kzalloc(sizeof(*key), GFP_KERNEL);
 	struct gb_cm_key *parent = kmalloc(sizeof(*parent), GFP_KERNEL);
+	const bool with_sd = gb_se_creator_has_sd(creator);
 	PVOID obj = NULL;
 	size_t n, pn;
 	bool created_new = false;
@@ -1904,12 +2029,16 @@ static NTSTATUS gb_cm_create_key_access(HANDLE root, const WCHAR *name, size_t c
 					st = STATUS_ACCESS_DENIED; /* nothing directly above hives */
 				if (!st && parent->is_volatile && !is_volatile)
 					st = STATUS_CHILD_MUST_BE_VOLATILE;
+				if (!st && with_sd && parent->from && parent->from->is_app)
+					st = STATUS_ACCESS_DENIED;
 				if (!st)
 					st = gb_cmo_create_key(key->path, key->chars, class_data,
 							       class_len, is_volatile, is_link);
 				if (!st)
 					st = gb_cm_resolve_opts(key->path, key->chars,
 								open_link || is_link, key);
+				if (!st)
+					st = gb_cm_new_key_security(key, parent, creator);
 				if (!st) {
 					created_new = true;
 					if (disposition)
@@ -1945,7 +2074,7 @@ NTSTATUS gb_cm_create_key(HANDLE root, const WCHAR *name, size_t chars, ULONG at
 			  ULONG *disposition)
 {
 	return gb_cm_create_key_access(root, name, chars, 0x000F003FU, attributes,
-				       class_data, class_len, options, out, disposition);
+				       class_data, class_len, options, out, disposition, NULL);
 }
 
 struct gb_cm_op {
@@ -2232,13 +2361,15 @@ static u32 gb_cm_save_new_key(struct gb_cm_save *s, const struct gb_cm_key *k, u
 	n.name = gb_cm_leaf(k, &n.name_chars);
 	n.last_write = gb_cmo_key_time(k->path, k->chars);
 	n.class_data = gb_cmo_key_class(k->path, k->chars, &n.class_len);
-	if (k->cell != GB_HCELL_NIL && gb_hive_key_info(k->hive, k->cell, &info)) {
-		const u8 *sd = own_sd ? gb_hive_key_security(k->hive, k->cell, &len) : NULL;
+	if (own_sd) {
+		const u8 *sd = gb_cm_own_sd(k, &len);
 
 		if (sd) {
 			n.sd = sd;
 			n.sd_len = len;
 		}
+	}
+	if (k->cell != GB_HCELL_NIL && gb_hive_key_info(k->hive, k->cell, &info)) {
 		n.last_write = max(n.last_write, info.last_write);
 		if (!n.class_data)
 			n.class_data = gb_hive_key_class(k->hive, k->cell, &n.class_len);
@@ -2339,10 +2470,9 @@ static NTSTATUS gb_cm_save_children(struct gb_cm_save *s, u32 cell)
 
 /*
  * Writes a key and all below it into a file, as the root of a hive. Under gb_cm_lock.
- * `sd` is the root's security, and that of keys without their own; NULL: the hive's.
+ * Keys without their own security get the root's.
  */
-static NTSTATUS gb_cm_save_tree(const struct gb_cm_key *root, bool latest, const u8 *sd,
-				u32 sd_len, struct file *file)
+static NTSTATUS gb_cm_save_tree(const struct gb_cm_key *root, bool latest, struct file *file)
 {
 	struct gb_cm_save *s = kvzalloc(sizeof(*s), GFP_KERNEL);
 	struct gb_cm_save_item *item, *tmp;
@@ -2356,10 +2486,7 @@ static NTSTATUS gb_cm_save_tree(const struct gb_cm_key *root, bool latest, const
 	INIT_LIST_HEAD(&s->todo);
 	s->w = gb_hive_writer_new(latest, ktime_get_real_ns() / GB_CM_NS_PER_TICK +
 				  GB_CM_FILETIME_1970);
-	s->sd_len = sd_len;
-	if (!sd && root->cell != GB_HCELL_NIL)
-		sd = gb_hive_key_security(root->hive, root->cell, &s->sd_len);
-	security = gb_cm_file_security(sd, &s->sd_len);
+	security = gb_cm_file_security(gb_cm_key_sd(root, &s->sd_len), &s->sd_len);
 	s->sd = security;
 	if (!s->w || !s->sd ||
 	    gb_cm_save_new_key(s, root, GB_HCELL_NIL, false, &class_len) == GB_HCELL_NIL)
@@ -2389,7 +2516,8 @@ static NTSTATUS gb_cm_save_tree(const struct gb_cm_key *root, bool latest, const
 }
 
 /* A file with nothing but a root key */
-static NTSTATUS gb_cm_write_new_hive(const WCHAR *path, size_t chars, struct file *file)
+static NTSTATUS gb_cm_write_new_hive(const WCHAR *path, size_t chars, bool is_app,
+				     struct file *file)
 {
 	struct gb_cm_key *root = kzalloc(sizeof(*root), GFP_KERNEL);
 	struct gb_hive_new_key n = { 0 };
@@ -2400,7 +2528,7 @@ static NTSTATUS gb_cm_write_new_hive(const WCHAR *path, size_t chars, struct fil
 
 	w = gb_hive_writer_new(true, now);
 	if (root && w)
-		sd = gb_cm_file_security(NULL, &n.sd_len);
+		sd = gb_se_new_hive_sd(is_app, &n.sd_len);
 	if (sd) {
 		memcpy(root->path, path, chars * sizeof(WCHAR));
 		root->chars = chars;
@@ -2445,7 +2573,7 @@ static void gb_cm_unload_app_hive(u32 index)
 
 	if (!m->from->read_only && gb_cmo_changed_below(m->path, m->chars) &&
 	    (!root || gb_cm_resolve_opts(m->path, m->chars, true, root) ||
-	     gb_cm_save_tree(root, true, NULL, 0, m->from->file)))
+	     gb_cm_save_tree(root, true, m->from->file)))
 		pr_warn("glassbone: changes of an app hive are lost\n");
 	kfree(root);
 	gb_cmo_forget(m->path, m->chars);
@@ -2521,7 +2649,7 @@ static int gb_cm_save_loaded(struct gb_cm_mount *m)
 	if (rc)
 		goto out;
 	if (gb_cm_resolve_opts(m->path, m->chars, true, root) ||
-	    gb_cm_save_tree(root, true, NULL, 0, next))
+	    gb_cm_save_tree(root, true, next))
 		rc = -EIO;
 	if (!rc)
 		rc = vfs_fsync(next, 0);
@@ -2610,8 +2738,6 @@ static NTSTATUS gb_cm_save_key(HANDLE key_h, HANDLE file_h, u32 format)
 	PVOID file_obj = NULL, key_obj = NULL;
 	struct gb_cm_key *cur = NULL, *k;
 	struct file *file = NULL;
-	u8 *sd = NULL;
-	u32 sd_len = 0;
 	NTSTATUS st;
 
 	if (!gb_se_single_privilege_check(GB_CM_BACKUP_PRIVILEGE, UserMode))
@@ -2627,8 +2753,7 @@ static NTSTATUS gb_cm_save_key(HANDLE key_h, HANDLE file_h, u32 format)
 		file = gb_file_ref_object_filp(file_obj, NULL);
 		cur = kzalloc(sizeof(*cur), GFP_KERNEL);
 		st = !file ? STATUS_OBJECT_TYPE_MISMATCH :
-		     !cur ? STATUS_INSUFFICIENT_RESOURCES :
-			    gb_ob_get_security_desc(key_obj, &sd, &sd_len);
+		     !cur ? STATUS_INSUFFICIENT_RESOURCES : STATUS_SUCCESS;
 	}
 	if (NT_SUCCESS(st)) {
 		k = key_obj;
@@ -2638,11 +2763,9 @@ static NTSTATUS gb_cm_save_key(HANDLE key_h, HANDLE file_h, u32 format)
 		else if (!cur->hive)
 			st = STATUS_ACCESS_DENIED; /* nothing above the hives */
 		else
-			st = gb_cm_save_tree(cur, format != GB_REG_STANDARD_FORMAT, sd, sd_len,
-					     file);
+			st = gb_cm_save_tree(cur, format != GB_REG_STANDARD_FORMAT, file);
 		up_read(&gb_cm_lock);
 	}
-	kfree(sd);
 	kfree(cur);
 	if (file)
 		fput(file);
@@ -2768,6 +2891,7 @@ NTSTATUS gb_svc_NtCreateKey(const u64 *a)
 	WCHAR *name = kmalloc_array(GB_CM_MAX_PATH * 2, sizeof(WCHAR), GFP_KERNEL);
 	OBJECT_ATTRIBUTES oa;
 	size_t chars, class_chars = 0;
+	struct gb_se_creator *creator = NULL;
 	ULONG disposition = 0;
 	HANDLE h = NULL;
 	NTSTATUS st;
@@ -2778,10 +2902,13 @@ NTSTATUS gb_svc_NtCreateKey(const u64 *a)
 	if (!st)
 		st = gb_cm_user_ustr(a[4], name + GB_CM_MAX_PATH, GB_CM_MAX_PATH - 1, &class_chars);
 	if (!st)
+		st = gb_se_capture_creator((u64)(uintptr_t)oa.SecurityDescriptor, &creator);
+	if (!st)
 		st = gb_cm_create_key_access(oa.RootDirectory, name, chars, (ACCESS_MASK)a[1],
 					     oa.Attributes, (const u8 *)(name + GB_CM_MAX_PATH),
 					     (u16)(class_chars * sizeof(WCHAR)), (ULONG)a[5], &h,
-					     &disposition);
+					     &disposition, creator);
+	gb_se_free_creator(creator);
 	if (!st)
 		st = gb_cm_put_handle(a[0], h);
 	if (!st && a[6] &&
@@ -3099,7 +3226,7 @@ static NTSTATUS gb_cm_open_hive_file(const char *linux_path, const WCHAR *target
 		if (f == ERR_PTR(-ENOENT))
 			return STATUS_OBJECT_PATH_NOT_FOUND;
 		if (!IS_ERR(f))
-			st = gb_cm_write_new_hive(target, chars, f);
+			st = gb_cm_write_new_hive(target, chars, is_app, f);
 	}
 	if (IS_ERR(f))
 		return f == ERR_PTR(-ENOENT) || f == ERR_PTR(-ENOTDIR) ? STATUS_OBJECT_NAME_NOT_FOUND :
@@ -3450,7 +3577,7 @@ static NTSTATUS NTAPI cm_ZwCreateKey(PHANDLE out, ACCESS_MASK access, POBJECT_AT
 				       oa->ObjectName ? oa->ObjectName->Length / sizeof(WCHAR) : 0,
 				       access, oa->Attributes,
 				       klass ? (const u8 *)klass->Buffer : NULL,
-				       klass ? klass->Length : 0, options, out, disposition);
+				       klass ? klass->Length : 0, options, out, disposition, NULL);
 }
 
 static NTSTATUS NTAPI cm_ZwQueryKey(HANDLE h, ULONG klass, PVOID buf, ULONG len, PULONG ret)

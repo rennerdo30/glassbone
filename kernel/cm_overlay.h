@@ -68,6 +68,11 @@ bool gb_cmo_key_volatile(const WCHAR *path, size_t chars);
 /* The key was created as a registry symbolic link (REG_OPTION_CREATE_LINK) */
 bool gb_cmo_key_is_link(const WCHAR *path, size_t chars);
 const u8 *gb_cmo_key_class(const WCHAR *path, size_t chars, u16 *len);
+/* The key's security descriptor when it was given one here, else NULL */
+const u8 *gb_cmo_key_security(const WCHAR *path, size_t chars, u32 *len);
+/* `is_new`: the first security of a key that is being created; the key's time stays */
+NTSTATUS gb_cmo_set_security(const WCHAR *path, size_t chars, const u8 *sd, u32 len,
+			     bool is_volatile, bool is_new);
 /* FILETIME of the overlay's last change to the key (values, subkeys, creation), 0 if none */
 u64  gb_cmo_key_time(const WCHAR *path, size_t chars);
 /* Names of keys created below `path`, by index; false past the end. */

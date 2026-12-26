@@ -129,6 +129,13 @@ both ways.
 - `NtSaveKeyEx` writes a key as a hive file, version 1.3 or 1.5 (`cm_hive_write.c`). The test
   `registry_files` leaves its files behind, and real Windows can load them: Windows checks more
   than our reader does, for example that every segment of a big value has its full size.
+- Every key has a security descriptor: its own, from the hive or from `NtSetSecurityObject`, or,
+  for keys from before this was kept, that of the next key above. A new key takes the
+  inheritable entries of its parent and the owner and group of its creator; CREATOR OWNER entries
+  become entries for that owner. All keys of an app hive have the security of its root and nobody
+  changes it. Descriptors are journaled, logged and saved like values. `registry_files` compares
+  them with those of Windows 11. They are not enforced yet: opening a key is not checked against
+  them.
 - Kernel handles of any type duplicate through the kernel's object manager
   (`GB_HANDLE_OP_DUPLICATE`), out of the calling process or another one.
 

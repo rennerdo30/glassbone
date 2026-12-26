@@ -169,6 +169,19 @@ BOOLEAN  gb_se_access_check_kernel(PVOID sd, struct gb_se_subject_context *ctx,
 u8      *gb_se_build_default_object_sd(u32 *out_len);
 /* Gives a new object the descriptor of the caller's OBJECT_ATTRIBUTES, if there is one. */
 NTSTATUS gb_se_set_creator_sd(PVOID object, u64 oa_ptr);
+/*
+ * Who creates an object: the caller's token, and the descriptor at `sd_ptr` in user memory, 0 for
+ * none. gb_se_new_container_sd makes the new object's descriptor from it and the parent's, NULL
+ * without memory. Both results are freed by the caller.
+ */
+struct gb_se_creator;
+NTSTATUS gb_se_capture_creator(u64 sd_ptr, struct gb_se_creator **out);
+void gb_se_free_creator(struct gb_se_creator *creator);
+bool gb_se_creator_has_sd(const struct gb_se_creator *creator);
+/* What the root of a new registry file gets; an app hive's belongs to the caller. */
+u8 *gb_se_new_hive_sd(bool is_app, u32 *len);
+u8 *gb_se_new_container_sd(const u8 *parent, u32 parent_len, const struct gb_se_creator *creator,
+			   const struct gb_generic_mapping *map, u32 *len);
 
 /*
  * Snapshot a primary token for a child before publishing its process identity.

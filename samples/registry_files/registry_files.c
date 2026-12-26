@@ -343,6 +343,216 @@ static void test_life(void)
 	release(first);
 }
 
+/* ---- Security ---- */
+
+struct sd_header { uint8_t revision, zero; uint16_t control; uint32_t owner, group, sacl, dacl; };
+
+/* A key's descriptor as text: control, owner, group, and type;flags;rights;SID of every entry */
+static const char *security_of(uint64_t key)
+{
+	static char text[2000];
+	uint8_t sd[1500];
+	struct sd_header h;
+	uint32_t need = 0, part, at, i, n;
+	size_t used;
+	uint16_t count, size;
+
+	n = CALL("NtQuerySecurityObject", key, 0x1f & ~8U, PTR(sd), sizeof(sd), PTR(&need));
+	if (n) {
+		snprintf(text, sizeof(text), "%#x", n);
+		return text;
+	}
+	memcpy(&h, sd, sizeof(h));
+	used = (size_t)snprintf(text, sizeof(text), "%04x", h.control);
+	for (part = 0; part < 4; part++) {
+		at = part == 0 ? h.owner : part == 1 ? h.group : part == 2 ? h.dacl : h.sacl;
+		if (!at)
+			continue;
+		used += (size_t)snprintf(text + used, sizeof(text) - used, " %c:", "OGDS"[part]);
+		count = 1;
+		if (part >= 2) {
+			memcpy(&count, sd + at + 4, sizeof(count));
+			at += 8;
+		}
+		for (; count--; at += part >= 2 ? size : 0) {
+			const uint8_t *sid = sd + at;
+
+			size = 0;
+			if (part >= 2) {
+				uint32_t rights;
+
+				memcpy(&size, sd + at + 2, sizeof(size));
+				memcpy(&rights, sd + at + 4, sizeof(rights));
+				used += (size_t)snprintf(text + used, sizeof(text) - used, "(%x;%x;%x;", sd[at],
+							 sd[at + 1], rights);
+				sid += 8;
+			}
+			used += (size_t)snprintf(text + used, sizeof(text) - used, "%u", sid[7]);
+			for (i = 0; i < sid[1] && i < 2; i++) { /* two parts tell them apart */
+				memcpy(&n, sid + 8 + 4 * i, sizeof(n));
+				used += (size_t)snprintf(text + used, sizeof(text) - used, "-%u", n);
+			}
+			if (part >= 2)
+				used += (size_t)snprintf(text + used, sizeof(text) - used, ")");
+		}
+	}
+	return text;
+}
+
+static void check_security(uint64_t key, const char *wanted, const char *what)
+{
+	const char *is = security_of(key);
+
+	if (strcmp(is, wanted))
+		fprintf(stderr, "is     %s\nwanted %s\n", is, wanted);
+	check(!strcmp(is, wanted), what);
+}
+
+struct entry { uint8_t type, flags; uint32_t rights; uint8_t authority, first; uint32_t second; };
+
+/* A self-relative descriptor with owner and group S-1-5-32-544 and these entries */
+static void make_sd(uint8_t *sd, uint16_t control, const struct entry *e, uint32_t count)
+{
+	const uint8_t admins[16] = { 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0 };
+	struct sd_header h = { 1, 0, (uint16_t)(0x8004 | control), 20, 20, 0, 36 };
+	uint16_t acl[4] = { 2, 0, (uint16_t)count, 0 };
+	uint32_t at = 44, i;
+
+	memcpy(sd, &h, sizeof(h));
+	memcpy(sd + 20, admins, sizeof(admins));
+	for (i = 0; i < count; i++, e++) {
+		const uint8_t parts = e->second ? 2 : 1;
+		const uint16_t size = (uint16_t)(16 + 4 * parts);
+		const uint32_t first = e->first;
+
+		sd[at] = e->type;
+		sd[at + 1] = e->flags;
+		memcpy(sd + at + 2, &size, 2);
+		memcpy(sd + at + 4, &e->rights, 4);
+		memset(sd + at + 8, 0, 8);
+		sd[at + 8] = 1;
+		sd[at + 9] = parts;
+		sd[at + 15] = e->authority;
+		memcpy(sd + at + 16, &first, 4);
+		if (parts > 1)
+			memcpy(sd + at + 20, &e->second, 4);
+		at += size;
+	}
+	acl[1] = (uint16_t)(at - 36);
+	memcpy(sd + 36, acl, sizeof(acl));
+}
+
+static uint32_t create_secured(uint64_t root, const char *name, const uint8_t *sd, uint64_t *h)
+{
+	uint16_t wide[MAX_CHARS];
+	struct ustr u = name_of(wide, name);
+	struct object oa = { sizeof(oa), root, PTR(&u), 0x40, PTR(sd), 0 };
+
+	*h = 0;
+	return CALL("NtCreateKey", PTR(h), KEY_ALL, PTR(&oa), 0, 0, 0, 0);
+}
+
+#define DACL_INFO 4U
+#define CAPABILITY "(0;2;20019;15-3-1024)"
+#define NEW_HIVE_LIST "(0;2;f003f;5-18)(0;2;f003f;5-32-544)(0;2;20019;1-0)(0;2;20019;5-12)(0;2;20019;15-2-1)" CAPABILITY
+
+/* The expected answers are Windows 11's (the test program keysec), the splitting as in HKLM\\SOFTWARE. */
+static uint64_t time_of(uint64_t key)
+{
+	struct {
+		uint64_t time;
+		uint32_t title, name_bytes;
+		uint16_t name[128];
+	} basic = { 0 };
+	uint32_t need;
+
+	CALL("NtQueryKey", key, 0, PTR(&basic), sizeof(basic), PTR(&need));
+	return basic.time;
+}
+
+static void test_security(void)
+{
+	static const char top[] = "\\REGISTRY\\USER\\gb-secured";
+	const struct entry list[] = {
+		{ 0, 2, 0xf003f, 5, 18, 0 },          /* SYSTEM: containers */
+		{ 0, 3, 0x20019, 5, 12, 0 },          /* containers and leaves */
+		{ 0, 0, 0x20019, 5, 11, 0 },          /* this key only */
+		{ 0, 2, 0xf003f, 3, 0, 0 },           /* CREATOR OWNER */
+		{ 0, 1, 0x20019, 5, 4, 0 },           /* leaves only */
+		{ 0, 6, 0x20019, 5, 2, 0 },           /* one level */
+		{ 0, 2, 0x10000000, 1, 0, 0 },        /* everyone: GENERIC_ALL */
+	};
+	const struct entry own[] = { { 0, 2, 0x80000000, 5, 32, 544 }, { 1, 0, 2, 5, 7, 0 } };
+	uint8_t sd[400];
+	char owner[60], wanted[600];
+	uint64_t root, k, deep, app, before;
+	int round;
+
+	unlink(path_of("secured.dat"));
+	unlink(path_of("secured.dat.gblog"));
+	check_status(load_named(top, "secured.dat"), SUCCESS, "load a new hive");
+	root = create_key(0, top, 0);
+	check_security(root, "8004 O:5-32-544 G:5-18 D:" NEW_HIVE_LIST, "the root of a new hive has Windows' list");
+	k = create_key(root, "plain", 0);
+	{
+		/* The owner and group are the caller's */
+		const char *is = security_of(k), *end = strstr(is, " G:");
+
+		snprintf(owner, sizeof(owner), "%.*s", end ? (int)(end - is - 7) : 0, is + 7);
+		check(owner[0] && strstr(is, " D:" NEW_HIVE_LIST) != NULL, "a new key takes over the list");
+	}
+	before = time_of(k);
+	check(before && before == time_of(root), "and has the time of its parent");
+	make_sd(sd, 0, own, 2);
+	check_status(CALL("NtSetSecurityObject", k, DACL_INFO, PTR(sd)), SUCCESS, "set its list");
+	check(time_of(k) > before && time_of(root) == before, "which changes its time, not the parent's");
+	release(k);
+
+	make_sd(sd, 0x1000, list, 7);
+	check_status(CALL("NtSetSecurityObject", root, DACL_INFO, PTR(sd)), SUCCESS, "set the root's list");
+	check_security(root, "9004 O:5-32-544 G:5-18 D:(0;2;f003f;5-18)(0;3;20019;5-12)(0;0;20019;5-11)(0;2;f003f;3-0)"
+		       "(0;1;20019;5-4)(0;6;20019;5-2)(0;2;f003f;1-0)", "it is there, with the rights of keys");
+	k = create_key(root, "below", 0);
+	deep = create_key(k, "deep", 0);
+	check_status(create_secured(root, "own", (make_sd(sd, 0, own, 2), sd), &app), SUCCESS, "create a key with a list");
+	release(app);
+	release(k);
+	release(deep);
+	release(root);
+	for (round = 0; round < 2; round++) {
+		open_key(0, top, &root);
+		open_key(root, "below", &k);
+		snprintf(wanted, sizeof(wanted), "(0;2;f003f;5-18)(0;3;20019;5-12)(0;0;f003f;%s)(0;a;f003f;3-0)"
+			 "(0;9;20019;5-4)(0;0;20019;5-2)(0;2;f003f;1-0)", owner);
+		check(strstr(security_of(k), wanted) != NULL, "a new key gets the entries for containers");
+		open_key(k, "deep", &deep);
+		snprintf(wanted, sizeof(wanted), "(0;2;f003f;5-18)(0;3;20019;5-12)(0;0;f003f;%s)(0;a;f003f;3-0)"
+			 "(0;9;20019;5-4)(0;2;f003f;1-0)", owner);
+		check(strstr(security_of(deep), wanted) != NULL, "and the one below it");
+		release(deep);
+		release(k);
+		open_key(root, "own", &k);
+		check_security(k, "8004 O:5-32-544 G:5-32-544 D:(0;2;20019;5-32-544)(1;0;2;5-7)", "its own list, nothing else");
+		release(k);
+		release(root);
+		check_status(unload(top, 0), SUCCESS, "unload it");
+		check_status(load_named(top, "secured.dat"), SUCCESS, "load it again: all of it is in the file");
+	}
+	check_status(unload(top, 0), SUCCESS, "unload it");
+
+	unlink(path_of("secured-app.dat"));
+	check_status(load("secured", "secured-app.dat", APP_HIVE, KEY_ALL, &app), SUCCESS, "load a new app hive");
+	k = create_key(app, "child", 0);
+	snprintf(wanted, sizeof(wanted), "%s", security_of(app));
+	check(strstr(wanted, " D:(0;2;f003f;1-0)(0;2;f003f;15-2-1)(0;2;f003f;5-12) S:(11;0;1;16-4096)") != NULL,
+	      "an app hive is open for everybody");
+	check(!strcmp(wanted, security_of(k)), "its keys have the same security");
+	check_status(CALL("NtSetSecurityObject", k, DACL_INFO, PTR(sd)), ACCESS_DENIED, "nobody changes it");
+	check_status(create_secured(app, "own", sd, &deep), ACCESS_DENIED, "or creates a key with another one");
+	release(k);
+	release(app);
+}
+
 static void copy_file(const char *from, const char *to, const char *end)
 {
 	char buf[4096];
@@ -601,6 +811,7 @@ int main(int argc, char **argv)
 	test_new_files();
 	test_life();
 	test_named();
+	test_security();
 	test_save();
 	printf("registry_files: %d passed, %d failed\n", passed, failed);
 	return failed != 0;

@@ -6,8 +6,8 @@
  * moved into the kernel): "GBREG001", then records
  * {u32 key_len, u32 value_len, u32 type, u32 data_len, key, value, data}
  * with key and value names in UTF-8. Special types: a deleted value, a
- * created key (data: its class, UTF-16LE) and a deleted key. Later records
- * win.
+ * created key (data: its class, UTF-16LE), a deleted key and a key's security
+ * (data: the self-relative descriptor). Later records win.
  *
  * A hive that is loaded later (NtLoadKey) has a log of its own in the same
  * format, next to its file, as Windows has. Its key names start at the hive's
@@ -34,6 +34,7 @@
 #define GB_CMO_KEY_CREATE      0xFFFFFFFEU
 #define GB_CMO_KEY_DELETE      0xFFFFFFFDU
 #define GB_CMO_KEY_CREATE_LINK 0xFFFFFFFCU
+#define GB_CMO_KEY_SECURITY    0xFFFFFFFBU
 #define GB_CMO_HASH_BITS      14
 #define GB_CMO_MAX_PATH       512
 #define GB_CMO_MAX_NAME       16383
@@ -69,6 +70,8 @@ struct gb_cmo_key {
 	bool              is_link;     /* created with REG_OPTION_CREATE_LINK */
 	u16               class_len;
 	u8               *klass;
+	u8               *sd;          /* its security, when not the hive's */
+	u32               sd_len;
 	u32               live_values;
 	u32               value_entries;   /* values set or deleted here (the list's length) */
 	u32               masked_children; /* children whose hive copy a deletion hides */
@@ -222,13 +225,13 @@ static size_t gb_cmo_parent_len(const WCHAR *p, size_t n)
 }
 
 /* A subkey was created or deleted: the parent's LastWriteTime moves, as in NT */
-static void gb_cmo_touch_parent(const WCHAR *p, size_t n)
+static void gb_cmo_touch_parent(const WCHAR *p, size_t n, u64 now)
 {
 	size_t pn = gb_cmo_parent_len(p, n);
 	struct gb_cmo_key *parent = pn ? gb_cmo_get(p, pn) : NULL;
 
 	if (parent)
-		parent->last_write = gb_cmo_now();
+		parent->last_write = now;
 }
 
 /* Lists the key under each ancestor so enumeration finds it. */
@@ -388,7 +391,23 @@ static NTSTATUS gb_cmo_do_create(const WCHAR *p, size_t n, const u8 *cls, u16 cl
 	k->is_volatile = is_volatile;
 	k->is_link = is_link;
 	k->last_write = gb_cmo_now();
-	gb_cmo_touch_parent(p, n);
+	gb_cmo_touch_parent(p, n, k->last_write); /* both have the same time */
+	return STATUS_SUCCESS;
+}
+
+/* `is_new`: the key gets its first security while it is created, which is no change of it. */
+static NTSTATUS gb_cmo_do_security(const WCHAR *p, size_t n, const u8 *sd, u32 len, bool is_new)
+{
+	struct gb_cmo_key *k = gb_cmo_get(p, n);
+	u8 *copy = k ? kmemdup(sd, len, GFP_KERNEL) : NULL;
+
+	if (!copy)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	kfree(k->sd);
+	k->sd = copy;
+	k->sd_len = len;
+	if (!is_new)
+		k->last_write = gb_cmo_now();
 	return STATUS_SUCCESS;
 }
 
@@ -418,9 +437,12 @@ static void gb_cmo_do_delete_key(const WCHAR *p, size_t n)
 	kfree(k->klass);
 	k->klass = NULL;
 	k->class_len = 0;
+	kfree(k->sd);
+	k->sd = NULL;
+	k->sd_len = 0;
 	k->last_write = 0;
 	gb_cmo_unindex(k);
-	gb_cmo_touch_parent(p, n);
+	gb_cmo_touch_parent(p, n, gb_cmo_now());
 }
 
 static NTSTATUS gb_cmo_do_set(const WCHAR *p, size_t n, const WCHAR *name, size_t nn, u32 type,
@@ -641,6 +663,26 @@ NTSTATUS gb_cmo_create_key(const WCHAR *p, size_t n, const u8 *cls, u16 cls_len,
 	return st;
 }
 
+NTSTATUS gb_cmo_set_security(const WCHAR *p, size_t n, const u8 *sd, u32 len, bool is_volatile,
+			     bool is_new)
+{
+	NTSTATUS st = gb_cmo_do_security(p, n, sd, len, is_new);
+
+	if (!st && !is_volatile)
+		gb_cmo_append(p, n, NULL, 0, GB_CMO_KEY_SECURITY, sd, len);
+	return st;
+}
+
+const u8 *gb_cmo_key_security(const WCHAR *p, size_t n, u32 *len)
+{
+	const struct gb_cmo_key *k = gb_cmo_find(p, n);
+
+	if (!k || !k->sd)
+		return NULL;
+	*len = k->sd_len;
+	return k->sd;
+}
+
 NTSTATUS gb_cmo_delete_key(const WCHAR *p, size_t n)
 {
 	bool was_volatile = gb_cmo_key_volatile(p, n);
@@ -736,6 +778,13 @@ static unsigned int gb_cmo_replay(const u8 *buf, size_t len, bool persist,
 						 false, link);
 			break;
 		}
+		case GB_CMO_KEY_SECURITY:
+			if (persist)
+				gb_cmo_set_security(key, kn, body + hdr[0] + hdr[1], hdr[3], false,
+						    false);
+			else
+				gb_cmo_do_security(key, kn, body + hdr[0] + hdr[1], hdr[3], false);
+			break;
 		case GB_CMO_KEY_DELETE:
 			if (persist)
 				gb_cmo_delete_key(key, kn);
@@ -864,6 +913,8 @@ static void gb_cmo_fill_log(const struct gb_cmo_log *log)
 			gb_cmo_append(k->path, k->chars, NULL, 0,
 				      k->is_link ? GB_CMO_KEY_CREATE_LINK : GB_CMO_KEY_CREATE,
 				      k->klass, k->class_len);
+		if (k->sd)
+			gb_cmo_append(k->path, k->chars, NULL, 0, GB_CMO_KEY_SECURITY, k->sd, k->sd_len);
 		list_for_each_entry(v, &k->values, link)
 			gb_cmo_append(k->path, k->chars, v->name, v->name_chars,
 				      v->deleted ? GB_CMO_TOMBSTONE : v->type, v->data, v->len);
@@ -945,7 +996,7 @@ bool gb_cmo_changed_below(const WCHAR *p, size_t n)
 	int bkt;
 
 	hash_for_each(gb_cmo_keys, bkt, k, node)
-		if ((k->created || k->masked || k->value_entries) &&
+		if ((k->created || k->masked || k->value_entries || k->sd) &&
 		    gb_cmo_is_below(k->path, k->chars, p, n))
 			return true;
 	return false;
@@ -969,6 +1020,7 @@ void gb_cmo_forget(const WCHAR *p, size_t n)
 		list_for_each_entry_safe(v, vt, &k->values, link)
 			gb_cmo_free_value(v);
 		hash_del(&k->node);
+		kfree(k->sd);
 		kfree(k->klass);
 		kfree(k->path);
 		kfree(k);
@@ -1001,6 +1053,7 @@ void gb_cmo_exit(void)
 		list_for_each_entry_safe(c, ct, &k->children, link)
 			kfree(c);
 		hash_del(&k->node);
+		kfree(k->sd);
 		kfree(k->klass);
 		kfree(k->path);
 		kfree(k);

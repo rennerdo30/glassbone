@@ -35,6 +35,10 @@ NTSTATUS gb_cm_set_value(HANDLE h, const WCHAR *name, size_t chars, u32 type, co
 NTSTATUS gb_cm_delete_value(HANDLE h, const WCHAR *name, size_t chars);
 NTSTATUS gb_cm_delete_key(HANDLE h);
 NTSTATUS gb_cm_flush_key(HANDLE h);
+/* The security of the key that a Key object stands for. The caller frees a loaded one. */
+bool gb_cm_is_key_object(PVOID object);
+NTSTATUS gb_cm_load_security(PVOID object, u8 **sd, u32 *len);
+NTSTATUS gb_cm_store_security(PVOID object, const u8 *sd, u32 len);
 
 NTSTATUS gb_svc_NtNotifyChangeKey(const u64 *a);
 NTSTATUS gb_svc_NtNotifyChangeMultipleKeys(const u64 *a);
