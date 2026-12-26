@@ -65,6 +65,7 @@
 #define GB_OB_MAX_TYPES     256
 #define GB_OB_HASH_BITS     10
 #define GB_OB_MAX_NAME      260
+#define GB_OB_MAX_QUERIED   1024 /* registry keys have longer names than the namespace */
 #define GB_OB_MAX_REPARSE   32
 #define GB_OB_HANDLE_STEP   4
 #define GB_OB_TABLE_INITIAL 64
@@ -2400,11 +2401,17 @@ NTSTATUS gb_ob_query_name(PVOID object, UNICODE_STRING *name_out, WCHAR *buf, si
 {
 	struct gb_ob_object *o, *chain[GB_OB_MAX_REPARSE];
 	size_t depth = 0, pos = 0, i, n;
+	const struct gb_ob_type_rec *rec;
 	unsigned long flags;
 
 	if (!gb_ob_is_object(object))
 		return STATUS_OBJECT_NAME_NOT_FOUND;
 	o = gb_ob_of(object);
+	rec = gb_ob_rec(o);
+	if (rec->native.query_name) {
+		pos = rec->native.query_name(object, buf, buf_chars - 1);
+		goto done;
+	}
 
 	spin_lock_irqsave(&gb_ob_lock, flags);
 	while (o && o->parent && depth < ARRAY_SIZE(chain)) {
@@ -2424,6 +2431,7 @@ NTSTATUS gb_ob_query_name(PVOID object, UNICODE_STRING *name_out, WCHAR *buf, si
 	spin_unlock_irqrestore(&gb_ob_lock, flags);
 	if (!depth && object == gb_ob_root->body && buf_chars > 1)
 		buf[pos++] = '\\';
+done:
 	buf[pos] = 0;
 	name_out->Buffer = buf;
 	name_out->Length = (USHORT)(pos * sizeof(WCHAR));
@@ -3782,7 +3790,7 @@ NTSTATUS gb_svc_NtQueryObject(const u64 *a)
 		break;
 	}
 	case 1: { /* ObjectNameInformation (UNICODE_STRING + UTF-16LE name) */
-		WCHAR *kname = kmalloc_array(GB_OB_MAX_NAME, sizeof(WCHAR), GFP_KERNEL);
+		WCHAR *kname = kmalloc_array(GB_OB_MAX_QUERIED, sizeof(WCHAR), GFP_KERNEL);
 		UNICODE_STRING ustr = { 0 };
 		u32 name_bytes = 0, need;
 
@@ -3790,7 +3798,7 @@ NTSTATUS gb_svc_NtQueryObject(const u64 *a)
 			st = STATUS_INSUFFICIENT_RESOURCES;
 			break;
 		}
-		if (gb_ob_query_name(object, &ustr, kname, GB_OB_MAX_NAME) == STATUS_SUCCESS &&
+		if (gb_ob_query_name(object, &ustr, kname, GB_OB_MAX_QUERIED) == STATUS_SUCCESS &&
 		    ustr.Length > 0) {
 			name_bytes = ustr.Length;
 			need = sizeof(UNICODE_STRING) + name_bytes + sizeof(WCHAR);

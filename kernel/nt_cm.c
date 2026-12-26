@@ -1792,6 +1792,16 @@ static void gb_cm_key_delete_proc(PVOID object)
 	gb_cm_loaded_release(((struct gb_cm_key *)object)->from);
 }
 
+/* A key object's path never changes. */
+static size_t gb_cm_key_query_name(PVOID object, WCHAR *buf, size_t buf_chars)
+{
+	const struct gb_cm_key *key = object;
+	const size_t n = key->chars <= buf_chars ? key->chars : 0;
+
+	memcpy(buf, key->path, n * sizeof(WCHAR));
+	return n;
+}
+
 /* App hives have a place in the namespace, but nobody gets in by name. */
 static bool gb_cm_is_app_name(HANDLE root, const WCHAR *name, size_t chars)
 {
@@ -3758,6 +3768,7 @@ int gb_cm_init(void)
 	struct gb_ob_native_procs key_procs = {
 		.close_proc = gb_cm_key_close_proc,
 		.delete_proc = gb_cm_key_delete_proc,
+		.query_name = gb_cm_key_query_name,
 	};
 	struct gb_ob_native_procs none = { 0 };
 	unsigned long flags;

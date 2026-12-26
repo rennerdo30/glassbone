@@ -54,6 +54,8 @@ struct gb_object_type_initializer {
 struct gb_ob_native_procs {
 	void (*delete_proc)(PVOID object);
 	void (*close_proc)(PEPROCESS process, PVOID object, ULONG handle_count);
+	/* The full name of an object that is not in the namespace itself; returns its length */
+	size_t (*query_name)(PVOID object, WCHAR *buf, size_t buf_chars);
 };
 
 int  gb_ob_init(void);

@@ -31,6 +31,7 @@
 #define INVALID_PARAMETER  0xC000000DU
 #define NOT_REGISTRY_FILE  0xC000015CU
 #define CANNOT_DELETE      0xC0000121U
+#define LENGTH_MISMATCH    0xC0000004U
 
 #define APP_HIVE           0x10U
 #define PROCESS_PRIVATE    0x20U
@@ -233,6 +234,27 @@ static const char *name_of_key(uint64_t key)
 	return text;
 }
 
+/* NtQueryObject names a key too, with a zero at the end; GetSecurityInfo depends on it. */
+static int object_name_is(uint64_t key, const char *name)
+{
+	const uint32_t bytes = 2 * (uint32_t)strlen(name), whole = 16 + bytes + 2;
+	uint8_t raw[16 + 2 * MAX_CHARS + 2];
+	uint16_t lengths[2];
+	uint32_t need = 0, short_need = 0, i;
+	int same;
+
+	memset(raw, 0x55, sizeof(raw));
+	if (CALL("NtQueryObject", key, 1, PTR(raw), whole - 2, PTR(&short_need)) != LENGTH_MISMATCH ||
+	    CALL("NtQueryObject", key, 1, PTR(raw), whole, PTR(&need)))
+		return 0;
+	memcpy(lengths, raw, sizeof(lengths));
+	same = short_need == whole && need == whole && lengths[0] == bytes && lengths[1] == bytes + 2 &&
+	       !raw[whole - 2] && !raw[whole - 1];
+	for (i = 0; name[i]; i++)
+		same &= raw[16 + 2 * i] == (uint8_t)name[i] && !raw[17 + 2 * i];
+	return same;
+}
+
 static uint32_t count_keys(uint64_t key)
 {
 	uint8_t raw[16 + 2 * MAX_CHARS];
@@ -370,6 +392,8 @@ static void test_named(void)
 	root = create_key(0, top, 0);
 	check(size_of("named.dat.gblog") == LOG_HEADER_BYTES, "its log is empty");
 	child = create_key(root, "Child", 0);
+	check(object_name_is(root, "\\REGISTRY\\USER\\gb-named") &&
+	      object_name_is(child, "\\REGISTRY\\USER\\gb-named\\Child"), "a key object has the key's name");
 	check(!set_value(child, "big", 3, big, sizeof(big)) && !set_value(child, "number", 4, &number, 4),
 	      "set values");
 	release(create_key(child, "stays", 0));
