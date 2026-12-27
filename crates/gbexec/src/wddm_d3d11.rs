@@ -1822,6 +1822,9 @@ struct D3d11Resource {
     byte_stride: u32,
     subresources: Vec<SubresourceData>,
     gl_buf: u32,
+    /// The typed view that reads the buffer itself, and copies for the others
+    own_view: Option<BufferView>,
+    view_copies: Vec<ViewCopy>,
     gl_tex: u32,
     gl_target: u32,
     gpu_written: bool,
@@ -1853,8 +1856,16 @@ impl D3d11Resource {
         (mip, slice)
     }
 
+    /// The content of the buffer has changed.
+    fn outdate_copies(&mut self) {
+        for copy in &mut self.view_copies {
+            copy.current = false;
+        }
+    }
+
     fn mark_all_gpu_written(&mut self) {
         self.gpu_written = true;
+        self.outdate_copies();
         for sr in &mut self.subresources {
             sr.gpu_written = true;
         }
@@ -1862,6 +1873,7 @@ impl D3d11Resource {
 
     fn mark_subresource_gpu_written(&mut self, subres: u32) {
         self.gpu_written = true;
+        self.outdate_copies();
         let idx = self.subresource_index(subres);
         if let Some(sr) = self.subresources.get_mut(idx) {
             sr.gpu_written = true;
@@ -2511,6 +2523,7 @@ fn sync_resource_to_gl(gl: &Gl11Backend, res: &mut D3d11Resource) {
                 );
             }
             sr.dirty_cpu = false;
+            res.outdate_copies();
         }
     } else {
         let fi = dxgi_format_to_gl(res.format, res.bind_flags);
@@ -2919,6 +2932,59 @@ fn bind_render_targets(gl: &Gl11Backend, dev: &mut D3d11Device) -> (u32, u32) {
     (rt_w, rt_h)
 }
 
+/// How a typed view reads a buffer: format, first byte, length
+type BufferView = (u32, isize, isize);
+
+/// The copy of a buffer that one of its views reads
+struct ViewCopy {
+    view: BufferView,
+    gl_buf: u32,
+    current: bool,
+}
+
+/// More different views of one buffer than this are not kept.
+const VIEW_COPIES: usize = 8;
+
+/// The buffer to use for this view. OpenGL allows any number of views of one buffer, but virgl keeps
+/// only the last one for each buffer, and all others read with that one's format. Direct2D reads the
+/// points of a shape, the indices into them and the pixels of glyphs from the same buffer. So a buffer
+/// serves the first view that is used, and every other one gets a copy of its own.
+fn buffer_for_view(gl: &Gl11Backend, res: &mut D3d11Resource, view: BufferView) -> u32 {
+    if *res.own_view.get_or_insert(view) == view {
+        return res.gl_buf;
+    }
+    let size = res.subresources.first().map_or(0, |s| s.data.len()) as isize;
+    let found = res.view_copies.iter().position(|c| c.view == view);
+    let n = found.unwrap_or_else(|| {
+        if res.view_copies.len() == VIEW_COPIES {
+            let oldest = res.view_copies.remove(0);
+            unsafe { (gl.delete_buffers)(1, &oldest.gl_buf) };
+        }
+        let mut gl_buf = 0;
+        unsafe {
+            (gl.gen_buffers)(1, &mut gl_buf);
+            (gl.bind_buffer)(GL_COPY_WRITE_BUFFER, gl_buf);
+            (gl.buffer_data)(GL_COPY_WRITE_BUFFER, size, ptr::null(), GL_DYNAMIC_DRAW);
+        }
+        res.view_copies.push(ViewCopy {
+            view,
+            gl_buf,
+            current: false,
+        });
+        res.view_copies.len() - 1
+    });
+    let copy = &mut res.view_copies[n];
+    if !copy.current || res.gpu_written {
+        unsafe {
+            (gl.bind_buffer)(GL_COPY_READ_BUFFER, res.gl_buf);
+            (gl.bind_buffer)(GL_COPY_WRITE_BUFFER, copy.gl_buf);
+            (gl.copy_buffer_sub_data)(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, size);
+        }
+        copy.current = true;
+    }
+    copy.gl_buf
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bind_srv_slot(
     gl: &Gl11Backend,
@@ -2931,6 +2997,14 @@ fn bind_srv_slot(
     ssbo_binding: u32,
 ) {
     if srv_id == 0 {
+        return;
+    }
+    // A program leaves views bound that the present shader does not read.
+    let is_read = |s: &D3d11Shader| {
+        let mut slots = s.compiled.resources.iter().map(|r| r.slot);
+        slots.any(|n| n == slot as u32)
+    };
+    if !dev.shaders.get(&shader_id).is_none_or(is_read) {
         return;
     }
     let Some(mut view) = dev.srvs.get(&srv_id).copied() else {
@@ -2982,6 +3056,7 @@ fn bind_srv_slot(
                         v_mut.tbo_tex = view.tbo_tex;
                     }
                 }
+                let gl_buf = buffer_for_view(gl, res, (fi.internal, off, range_len));
                 (gl.active_texture)(GL_TEXTURE0 + tex_unit);
                 (gl.bind_texture)(GL_TEXTURE_BUFFER, view.tbo_tex);
                 if off > 0
@@ -4427,6 +4502,8 @@ unsafe extern "win64" fn ddi_create_resource(
                         byte_stride,
                         subresources,
                         gl_buf: 0,
+                        own_view: None,
+                        view_copies: Vec::new(),
                         gl_tex: 0,
                         gl_target: GL_TEXTURE_2D,
                         gpu_written: false,
@@ -4746,6 +4823,8 @@ unsafe extern "win64" fn ddi_open_resource(
                     byte_stride: desc.byte_stride,
                     subresources,
                     gl_buf: 0,
+                    own_view: None,
+                    view_copies: Vec::new(),
                     gl_tex: 0,
                     gl_target: GL_TEXTURE_2D,
                     gpu_written: false,
@@ -4767,6 +4846,9 @@ impl D3d11Resource {
         unsafe {
             if self.gl_buf != 0 {
                 (gl.delete_buffers)(1, &self.gl_buf);
+            }
+            for copy in &self.view_copies {
+                (gl.delete_buffers)(1, &copy.gl_buf);
             }
             if self.gl_tex != 0 {
                 (gl.delete_textures)(1, &self.gl_tex);
@@ -10666,6 +10748,8 @@ mod presentation_tests {
                 km_alloc: 0,
             }],
             gl_buf: 0,
+            own_view: None,
+            view_copies: Vec::new(),
             gl_tex: 0,
             gl_target: GL_TEXTURE_2D,
             gpu_written: false,
