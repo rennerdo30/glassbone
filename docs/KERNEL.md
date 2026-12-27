@@ -98,6 +98,10 @@ depends on this, because programs end while it still writes to their memory.
 
 - An exception nobody handles ends the driver call and gives its locks back.
 - A bad kernel address stays a kernel bug, as on Windows.
+- A page that is only not there yet is no exception. Linux brings it in for kernel code, but it
+  does not wait when another thread changes the memory map at that moment. A probe on
+  `lock_mm_and_find_vma` (`win_fpu.c`) makes it wait during driver calls, on the workers of win32k
+  as well as on a program's own thread (`samples/driver_memory`).
 - Our own functions cannot be unwound. An exception does not get from a driver through the
   kernel into another driver call further out.
 - `samples/seh_drv` tests it with the code of Microsoft's compiler.

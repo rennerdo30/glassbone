@@ -975,6 +975,19 @@ struct gb_wfpu_thread *gb_ps_worker_wfpu(void)
 	return (current->flags & PF_KTHREAD) ? gb_ps_lookup_kthread_wfpu(current) : NULL;
 }
 
+struct gb_wfpu_thread *gb_ps_known_wfpu(void)
+{
+	struct gb_ps_object *thread;
+
+	if (current->flags & PF_KTHREAD)
+		return gb_ps_worker_wfpu();
+	/* The object of the running thread stays until the thread ends. */
+	rcu_read_lock();
+	thread = gb_ps_find_pid(false, task_pid(current));
+	rcu_read_unlock();
+	return thread ? &thread->wfpu : NULL;
+}
+
 struct gb_wfpu_thread *gb_ps_current_wfpu(void)
 {
 	PETHREAD thread;

@@ -506,11 +506,12 @@ static int gb_driver_fault_lock(struct kprobe *kp, struct pt_regs *regs)
 	const struct gb_wfpu_thread *t;
 	const struct gb_bc_trap *guard;
 
-	if (!(current->flags & PF_KTHREAD) || !fault || user_mode(fault))
+	if (!fault || user_mode(fault))
 		return 0;
-	t = gb_ps_worker_wfpu();
+	/* A window call runs on a worker, a device request on the program's own thread. */
+	t = gb_ps_known_wfpu();
 	guard = t ? READ_ONCE(t->guard) : NULL;
-	if (!(guard && guard->uac) && !gb_ke_attach_uac_active())
+	if (!(guard && guard->uac) && !((current->flags & PF_KTHREAD) && gb_ke_attach_uac_active()))
 		return 0;
 	/* What Linux tries next; its failure was the crash. */
 	if (mmap_read_trylock(mm))
