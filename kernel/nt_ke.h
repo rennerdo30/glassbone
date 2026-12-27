@@ -11,6 +11,7 @@
 
 #include <linux/types.h>
 #include <linux/ktime.h>
+#include <linux/rcuwait.h>
 #include "nt_abi.h"
 
 /* Wait statuses the dispatcher returns besides STATUS_WAIT_0 + n and STATUS_TIMEOUT */
@@ -62,6 +63,8 @@ struct gb_ke_thread {
 	struct list_head     user_apcs;        /* struct gb_ke_user_apc, the special ones first */
 	bool                 apcs_closed;      /* the thread ended: neither list takes more */
 	bool                 user_apc_pending; /* KTHREAD.ApcState.UserApcPending */
+	atomic_t             alerted_by_id;    /* an alert by thread id that no wait has taken yet */
+	struct rcuwait       alert_wait;       /* the thread, while it waits for one */
 };
 
 int  gb_ke_init(void);
@@ -163,6 +166,13 @@ bool gb_ke_take_user_apc(struct gb_ke_user_apc *out);
 void gb_ke_queue_io_apc(PETHREAD thread, PVOID routine, PVOID ctx,
 			PIO_STATUS_BLOCK iosb, struct gb_driver_activity *activity);
 bool gb_ke_has_io_apcs(PETHREAD thread);
+
+/*
+ * The alert by thread id, on which ntdll's locks, condition variables and address waits sleep. A thread
+ * remembers one. It has nothing to do with KeAlertThread, and no APC ends the wait.
+ */
+void     gb_ke_alert_by_id(PETHREAD thread);
+NTSTATUS gb_ke_wait_alert_by_id(const s64 *timeout);
 bool gb_ke_drain_io_apcs(void);
 void gb_ke_set_iocp_wait_task(PETHREAD thread, struct task_struct *task);
 

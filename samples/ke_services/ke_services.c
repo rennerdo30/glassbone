@@ -5,7 +5,7 @@
  * cross-thread contention, thread-exit abandonment), Semaphore (count/limit),
  * Timer (one-shot, periodic, cancel, query), NtWaitForSingleObject,
  * NtWaitForMultipleObjects (WaitAny & WaitAll, duplicate handling),
- * NtSignalAndWaitForSingleObject, NtDelayExecution, and access mask checks.
+ * NtSignalAndWaitForSingleObject, NtDelayExecution, alerts by thread id, and access mask checks.
  *
  * Build: cc -O2 -Wall -Wextra -pthread -I../../include -o ke_services ke_services.c
  */
@@ -14,7 +14,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -24,11 +27,15 @@
 #define STATUS_SUCCESS                  0
 #define STATUS_WAIT_0                   0
 #define STATUS_ABANDONED_WAIT_0         ((int32_t)0x00000080)
+#define STATUS_KERNEL_APC               ((int32_t)0x00000100)
+#define STATUS_ALERTED                  ((int32_t)0x00000101)
 #define STATUS_TIMEOUT                  ((int32_t)0x00000102)
 #define STATUS_OBJECT_NAME_EXISTS       ((int32_t)0x40000000)
 #define STATUS_INVALID_INFO_CLASS       ((int32_t)0xC0000003)
 #define STATUS_INFO_LENGTH_MISMATCH     ((int32_t)0xC0000004)
+#define STATUS_ACCESS_VIOLATION         ((int32_t)0xC0000005)
 #define STATUS_INVALID_HANDLE           ((int32_t)0xC0000008)
+#define STATUS_INVALID_CID              ((int32_t)0xC000000B)
 #define STATUS_INVALID_PARAMETER        ((int32_t)0xC000000D)
 #define STATUS_ACCESS_DENIED            ((int32_t)0xC0000022)
 #define STATUS_OBJECT_TYPE_MISMATCH     ((int32_t)0xC0000024)
@@ -222,6 +229,119 @@ static void *worker_wait(void *p)
 	a->status = svc("NtWaitForSingleObject", a->handle, 0,
 			(uint64_t)(uintptr_t)&timeout, 0, 0, 0, 0);
 	return NULL;
+}
+
+/* ---- Alerts by thread id: what the locks of ntdll sleep on. As on Windows 11 ---- */
+
+#define ALERT_ROUNDS 20000
+
+static uint64_t nt_thread_id(void)
+{
+	return (uint64_t)syscall(SYS_gettid) * 4;
+}
+
+static int32_t wait_alert(int64_t timeout, int endless)
+{
+	return svc("NtWaitForAlertByThreadId", 0, endless ? 0 : (uint64_t)(uintptr_t)&timeout, 0, 0, 0, 0, 0);
+}
+
+static int32_t alert_id(uint64_t id)
+{
+	return svc("NtAlertThreadByThreadId", id, 0, 0, 0, 0, 0, 0);
+}
+
+struct partner {
+	uint64_t id;     /* set by the thread itself */
+	uint64_t first;  /* who began */
+	int32_t  bad;
+};
+
+/* Two threads wake each other in turn: one lost alert and both sleep. */
+static void *play(void *p)
+{
+	struct partner *me = p;
+	int i;
+
+	__atomic_store_n(&me->id, nt_thread_id(), __ATOMIC_RELEASE);
+	for (i = 0; i < ALERT_ROUNDS && !me->bad; i++) {
+		if (wait_alert(-50000000LL, 0) != STATUS_ALERTED || alert_id(me->first) != STATUS_SUCCESS)
+			me->bad = 1;
+	}
+	return NULL;
+}
+
+static void nothing(int sig)
+{
+	(void)sig;
+}
+
+struct interrupted {
+	pthread_t thread;
+};
+
+static void *interrupt(void *p)
+{
+	struct interrupted *a = p;
+
+	usleep(50000);
+	pthread_kill(a->thread, SIGUSR1);
+	return NULL;
+}
+
+static void test_alerts(void)
+{
+	const uint64_t me = nt_thread_id();
+	struct partner partner = { .first = me };
+	struct interrupted self = { pthread_self() };
+	uint64_t ids[2] = { me, 0 }, parameter[2] = { 1, 0 };
+	struct sigaction act = { .sa_handler = nothing };
+	pthread_t th;
+	int64_t t0;
+	int32_t st;
+	int i, ok = 1;
+	pid_t child;
+
+	check(wait_alert(0, 0) == STATUS_TIMEOUT, "no alert: a wait without time ends at once");
+	t0 = now_ms();
+	check(wait_alert(-200000, 0) == STATUS_TIMEOUT && now_ms() - t0 >= 19, "a wait of 20 ms ends in time");
+	check(alert_id(me) == STATUS_SUCCESS && alert_id(me) == STATUS_SUCCESS &&
+	      wait_alert(0, 0) == STATUS_ALERTED && wait_alert(0, 0) == STATUS_TIMEOUT, "two alerts are one");
+	alert_id(me);
+	check(wait_alert(0, 1) == STATUS_ALERTED, "an alert waits for an endless wait");
+	check(svc("NtWaitForAlertByThreadId", 0, 8, 0, 0, 0, 0, 0) == STATUS_ACCESS_VIOLATION, "a wrong time");
+	check(alert_id(0) == STATUS_INVALID_CID && alert_id(0x7ffffff0) == STATUS_INVALID_CID, "wrong ids");
+
+	pthread_create(&th, NULL, play, &partner);
+	while (!__atomic_load_n(&partner.id, __ATOMIC_ACQUIRE))
+		usleep(100);
+	for (i = 0; i < ALERT_ROUNDS && ok; i++)
+		ok = alert_id(partner.id) == STATUS_SUCCESS && wait_alert(-50000000LL, 0) == STATUS_ALERTED;
+	pthread_join(th, NULL);
+	check(ok && !partner.bad, "two threads wake each other 20000 times");
+
+	sigaction(SIGUSR1, &act, NULL);
+	pthread_create(&th, NULL, interrupt, &self);
+	st = wait_alert(-50000000LL, 0);
+	pthread_join(th, NULL);
+	check(st == STATUS_KERNEL_APC, "a Linux signal interrupts the wait");
+
+	ids[1] = 0x7ffffff0;
+	check(svc("NtAlertMultipleThreadByThreadId", (uint64_t)(uintptr_t)ids, 2, 0, 0, 0, 0, 0) == STATUS_INVALID_CID &&
+	      wait_alert(0, 0) == STATUS_TIMEOUT, "with one wrong id nobody is alerted");
+	check(!svc("NtAlertMultipleThreadByThreadId", (uint64_t)(uintptr_t)ids, 1, 0, 0, 0, 0, 0) &&
+	      wait_alert(0, 0) == STATUS_ALERTED, "alert several");
+	check(!svc("NtAlertMultipleThreadByThreadId", (uint64_t)(uintptr_t)ids, 0, 0, 0, 0, 0, 0) &&
+	      svc("NtAlertMultipleThreadByThreadId", 0, 1, 0, 0, 0, 0, 0) == STATUS_ACCESS_VIOLATION &&
+	      svc("NtAlertMultipleThreadByThreadId", (uint64_t)(uintptr_t)ids, 1, (uint64_t)(uintptr_t)parameter, 1,
+		  0, 0, 0) == STATUS_INVALID_PARAMETER, "none, a wrong list, an unknown parameter");
+
+	child = fork();
+	if (!child) {
+		/* A process of its own once it asks for anything */
+		_exit(alert_id(me) == STATUS_ACCESS_DENIED ? 0 : 1);
+	}
+	check(child > 0 && waitpid(child, &i, 0) == child && WIFEXITED(i) && !WEXITSTATUS(i),
+	      "a thread of another process cannot be alerted");
 }
 
 int main(void)
@@ -736,6 +856,8 @@ int main(void)
 			check(st == STATUS_SUCCESS, "revert Anonymous impersonation after IR timer test");
 		}
 	}
+
+	test_alerts();
 
 	printf("%d failures\n", g_failures);
 	return g_failures ? 1 : 0;

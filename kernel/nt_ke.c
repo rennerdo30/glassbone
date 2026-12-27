@@ -360,6 +360,8 @@ void gb_ke_thread_init(struct gb_ke_thread *kt)
 	INIT_LIST_HEAD(&kt->user_apcs);
 	kt->apcs_closed = false;
 	kt->user_apc_pending = false;
+	atomic_set(&kt->alerted_by_id, 0);
+	rcuwait_init(&kt->alert_wait);
 }
 
 void gb_ke_initialize_event(PKEVENT event, u32 type, bool state)
@@ -961,6 +963,38 @@ NTSTATUS gb_ke_delay(KPROCESSOR_MODE mode, bool alertable, s64 interval)
 		kt->waiter = NULL;
 	spin_unlock_irqrestore(&gb_ke_lock, flags);
 	return status;
+}
+
+void gb_ke_alert_by_id(PETHREAD thread)
+{
+	struct gb_ke_thread *kt = gb_ps_thread_ke(thread);
+
+	if (kt && !atomic_xchg(&kt->alerted_by_id, 1))
+		rcuwait_wake_up(&kt->alert_wait);
+}
+
+/* STATUS_KERNEL_APC: a Linux signal came first, the caller waits again for the rest of the time. */
+NTSTATUS gb_ke_wait_alert_by_id(const s64 *timeout)
+{
+	PETHREAD thread = gb_ps_current_thread();
+	struct gb_ke_thread *kt = thread ? gb_ps_thread_ke(thread) : NULL;
+	bool alerted = false;
+	ktime_t deadline;
+	long rc;
+
+	if (!kt)
+		return STATUS_INVALID_CID;
+	if (timeout && !gb_ke_compute_deadline(*timeout, &deadline))
+		return atomic_xchg(&kt->alerted_by_id, 0) ? STATUS_ALERTED : STATUS_TIMEOUT;
+	rc = ___rcuwait_wait_event(&kt->alert_wait,
+				   (alerted = atomic_xchg(&kt->alerted_by_id, 0) != 0) ||
+				   (timeout && ktime_compare(ktime_get(), deadline) >= 0),
+				   TASK_INTERRUPTIBLE, 0,
+				   schedule_hrtimeout_range(timeout ? &deadline : NULL, 0,
+							    HRTIMER_MODE_ABS));
+	if (alerted)
+		return STATUS_ALERTED;
+	return rc ? STATUS_KERNEL_APC : STATUS_TIMEOUT;
 }
 
 bool gb_ke_insert_user_apc(PETHREAD thread, struct gb_ke_user_apc *apc, u64 arg1, u64 arg2)

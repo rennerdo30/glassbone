@@ -204,6 +204,10 @@ on it. The rules are measured on Windows 11, and `samples/transactions` checks t
   (`GLASSBONE_IOC_USER_APC`) and enters the real `ntdll!KiUserApcDispatcher` (`user_apc.rs`), which
   continues through `NtContinueEx` and so runs the next one. Special user APCs run at the next
   return to user mode. `QUEUE_USER_APC_CALLBACK_DATA_CONTEXT` is refused.
+- Alerts by thread id (`NtWaitForAlertByThreadId`, `NtAlertThreadByThreadId[Ex]`,
+  `NtAlertMultipleThreadByThreadId`): every lock, condition variable and address wait of `ntdll`
+  sleeps on them. Each thread remembers one alert and is woken alone, without a common lock:
+  hundreds of pool threads of one service may wait at the same time.
 
 ### K3: processes and threads
 

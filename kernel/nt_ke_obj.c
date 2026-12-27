@@ -32,6 +32,8 @@
 #include "nt_tm.h"
 #include "nt_win32k_exports.h"
 
+#define GB_KE_ALERT_PARAMETER_BYTES 16 /* one parameter of NtAlertMultipleThreadByThreadId */
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 #define gb_hrtimer_setup(t, fn, clk, mode) hrtimer_setup(t, fn, clk, mode)
 #else
@@ -1305,6 +1307,83 @@ NTSTATUS gb_svc_NtSignalAndWaitForSingleObject(const u64 *a)
 	gb_ob_dereference(wait_obj);
 out_sig:
 	gb_ob_dereference(sig_obj);
+	return st;
+}
+
+/* NtWaitForAlertByThreadId(PVOID Address, PLARGE_INTEGER Timeout); the address only names the lock */
+NTSTATUS gb_svc_NtWaitForAlertByThreadId(const u64 *a)
+{
+	s64 timeout;
+
+	if (a[1] && copy_from_user(&timeout, (const void __user *)(uintptr_t)a[1], sizeof(timeout)))
+		return STATUS_ACCESS_VIOLATION;
+	return gb_ke_wait_alert_by_id(a[1] ? &timeout : NULL);
+}
+
+/* A thread of the calling process by its id, referenced */
+static NTSTATUS ke_own_thread(u64 id, PETHREAD *out)
+{
+	PETHREAD thread = gb_ps_lookup_thread((HANDLE)(uintptr_t)id);
+
+	if (!thread)
+		return STATUS_INVALID_CID;
+	if (gb_ps_thread_process(thread) != gb_ps_thread_process(gb_ps_current_thread())) {
+		gb_ps_dereference(thread);
+		return STATUS_ACCESS_DENIED;
+	}
+	*out = thread;
+	return STATUS_SUCCESS;
+}
+
+/* NtAlertThreadByThreadId(HANDLE ThreadId), and ...Ex(HANDLE ThreadId, PVOID Lock) */
+NTSTATUS gb_svc_NtAlertThreadByThreadId(const u64 *a)
+{
+	PETHREAD thread;
+	NTSTATUS st = ke_own_thread(a[0], &thread);
+
+	if (st)
+		return st;
+	gb_ke_alert_by_id(thread);
+	gb_ps_dereference(thread);
+	return STATUS_SUCCESS;
+}
+
+/*
+ * NtAlertMultipleThreadByThreadId(PHANDLE ThreadIds, ULONG Count, PVOID Parameters, ULONG ParameterCount):
+ * all of them or, with one wrong id, none.
+ */
+NTSTATUS gb_svc_NtAlertMultipleThreadByThreadId(const u64 *a)
+{
+	const u64 __user *ids = (const u64 __user *)(uintptr_t)a[0];
+	u32 count = (u32)a[1], n, i;
+	NTSTATUS st = STATUS_SUCCESS;
+	PETHREAD *threads;
+
+	/* The one parameter Windows knows names the lock. */
+	for (i = 0; i < (u32)a[3]; i++) {
+		u8 type;
+
+		if (get_user(type, (const u8 __user *)(uintptr_t)a[2] + (size_t)i * GB_KE_ALERT_PARAMETER_BYTES))
+			return STATUS_ACCESS_VIOLATION;
+		if (type)
+			return STATUS_INVALID_PARAMETER;
+	}
+	if (!count)
+		return STATUS_SUCCESS;
+	threads = kvcalloc(count, sizeof(*threads), GFP_KERNEL_ACCOUNT);
+	if (!threads)
+		return STATUS_NO_MEMORY;
+	for (n = 0; n < count && !st; n++) {
+		u64 id;
+
+		st = get_user(id, ids + n) ? STATUS_ACCESS_VIOLATION : ke_own_thread(id, &threads[n]);
+	}
+	for (i = 0; i < n && threads[i]; i++) {
+		if (!st)
+			gb_ke_alert_by_id(threads[i]);
+		gb_ps_dereference(threads[i]);
+	}
+	kvfree(threads);
 	return st;
 }
 

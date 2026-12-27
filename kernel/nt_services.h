@@ -117,6 +117,9 @@ NTSTATUS gb_svc_NtWaitForSingleObject(const u64 *a);
 NTSTATUS gb_svc_NtWaitForMultipleObjects(const u64 *a);
 NTSTATUS gb_svc_NtSignalAndWaitForSingleObject(const u64 *a);
 NTSTATUS gb_svc_NtDelayExecution(const u64 *a);
+NTSTATUS gb_svc_NtWaitForAlertByThreadId(const u64 *a);
+NTSTATUS gb_svc_NtAlertThreadByThreadId(const u64 *a);
+NTSTATUS gb_svc_NtAlertMultipleThreadByThreadId(const u64 *a);
 
 /* Event tracing (nt_etw.c) */
 NTSTATUS gb_svc_NtTraceControl(const u64 *a);

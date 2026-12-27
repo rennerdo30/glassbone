@@ -193,6 +193,25 @@ pub fn signal_and_wait(args: &[u64; 11]) -> i32 {
     }
 }
 
+/// Runs `NtWaitForAlertByThreadId` in `glassbone.ko`: the sleep of ntdll's locks.
+fn wait_for_alert(args: &[u64; 11]) -> i32 {
+    let orig_to = args[1];
+    let rel_deadline = compute_relative_deadline(orig_to);
+    let mut scratch: i64 = 0;
+    let mut cur_args = *args;
+
+    loop {
+        let st = call_raw("NtWaitForAlertByThreadId", &cur_args);
+        if st != STATUS_KERNEL_APC {
+            return st;
+        }
+        let Some(next_to) = next_timeout_arg(orig_to, rel_deadline, &mut scratch) else {
+            return STATUS_TIMEOUT;
+        };
+        cur_args[1] = next_to;
+    }
+}
+
 /// Runs `NtDelayExecution` in `glassbone.ko`.
 pub fn delay_execution(args: &[u64; 11]) -> i32 {
     let orig_to = args[1];
@@ -216,6 +235,7 @@ pub fn delay_execution(args: &[u64; 11]) -> i32 {
 pub fn call(name: &str, args: &[u64; 11]) -> i32 {
     match name {
         "NtDelayExecution" => delay_execution(args),
+        "NtWaitForAlertByThreadId" => wait_for_alert(args),
         "NtSignalAndWaitForSingleObject" => signal_and_wait(args),
         "NtSetTimerEx" => {
             let info_class = args[1] as u32;

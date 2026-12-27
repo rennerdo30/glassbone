@@ -2155,7 +2155,6 @@ struct NtState {
     /// Registry journal read position: (inode, bytes consumed, records consumed).
     persisted_reg_pos: Option<(u64, u64, usize)>,
     reg_subkeys: HashMap<String, Vec<String>>,
-    thread_alerts: HashMap<u32, Arc<(Mutex<bool>, Condvar)>>,
     keyed_waiters: HashMap<usize, Arc<(Mutex<bool>, Condvar)>>,
     thread_tebs: Vec<(u32, u64)>,
     thread_wow64_ctx: HashMap<u32, Vec<u8>>,
@@ -2297,7 +2296,6 @@ impl NtState {
             persisted_reg: RegOverlay::default(),
             persisted_reg_pos: None,
             reg_subkeys: HashMap::new(),
-            thread_alerts: HashMap::new(),
             keyed_waiters: HashMap::new(),
             thread_tebs: Vec::new(),
             thread_wow64_ctx: HashMap::new(),
@@ -7974,58 +7972,6 @@ fn nt_wait_for_multiple_objects(args: &[u64; 11]) -> i32 {
     }
 }
 
-fn nt_wait_alert_by_tid(args: &[u64; 11]) -> i32 {
-    const STATUS_ALERTED: i32 = 0x0000_0101;
-    let tid = crate::runtime::current_win_tid();
-    let timeout = read_timeout_ms(args[1]);
-    let entry = with_nt(|st| {
-        st.thread_alerts
-            .entry(tid)
-            .or_insert_with(|| Arc::new((Mutex::new(false), Condvar::new())))
-            .clone()
-    });
-    let (lock, cvar) = &*entry;
-    let mut alerted = lock.lock().unwrap();
-    if *alerted {
-        *alerted = false;
-        return STATUS_ALERTED;
-    }
-    if let Some(d) = timeout {
-        if d.is_zero() {
-            return STATUS_TIMEOUT;
-        }
-        let (mut g, _) = cvar.wait_timeout(alerted, d).unwrap();
-        if *g {
-            *g = false;
-            STATUS_ALERTED
-        } else {
-            STATUS_TIMEOUT
-        }
-    } else {
-        while !*alerted {
-            alerted = cvar.wait(alerted).unwrap();
-        }
-        *alerted = false;
-        STATUS_ALERTED
-    }
-}
-
-fn nt_alert_by_tid(args: &[u64; 11]) -> i32 {
-    let tid = args[0] as u32;
-    let entry = with_nt(|st| {
-        st.thread_alerts
-            .entry(tid)
-            .or_insert_with(|| Arc::new((Mutex::new(false), Condvar::new())))
-            .clone()
-    });
-    let (lock, cvar) = &*entry;
-    if let Ok(mut g) = lock.lock() {
-        *g = true;
-        cvar.notify_one();
-    }
-    STATUS_SUCCESS
-}
-
 fn nt_set_information_process(args: &[u64; 11]) -> i32 {
     let class = args[1] as u32;
     let info = args[2] as *mut u8;
@@ -10946,8 +10892,10 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_SUCCESS
         }
-        "NtWaitForAlertByThreadId" => nt_wait_alert_by_tid(args),
-        "NtAlertThreadByThreadId" | "NtAlertThreadByThreadIdEx" => nt_alert_by_tid(args),
+        "NtWaitForAlertByThreadId"
+        | "NtAlertThreadByThreadId"
+        | "NtAlertThreadByThreadIdEx"
+        | "NtAlertMultipleThreadByThreadId" => kernel_sync::call(name, args),
         "NtWaitForSingleObject" => nt_wait_for_single_object(args),
         "NtWaitForMultipleObjects" => nt_wait_for_multiple_objects(args),
         "NtWaitForMultipleObjects32" => {
@@ -11295,7 +11243,10 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             });
             STATUS_SUCCESS
         }
-        "NtYieldExecution" => STATUS_SUCCESS,
+        "NtYieldExecution" => {
+            std::thread::yield_now();
+            STATUS_SUCCESS
+        }
         "NtQueryInformationThread" => {
             let h = args[0];
             let class = args[1] as u32;
