@@ -1883,6 +1883,12 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                 }
             }
         }
+        if nt_name == "NtTerminateProcess"
+            && args[1] as u32 == STATUS_STOWED_EXCEPTION
+            && debug_output_requested()
+        {
+            unsafe { report_stowed_errors(uc.uc_mcontext.gregs[REG_RSP] as usize) };
+        }
         if nt_name == "NtRaiseException" && args[0] != 0 && args[1] != 0 && (args[2] & 0xFF) != 0 {
             let er_src = args[0] as *const u8;
             let ctx_src = args[1] as *const u8;
@@ -2237,34 +2243,7 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
         {
             let cur_rsp = uc.uc_mcontext.gregs[REG_RSP] as usize;
             let cur_rip = uc.uc_mcontext.gregs[REG_RIP] as u64;
-            let mut mods: Vec<(u64, u64, String)> = Vec::new();
-            let peb: u64;
-            unsafe {
-                core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly));
-            }
-            if peb > 0x10000 {
-                let ldr = unsafe { *((peb as usize + 0x18) as *const u64) };
-                if ldr > 0x10000 {
-                    let head = ldr + 0x10;
-                    let mut cur = unsafe { *(head as *const u64) };
-                    let mut guard = 0usize;
-                    while cur > 0x10000 && cur != head && guard < 256 {
-                        guard += 1;
-                        let base = unsafe { *((cur as usize + 0x30) as *const u64) };
-                        let sz = unsafe { *((cur as usize + 0x40) as *const u32) } as u64;
-                        let len_b = unsafe { *((cur as usize + 0x58) as *const u16) } as usize;
-                        let buf_p = unsafe { *((cur as usize + 0x60) as *const u64) };
-                        if base > 0x10000 && sz > 0 && buf_p > 0x10000 && len_b <= 256 {
-                            let sl = unsafe {
-                                core::slice::from_raw_parts(buf_p as *const u16, len_b / 2)
-                            };
-                            let nm = String::from_utf16_lossy(sl);
-                            mods.push((base, base + sz, nm));
-                        }
-                        cur = unsafe { *(cur as *const u64) };
-                    }
-                }
-            }
+            let mods = loaded_modules();
             let mut bt = format!(
                 "[gbexec-syscall-bt] {nt_name} pid={} rip={:#x} rsp={:#x}",
                 std::process::id(),
@@ -2408,6 +2387,104 @@ unsafe fn trace_debug_output(record: *const u8) {
         std::process::id(),
         shown.trim_end_matches(['\0', '\r', '\n'])
     );
+}
+
+/// Start, end and name of every module in the loader's list
+fn loaded_modules() -> Vec<(u64, u64, String)> {
+    const LOWEST_ADDRESS: u64 = 0x10000;
+    const MAX_MODULES: usize = 512;
+    const LONGEST_NAME: usize = 256;
+    let mut modules = Vec::new();
+    let peb: u64;
+    unsafe {
+        core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly));
+    }
+    if peb <= LOWEST_ADDRESS {
+        return modules;
+    }
+    let loader = unsafe { *((peb + 0x18) as *const u64) };
+    if loader <= LOWEST_ADDRESS {
+        return modules;
+    }
+    let head = loader + 0x10;
+    let mut entry = unsafe { *(head as *const u64) };
+    while entry > LOWEST_ADDRESS && entry != head && modules.len() < MAX_MODULES {
+        let base = unsafe { *((entry + 0x30) as *const u64) };
+        let size = u64::from(unsafe { *((entry + 0x40) as *const u32) });
+        let length = usize::from(unsafe { *((entry + 0x58) as *const u16) });
+        let name = unsafe { *((entry + 0x60) as *const u64) };
+        if base > LOWEST_ADDRESS && size > 0 && name > LOWEST_ADDRESS && length <= LONGEST_NAME {
+            let units = unsafe { core::slice::from_raw_parts(name as *const u16, length / 2) };
+            modules.push((base, base + size, String::from_utf16_lossy(units)));
+        }
+        entry = unsafe { *(entry as *const u64) };
+    }
+    modules
+}
+
+/// How a WinRT program ends that could not handle an error
+const STATUS_STOWED_EXCEPTION: u32 = 0xC000_027B;
+
+/// Such a program has made an exception record with its errors, each with the place where it happened.
+/// The record is still on the stack when the program ends itself.
+unsafe fn report_stowed_errors(stack: usize) {
+    const RECORD_SIZE: usize = 0x98;
+    let teb: u64;
+    unsafe {
+        core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly));
+    }
+    let base = unsafe { *((teb + 8) as *const u64) } as usize; // NT_TIB.StackBase
+    for at in (stack..base.saturating_sub(RECORD_SIZE)).step_by(8) {
+        let record = at as *const u8;
+        let (code, parameters) = unsafe { (*record.cast::<u32>(), *record.add(24).cast::<u32>()) };
+        if code == STATUS_STOWED_EXCEPTION && parameters == 2 {
+            unsafe { print_stowed_errors(record) };
+            return;
+        }
+    }
+}
+
+unsafe fn print_stowed_errors(record: *const u8) {
+    const MAX_ERRORS: u64 = 8;
+    const MAX_FRAMES: usize = 40;
+    const FORM_STACK: u32 = 1;
+    #[repr(C)]
+    struct StowedError {
+        size: u32,
+        signature: u32,
+        result: u32,
+        form_and_thread: u32,
+        address: u64,
+        word_size: u32,
+        words: u32,
+        stack: *const u64,
+    }
+    let list = unsafe { *(record.add(32) as *const u64) } as *const *const StowedError;
+    let count = unsafe { *(record.add(40) as *const u64) }.min(MAX_ERRORS);
+    let modules = loaded_modules();
+    for i in 0..count as usize {
+        let error = unsafe { &**list.add(i) };
+        let mut line = format!(
+            "[gbexec-dbg] {}: stowed error {:#010x}",
+            std::process::id(),
+            error.result
+        );
+        if error.form_and_thread & 3 == FORM_STACK && error.word_size == 8 {
+            for k in 0..(error.words as usize).min(MAX_FRAMES) {
+                let address = unsafe { *error.stack.add(k) };
+                match modules
+                    .iter()
+                    .find(|(start, end, _)| (*start..*end).contains(&address))
+                {
+                    Some((start, _, name)) => {
+                        line.push_str(&format!(" {name}+{:#x}", address - start))
+                    }
+                    None => line.push_str(&format!(" {address:#x}")),
+                }
+            }
+        }
+        eprintln!("{line}");
+    }
 }
 
 /// `GLASSBONE_BT_SYSCALL=NtFoo,NtBar` prints a module-relative stack scan whenever one of
