@@ -182,6 +182,8 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_FSCTL_SET_REPARSE_POINT            0x000900A4U
 #define GB_FSCTL_GET_REPARSE_POINT            0x000900A8U
 #define GB_FSCTL_DELETE_REPARSE_POINT         0x000900ACU
+#define GB_FSCTL_READ_FILE_USN_DATA           0x000900EBU
+#define GB_FSCTL_WRITE_USN_CLOSE_RECORD       0x000900EFU
 #define GB_MOUNTDEV_NAME_MIN                  4U /* sizeof(MOUNTDEV_NAME) */
 #define GB_IOCTL_MOUNTMGR_QUERY_POINTS        0x006D0008U
 #define GB_IOCTL_MOUNTMGR_QUERY_DOS_VOL_PATH  0x006D0030U
@@ -8819,6 +8821,101 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 static NTSTATUS gb_pipe_file_control(struct gb_file *f, ACCESS_MASK granted, const u64 *a);
 static NTSTATUS gb_pipes_folder_control(struct gb_file *f, const u64 *a);
 
+/* ---- The change number of a file ---- */
+
+/* USN_RECORD_V2 and V3: version 3 only has room for longer numbers of files. */
+#define GB_USN_VERSION_MIN 2U
+#define GB_USN_VERSION_MAX 3U
+#define GB_USN_NAME_CHARS  255U /* of NTFS */
+#define GB_USN_FIXED_BYTES 44U  /* besides the two numbers of files */
+
+/*
+ * There is no change journal. The number of a file only has to grow with every change to it, and the time
+ * of the last change does that.
+ */
+static u64 gb_file_change_number(const struct gb_file *f)
+{
+	u64 changed, accessed, written;
+
+	gb_inode_times(file_inode(f->filp), &changed, &accessed, &written);
+	return changed;
+}
+
+/* What the journal of NTFS would say about the file now (FSCTL_READ_FILE_USN_DATA) */
+static NTSTATUS gb_file_change_record(struct gb_file *f, u64 in, u32 in_len, u64 out, u32 out_len, u64 *info)
+{
+	struct dentry *dentry = f->filp->f_path.dentry, *parent;
+	const bool root = f->fo.file_name.Length <= sizeof(WCHAR);
+	u16 versions[2] = { GB_USN_VERSION_MIN, GB_USN_VERSION_MIN }, name[GB_USN_NAME_CHARS];
+	struct name_snapshot leaf;
+	u32 id_bytes, name_at, chars, size;
+	NTSTATUS st = STATUS_SUCCESS;
+	u8 *record, *p;
+
+	if (in_len >= sizeof(versions)) {
+		if (copy_from_user(versions, u64_to_user_ptr(in), sizeof(versions)))
+			return GB_STATUS_INVALID_USER_BUFFER;
+		if (versions[0] > versions[1] || versions[0] > GB_USN_VERSION_MAX || versions[1] < GB_USN_VERSION_MIN)
+			return STATUS_INVALID_PARAMETER;
+	}
+	id_bytes = versions[1] >= GB_USN_VERSION_MAX ? 2 * sizeof(u64) : sizeof(u64);
+	name_at = GB_USN_FIXED_BYTES + 2 * id_bytes;
+
+	take_dentry_name_snapshot(&leaf, dentry);
+	if (root) {
+		name[0] = '.';
+		chars = 1;
+	} else {
+		/* A stream is kept in a file of its own behind the name of the file. */
+		const char *end = strchrnul(leaf.name.name, ':');
+		int got = utf8s_to_utf16s(leaf.name.name, end - (const char *)leaf.name.name, UTF16_LITTLE_ENDIAN,
+					  (wchar_t *)name, ARRAY_SIZE(name));
+
+		chars = max(got, 0);
+	}
+	release_dentry_name_snapshot(&leaf);
+	size = ALIGN(name_at + chars * sizeof(u16), sizeof(u64));
+	if (out_len < size)
+		return STATUS_BUFFER_TOO_SMALL;
+	record = kzalloc(size, GFP_KERNEL);
+	if (!record)
+		return STATUS_INSUFFICIENT_RESOURCES;
+
+	parent = dget_parent(dentry);
+	*(u32 *)record = size;
+	*(u16 *)(record + 4) = id_bytes == sizeof(u64) ? GB_USN_VERSION_MIN : GB_USN_VERSION_MAX;
+	p = record + 8;
+	*(u64 *)p = file_inode(f->filp)->i_ino;
+	*(u64 *)(p + id_bytes) = d_inode(parent)->i_ino;
+	dput(parent);
+	p += 2 * id_bytes;
+	*(u64 *)p = gb_file_change_number(f);
+	/* No time, reason, source or security number: those belong to an entry of the journal. */
+	*(u32 *)(p + 28) = gb_file_attributes(f);
+	*(u16 *)(p + 32) = chars * sizeof(u16);
+	*(u16 *)(p + 34) = name_at;
+	memcpy(record + name_at, name, chars * sizeof(u16));
+	if (copy_to_user(u64_to_user_ptr(out), record, size))
+		st = GB_STATUS_INVALID_USER_BUFFER;
+	else
+		*info = size;
+	kfree(record);
+	return st;
+}
+
+/* FSCTL_WRITE_USN_CLOSE_RECORD: closes the entry of the journal and tells its number */
+static NTSTATUS gb_file_close_change(struct gb_file *f, u64 out, u32 out_len, u64 *info)
+{
+	const u64 number = gb_file_change_number(f);
+
+	if (out_len < sizeof(number))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_to_user(u64_to_user_ptr(out), &number, sizeof(number)))
+		return GB_STATUS_INVALID_USER_BUFFER;
+	*info = sizeof(number);
+	return STATUS_SUCCESS;
+}
+
 /*
  * NtFsControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FsControlCode,
  *                 InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength)
@@ -8860,6 +8957,10 @@ NTSTATUS gb_svc_NtFsControlFile(const u64 *a)
 	else if (code == GB_FSCTL_SET_REPARSE_POINT || code == GB_FSCTL_DELETE_REPARSE_POINT)
 		st = gb_reparse_change(f, granted, code == GB_FSCTL_DELETE_REPARSE_POINT, a[6],
 				       (u32)a[7]);
+	else if (code == GB_FSCTL_READ_FILE_USN_DATA)
+		st = gb_file_change_record(f, a[6], (u32)a[7], a[8], out_len, &info);
+	else if (code == GB_FSCTL_WRITE_USN_CLOSE_RECORD)
+		st = gb_file_close_change(f, a[8], out_len, &info);
 	else
 		st = GB_STATUS_INVALID_DEV_REQ;
 	if (NT_SUCCESS(st)) {

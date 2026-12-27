@@ -1756,6 +1756,140 @@ static void test_file_attributes(const char *dir)
 	close_handle(d);
 }
 
+/* ---- The change numbers of files ---- */
+
+#define FSCTL_READ_FILE_USN_DATA     0x000900EBU
+#define FSCTL_WRITE_USN_CLOSE_RECORD 0x000900EFU
+#define USN_BUFFER_TOO_SMALL         0xC0000023U
+#define USN_BAD_BUFFER               0xC00000E8U
+
+struct usn_facts {
+	uint32_t status, version, attributes, name_at;
+	uint64_t info, file, parent, number;
+	char name[64];
+};
+
+static uint32_t usn_request(uint64_t h, uint32_t code, const void *in, uint32_t in_len, void *out, uint32_t out_len,
+			    uint64_t *info)
+{
+	struct iosb io = { 0x5555, 0x5555 };
+	const uint64_t args[11] = { h, 0, 0, 0, (uint64_t)(uintptr_t)&io, code, (uint64_t)(uintptr_t)in, in_len,
+				    (uint64_t)(uintptr_t)out, out_len };
+	uint32_t st = svc_call(svc_lookup("NtFsControlFile"), args);
+
+	*info = io.info;
+	return st;
+}
+
+static struct usn_facts usn_record(uint64_t h, const uint16_t *versions, uint32_t in_len)
+{
+	struct usn_facts f = { 0 };
+	uint8_t r[640] = { 0 }, *p = r + 8;
+	uint32_t wide, bytes, i;
+
+	f.status = usn_request(h, FSCTL_READ_FILE_USN_DATA, versions, in_len, r, sizeof(r), &f.info);
+	if (f.status)
+		return f;
+	f.version = *(uint16_t *)(r + 4);
+	wide = f.version == 3 ? 16 : 8;
+	f.file = *(uint64_t *)p;
+	f.parent = *(uint64_t *)(p + wide);
+	p += 2 * wide;
+	f.number = *(uint64_t *)p;
+	f.attributes = *(uint32_t *)(p + 28);
+	bytes = *(uint16_t *)(p + 32);
+	f.name_at = *(uint16_t *)(p + 34);
+	if (*(uint32_t *)r != f.info || *(uint64_t *)(p + 8) || *(uint64_t *)(p + 16) || *(uint32_t *)(p + 24))
+		f.status = 1; /* a length that is wrong, or fields that only the journal fills */
+	for (i = 0; i < bytes / 2 && i < sizeof(f.name) - 1; i++)
+		f.name[i] = (char)*(uint16_t *)(r + f.name_at + 2 * i);
+	return f;
+}
+
+static uint64_t file_number(uint64_t h)
+{
+	uint64_t number = 0;
+	struct iosb io = { 0 };
+	const uint64_t args[11] = { h, (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)&number, sizeof(number), 6 };
+
+	svc_call(svc_lookup("NtQueryInformationFile"), args);
+	return number;
+}
+
+static void test_change_numbers(const char *base)
+{
+	static const struct { const char *name; uint32_t length; } files[] = {
+		{ "a", 64 }, { "abc.txt", 80 }, { "a longer name with spaces.dat", 120 },
+	};
+	const uint32_t access = ACCESS_READ | ACCESS_WRITE | ACCESS_ATTRIBUTES | ACCESS_DELETE;
+	uint8_t room[256];
+	struct usn_facts f, g;
+	uint64_t h, d, x, info, number = 0;
+	char dir[200], path[300], text[80];
+	uint32_t st, i, k;
+	int ok = 1;
+
+	snprintf(dir, sizeof(dir), "%s\\numbers", base);
+	open_as(dir, access, 0, FILE_CREATE, FILE_DIRECTORY_FILE, &d);
+	for (i = 0; i < 3; i++) {
+		snprintf(path, sizeof(path), "%s\\%s", dir, files[i].name);
+		open_as(path, access, 0, FILE_CREATE, FILE_NON_DIRECTORY_FILE, &h);
+		f = usn_record(h, NULL, 0);
+		snprintf(text, sizeof(text), "change record of '%s' (%#x, %u bytes)", files[i].name, f.status, (uint32_t)f.info);
+		check(!f.status && f.info == files[i].length && f.version == 2 && f.name_at == 60 && f.file == file_number(h) &&
+		      f.parent == file_number(d) && f.number && f.attributes == ATTR_ARCHIVE && !strcmp(f.name, files[i].name),
+		      text);
+		if (i < 2) {
+			delete_by(h, 64, 0x11);
+			close_handle(h);
+		}
+	}
+	for (i = 0; i <= 4; i++)
+		for (k = 0; k <= 5; k++) {
+			const uint16_t want[2] = { (uint16_t)i, (uint16_t)k };
+			const int good = i <= k && k >= 2 && i <= 3;
+
+			f = usn_record(h, want, sizeof(want));
+			if (f.status != (good ? 0 : STATUS_INVALID_PARAMETER) ||
+			    (good && (f.version != (k >= 3 ? 3u : 2u) || f.info != (k >= 3 ? 136u : 120u) ||
+				      f.file != file_number(h) || f.parent != file_number(d) || strcmp(f.name, files[2].name)))) {
+				printf("  versions %u to %u: %#x version %u, %u bytes\n", i, k, f.status, f.version, (uint32_t)f.info);
+				ok = 0;
+			}
+		}
+	check(ok, "the versions of the record");
+	check(usn_record(h, (const uint16_t[2]){ 9, 9 }, 3).status == 0, "3 bytes of versions do not count");
+	for (i = 0, ok = 1; i <= 128; i += 4) {
+		st = usn_request(h, FSCTL_READ_FILE_USN_DATA, NULL, 0, i ? room : NULL, i, &info);
+		ok &= i < 120 ? st == USN_BUFFER_TOO_SMALL && info == 0x5555 : !st && info == 120;
+	}
+	check(ok, "a record needs room for all of it");
+	check(usn_request(h, FSCTL_READ_FILE_USN_DATA, NULL, 0, (void *)8, 256, &info) == USN_BAD_BUFFER && info == 0x5555,
+	      "a record without memory");
+
+	f = usn_record(h, NULL, 0);
+	usleep(20000);
+	write_byte(h);
+	g = usn_record(h, NULL, 0);
+	check(g.number > f.number, "the number grows with a change");
+	check(!usn_request(h, FSCTL_WRITE_USN_CLOSE_RECORD, NULL, 0, &number, 8, &info) && info == 8 && number >= g.number,
+	      "the number alone");
+	check(usn_request(h, FSCTL_WRITE_USN_CLOSE_RECORD, NULL, 0, &number, 4, &info) == STATUS_INVALID_PARAMETER,
+	      "half a number");
+	delete_by(h, 64, 0x11);
+	close_handle(h);
+
+	f = usn_record(d, NULL, 0);
+	check(!f.status && f.info == 80 && f.attributes == ATTR_FOLDER && f.file == file_number(d) &&
+	      !strcmp(f.name, "numbers"), "a folder");
+	delete_by(d, 64, 0x11);
+	close_handle(d);
+	open_as("\\??\\Z:\\", ACCESS_READ | ACCESS_ATTRIBUTES, 0, FILE_OPEN, FILE_DIRECTORY_FILE, &x);
+	f = usn_record(x, NULL, 0);
+	check(!f.status && f.info == 64 && !strcmp(f.name, ".") && f.file == f.parent, "the root folder");
+	close_handle(x);
+}
+
 int main(void)
 {
 	int32_t s_create, s_open, s_read, s_write, s_qinfo, s_sinfo, s_flush;
@@ -2171,6 +2305,7 @@ int main(void)
 	test_section_sizes(dir_nt);
 	test_large_transfers(dir_nt);
 	test_file_attributes(dir_nt);
+	test_change_numbers(dir_nt);
 	test_missing_drives();
 	test_file_names();
 	test_mount_queries();
