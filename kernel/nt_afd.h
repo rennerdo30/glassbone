@@ -27,6 +27,7 @@ struct gb_afd_request {
 	bool queued;                  /* there, under the lock of the socket */
 	struct list_head begun;       /* a connect over a file without a socket: in the list of that file */
 	u32 code, flags, tdi;
+	bool narrow;                  /* the structures are those of a 32-bit program */
 	struct gb_afd_vec *vec;       /* where received data goes */
 	u32 count, total, moved;
 	u64 name, name_length;        /* the sender's address */
@@ -59,5 +60,10 @@ NTSTATUS gb_afd_transfer(struct gb_afd *ep, bool write, u64 buffer, u32 length, 
 unsigned int gb_afd_cancel(struct gb_afd *ep, bool (*match)(struct gb_afd_request *r, void *arg), void *arg);
 void gb_afd_release_request(struct gb_afd_request *r); /* what nt_afd.c allocated for it */
 NTSTATUS gb_file_afd_get(HANDLE h, PVOID *ref, struct gb_afd **ep);
+
+/* nt_afd_sort.c */
+struct sockaddr_storage;
+int gb_afd_source_address(struct sockaddr_storage *a, int length);
+NTSTATUS gb_afd_sort_addresses(const void __user *in, u64 len, void __user *out, u32 size, bool narrow, u64 *info);
 
 #endif

@@ -10,6 +10,7 @@
 
 #include "nt_services.h"
 #include "nt_cm.h"
+#include "nt_file.h"
 #include "nt_system_info.h"
 #include "../include/glassbone_uapi.h"
 
@@ -17,6 +18,7 @@ struct gb_service {
 	const char *name;
 	NTSTATUS  (*fn)(const u64 *args);
 	NTSTATUS  (*terminate)(u64 *args);
+	bool file_io; /* on a file, with a status block that may be written after the call */
 };
 
 static const struct gb_service gb_services[] = {
@@ -238,16 +240,16 @@ static const struct gb_service gb_services[] = {
 	{ "NtProtectVirtualMemory",     gb_svc_NtProtectVirtualMemory },
 	{ "NtCreateFile",               gb_svc_NtCreateFile },
 	{ "NtOpenFile",                 gb_svc_NtOpenFile },
-	{ "NtReadFile",                 gb_svc_NtReadFile },
-	{ "NtWriteFile",                gb_svc_NtWriteFile },
+	{ "NtReadFile",                 gb_svc_NtReadFile, .file_io = true },
+	{ "NtWriteFile",                gb_svc_NtWriteFile, .file_io = true },
 	{ "NtCopyFileChunk",            gb_svc_NtCopyFileChunk },
 	{ "NtAddAtom",                  gb_svc_NtAddAtom },
 	{ "NtAddAtomEx",                gb_svc_NtAddAtomEx },
 	{ "NtFindAtom",                 gb_svc_NtFindAtom },
 	{ "NtDeleteAtom",               gb_svc_NtDeleteAtom },
 	{ "NtQueryInformationAtom",     gb_svc_NtQueryInformationAtom },
-	{ "NtReadFileScatter",          gb_svc_NtReadFileScatter },
-	{ "NtWriteFileGather",          gb_svc_NtWriteFileGather },
+	{ "NtReadFileScatter",          gb_svc_NtReadFileScatter, .file_io = true },
+	{ "NtWriteFileGather",          gb_svc_NtWriteFileGather, .file_io = true },
 	{ "NtCreatePagingFile",         gb_svc_NtCreatePagingFile },
 	{ "NtCreateNamedPipeFile",      gb_svc_NtCreateNamedPipeFile },
 	{ "NtQueryVolumeInformationFile", gb_svc_NtQueryVolumeInformationFile },
@@ -255,14 +257,14 @@ static const struct gb_service gb_services[] = {
 	{ "NtSetInformationFile",       gb_svc_NtSetInformationFile },
 	{ "NtFlushBuffersFile",         gb_svc_NtFlushBuffersFile },
 	{ "NtFlushBuffersFileEx",       gb_svc_NtFlushBuffersFileEx },
-	{ "NtQueryDirectoryFile",       gb_svc_NtQueryDirectoryFile },
-	{ "NtQueryDirectoryFileEx",     gb_svc_NtQueryDirectoryFileEx },
+	{ "NtQueryDirectoryFile",       gb_svc_NtQueryDirectoryFile, .file_io = true },
+	{ "NtQueryDirectoryFileEx",     gb_svc_NtQueryDirectoryFileEx, .file_io = true },
 	{ "NtQueryAttributesFile",      gb_svc_NtQueryAttributesFile },
 	{ "NtQueryFullAttributesFile",  gb_svc_NtQueryFullAttributesFile },
 	{ "NtDeleteFile",               gb_svc_NtDeleteFile },
-	{ "NtDeviceIoControlFile",      gb_svc_NtDeviceIoControlFile },
-	{ "NtFsControlFile",            gb_svc_NtFsControlFile },
-	{ "NtLockFile",                 gb_svc_NtLockFile },
+	{ "NtDeviceIoControlFile",      gb_svc_NtDeviceIoControlFile, .file_io = true },
+	{ "NtFsControlFile",            gb_svc_NtFsControlFile, .file_io = true },
+	{ "NtLockFile",                 gb_svc_NtLockFile, .file_io = true },
 	{ "NtUnlockFile",               gb_svc_NtUnlockFile },
 	{ "NtCancelIoFile",             gb_svc_NtCancelIoFile },
 	{ "NtCancelIoFileEx",           gb_svc_NtCancelIoFileEx },
@@ -313,6 +315,10 @@ int gb_service_call_ioctl(struct gb_service_call *req)
 		req->args[GB_TERMINATE_ACTION_INDEX] = GB_TERMINATE_RETURN;
 		req->args[GB_TERMINATE_STATUS_INDEX] = 0;
 		req->nt_status = svc->terminate(req->args);
+	} else if (svc->file_io) {
+		u64 own[ARRAY_SIZE(req->args)];
+
+		req->nt_status = svc->fn(gb_file_own_iosb(req, own));
 	} else {
 		req->nt_status = svc->fn(req->args);
 	}

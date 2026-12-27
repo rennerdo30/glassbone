@@ -29,6 +29,7 @@
 #include "nt_nsi.h"
 #include "nt_ps.h"
 #include "nt_se.h"
+#include "nt_wow64.h"
 
 #define IOCTL_GET_PARAMETER    0x00120007U
 #define IOCTL_GET_ROW          0x0012000FU
@@ -680,6 +681,14 @@ struct value_request {
 	u64 data;
 	u32 size, offset;
 };
+/* The same in a 32-bit program (nt_wow64.h) */
+#define QUESTION_FORM "ppppdd"
+#define PART_FORM     "pdx"
+#define ROW_FORM      QUESTION_FORM PART_FORM PART_FORM PART_FORM PART_FORM
+#define LIST_FORM     ROW_FORM "p"
+#define VALUE_FORM    QUESTION_FORM PART_FORM "ppdd"
+#define WAIT_FORM     "ppppp"
+
 struct registration_request {
 	u64 unknown;
 	u64 module, table;
@@ -838,8 +847,23 @@ static NTSTATUS copy_row(const struct table *table, const struct row *row, const
 
 /* ---- Questions ---- */
 
+/*
+ * Reads a request of @bytes, or the one of a 32-bit program. It may be longer. Nobody looks at the size of the
+ * output, and the answer says that it used @bytes, to 32-bit programs too.
+ */
+static NTSTATUS read_request(void *ask, u32 bytes, u64 in, u32 in_size, const char *form)
+{
+	const bool narrow = gb_wow64_caller();
+
+	if (in_size < (narrow ? gb_wow64_size(form) : bytes))
+		return STATUS_INVALID_PARAMETER;
+	if (narrow)
+		return gb_wow64_get(ask, u64_to_user_ptr(in), form);
+	return copy_from_user(ask, u64_to_user_ptr(in), bytes) ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
 /* All rows, as many as there is room for. Says how many there are. */
-static NTSTATUS answer_list(u64 in, u32 in_size, u64 out, u32 out_size, u64 *used)
+static NTSTATUS answer_list(u64 in, u32 in_size, u64 out, u64 *used)
 {
 	struct list_request ask;
 	const struct table *table;
@@ -850,10 +874,9 @@ static NTSTATUS answer_list(u64 in, u32 in_size, u64 out, u32 out_size, u64 *use
 	u8 module;
 	NTSTATUS st;
 
-	if (in_size != sizeof(ask) || out_size != sizeof(ask))
-		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&ask, u64_to_user_ptr(in), sizeof(ask)))
-		return STATUS_ACCESS_VIOLATION;
+	st = read_request(&ask, sizeof(ask), in, in_size, LIST_FORM);
+	if (!NT_SUCCESS(st))
+		return st;
 	st = read_module_id(ask.about.module, &module);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -890,7 +913,8 @@ static NTSTATUS answer_list(u64 in, u32 in_size, u64 out, u32 out_size, u64 *use
 		return st;
 	st = found > ask.count ? STATUS_MORE_ENTRIES : STATUS_SUCCESS;
 	ask.count = found;
-	if (copy_to_user(u64_to_user_ptr(out), &ask, sizeof(ask)))
+	if (gb_wow64_caller() ? !NT_SUCCESS(gb_wow64_put(u64_to_user_ptr(out), &ask, LIST_FORM)) :
+				copy_to_user(u64_to_user_ptr(out), &ask, sizeof(ask)))
 		return STATUS_ACCESS_VIOLATION;
 	*used = sizeof(ask);
 	return st;
@@ -1083,7 +1107,7 @@ static NTSTATUS answer_way(bool v6, const struct row_request *ask)
 	return st;
 }
 
-static NTSTATUS answer_row(u64 in, u32 in_size, u32 out_size, u64 *used)
+static NTSTATUS answer_row(u64 in, u32 in_size, u64 *used)
 {
 	const struct thread_network network = { .compartment = COMPARTMENT };
 	struct row_request ask;
@@ -1092,10 +1116,9 @@ static NTSTATUS answer_row(u64 in, u32 in_size, u32 out_size, u64 *used)
 	u8 module;
 	NTSTATUS st;
 
-	if (in_size != sizeof(ask) || out_size != sizeof(ask))
-		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&ask, u64_to_user_ptr(in), sizeof(ask)))
-		return STATUS_ACCESS_VIOLATION;
+	st = read_request(&ask, sizeof(ask), in, in_size, ROW_FORM);
+	if (!NT_SUCCESS(st))
+		return st;
 	st = read_module_id(ask.about.module, &module);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -1196,10 +1219,9 @@ static NTSTATUS answer_value(u64 in, u32 in_size, u64 *used)
 	u8 module;
 	NTSTATUS st;
 
-	if (in_size != sizeof(ask))
-		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&ask, u64_to_user_ptr(in), sizeof(ask)))
-		return STATUS_ACCESS_VIOLATION;
+	st = read_request(&ask, sizeof(ask), in, in_size, VALUE_FORM);
+	if (!NT_SUCCESS(st))
+		return st;
 	st = read_module_id(ask.about.module, &module);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -1581,10 +1603,9 @@ NTSTATUS gb_nsi_wait(PVOID file, u64 in, u32 in_size, gb_lock_done_fn done, void
 	u8 module;
 	NTSTATUS st;
 
-	if (in_size != sizeof(ask))
-		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&ask, u64_to_user_ptr(in), sizeof(ask)))
-		return STATUS_ACCESS_VIOLATION;
+	st = read_request(&ask, sizeof(ask), in, in_size, WAIT_FORM);
+	if (!NT_SUCCESS(st))
+		return st;
 	st = read_module_id(ask.module, &module);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -1677,9 +1698,9 @@ NTSTATUS gb_nsi_ioctl(PVOID file, u32 code, u64 in, u32 in_size, u64 out, u32 ou
 	*used = 0;
 	switch (code) {
 	case IOCTL_LIST:
-		return answer_list(in, in_size, out, out_size, used);
+		return answer_list(in, in_size, out, used);
 	case IOCTL_GET_ROW:
-		return answer_row(in, in_size, out_size, used);
+		return answer_row(in, in_size, used);
 	case IOCTL_GET_PARAMETER:
 		return answer_value(in, in_size, used);
 	case IOCTL_SET_PARAMETER:

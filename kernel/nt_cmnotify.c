@@ -15,6 +15,7 @@
 #include <linux/mutex.h>
 #include <linux/refcount.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -32,6 +33,7 @@
 #include "nt_ob.h"
 #include "nt_ps.h"
 #include "nt_wnf.h"
+#include "nt_wow64.h"
 
 #define CM_REGISTER     0x00470800U
 #define CM_GET          0x00470804U
@@ -1089,17 +1091,7 @@ static struct gb_devquery *dq_get_by_file(struct gb_file *f)
 
 static void dq_write_iosb_user(u64 iosb_ptr, NTSTATUS st, u64 info)
 {
-	struct {
-		u64 status;
-		u64 information;
-	} iosb;
-
-	if (!iosb_ptr)
-		return;
-	iosb.status = (u64)(u32)st;
-	iosb.information = info;
-	if (copy_to_user(u64_to_user_ptr(iosb_ptr), &iosb, sizeof(iosb)))
-		return;
+	(void)gb_iosb_put(iosb_ptr, st, info);
 }
 
 static void dq_signal_event_handle(HANDLE ev_h)
@@ -1123,10 +1115,7 @@ static void dq_complete_pended_wait_locked(struct gb_devquery *dq, NTSTATUS st,
 		.next_buffer_size = next_sz,
 		.reserved = 0,
 	};
-	struct {
-		u64 status;
-		u64 information;
-	} iosb;
+	struct mm_struct *mm;
 	u64 info = 0;
 	u64 apc_ctx;
 	bool skip_iocp;
@@ -1150,11 +1139,10 @@ static void dq_complete_pended_wait_locked(struct gb_devquery *dq, NTSTATUS st,
 					      &hdr, sizeof(hdr), FOLL_WRITE) == sizeof(hdr))
 				info = sizeof(hdr);
 		}
-		if (dq->wait_iosb_ptr) {
-			iosb.status = (u64)(u32)st;
-			iosb.information = info;
-			access_process_vm(dq->wait_task, (unsigned long)dq->wait_iosb_ptr,
-					  &iosb, sizeof(iosb), FOLL_WRITE);
+		mm = dq->wait_iosb_ptr ? get_task_mm(dq->wait_task) : NULL;
+		if (mm) {
+			(void)gb_iosb_put_in(mm, dq->wait_iosb_ptr, st, info);
+			mmput(mm);
 		}
 	}
 	if (dq->wait_task) {

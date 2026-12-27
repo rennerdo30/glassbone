@@ -66,6 +66,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #include "nt_nsi.h"
 #include "nt_pipe.h"
 #include "nt_services.h"
+#include "nt_wow64.h"
 
 /* ---- NT File ABI constants ---- */
 
@@ -2957,13 +2958,30 @@ struct gb_condrv_handle *gb_file_ref_condrv(HANDLE h, PVOID *out_obj)
 
 static bool gb_file_write_iosb_user(u64 iosb_ptr, NTSTATUS status, u64 info)
 {
-	IO_STATUS_BLOCK iosb = { .Pointer = NULL };
+	return gb_iosb_put(iosb_ptr, status, info);
+}
 
-	if (!iosb_ptr)
-		return false;
-	iosb.Status = status;
-	iosb.Information = (ULONG_PTR)info;
-	return !copy_to_user((void __user *)(uintptr_t)iosb_ptr, &iosb, sizeof(iosb));
+/*
+ * The arguments (FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, ...) of a call that may end later.
+ * A 32-bit program gets the end of it in its own status block, if the handle is one that does not wait.
+ */
+const u64 *gb_file_own_iosb(const struct gb_service_call *req, u64 *own)
+{
+	struct gb_file *f;
+	bool late;
+	PVOID obj;
+
+	if (!gb_wow64_caller() ||
+	    !NT_SUCCESS(gb_ob_reference_by_handle((HANDLE)(uintptr_t)req->args[0], gb_io_file_object_type, &obj, NULL)))
+		return req->args;
+	f = obj;
+	late = !f->sync_io && !f->cmnotify; /* that one answers at once */
+	gb_ob_dereference(obj);
+	if (!late)
+		return req->args;
+	memcpy(own, req->args, sizeof(req->args));
+	own[4] = gb_iosb_of_wow64(own[4]);
+	return own;
 }
 
 #define GB_FILE_OPEN_BY_FILE_ID 0x00002000U
@@ -5671,7 +5689,7 @@ static void gb_file_complete_io(struct gb_file *f, HANDLE ev_h, u64 apc_routine,
 	HANDLE clean_ev = (HANDLE)((uintptr_t)ev_h & ~(uintptr_t)1U);
 	bool skip_iocp = !!((uintptr_t)ev_h & 1U);
 
-	if (clean_ev && NT_SUCCESS(st)) {
+	if (clean_ev && (u32)st < GB_FILE_FIRST_ERROR) {
 		PVOID ev_obj = NULL;
 
 		if (NT_SUCCESS(gb_ob_reference_by_handle(clean_ev, gb_ke_event_type,
@@ -5680,11 +5698,11 @@ static void gb_file_complete_io(struct gb_file *f, HANDLE ev_h, u64 apc_routine,
 			gb_ob_dereference(ev_obj);
 		}
 	}
-	if (NT_SUCCESS(st) && st != STATUS_PENDING && f->iocp_obj && !f->sync_io &&
+	if ((u32)st < GB_FILE_FIRST_ERROR && st != STATUS_PENDING && f->iocp_obj && !f->sync_io &&
 	    apc_ctx != 0 && !skip_iocp && !(f->completion_modes & 1U))
 		gb_iocp_post(f->iocp_obj, f->iocp_key, apc_ctx, st, info);
 	if (apc_routine && st != STATUS_PENDING && (u32)st < GB_FILE_FIRST_ERROR)
-		gb_ke_queue_user_apc(gb_ps_current_thread(), apc_routine, apc_ctx, iosb_ptr, 0,
+		gb_ke_queue_user_apc(gb_ps_current_thread(), apc_routine, apc_ctx, gb_iosb_address(iosb_ptr), 0,
 				     false);
 }
 
@@ -6093,7 +6111,7 @@ static NTSTATUS gb_file_move_segments(const u64 *a, bool write)
 	if (f->iocp_obj && apc_ctx && !(a[1] & 1))
 		gb_iocp_post(f->iocp_obj, f->iocp_key, apc_ctx, st, moved);
 	if (a[2])
-		gb_ke_queue_user_apc(gb_ps_current_thread(), a[2], apc_ctx, iosb_ptr, 0, false);
+		gb_ke_queue_user_apc(gb_ps_current_thread(), a[2], apc_ctx, gb_iosb_address(iosb_ptr), 0, false);
 	st = STATUS_PENDING;
 out:
 	if (ev_obj)
@@ -8768,12 +8786,12 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 					  out_ptr, out_len, ev_h, apc_ctx, iosb_ptr);
 		if (NT_SUCCESS(st) && st != STATUS_PENDING && f->iocp_obj && !f->sync_io &&
 		    apc_ctx != 0 && !((uintptr_t)ev_h & 1U) && !(f->completion_modes & 1U)) {
+			const bool narrow = iosb_ptr & GB_IOSB_NARROW;
 			u64 dq_info = 0;
 
 			if (iosb_ptr &&
-			    copy_from_user(&dq_info,
-					   (const void __user *)(uintptr_t)(iosb_ptr + 8),
-					   sizeof(dq_info)))
+			    copy_from_user(&dq_info, u64_to_user_ptr(gb_iosb_address(iosb_ptr) + (narrow ? 4 : 8)),
+					   narrow ? sizeof(u32) : sizeof(dq_info)))
 				dq_info = 0;
 			gb_iocp_post(f->iocp_obj, f->iocp_key, apc_ctx, st, dq_info);
 		}
@@ -8812,7 +8830,8 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 		st = GB_STATUS_INVALID_DEV_REQ;
 	}
 
-	gb_file_write_iosb_user(iosb_ptr, st, info);
+	if ((u32)st < GB_FILE_FIRST_ERROR) /* a refused request leaves the status block alone */
+		gb_file_write_iosb_user(iosb_ptr, st, info);
 	gb_file_complete_io(f, ev_h, a[2], apc_ctx, iosb_ptr, st, info);
 	gb_ob_dereference(obj);
 	return st;
@@ -9037,13 +9056,10 @@ static PVOID gb_file_port(struct gb_file *f, u64 *key)
 static void gb_io_request_tell(struct gb_io_request *r, NTSTATUS st, u64 info)
 {
 	struct gb_file *f = r->file;
-	IO_STATUS_BLOCK iosb = { .Pointer = NULL };
 	u64 key;
 	PVOID port = r->to_port ? gb_file_port(f, &key) : NULL;
 
-	iosb.Status = st;
-	iosb.Information = (ULONG_PTR)info;
-	(void)gb_ps_write_memory(r->mm, r->iosb, &iosb, sizeof(iosb));
+	(void)gb_iosb_put_in(r->mm, r->iosb, st, info);
 	if (r->event)
 		gb_ke_signal_object((DISPATCHER_HEADER *)r->event);
 	if ((!r->event || r->synchronous) && !(f->completion_modes & GB_SKIP_EVENT_ON_HANDLE))
@@ -9053,7 +9069,7 @@ static void gb_io_request_tell(struct gb_io_request *r, NTSTATUS st, u64 info)
 		gb_ob_dereference(port);
 	}
 	if (r->apc_routine)
-		gb_ke_queue_user_apc(r->thread, r->apc_routine, r->apc_ctx, r->iosb, 0, false);
+		gb_ke_queue_user_apc(r->thread, r->apc_routine, r->apc_ctx, gb_iosb_address(r->iosb), 0, false);
 }
 
 static void gb_io_request_ends(struct gb_io_request *r, NTSTATUS st, u64 info)
@@ -9096,7 +9112,7 @@ static bool gb_io_request_matches(void *ctx, void *arg)
 
 	if (c->one)
 		return r == c->one;
-	return (!c->thread || r->thread == c->thread) && (!c->iosb || r->iosb == c->iosb);
+	return (!c->thread || r->thread == c->thread) && (!c->iosb || gb_iosb_address(r->iosb) == c->iosb);
 }
 
 static unsigned int gb_file_cancel_locks(struct gb_file *f, PETHREAD thread, u64 iosb)
@@ -9261,11 +9277,14 @@ static NTSTATUS gb_file_nsi_wait(struct gb_file *f, const u64 *a)
 static NTSTATUS gb_file_nsi_cancel(struct gb_file *f, u64 in, u32 in_size)
 {
 	struct gb_io_cancel_arg arg = {};
+	const bool narrow = gb_wow64_caller();
 
-	if (in_size != sizeof(arg.iosb))
+	if (in_size != (narrow ? sizeof(u32) : sizeof(arg.iosb)))
 		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&arg.iosb, u64_to_user_ptr(in), sizeof(arg.iosb)))
+	if (copy_from_user(&arg.iosb, u64_to_user_ptr(in), in_size)) /* a pointer */
 		return STATUS_ACCESS_VIOLATION;
+	if (narrow) /* Windows does not find the wait of a 32-bit program */
+		return STATUS_NOT_FOUND;
 	return arg.iosb && gb_nsi_cancel(f, gb_io_request_matches, &arg) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
 }
 

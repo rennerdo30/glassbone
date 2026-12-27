@@ -399,3 +399,19 @@ one that waits: 00000103 block 5555/5555 event 0
   it: ended 1 block c0000120/0
 the listener went: ended 1 block c0000120/0
 connect to nobody: c0000236
+== sorting
+both loopbacks: 00000000 28 count 2 'ba'
+the other way: 00000000 28 count 2 'ba'
+one of a link without its card: 00000000 18 count 1 'b'
+only this: 00000000 8 count 0 ''
+none: 00000000 8 count 0 ''
+twice the same: 00000000 38 count 3 'baa'
+in no more room than needed: 00000000 28 count 2 'ba'
+in less room: c000000d 0 count 0 ''
+in room for the count: c000000d 0 count 0 ''
+in no room: c000000d 0 count 0 ''
+in room for the one that stays: c000000d 0 count 0 ''
+an address of IPv4: c000000d 0 count 0 ''
+over a socket of IPv4: c000000d 0 count 0 ''
+less than a list: c000000d
+less than its count: c000000d

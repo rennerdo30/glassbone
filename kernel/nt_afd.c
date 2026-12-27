@@ -46,6 +46,7 @@
 #include "nt_netinfo.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
+#include "nt_wow64.h"
 
 #define AFD_BIND                0x12003U
 #define AFD_CONNECT             0x12007U
@@ -337,6 +338,16 @@ static void afd_windows_address(struct sockaddr_storage *a)
 		a->ss_family = WIN_AF_INET6;
 }
 
+/* A structure of @bytes, which @form describes for a 32-bit program (nt_wow64.h) */
+static NTSTATUS afd_get(void *to, u32 bytes, const void __user *in, u32 len, const char *form, bool narrow)
+{
+	if (len < (narrow ? gb_wow64_size(form) : bytes))
+		return STATUS_INVALID_PARAMETER;
+	if (narrow)
+		return gb_wow64_get(to, in, form);
+	return copy_from_user(to, in, bytes) ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
 static NTSTATUS afd_put(void __user *out, u32 size, const void *data, u32 len, u64 *info)
 {
 	if (size < len)
@@ -608,8 +619,13 @@ static NTSTATUS afd_get_vec(struct gb_afd_request *r, u64 from, u32 count)
 	r->vec = kvmalloc_array(count, sizeof(*r->vec), GFP_KERNEL_ACCOUNT);
 	if (!r->vec)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	if (copy_from_user(r->vec, u64_to_user_ptr(from), count * sizeof(*r->vec)))
+	if (r->narrow) {
+		for (i = 0; i < count; i++)
+			if (!NT_SUCCESS(gb_wow64_get(&r->vec[i], u64_to_user_ptr(from + i * gb_wow64_size("dxp")), "dxp")))
+				return STATUS_ACCESS_VIOLATION;
+	} else if (copy_from_user(r->vec, u64_to_user_ptr(from), count * sizeof(*r->vec))) {
 		return STATUS_ACCESS_VIOLATION;
+	}
 	r->count = count;
 	for (i = 0; i < count; i++) {
 		if (r->vec[i].length > INT_MAX - r->total)
@@ -677,7 +693,17 @@ struct afd_control { /* WSACMSGHDR */
 	u64 length;
 	u32 level, type;
 };
-#define AFD_CONTROL_ALIGN sizeof(u64)
+
+/* In a 32-bit program the length has 4 bytes, and nothing is aligned to more than that. */
+static u32 afd_control_head(bool narrow)
+{
+	return narrow ? 3 * sizeof(u32) : sizeof(struct afd_control);
+}
+
+static u32 afd_control_align(bool narrow)
+{
+	return narrow ? sizeof(u32) : sizeof(u64);
+}
 
 /* The types of Winsock */
 #define WIN_IP_TOS           3U
@@ -698,18 +724,23 @@ static u32 *afd_kept_option(struct gb_afd *ep, u32 level, u32 code, bool make);
 
 struct afd_extras {
 	u32 used;
-	u8 data[AFD_CONTROL_ROOM] __aligned(AFD_CONTROL_ALIGN);
+	bool narrow;
+	u8 data[AFD_CONTROL_ROOM] __aligned(sizeof(u64));
 };
 
 static void afd_add_extra(struct afd_extras *x, u32 level, u32 type, const void *data, u32 bytes)
 {
-	const struct afd_control head = { sizeof(head) + bytes, level, type };
-	const u32 whole = ALIGN(sizeof(head) + bytes, AFD_CONTROL_ALIGN);
+	const u32 head_bytes = afd_control_head(x->narrow);
+	const struct afd_control head = { head_bytes + bytes, level, type };
+	const u32 whole = ALIGN(head_bytes + bytes, afd_control_align(x->narrow));
 
 	if (x->used + whole > sizeof(x->data))
 		return;
-	memcpy(x->data + x->used, &head, sizeof(head));
-	memcpy(x->data + x->used + sizeof(head), data, bytes);
+	if (x->narrow)
+		gb_wow64_narrow(x->data + x->used, &head, "pdd");
+	else
+		memcpy(x->data + x->used, &head, sizeof(head));
+	memcpy(x->data + x->used + head_bytes, data, bytes);
 	x->used += whole;
 }
 
@@ -766,6 +797,7 @@ static NTSTATUS afd_put_message(struct gb_afd *ep, const struct gb_afd_request *
 		x = kzalloc(sizeof(*x), GFP_KERNEL);
 		if (!x)
 			return STATUS_INSUFFICIENT_RESOURCES;
+		x->narrow = r->narrow;
 		for (at = 0; at + sizeof(struct cmsghdr) <= used;) {
 			const struct cmsghdr *c = (const void *)(control + at);
 
@@ -858,6 +890,7 @@ static NTSTATUS afd_translate_sent(struct gb_afd *ep, struct gb_afd_request *r, 
 
 static NTSTATUS afd_get_extras(struct gb_afd *ep, struct gb_afd_request *r, u64 from, u32 length)
 {
+	const u32 head_bytes = afd_control_head(r->narrow), align = afd_control_align(r->narrow);
 	NTSTATUS st = STATUS_SUCCESS;
 	struct afd_control head;
 	u32 at;
@@ -873,12 +906,18 @@ static NTSTATUS afd_get_extras(struct gb_afd *ep, struct gb_afd_request *r, u64 
 	r->extras = kzalloc(AFD_CONTROL_ROOM, GFP_KERNEL_ACCOUNT);
 	if (!r->extras)
 		st = STATUS_INSUFFICIENT_RESOURCES;
-	for (at = 0; NT_SUCCESS(st) && at + sizeof(head) <= length; at += ALIGN((u32)head.length, AFD_CONTROL_ALIGN)) {
-		memcpy(&head, in + at, sizeof(head));
-		if (head.length < sizeof(head) || head.length > length - at)
-			st = STATUS_INVALID_PARAMETER;
+	for (at = 0; NT_SUCCESS(st) && at + head_bytes <= length; at += ALIGN((u32)head.length, align)) {
+		if (r->narrow)
+			gb_wow64_widen(&head, in + at, "pdd");
 		else
-			st = afd_translate_sent(ep, r, &head, in + at + sizeof(head));
+			memcpy(&head, in + at, sizeof(head));
+		if (head.length < head_bytes || head.length > length - at) {
+			st = STATUS_INVALID_PARAMETER;
+		} else {
+			head.length += sizeof(head) - head_bytes; /* as the 64-bit one counts */
+			st = afd_translate_sent(ep, r, &head, in + at + head_bytes);
+			head.length -= sizeof(head) - head_bytes;
+		}
 	}
 	kfree(in);
 	return st;
@@ -915,7 +954,7 @@ static NTSTATUS afd_receive(struct gb_afd *ep, struct gb_afd_request *r, u64 *in
 {
 	const bool stream = ep->type == SOCK_STREAM, wait_all = stream && (r->tdi & TDI_WAIT_ALL) && !(r->tdi & TDI_PEEK);
 	struct sockaddr_storage name;
-	u8 control[256] __aligned(AFD_CONTROL_ALIGN);
+	u8 control[256] __aligned(sizeof(u64));
 	NTSTATUS st = STATUS_PENDING;
 	u8 *buf;
 	int n;
@@ -1275,7 +1314,7 @@ static void afd_forget_incoming(struct gb_afd *ep)
 }
 
 /* ACCEPT: a connection that WAIT_FOR_LISTEN told about goes to a fresh socket. DEFER_ACCEPT with "reject" ends it. */
-static NTSTATUS afd_accept_given(struct gb_afd *ep, const void __user *in, u32 len)
+static NTSTATUS afd_accept_given(struct gb_afd *ep, const void __user *in, u32 len, bool narrow)
 {
 	struct { u8 san, pad[3]; u32 sequence; u64 handle; } q;
 	struct afd_incoming *i, *found = NULL;
@@ -1283,10 +1322,9 @@ static NTSTATUS afd_accept_given(struct gb_afd *ep, const void __user *in, u32 l
 	PVOID ref;
 	NTSTATUS st;
 
-	if (len < sizeof(q))
-		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&q, in, sizeof(q)))
-		return STATUS_ACCESS_VIOLATION;
+	st = afd_get(&q, sizeof(q), in, len, "ddh", narrow);
+	if (!NT_SUCCESS(st))
+		return st;
 	st = gb_file_afd_get((HANDLE)(uintptr_t)q.handle, &ref, &target);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -1524,18 +1562,37 @@ static void afd_poll_detach(struct afd_poll *p)
 }
 
 /* Ends a poll that waits, with the first @ready items. afd_poll_lock is held. */
+static u32 afd_poll_item_bytes(const struct afd_poll *p)
+{
+	return p->r->narrow ? gb_wow64_size("hdd") : sizeof(p->items[0]);
+}
+
+/* The items of the answer take the form of the program, each in the place of the wider one. */
+static void afd_poll_pack(struct afd_poll *p, u32 ready)
+{
+	const u32 bytes = afd_poll_item_bytes(p);
+	struct afd_poll_item item;
+	u32 i;
+
+	for (i = 0; p->r->narrow && i < ready; i++) {
+		item = p->items[i];
+		gb_wow64_narrow((u8 *)p->items + i * bytes, &item, "hdd");
+	}
+}
+
 static void afd_poll_end(struct afd_poll *p, NTSTATUS st, u32 ready, struct list_head *over)
 {
 	struct gb_afd_request *r = p->r;
-	const u32 bytes = sizeof(p->head) + ready * sizeof(p->items[0]);
+	const u32 bytes = sizeof(p->head) + ready * afd_poll_item_bytes(p);
 
 	afd_poll_detach(p);
 	if (!p->attached)
 		return;
 	p->attached = false;
 	p->head.count = ready;
+	afd_poll_pack(p, ready);
 	if (!gb_ps_write_memory(r->mm, r->out, &p->head, sizeof(p->head)) ||
-	    !gb_ps_write_memory(r->mm, r->out + sizeof(p->head), p->items, ready * sizeof(p->items[0])))
+	    !gb_ps_write_memory(r->mm, r->out + sizeof(p->head), p->items, bytes - sizeof(p->head)))
 		st = STATUS_ACCESS_VIOLATION;
 	mutex_lock(&r->ep->lock);
 	list_del(&r->node);
@@ -1609,8 +1666,8 @@ static NTSTATUS afd_poll(struct gb_afd *file, struct gb_afd_request *r, const vo
 		goto refuse;
 	n = p->head.count;
 	st = STATUS_INVALID_PARAMETER;
-	if (!n || n > AFD_MAX_HANDLES || len < sizeof(p->head) + n * sizeof(p->items[0]) ||
-	    size < sizeof(p->head) + n * sizeof(p->items[0]))
+	if (!n || n > AFD_MAX_HANDLES || len < sizeof(p->head) + n * afd_poll_item_bytes(p) ||
+	    size < sizeof(p->head) + n * afd_poll_item_bytes(p))
 		goto refuse;
 	st = STATUS_INSUFFICIENT_RESOURCES;
 	p->items = kvmalloc_array(n, sizeof(p->items[0]), GFP_KERNEL_ACCOUNT);
@@ -1618,8 +1675,14 @@ static NTSTATUS afd_poll(struct gb_afd *file, struct gb_afd_request *r, const vo
 	if (!p->items || !p->watch)
 		goto refuse;
 	st = STATUS_ACCESS_VIOLATION;
-	if (copy_from_user(p->items, in + sizeof(p->head), n * sizeof(p->items[0])))
+	if (copy_from_user(p->items, in + sizeof(p->head), n * afd_poll_item_bytes(p)))
 		goto refuse;
+	for (i = n; r->narrow && i--;) { /* from the last one on, because they get wider */
+		struct afd_poll_item item;
+
+		gb_wow64_widen(&item, (u8 *)p->items + i * afd_poll_item_bytes(p), "hdd");
+		p->items[i] = item;
+	}
 	for (i = 0; i < n; i++) {
 		struct afd_watch *w = &p->watch[i];
 
@@ -1657,12 +1720,13 @@ static NTSTATUS afd_poll(struct gb_afd *file, struct gb_afd_request *r, const vo
 	afd_poll_detach(p);
 	mutex_unlock(&afd_poll_lock);
 	p->head.count = ready;
+	afd_poll_pack(p, ready);
 	st = STATUS_SUCCESS;
 	if (copy_to_user(out, &p->head, sizeof(p->head)) ||
-	    copy_to_user(out + sizeof(p->head), p->items, ready * sizeof(p->items[0])))
+	    copy_to_user(out + sizeof(p->head), p->items, ready * afd_poll_item_bytes(p)))
 		st = STATUS_ACCESS_VIOLATION;
 	else
-		*info = sizeof(p->head) + ready * sizeof(p->items[0]);
+		*info = sizeof(p->head) + ready * afd_poll_item_bytes(p);
 refuse:
 	kref_put(&p->refs, afd_poll_free);
 	return st;
@@ -1694,16 +1758,15 @@ static void afd_tell_select(struct gb_afd *ep)
 	}
 }
 
-static NTSTATUS afd_event_select(struct gb_afd *ep, const void __user *in, u32 len)
+static NTSTATUS afd_event_select(struct gb_afd *ep, const void __user *in, u32 len, bool narrow)
 {
 	struct { u64 event; u32 events, pad; } q;
 	PVOID event = NULL;
 	NTSTATUS st;
 
-	if (len < 12)
-		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&q, in, 12))
-		return STATUS_ACCESS_VIOLATION;
+	st = afd_get(&q, offsetof(typeof(q), pad), in, len, "hd", narrow);
+	if (!NT_SUCCESS(st))
+		return st;
 	if (q.event && q.events) {
 		st = gb_ob_reference_granted((HANDLE)(uintptr_t)q.event, gb_ke_event_type, 2U /* EVENT_MODIFY_STATE */, &event);
 		if (!NT_SUCCESS(st))
@@ -1989,7 +2052,8 @@ static NTSTATUS afd_get_option(struct gb_afd *ep, u32 level, u32 code, u32 *valu
 }
 
 /* TRANSPORT_IOCTL: https://ntdoc.m417z.com/afd_tl_io_control_info */
-static NTSTATUS afd_transport(struct gb_afd *ep, const void __user *in, u32 len, void __user *out, u32 size, u64 *info)
+static NTSTATUS afd_transport(struct gb_afd *ep, const void __user *in, u32 len, void __user *out, u32 size, bool narrow,
+			      u64 *info)
 {
 	struct { u32 type, level, code; u8 endpoint, pad[3]; u64 data, bytes; } q;
 	u8 data[sizeof(struct group_req)] __aligned(__alignof__(struct group_req)) = {};
@@ -1997,12 +2061,15 @@ static NTSTATUS afd_transport(struct gb_afd *ep, const void __user *in, u32 len,
 	NTSTATUS st;
 	int n;
 
-	if (len < sizeof(q))
-		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&q, in, sizeof(q)))
-		return STATUS_ACCESS_VIOLATION;
+	st = afd_get(&q, sizeof(q), in, len, "ddddpp", narrow);
+	if (!NT_SUCCESS(st))
+		return st;
 	if (unlikely(gb_trace_session))
 		pr_info_ratelimited("glassbone[afd]: transport type=%u level=%x code=%x bytes=%llu\n", q.type, q.level, q.code, q.bytes);
+	if (q.type == 3 && q.code == 0xc8000019U) /* SIO_ADDRESS_LIST_SORT */
+		return ep->win_family == WIN_AF_INET6 ?
+			       gb_afd_sort_addresses(u64_to_user_ptr(q.data), q.bytes, out, size, narrow, info) :
+			       STATUS_INVALID_PARAMETER;
 	if (q.type != 2 && q.bytes) {
 		if (q.bytes > sizeof(data))
 			return STATUS_NOT_SUPPORTED;
@@ -2232,19 +2299,48 @@ static NTSTATUS afd_disconnect(struct gb_afd *ep, u32 mode)
 	return st;
 }
 
+/* What a transfer looks like in a 32-bit program, with as much of it as there is */
+static const char *afd_transfer_form(u32 code, u32 len)
+{
+	const char *whole, *part;
+
+	switch (code) {
+	case AFD_SEND_DATAGRAM: /* with a TDI_REQUEST and a TDI_CONNECTION_INFORMATION */
+		return "pdd" "hppdx" "p" "dxpdxpdxp";
+	case AFD_RECEIVE_DATAGRAM:
+		return "pdddx" "pp";
+	case AFD_RECEIVE_MESSAGE:
+		whole = "pdddx" "ppppp";
+		part = "pdddx" "pp";
+		break;
+	case AFD_SEND_MESSAGE:
+		whole = "pdddx" "pdxpdx";
+		part = "pdddx" "pdx";
+		break;
+	default:
+		return "pddd";
+	}
+	return len >= gb_wow64_size(whole) ? whole : part;
+}
+
 /* RECEIVE, SEND and their forms for datagrams and messages */
 static NTSTATUS afd_get_transfer(struct gb_afd *ep, u32 code, const void __user *in, u32 len, struct gb_afd_request *r)
 {
 	struct { u64 vec; u32 count, flags, tdi, pad; u64 rest[10]; } q = {};
 	const bool datagram = code == AFD_RECEIVE_DATAGRAM || code == AFD_RECEIVE_MESSAGE, receive = datagram || code == AFD_RECEIVE;
 	const u32 least = code == AFD_SEND_DATAGRAM ? 104 : datagram ? 40 : code == AFD_SEND_MESSAGE ? 40 : 20;
+	const char *form = afd_transfer_form(code, len);
 	NTSTATUS st;
 	int room;
 
-	if (len < least)
+	if (len < (r->narrow ? gb_wow64_size(form) : least))
 		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&q, in, min_t(u32, len, sizeof(q))))
-		return STATUS_ACCESS_VIOLATION;
+	if (r->narrow)
+		st = gb_wow64_get(&q, in, form);
+	else
+		st = copy_from_user(&q, in, min_t(u32, len, sizeof(q))) ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+	if (!NT_SUCCESS(st))
+		return st;
 	r->code = code;
 	r->flags = q.flags;
 	r->tdi = code == AFD_SEND_DATAGRAM ? 0 : q.tdi;
@@ -2265,7 +2361,7 @@ static NTSTATUS afd_get_transfer(struct gb_afd *ep, u32 code, const void __user 
 				return STATUS_ACCESS_VIOLATION;
 			r->to_length = max(room, 0);
 		}
-		if (code == AFD_RECEIVE_MESSAGE && len >= 64) {
+		if (code == AFD_RECEIVE_MESSAGE && (r->narrow || len >= 64)) {
 			r->control = q.rest[2];
 			r->control_length = q.rest[3];
 			r->message_flags = q.rest[4];
@@ -2318,10 +2414,12 @@ NTSTATUS gb_afd_transfer(struct gb_afd *ep, bool write, u64 buffer, u32 length, 
 static NTSTATUS afd_connect(struct gb_afd *file, u32 code, const void __user *in, u32 len, void __user *out, u32 size,
 			    struct gb_afd_request *r, u64 *info)
 {
-	const u32 at = code == AFD_SUPER_CONNECT ? 10 : 24;
+	/* Two handles are before the address; one names the socket for a file without one. */
+	const u32 at = code == AFD_SUPER_CONNECT ? 10 : r->narrow ? 12 : 24;
 	struct gb_afd *ep = file;
 	NTSTATUS st;
 	u64 leaf;
+	s32 leaf32;
 
 	if (len <= at)
 		return STATUS_INVALID_PARAMETER;
@@ -2330,8 +2428,10 @@ static NTSTATUS afd_connect(struct gb_afd *file, u32 code, const void __user *in
 	if (!NT_SUCCESS(st))
 		return st;
 	if (file->helper) {
-		if (get_user(leaf, (const u64 __user *)(in + 16)))
+		if (r->narrow ? get_user(leaf32, (const s32 __user *)(in + 8)) : get_user(leaf, (const u64 __user *)(in + 16)))
 			return STATUS_ACCESS_VIOLATION;
+		if (r->narrow)
+			leaf = (s64)leaf32;
 		st = gb_file_afd_get((HANDLE)(uintptr_t)leaf, &r->target, &ep);
 		if (!NT_SUCCESS(st))
 			return st;
@@ -2373,10 +2473,9 @@ static NTSTATUS afd_wait_listen(struct gb_afd *ep, u32 code, const void __user *
 	r->out = (u64)(uintptr_t)out;
 	r->out_size = size;
 	if (code == AFD_SUPER_ACCEPT) {
-		if (len < sizeof(q))
-			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(&q, in, sizeof(q)))
-			return STATUS_ACCESS_VIOLATION;
+		st = afd_get(&q, sizeof(q), in, len, "dxhdddx", r->narrow);
+		if (!NT_SUCCESS(st))
+			return st;
 		if ((u64)q.data + q.local + q.remote > size)
 			return STATUS_INVALID_PARAMETER;
 		st = gb_file_afd_get((HANDLE)(uintptr_t)q.handle, &r->target, &r->other);
@@ -2403,30 +2502,17 @@ static NTSTATUS afd_wait_listen(struct gb_afd *ep, u32 code, const void __user *
 	return afd_begin(ep, AFD_Q_ACCEPT, r, afd_accept, !READ_ONCE(ep->nonblocking), info);
 }
 
-/* SIO_ROUTING_INTERFACE_QUERY: which address of ours leads to another one. Linux knows after a connect. */
+/* SIO_ROUTING_INTERFACE_QUERY: which address of ours leads to another one */
 static NTSTATUS afd_route(struct gb_afd *ep, const void __user *in, u32 len, void __user *out, u32 size, u64 *info)
 {
 	struct sockaddr_storage a;
-	struct socket *sock;
 	NTSTATUS st;
 	int length, err;
 
 	st = afd_get_address(in, len, &a, &length);
 	if (!NT_SUCCESS(st))
 		return st;
-	if (a.ss_family == AF_INET && !((struct sockaddr_in *)&a)->sin_port)
-		((struct sockaddr_in *)&a)->sin_port = htons(9); /* any will do */
-	else if (a.ss_family == AF_INET6 && !((struct sockaddr_in6 *)&a)->sin6_port)
-		((struct sockaddr_in6 *)&a)->sin6_port = htons(9);
-	err = sock_create(a.ss_family, SOCK_DGRAM, IPPROTO_UDP, &sock);
-	if (err)
-		return afd_error(err);
-	err = kernel_connect(sock, (void *)&a, length, O_NONBLOCK);
-	if (!err) {
-		memset(&a, 0, sizeof(a));
-		err = min(kernel_getsockname(sock, (struct sockaddr *)&a), 0);
-	}
-	sock_release(sock);
+	err = gb_afd_source_address(&a, length);
 	if (err)
 		return afd_error(err);
 	if (a.ss_family == AF_INET)
@@ -2514,7 +2600,7 @@ static NTSTATUS afd_dispatch(struct gb_afd *ep, const u64 *a, struct gb_afd_requ
 	case AFD_BIND: return afd_bind(ep, in, len, out, size, info);
 	case AFD_START_LISTEN: return afd_start_listen(ep, in, len);
 	case AFD_WAIT_FOR_LISTEN: case AFD_SUPER_ACCEPT: return afd_wait_listen(ep, code, in, len, out, size, r, info);
-	case AFD_ACCEPT: return afd_accept_given(ep, in, len);
+	case AFD_ACCEPT: return afd_accept_given(ep, in, len, r->narrow);
 	case AFD_RECEIVE: case AFD_RECEIVE_DATAGRAM: case AFD_RECEIVE_MESSAGE:
 	case AFD_SEND: case AFD_SEND_DATAGRAM: case AFD_SEND_MESSAGE:
 		st = afd_get_transfer(ep, code, in, len, r);
@@ -2526,15 +2612,15 @@ static NTSTATUS afd_dispatch(struct gb_afd *ep, const u64 *a, struct gb_afd_requ
 		return st;
 	case AFD_SET_CONTEXT: case AFD_GET_CONTEXT: return afd_context(ep, code == AFD_SET_CONTEXT, in, len, out, size, info);
 	case AFD_SET_INFO: case AFD_GET_INFO: return afd_information(ep, code == AFD_SET_INFO, in, len, out, size, info);
-	case AFD_TRANSPORT: return afd_transport(ep, in, len, out, size, info);
-	case AFD_EVENT_SELECT: return afd_event_select(ep, in, len);
+	case AFD_TRANSPORT: return afd_transport(ep, in, len, out, size, r->narrow, info);
+	case AFD_EVENT_SELECT: return afd_event_select(ep, in, len, r->narrow);
 	case AFD_ENUM_NETWORK_EVENTS: return afd_enum_events(ep, in, len, out, size, info);
 	case AFD_RECEIVE_INFO:
 		mutex_lock(&ep->lock);
 		there[0] = afd_bytes_there(ep);
 		mutex_unlock(&ep->lock);
 		return afd_put(out, size, there, sizeof(there), info);
-	case AFD_QUERY_HANDLES: return afd_put(out, size, no_handles, sizeof(no_handles), info);
+	case AFD_QUERY_HANDLES: return afd_put(out, size, no_handles, sizeof(no_handles) / (r->narrow ? 2 : 1), info);
 	case AFD_DISCONNECT: case AFD_SUPER_DISCONNECT:
 		if (len < sizeof(mode))
 			return STATUS_INVALID_PARAMETER;
@@ -2558,8 +2644,10 @@ static NTSTATUS afd_dispatch(struct gb_afd *ep, const u64 *a, struct gb_afd_requ
 
 NTSTATUS gb_afd_control(struct gb_afd *ep, const u64 *a, struct gb_afd_request *r, u64 *info)
 {
-	NTSTATUS st = afd_dispatch(ep, a, r, info);
+	NTSTATUS st;
 
+	r->narrow = gb_wow64_caller();
+	st = afd_dispatch(ep, a, r, info);
 	if (unlikely(gb_trace_session))
 		pr_info_ratelimited("glassbone[afd]: ioctl=%x in=%u out=%u apc=%u event=%u helper=%d ctx=%d -> %08x bytes=%llu\n",
 				    (u32)a[5], (u32)a[7], (u32)a[9], !!a[2], !!a[1], ep->helper, !!a[3], (u32)st,

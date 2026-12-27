@@ -1,0 +1,112 @@
+== datagrams
+bind: 00000000 port there
+receive: 00000103 block 5555/5555 event 0
+send: 00000000 block 0/5 event 1
+  it: ended 1 block 0/5 'hello'
+  from: family 2 port right address 127.0.0.1 length 16
+receive to cancel: 00000103 block 5555/5555 event 0
+another one: 00000103 block 5555/5555 event 0
+the first: cancel 00000000
+  the first: ended 1 block c0000120/0
+  the other: 00000000 block 5555/5555 event 0
+  the other: ended 1 block 0/d 'for the other'
+into less room: 80000005 block 80000005/3 event 1 'too'
+send with 52 bytes: c000000d
+send with 56 bytes: 00000000
+receive with 20 bytes: c000000d
+receive with 24 bytes: 00000000
+== messages
+ask for the address: 00000000
+receive: 00000103 block 5555/5555 event 0
+  it: ended 1 block 0/5 'hello'
+  from: family 2 port right address 127.0.0.1 length 16
+  control 20: length 20 level 0 type 19 address 0100007f card 1 flags 0
+== streams
+listen: 00000000
+wait for somebody: 00000103 block 5555/5555 event 0
+connect: 00000000
+  somebody: ended 1 block 0/14
+accept in less: c000000d
+accept: 00000000
+receive in two pieces: 00000103 block 5555/5555 event 0
+send two pieces: 00000000 block 0/c event 1
+  it: ended 1 block 0/c
+  'in ' 'two parts'
+receive with 12 bytes: c000000d
+a port: 00000000
+receive with a port: 00000103 block 5555/5555 event 0
+  00000000 key 77 context 88 0/b
+  it: ended 1 block 0/b 'to the port'
+== at once
+accept in less: c000000d
+accept: 00000103 block 5555/5555 event 0
+connect: 00000000
+  accepted: ended 1 block 0/0
+  addresses there
+== polls
+one of two: 00000000 block 0/1c event 1
+  it: count 1
+  socket b events 004 status 00000000
+nothing, at once: 00000000 block 0/10 event 1
+  it: count 0
+nothing yet: 00000103 block 5555/5555 event 0
+  then: ended 1 block 0/1c
+  it: count 1
+  socket a events 001 status 00000000
+both: 00000000 block 0/28 event 1
+  it: count 2
+  socket a events 001 status 00000000
+  socket b events 004 status 00000000
+in 27 bytes: c000000d
+a wrong handle: c0000008
+== events
+in 7 bytes: c000000d
+select: 00000000
+  set 0
+  set after a datagram 1
+  which: 00000000 38 events 001
+== options
+set: 00000000
+get: 00000000 4 value 77
+in 20 bytes: c000000d
+the handles below: 00000000 8
+== sorting
+in 4 bytes: 00000000 14 first IPv6
+in 20 bytes: 00000000 14 first IPv6
+== a pipe that does not wait
+create: 00000000
+listen: 00000103 block 5555/5555 event 0
+  a client: ended 1 block 0/0
+read: 00000103 block 5555/5555 event 0
+write: 00000000 block 0/5 event 1
+  the read: ended 1 block 0/5 'hello'
+read again: 00000103 block 5555/5555 event 0
+it: cancel 00000000
+  it: ended 1 block c0000120/0
+== a pipe that waits
+create: 00000000
+write: 00000000 block 0/5 event 1
+read: 00000000 block 0/5 event 1 'hello'
+== networks
+a value with 40 bytes: c000000d used 5555
+a value with 44 bytes: c000000d used 5555
+a value with 48 bytes: 00000000 used 50
+a value with 52 bytes: 00000000 used 50
+a value with 56 bytes: 00000000 used 50
+  key 0018000000000000
+a row with 52 bytes: c000000d used 5555
+a row with 56 bytes: 00000000 used 68
+a row with 60 bytes: 00000000 used 68
+  number 1 type 24
+a list with 56 bytes: c000000d used 5555
+a list with 60 bytes: 00000105 used 70 and counts
+a list with 64 bytes: 00000105 used 70 and counts
+a wait with 16 bytes: c000000d
+a wait with 20 bytes: 00000103
+  cancel in 3 bytes: c000000d
+  cancel: c0000225
+  it: ended 0 block 5555/5555
+a wait with 24 bytes: 00000103
+  cancel in 3 bytes: c000000d
+  cancel: c0000225
+  it: ended 0 block 5555/5555

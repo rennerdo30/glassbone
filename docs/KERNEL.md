@@ -431,7 +431,7 @@ the moment of the question. The layouts and the refusals are measured on Windows
 - These calls are local RPC (`nt_lrpc.c`, on Windows `msrpc.sys`): the kernel asks the endpoint mapper for
   the port of an interface, connects, binds, and sends its parameters in NDR. The layouts are measured
   between `rpcrt4` and `rpcrt4` on Windows 11. Parameters and answers have to fit into one message.
-- Not done: changes to the network, multicast addresses, neighbours, open connections, and 32-bit programs.
+- Not done: changes to the network, multicast addresses, neighbours and open connections.
 
 ### K7: sections, mapped views, and files
 
@@ -532,8 +532,20 @@ the moment of the question. The layouts and the refusals are measured on Windows
   - UDP sockets hear that nobody listens at a port even without a fixed peer. That takes `IP_RECVERR`, and
     the copies that Linux keeps have to be thrown away.
   - Windows does not ask for which access a socket's handle was opened.
+  - `winhttp.dll` asks which address of a name to try first (`nt_afd_sort.c`) and gives up when that fails.
+    Addresses without a way go last, and the list is empty if there is no way to any of them.
   - Not done: changes of routes and addresses are never told (`SIO_ADDRESS_LIST_CHANGE`), raw sockets are not
     tested, `TransmitFile`, Bluetooth and Hyper-V sockets.
+- **Requests of 32-bit programs (`nt_wow64.c`).** `wow64.dll` translates the arguments of a call, but not the
+  structures that a device request points to: they come with pointers and handles of 4 bytes, and a driver has
+  to know that (`IoIs32bitProcess`). Sockets and `\Device\Nsi` describe these structures by their fields.
+  - The status block of a 32-bit program has 8 bytes. A call gets a 64-bit one from `wow64.dll`, on a stack that
+    is gone when the request ends later, with the address of the program's own block in it. For handles that do
+    not wait the kernel therefore writes the program's block itself, at the end of the call, too. `wow64.dll`
+    copies its own only if somebody wrote it.
+  - `\Device\Nsi` names the size of the 64-bit structure as used, even to a 32-bit program, and does not find the
+    wait that such a program wants to cancel.
+  - `samples/wow64_requests` has all of this with the answers of Windows 11 to a 32-bit program.
 - A File object has an event that ends of requests set, so programs can wait for the handle itself.
 - The null device is a File object, too (`samples/null_device`).
 - `gbexec` routes regular filesystem file/directory syscalls (`nt_syscalls/kernel_file.rs`)

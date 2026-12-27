@@ -1086,6 +1086,83 @@ static uint32_t transport(uint64_t h, uint32_t what, uint32_t level, uint32_t op
 	return settled(6, control(h, 6, TRANSPORT, &in, sizeof(in), out, room));
 }
 
+/* ---- Which address of a name to try first ---- */
+
+#define SORT 0xc8000019U /* SIO_ADDRESS_LIST_SORT */
+
+struct address_list {
+	uint32_t count, pad;
+	struct {
+		uint64_t address;
+		uint32_t length, pad;
+	} item[4];
+};
+
+static struct address mapped(uint8_t a, uint8_t b, uint8_t c, uint8_t d)
+{
+	struct address at = { .family = V6 };
+
+	at.v6[10] = at.v6[11] = 0xff;
+	at.v6[12] = a;
+	at.v6[13] = b;
+	at.v6[14] = c;
+	at.v6[15] = d;
+	return at;
+}
+
+static void sorted(const char *what, uint64_t h, const char *order, uint32_t room)
+{
+	/* a: 127.0.0.1, b: ::1, c: fe80::1 of no card, d: 169.254.7.7, e: an IPv4 address that is not mapped */
+	static struct address known[5];
+	struct address_list in = { .count = (uint32_t)strlen(order) }, out;
+	char got[5] = "";
+	uint32_t i, k, st;
+
+	known[0] = mapped(127, 0, 0, 1);
+	known[1] = loopback6(0);
+	known[2] = loopback6(0);
+	known[2].v6[0] = 0xfe;
+	known[2].v6[1] = 0x80;
+	known[3] = mapped(169, 254, 7, 7);
+	known[4] = loopback(0);
+	for (i = 0; i < in.count; i++) {
+		in.item[i].address = PTR(&known[order[i] - 'a']);
+		in.item[i].length = order[i] == 'e' ? SIZE_V4 : SIZE_V6;
+	}
+	memset(&out, 0, sizeof(out));
+	st = transport(h, 3, 0, SORT, &in, 8 + in.count * 16, &out, room);
+	for (i = 0; !(st >> 31) && i < out.count && i < 4; i++)
+		for (k = 0; k < 5; k++)
+			if (out.item[i].address == PTR(&known[k]))
+				got[i] = (char)('a' + k);
+	say("%s: %08x %x count %u '%s'", what, st, st >> 31 ? 0 : (uint32_t)g_requests[6].io.info, out.count, got);
+}
+
+static void sorting(void)
+{
+	uint64_t h = sock(V6, DATAGRAM), four = sock(V4, DATAGRAM);
+	uint32_t one = 1;
+
+	say("== sorting");
+	sorted("both loopbacks", h, "ab", 256);
+	sorted("the other way", h, "ba", 256);
+	sorted("one of a link without its card", h, "cb", 256);
+	sorted("only this", h, "c", 256);
+	sorted("none", h, "", 256);
+	sorted("twice the same", h, "aba", 256);
+	sorted("in no more room than needed", h, "ab", 40);
+	sorted("in less room", h, "ab", 39);
+	sorted("in room for the count", h, "ab", 8);
+	sorted("in no room", h, "ab", 0);
+	sorted("in room for the one that stays", h, "cb", 24);
+	sorted("an address of IPv4", h, "be", 256);
+	sorted("over a socket of IPv4", four, "ab", 256);
+	say("less than a list: %08x", transport(h, 3, 0, SORT, &one, 4, 0, 0));
+	say("less than its count: %08x", transport(h, 3, 0, SORT, &(struct address_list){ .count = 2 }, 24, 0, 0));
+	shut(h);
+	shut(four);
+}
+
 /* ---- Handles with less than all rights ---- */
 
 static void rights(void)
@@ -1882,6 +1959,7 @@ int main(int argc, char **argv)
 	options();
 	messages();
 	super();
+	sorting();
 	if (!g_expected)
 		return 0;
 	printf("socket_services: %u lines as on Windows, %u different\n", g_same, g_different);

@@ -10,6 +10,7 @@
 
 struct file;
 struct gb_file;
+struct gb_service_call;
 
 extern POBJECT_TYPE gb_io_file_object_type;
 /* Internal driver file. The returned Ob reference pins the selected device. */
@@ -24,6 +25,9 @@ void gb_nt_last_device_file_reference(PVOID file);
 
 /* The event in a File object that waiting for its handle waits for; NULL for other objects */
 PVOID gb_file_event(PVOID object);
+
+/* Arguments of an I/O service, in @own when the status block is that of a 32-bit program (nt_wow64.h) */
+const u64 *gb_file_own_iosb(const struct gb_service_call *req, u64 *own);
 
 int gb_file_init(void);
 void gb_file_exit(void);
