@@ -32,6 +32,7 @@
 #include "nt_ke.h"
 #include "nt_ob.h"
 #include "nt_section.h"
+#include "nt_wow64.h"
 #include "driver_host.h"
 
 #ifndef STATUS_NO_MATCH
@@ -2135,7 +2136,7 @@ static NTSTATUS gb_audio_prop_rtaudio(struct gb_audio_handle *h,
 				return STATUS_INSUFFICIENT_RESOURCES;
 			}
 			uva = vm_mmap(shmem_f, 0, aligned_sz,
-				      PROT_READ | PROT_WRITE, MAP_SHARED, 0);
+				      PROT_READ | PROT_WRITE, MAP_SHARED | gb_wow64_map_flag(), 0);
 			if (IS_ERR_VALUE(uva)) {
 				fput(shmem_f);
 				mutex_unlock(&h->lock);

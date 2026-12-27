@@ -23,6 +23,9 @@ void gb_wow64_narrow(void *to, const void *from, const char *form);
 NTSTATUS gb_wow64_get(void *to, const void __user *from, const char *form);
 NTSTATUS gb_wow64_put(void __user *to, const void *from, const char *form);
 
+/* For vm_mmap: a 32-bit program only reaches memory at low addresses. */
+unsigned long gb_wow64_map_flag(void);
+
 /*
  * The status block of a request that may end after its call. That of a 32-bit program has 8 bytes. wow64.dll
  * passes a 64-bit one on its stack, which is gone by then, with the address of the program's own in it. It

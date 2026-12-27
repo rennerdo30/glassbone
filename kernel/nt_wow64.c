@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Structures of 32-bit programs, see nt_wow64.h */
 #include <linux/kernel.h>
+#include <linux/mman.h>
 #include <linux/uaccess.h>
 
 #include "nt_ps.h"
@@ -13,6 +14,11 @@ bool gb_wow64_caller(void)
 	PEPROCESS process = gb_ps_current_process();
 
 	return process && READ_ONCE(*(u64 *)gb_ps_field(process, gb_ps_layout.eprocess_wow64_process));
+}
+
+unsigned long gb_wow64_map_flag(void)
+{
+	return gb_wow64_caller() ? MAP_32BIT : 0;
 }
 
 u32 gb_wow64_size(const char *form)

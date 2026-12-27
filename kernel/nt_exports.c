@@ -80,6 +80,7 @@
 #include "nt_system_info.h"
 #include "nt_topology.h"
 #include "nt_win32k_exports.h"
+#include "nt_wow64.h"
 #include "pe_loader.h"
 #include "win_fpu.h"
 #include "driver_host.h"
@@ -3048,7 +3049,7 @@ static PVOID gb_mdl_map_pages_to_user(struct page *const *src_pages,
 		return NULL;
 	}
 	uva = vm_mmap(filp, hint, nr_pages * PAGE_SIZE,
-		      PROT_READ | PROT_WRITE, MAP_SHARED, 0);
+		      PROT_READ | PROT_WRITE, MAP_SHARED | gb_wow64_map_flag(), 0);
 	fput(filp);
 	gb_uac_restore_if_active();
 	if (IS_ERR_VALUE(uva))
@@ -3097,7 +3098,7 @@ static PVOID NTAPI nt_MmMapLockedPagesSpecifyCache(PMDL mdl,
 
 		if (shmem_f) {
 			uva = vm_mmap(shmem_f, hint, shmem_sz,
-				      PROT_READ | PROT_WRITE, MAP_SHARED, 0);
+				      PROT_READ | PROT_WRITE, MAP_SHARED | gb_wow64_map_flag(), 0);
 			fput(shmem_f);
 			gb_uac_restore_if_active();
 			if (!IS_ERR_VALUE(uva))

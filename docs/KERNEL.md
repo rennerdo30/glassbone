@@ -545,6 +545,9 @@ the moment of the question. The layouts and the refusals are measured on Windows
     copies its own only if somebody wrote it.
   - `\Device\Nsi` names the size of the 64-bit structure as used, even to a 32-bit program, and does not find the
     wait that such a program wants to cancel.
+  - Messages of ports (`samples/alpc_attributes`): the receiver's buffer only gets the attributes that a message
+    has. The 32-bit `rpcrt4.dll` asks for more of them than its buffer has room for.
+  - Memory that the kernel maps into such a program has to be at a low address (`gb_wow64_map_flag`).
   - `samples/wow64_requests` has all of this with the answers of Windows 11 to a 32-bit program.
 - A File object has an event that ends of requests set, so programs can wait for the handle itself.
 - The null device is a File object, too (`samples/null_device`).

@@ -121,6 +121,7 @@ static inline bool gb_alpc_kthread_stopping(void)
 #define GB_LPC_PROCESS_MOVED         13U /* data: the id of a process that has a new exception port */
 #define GB_LPC_TYPE_MASK             0x00FFU
 #define GB_LPC_CONTINUATION_REQUIRED 0x2000U
+#define GB_LPC_WOW64_MESSAGE         0x1000U /* tells a 32-bit receiver that it is one */
 #define GB_LPC_NO_IMPERSONATE        0x4000U
 #define GB_LPC_KERNELMODE_MESSAGE    0x8000U
 
@@ -1618,8 +1619,6 @@ static int gb_alpc_attr_out(bool from_kernel, bool wow, u32 flag, u64 ptr, const
 			n.context.port_context = (u32)c->port_context;
 			n.context.message_context = (u32)c->message_context;
 			n.context.sequence = c->sequence;
-			n.context.message_id = c->message_id;
-			n.context.callback_id = c->callback_id;
 			native = &n;
 			break;
 		}
@@ -1633,15 +1632,14 @@ static int gb_alpc_attr_out(bool from_kernel, bool wow, u32 flag, u64 ptr, const
 			native = &n;
 			break;
 		}
-		case GB_ALPC_ATTR_DIRECT:
-			n.direct.event_handle =
-				(u32)((const struct gb_alpc_direct_attr_u *)native)->event_handle;
-			native = &n;
-			break;
-		default: /* TOKEN and WORK_ON_BEHALF have one layout */
+		default: /* TOKEN has one layout */
 			break;
 		}
 	}
+	if (flag == GB_ALPC_ATTR_CONTEXT) /* the rest of it stays as it was */
+		return gb_alpc_copy_out(from_kernel, ptr, native,
+					wow ? offsetof(union gb_alpc_attr32, context.message_id) :
+					      offsetofend(struct gb_alpc_ctx_attr_u, callback_id)) ? 1 : 0;
 	return gb_alpc_copy_out(from_kernel, ptr, native, gb_alpc_attr_size(wow, flag)) ? 1 : 0;
 }
 
@@ -2273,7 +2271,7 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, bool wow, u32 hdr_len,
 	memset(&pm, 0, sizeof(pm));
 	pm.data_length = (u16)m->data_len;
 	pm.total_length = (u16)total;
-	pm.type = m->msg_type | (reply_cont ? GB_LPC_CONTINUATION_REQUIRED : 0U);
+	pm.type = m->msg_type | (reply_cont ? GB_LPC_CONTINUATION_REQUIRED : 0U) | (wow ? GB_LPC_WOW64_MESSAGE : 0U);
 	pm.unique_process = m->sender_pid;
 	pm.unique_thread = m->sender_tid;
 	pm.message_id = m->msg_id;
@@ -2309,7 +2307,9 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, bool wow, u32 hdr_len,
 			ctx.callback_id = m->callback_id;
 			if (gb_alpc_attr_out(from_kernel, wow, GB_ALPC_ATTR_CONTEXT, recv_attr_ptr + off, &ctx))
 				goto fault;
-			valid |= GB_ALPC_ATTR_CONTEXT;
+			/* written, but not told, for a port that is not connected yet */
+			if ((m->msg_type & GB_LPC_TYPE_MASK) != GB_LPC_CONNECTION_REQUEST)
+				valid |= GB_ALPC_ATTR_CONTEXT;
 		}
 
 		if (m->view_file && m->view_size > 0 &&
@@ -2381,20 +2381,11 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, bool wow, u32 hdr_len,
 			valid |= GB_ALPC_ATTR_TOKEN;
 		}
 
-		if (gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_DIRECT, &off)) {
-			struct gb_alpc_direct_attr_u da = { };
-
-			if (gb_alpc_attr_out(from_kernel, wow, GB_ALPC_ATTR_DIRECT, recv_attr_ptr + off, &da))
-				goto fault;
-		}
-
-		if (gb_alpc_attr_offset(wow, hdr.allocated, GB_ALPC_ATTR_WORK_ON_BEHALF, &off)) {
-			struct gb_alpc_wob_attr_u wob = { };
-
-			if (gb_alpc_attr_out(from_kernel, wow, GB_ALPC_ATTR_WORK_ON_BEHALF, recv_attr_ptr + off, &wob))
-				goto fault;
-		}
-
+		/*
+		 * No message has the attributes DIRECT and WORK_ON_BEHALF here, and like every attribute that a
+		 * message does not have they stay unwritten: the 32-bit rpcrt4.dll asks for more of them than
+		 * its buffer on the stack has room for.
+		 */
 		if (gb_alpc_copy_out(from_kernel, recv_attr_ptr + 4, &valid, sizeof(valid)))
 			goto fault;
 		recv_valid = valid;
@@ -4041,7 +4032,6 @@ NTSTATUS gb_alpc_NtAlpcAcceptConnectPort(bool from_kernel, const u64 *a)
 	INIT_LIST_HEAD(&srv_port->reg_node);
 	srv_port->conn = conn;
 	gb_alpc_conn_get(conn);
-	srv_port->port_context = port_context;
 	srv_port->max_msg_len = max_msg_len ? max_msg_len : listen_port->max_msg_len;
 	srv_port->port_flags = has_pa ? pa_flags : listen_port->port_flags;
 	gb_alpc_port_attach_inbox(srv_port, listen_port->inbox, true);
@@ -4052,6 +4042,9 @@ NTSTATUS gb_alpc_NtAlpcAcceptConnectPort(bool from_kernel, const u64 *a)
 	st = gb_alpc_write_handle_user(from_kernel, out_ptr, h);
 	if (!NT_SUCCESS(st))
 		goto refuse;
+	if (!port_context) /* a port without a context has its handle */
+		port_context = (u64)(uintptr_t)h;
+	srv_port->port_context = port_context;
 
 	/* Do not wake the client before its peer actually has a handle.
 	 * A concurrent cancelled connect or last close wins over acceptance. */

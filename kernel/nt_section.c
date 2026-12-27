@@ -72,6 +72,7 @@ struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 #include "nt_ps.h"
 #include "nt_se.h"
 #include "nt_services.h"
+#include "nt_wow64.h"
 #include "pe_loader.h"
 #include "../include/glassbone_uapi.h"
 
@@ -1343,7 +1344,7 @@ static unsigned long gb_sec_vm_mmap_current(struct file *f, u64 req_base, u64 ze
 
 unsigned long gb_section_map_shared(struct file *file, u64 offset, u64 len, unsigned long prot)
 {
-	return gb_sec_vm_mmap_current(file, 0, 0, offset, len, prot, MAP_SHARED);
+	return gb_sec_vm_mmap_current(file, 0, gb_wow64_map_flag(), offset, len, prot, MAP_SHARED);
 }
 
 /* mprotect has no module export. The syscall entry only uses current->mm,

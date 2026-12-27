@@ -2070,10 +2070,11 @@ int main(void)
 					    PTR(&srv_recv_attr), PTR(&to) };
 			CHECK(svc_call11(s_swr, ra) == STATUS_SUCCESS,
 			      "receive connection request with Handle/Token attrs");
+			/* The context is there, but Windows does not tell (samples/alpc_attributes). */
 			CHECK((srv_recv_attr.hdr.valid & (ALPC_ATTR_CONTEXT | ALPC_ATTR_HANDLE |
 							  ALPC_ATTR_TOKEN)) ==
-			      (ALPC_ATTR_CONTEXT | ALPC_ATTR_HANDLE | ALPC_ATTR_TOKEN),
-			      "connection request received CONTEXT|HANDLE|TOKEN valid mask");
+			      (ALPC_ATTR_HANDLE | ALPC_ATTR_TOKEN),
+			      "connection request received HANDLE|TOKEN valid mask");
 			CHECK(srv_recv_attr.ctx.msg_ctx == 0x55AAULL &&
 			      srv_recv_attr.ha.handle != 0 &&
 			      srv_recv_attr.tok.auth_id != 0 &&
