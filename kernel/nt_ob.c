@@ -1252,6 +1252,9 @@ static NTSTATUS gb_ob_table_reference(struct gb_ob_handle_table *t, HANDLE handl
 	return st;
 }
 
+#define GB_OB_CURRENT_PROCESS ((HANDLE)(intptr_t)-1)
+#define GB_OB_CURRENT_THREAD  ((HANDLE)(intptr_t)-2)
+
 NTSTATUS gb_ob_reference_by_handle(HANDLE handle, POBJECT_TYPE type, PVOID *object,
 				   ACCESS_MASK *granted)
 {
@@ -1259,6 +1262,10 @@ NTSTATUS gb_ob_reference_by_handle(HANDLE handle, POBJECT_TYPE type, PVOID *obje
 	NTSTATUS st;
 
 	*object = NULL;
+	/* The current process and thread are in no table, but they are certainly nothing else. */
+	if (type && ((handle == GB_OB_CURRENT_PROCESS && type != gb_ps_process_type) ||
+		     (handle == GB_OB_CURRENT_THREAD && type != gb_ps_thread_type)))
+		return STATUS_OBJECT_TYPE_MISMATCH;
 	st = gb_ob_table_reference(gb_ob_table_for(handle), handle, &obj, granted);
 	if (st)
 		return st;

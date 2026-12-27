@@ -18,12 +18,14 @@
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
 #include <linux/cpumask.h>
+#include <linux/file.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/nls.h>
 #include <linux/overflow.h>
 
 #include "../include/glassbone_uapi.h"
+#include "nt_file.h"
 #include "nt_job.h"
 #include "nt_ps.h"
 #include "nt_ke.h"
@@ -105,6 +107,7 @@
 #define GB_PROC_INFO_PAGE_PRIORITY       39U
 #define GB_PROC_INFO_INSTRUMENTATION_CB  40U
 #define GB_PROC_INFO_IMAGE_FILE_NAME_W32 43U
+#define GB_PROC_INFO_IMAGE_FILE_MAPPING  44U
 #define GB_PROC_INFO_GROUP_INFORMATION   47U
 #define GB_PROC_INFO_CONSOLE_HOST_PROCESS 49U
 #define GB_PROC_INFO_MITIGATION_POLICY   52U
@@ -1223,6 +1226,49 @@ free_out:
 	return st;
 }
 
+#define GB_FILE_EXECUTE 0x00000020U
+
+/*
+ * ProcessImageFileMapping: a question, whether the process was started from the file whose handle the buffer
+ * holds. Appinfo makes sure with it that the program it has started is the one that was allowed to.
+ */
+static NTSTATUS gb_ps_query_image_file(HANDLE proc_h, u64 buf_ptr, u32 buf_len, u64 ret_ptr)
+{
+	PVOID file = NULL;
+	ACCESS_MASK granted;
+	PEPROCESS proc;
+	struct file *filp;
+	bool need_deref;
+	NTSTATUS st;
+	u64 file_h;
+
+	if (buf_len != sizeof(file_h))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (copy_from_user(&file_h, (const void __user *)(uintptr_t)buf_ptr, sizeof(file_h)))
+		return STATUS_ACCESS_VIOLATION;
+	st = gb_ps_resolve_process_handle(proc_h, &proc, &granted, &need_deref);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (!(granted & GB_PROCESS_QUERY)) { /* the limited right does not do */
+		st = STATUS_ACCESS_DENIED;
+		goto out;
+	}
+	st = gb_ob_reference_user_granted((HANDLE)(uintptr_t)file_h, gb_io_file_object_type, GB_FILE_EXECUTE, &file);
+	if (!NT_SUCCESS(st))
+		goto out;
+	filp = gb_file_ref_object_filp(file, NULL);
+	st = filp && gb_nt_process_runs_file(proc, filp) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+	if (filp)
+		fput(filp);
+	gb_ob_dereference(file);
+	if (NT_SUCCESS(st))
+		st = gb_ps_write_u32_user(ret_ptr, 0);
+out:
+	if (need_deref)
+		gb_ps_dereference(proc);
+	return st;
+}
+
 /* NtQueryInformationProcess(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG) */
 NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 {
@@ -1237,6 +1283,8 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 	bool need_deref = false;
 	NTSTATUS st;
 
+	if (info_class == GB_PROC_INFO_IMAGE_FILE_MAPPING)
+		return gb_ps_query_image_file(proc_h, buf_ptr, buf_len, ret_ptr);
 	st = gb_ps_resolve_process_handle(proc_h, &proc, &granted, &need_deref);
 	if (!NT_SUCCESS(st))
 		return st;

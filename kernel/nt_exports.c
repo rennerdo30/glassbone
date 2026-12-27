@@ -300,6 +300,7 @@ struct gb_win_proc {
 	struct mmu_notifier mm_exit;
 #endif
 	struct gb_image_watch *image;
+	struct inode       *image_inode; /* the file of the program, whatever its name is now */
 	struct rw_semaphore image_lock; /* protects loader_images and watch lifetimes */
 	struct list_head    loader_images;
 	pid_t               tgid;
@@ -393,6 +394,7 @@ static void gb_win_proc_put(struct gb_win_proc *wp)
 {
 	if (wp && refcount_dec_and_test(&wp->refs)) {
 		gb_unwatch_images(wp);
+		iput(wp->image_inode);
 #ifdef CONFIG_MMU_NOTIFIER
 		mmu_notifier_unregister(&wp->mm_exit, wp->registered_mm);
 #endif
@@ -491,6 +493,52 @@ static PVOID gb_image_file_object(PUNICODE_STRING path)
 	return file;
 }
 
+static struct inode *gb_image_inode(const char *path)
+{
+	UNICODE_STRING name = { .MaximumLength = GLASSBONE_MAX_WIN_PATH * sizeof(WCHAR) };
+	struct inode *inode = NULL;
+	struct file *filp;
+	PVOID file = NULL;
+	int chars;
+
+	name.Buffer = kmalloc(name.MaximumLength, GFP_KERNEL);
+	if (!name.Buffer)
+		return NULL;
+	chars = utf8s_to_utf16s(path, strlen(path), UTF16_LITTLE_ENDIAN, (wchar_t *)name.Buffer,
+				GLASSBONE_MAX_WIN_PATH);
+	if (chars > 0) {
+		name.Length = chars * sizeof(WCHAR);
+		file = gb_image_file_object(&name);
+	}
+	kfree(name.Buffer);
+	if (!file)
+		return NULL;
+	filp = gb_file_ref_object_filp(file, NULL);
+	if (filp) {
+		inode = igrab(file_inode(filp));
+		fput(filp);
+	}
+	gb_ob_dereference(file);
+	return inode;
+}
+
+/* Whether a program that still runs was started from this file */
+bool gb_nt_process_runs_file(PEPROCESS process, const struct file *filp)
+{
+	struct gb_win_proc *wp;
+	unsigned long flags;
+	bool same = false;
+
+	spin_lock_irqsave(&gb_win_proc_lock, flags);
+	list_for_each_entry(wp, &gb_win_procs, list)
+		if (wp->process == process) {
+			same = wp->image_inode && wp->image_inode == file_inode(filp);
+			break;
+		}
+	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
+	return same;
+}
+
 int gb_nt_register_process(struct file *owner, const struct gb_register_process *req, u64 *cookie)
 {
 	struct gb_win_proc *wp, *old;
@@ -558,6 +606,7 @@ int gb_nt_register_process(struct file *owner, const struct gb_register_process 
 	init_rwsem(&wp->image_lock);
 	INIT_LIST_HEAD(&wp->loader_images);
 	wp->image = gb_watch_main_image(wp);
+	wp->image_inode = gb_image_inode(wp->image_path);
 	refcount_set(&wp->refs, 1);
 	spin_lock_irqsave(&gb_win_proc_lock, flags);
 	old = gb_win_proc_find_locked(tgid);
