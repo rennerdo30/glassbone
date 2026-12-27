@@ -492,41 +492,6 @@ static void gb_etw_put_wish(u8 *notif, u32 len, const struct gb_etw_wish *w)
 	*(u64 *)(notif + GB_ETW_NOTIF_MATCH_ALL) = w->match_all;
 }
 
-static bool gb_etw_replay_enables_for_reg(const u8 guid[GB_ETW_GUID_SIZE], u32 owner_pid)
-{
-	struct gb_etw_enable_rec *cur;
-	struct gb_etw_wish total;
-	u8 *copies[8];
-	u32 lens[8];
-	u32 n = 0, i;
-	unsigned long irq_flags;
-
-	spin_lock_irqsave(&gb_etw_enables_lock, irq_flags);
-	if (!gb_etw_total_wish_locked(guid, &total)) {
-		spin_unlock_irqrestore(&gb_etw_enables_lock, irq_flags);
-		return false;
-	}
-	hash_for_each_possible(gb_etw_enables, cur, node, gb_etw_guid_key(guid)) {
-		if (cur->is_enabled &&
-		    memcmp(cur->guid, guid, GB_ETW_GUID_SIZE) == 0 &&
-		    n < ARRAY_SIZE(copies)) {
-			copies[n] = kmemdup(cur->data, cur->len, GFP_ATOMIC);
-			if (copies[n]) {
-				lens[n] = cur->len;
-				gb_etw_put_wish(copies[n], cur->len, &total);
-				n++;
-			}
-		}
-	}
-	spin_unlock_irqrestore(&gb_etw_enables_lock, irq_flags);
-
-	for (i = 0; i < n; i++) {
-		gb_etw_enqueue_notif_pid(owner_pid, copies[i], lens[i]);
-		kfree(copies[i]);
-	}
-	return n > 0;
-}
-
 /* Real-time ETW consumer connection (EtwRealtimeConnect / EtwRealtimeDisconnect) */
 struct gb_etw_rt_conn {
 	struct list_head node;
@@ -1078,24 +1043,14 @@ static NTSTATUS gb_etw_register(u64 in, u32 in_len, u64 out, u32 out_len, u32 *r
 		list_add_tail(&reg->reg_node, &gb_etw_regs);
 		spin_unlock_irqrestore(&gb_etw_regs_lock, irq_flags);
 	}
-	if (gb_etw_replay_enables_for_reg(reg->guid, reg->owner_pid)) {
-		WRITE_ONCE(reg->enabled, 1);
-		if (unlikely(gb_trace_session))
-			pr_info_ratelimited("glassbone[etw]: reg_replay pid=%d owner=%u guid=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
-					    task_tgid_vnr(current), reg->owner_pid,
-					    *(const u32 *)(reg->guid + 0),
-					    *(const u16 *)(reg->guid + 4),
-					    *(const u16 *)(reg->guid + 6),
-					    reg->guid[8], reg->guid[9], reg->guid[10],
-					    reg->guid[11], reg->guid[12], reg->guid[13],
-					    reg->guid[14], reg->guid[15]);
-	}
 	st = gb_ob_create_handle(body, GB_TRACELOG_REGISTER_GUIDS, 0, &handle);
 	gb_ob_dereference(body);
 	if (st)
 		return st;
 
-	/* Populate initial enable info @0x28..0x9f if any session already enabled this GUID. */
+	/* Populate initial enable info @0x28..0x9f if any session already enabled this GUID. That is all the
+	 * provider hears about it: a notification on top would start a pool thread in every program (measured).
+	 */
 	memset(buf + GB_ETW_REG_HANDLE, 0, sizeof(buf) - GB_ETW_REG_HANDLE);
 	*(u64 *)(buf + GB_ETW_REG_HANDLE) = (u64)(uintptr_t)handle;
 	{
