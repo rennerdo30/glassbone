@@ -8,7 +8,9 @@
  * layouts, the sizes and the refusals are measured on Windows 11.
  *
  * A program can also wait until a table changes. Such a request ends when Linux tells about a change that
- * the table shows, or when the program cancels it.
+ * the table shows, or when the program cancels it. Those that want to hear about every change register with
+ * the service "nsi", and the service registers here. It gets one call for each entry that came, went or
+ * changed, and passes it on.
  *
  * Not done: changes to the network, neighbours, open connections, and the smaller structures of 32-bit
  * programs.
@@ -20,14 +22,19 @@
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 #include "nt_exports.h"
+#include "nt_lrpc.h"
 #include "nt_netinfo.h"
 #include "nt_nsi.h"
+#include "nt_ps.h"
+#include "nt_se.h"
 
 #define IOCTL_GET_PARAMETER    0x00120007U
 #define IOCTL_GET_ROW          0x0012000FU
 #define IOCTL_LIST             0x0012001BU
 #define IOCTL_WAIT_FOR_CHANGE  0x0012003FU
 #define IOCTL_CANCEL_WAIT      0x00120040U
+#define IOCTL_REGISTER         0x0012001FU
+#define IOCTL_DEREGISTER       0x00120023U
 #define IOCTL_SET_PARAMETER    0x0012000BU
 #define IOCTL_SET_ROW          0x00120013U
 
@@ -603,6 +610,19 @@ struct value_request {
 	u64 data;
 	u32 size, offset;
 };
+struct registration_request {
+	u64 unknown;
+	u64 module, table;
+	u64 routine; /* for drivers */
+	u64 unknown2[2];
+	u64 whose, client;
+	u64 handle; /* where the handle goes */
+};
+struct deregistration_request {
+	u64 unknown;
+	u64 module, table;
+	u64 handle, unknown2;
+};
 struct wait_request {
 	u64 unknown;
 	u64 module, table;
@@ -630,7 +650,18 @@ static const struct {
 	{ IPV6, 16, GB_NET_ROUTES }, { IPV6, 17, 0 }, { IPV6, 23, 0 },
 };
 
+/* A table that the service "nsi" wants to hear about */
+struct registration {
+	struct list_head node;
+	PVOID file;
+	u64 handle;
+	u8 module;
+	u32 table;
+};
+
 static DEFINE_MUTEX(waiting_lock);
+static LIST_HEAD(registrations);
+static u64 last_handle;
 static LIST_HEAD(all_waiting);
 static bool listening;
 
@@ -806,13 +837,26 @@ static void clean_key(const struct table *table, u8 *key)
 	}
 }
 
+static bool find_entry(const struct table *table, const struct gb_net_info *info, const u8 *key, struct row *row)
+{
+	u32 entry;
+
+	for (entry = 0; entry < entry_count(table, info); entry++) {
+		if (!entry_belongs(table, info, entry))
+			continue;
+		row_make(table, info, entry, row);
+		if (!memcmp(row->part[KEY], key, table->sizes[KEY]))
+			return true;
+	}
+	return false;
+}
+
 /* The row with a key. The caller frees its memory, row->part[KEY]. */
 static NTSTATUS find_row(const struct table *table, u64 key, struct row *row)
 {
 	u8 wanted[sizeof(struct route6_key)] __aligned(8);
 	struct gb_net_info info;
 	NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
-	u32 entry;
 
 	row->part[KEY] = NULL;
 	if (copy_from_user(wanted, u64_to_user_ptr(key), table->sizes[KEY]))
@@ -822,13 +866,8 @@ static NTSTATUS find_row(const struct table *table, u64 key, struct row *row)
 	clean_key(table, wanted);
 	if (!row_init(table, row) || gb_net_read(&info, lists_for(table->source)))
 		return STATUS_INSUFFICIENT_RESOURCES;
-	for (entry = 0; entry < entry_count(table, &info) && !NT_SUCCESS(st); entry++) {
-		if (!entry_belongs(table, &info, entry))
-			continue;
-		row_make(table, &info, entry, row);
-		if (!memcmp(row->part[KEY], wanted, table->sizes[KEY]))
-			st = STATUS_SUCCESS;
-	}
+	if (find_entry(table, &info, wanted, row))
+		st = STATUS_SUCCESS;
 	gb_net_free(&info);
 	return st;
 }
@@ -920,6 +959,193 @@ static NTSTATUS answer_value(u64 in, u32 in_size, u64 *used)
 	return st;
 }
 
+/* ---- Telling the service "nsi" about changes ---- */
+
+static const struct gb_lrpc_interface service_interface = {
+	{ 0x7ea70bcfU, 0x48af, 0x4f6a, { 0x89, 0x68, 0x6a, 0x44, 0x07, 0x54, 0xd5, 0xfa } }, 1, 0
+};
+#define PROCEDURE_CHANGE 8U /* RpcNsiParameterChange */
+
+/* NT SERVICE\nsi: a revision, a count, an authority, and six numbers */
+static const struct {
+	u8 revision, count, authority[6];
+	__le32 numbers[6];
+} __packed service_sid = {
+	1, 6, { 0, 0, 0, 0, 0, 5 },
+	{ cpu_to_le32(80), cpu_to_le32(2310782386U), cpu_to_le32(4237065203U), cpu_to_le32(3688974353U),
+	  cpu_to_le32(390202159), cpu_to_le32(3511571085U) },
+};
+
+enum change { ENTRY_CHANGED, ENTRY_ADDED, ENTRY_REMOVED };
+
+static DEFINE_MUTEX(telling_lock);
+static struct gb_net_info told; /* the network as the service knows it */
+static bool told_any;
+static struct gb_lrpc *service;
+
+static void put_bytes(struct gb_ndr *ndr, const void *data, u32 size)
+{
+	gb_ndr_put32(ndr, size);
+	gb_ndr_put(ndr, data, size, 1);
+}
+
+/* @part, @offset, @size: what of the row has changed */
+static NTSTATUS tell(const struct table *table, const struct row *row, enum change change, enum part part, u32 offset,
+		     u32 size)
+{
+	struct gb_ndr *ndr = kzalloc(sizeof(*ndr), GFP_KERNEL);
+	NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
+	u32 refused = 0;
+	int attempt;
+
+	if (!ndr)
+		return st;
+	/* the table */
+	gb_ndr_put32(ndr, 0);
+	gb_ndr_put32(ndr, GB_NDR_POINTER);
+	gb_ndr_put32(ndr, table->number);
+	gb_ndr_put16(ndr, any_module.length);
+	gb_ndr_put16(ndr, (u16)any_module.type);
+	gb_ndr_put16(ndr, (u16)any_module.type);
+	gb_ndr_put32(ndr, any_module.guid.Data1 | table->module);
+	gb_ndr_put(ndr, &any_module.guid.Data2, sizeof(GUID) - offsetof(GUID, Data2), 1);
+	/* the key of the entry */
+	gb_ndr_put32(ndr, GB_NDR_POINTER);
+	gb_ndr_put32(ndr, table->sizes[KEY]);
+	put_bytes(ndr, row->part[KEY], table->sizes[KEY]);
+	/* its new value; the service counts the parts without the key */
+	gb_ndr_put16(ndr, size ? (u16)(part - RW) : 0);
+	gb_ndr_put32(ndr, size ? GB_NDR_POINTER : 0);
+	gb_ndr_put32(ndr, size);
+	gb_ndr_put32(ndr, offset);
+	if (size)
+		put_bytes(ndr, row->part[part] + offset, size);
+	gb_ndr_put32(ndr, COMPARTMENT);
+	gb_ndr_put16(ndr, (u16)change);
+
+	/* The service may have been started anew since the last time. */
+	for (attempt = 0; attempt < 2; attempt++) {
+		st = service ? STATUS_SUCCESS : gb_lrpc_connect(&service_interface, &service);
+		if (NT_SUCCESS(st))
+			st = gb_lrpc_call(service, PROCEDURE_CHANGE, ndr, &refused, sizeof(refused));
+		if (NT_SUCCESS(st))
+			break;
+		gb_lrpc_close(service);
+		service = NULL;
+	}
+	if (!NT_SUCCESS(st) || refused)
+		pr_warn_ratelimited("glassbone[nsi]: the service did not take a change: 0x%08x, %u\n", (u32)st, refused);
+	kfree(ndr);
+	return st;
+}
+
+static NTSTATUS tell_differences(const struct table *table, const struct row *before, const struct row *now)
+{
+	NTSTATUS st = STATUS_SUCCESS;
+	enum part part;
+
+	for (part = RW; part < STATIC && NT_SUCCESS(st); part++) {
+		u32 first = 0, end = table->sizes[part];
+
+		while (first < end && before->part[part][first] == now->part[part][first])
+			first++;
+		while (end > first && before->part[part][end - 1] == now->part[part][end - 1])
+			end--;
+		if (first == end)
+			continue;
+		first = ALIGN_DOWN(first, sizeof(u32));
+		end = min_t(u32, ALIGN(end, sizeof(u32)), table->sizes[part]);
+		st = tell(table, now, ENTRY_CHANGED, part, first, end - first);
+	}
+	return st;
+}
+
+static NTSTATUS tell_table(const struct table *table, const struct gb_net_info *now)
+{
+	NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
+	struct row old = {}, new = {};
+	u32 entry;
+
+	if (!row_init(table, &old) || !row_init(table, &new))
+		goto out;
+	st = STATUS_SUCCESS;
+	for (entry = 0; entry < entry_count(table, &told) && NT_SUCCESS(st); entry++) {
+		if (!entry_belongs(table, &told, entry))
+			continue;
+		row_make(table, &told, entry, &old);
+		if (!find_entry(table, now, old.part[KEY], &new))
+			st = tell(table, &old, ENTRY_REMOVED, KEY, 0, 0);
+	}
+	for (entry = 0; entry < entry_count(table, now) && NT_SUCCESS(st); entry++) {
+		if (!entry_belongs(table, now, entry))
+			continue;
+		row_make(table, now, entry, &new);
+		st = find_entry(table, &told, new.part[KEY], &old) ? tell_differences(table, &old, &new) :
+								      tell(table, &new, ENTRY_ADDED, KEY, 0, 0);
+	}
+out:
+	kfree(old.part[KEY]);
+	kfree(new.part[KEY]);
+	return st;
+}
+
+static bool is_registered(const struct table *table)
+{
+	struct registration *r;
+	bool found = false;
+
+	mutex_lock(&waiting_lock);
+	list_for_each_entry(r, &registrations, node)
+		found |= r->module == table->module && r->table == table->number;
+	mutex_unlock(&waiting_lock);
+	return found;
+}
+
+/* Counters go up and lifetimes run down all the time. That is not a change. */
+static void forget_progress(const struct gb_net_info *now)
+{
+	const size_t counters = offsetof(struct gb_net_card, in_octets); /* and all that follows */
+	u32 i, j;
+
+	for (i = 0; i < told.card_count; i++)
+		for (j = 0; j < now->card_count; j++)
+			if (told.cards[i].index == now->cards[j].index)
+				memcpy((u8 *)&told.cards[i] + counters, (const u8 *)&now->cards[j] + counters,
+				       sizeof(*told.cards) - counters);
+	for (i = 0; i < told.address_count; i++)
+		for (j = 0; j < now->address_count; j++) {
+			struct gb_net_address *old = &told.addresses[i];
+			const struct gb_net_address *new = &now->addresses[j];
+
+			if (old->v6 != new->v6 || memcmp(old->address, new->address, sizeof(old->address)) ||
+			    told.cards[old->card].index != now->cards[new->card].index)
+				continue;
+			if (old->valid != GB_NET_FOREVER)
+				old->valid = min(old->valid, max(new->valid, 1U));
+			if (old->preferred != GB_NET_FOREVER && new->preferred)
+				old->preferred = min(old->preferred, new->preferred);
+		}
+}
+
+static void tell_changes(struct work_struct *work)
+{
+	struct gb_net_info now;
+	NTSTATUS st = STATUS_SUCCESS;
+	size_t i;
+
+	mutex_lock(&telling_lock);
+	if (told_any && !gb_net_read(&now, GB_NET_ALL)) {
+		forget_progress(&now);
+		for (i = 0; i < ARRAY_SIZE(tables) && NT_SUCCESS(st); i++)
+			if (tables[i].source != NOTHING && is_registered(&tables[i]))
+				st = tell_table(&tables[i], &now);
+		gb_net_free(&told);
+		told = now;
+	}
+	mutex_unlock(&telling_lock);
+}
+static DECLARE_WORK(telling_work, tell_changes);
+
 /* ---- Waiting for a change ---- */
 
 /* Ends the waits in the list. */
@@ -945,6 +1171,111 @@ static void network_changed(u32 lists)
 			list_move_tail(&w->node, &over);
 	mutex_unlock(&waiting_lock);
 	end_waits(&over, STATUS_SUCCESS);
+	queue_work(system_long_wq, &telling_work);
+}
+
+static bool is_watched(u8 module, u32 table, u32 *lists)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(watched); i++)
+		if (watched[i].module == module && watched[i].table == table) {
+			*lists = watched[i].lists;
+			return true;
+		}
+	return false;
+}
+
+static bool listen_locked(void)
+{
+	if (!listening)
+		listening = !gb_net_listen(network_changed);
+	return listening;
+}
+
+static NTSTATUS answer_registration(PVOID file, u64 in, u32 in_size, u64 *used)
+{
+	struct registration_request ask;
+	struct registration *r;
+	u8 module;
+	u32 lists;
+	NTSTATUS st;
+
+	if (!gb_se_process_has_sid(gb_ps_current_process(), &service_sid))
+		return STATUS_ACCESS_DENIED;
+	if (in_size < sizeof(ask))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&ask, u64_to_user_ptr(in), sizeof(ask)))
+		return STATUS_ACCESS_VIOLATION;
+	st = find_module(ask.module, &module);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (ask.routine || !is_watched(module, (u32)ask.table, &lists))
+		return STATUS_INVALID_PARAMETER;
+	r = kzalloc(sizeof(*r), GFP_KERNEL);
+	if (!r)
+		return STATUS_INSUFFICIENT_RESOURCES;
+
+	/* Changes count from here on. */
+	mutex_lock(&telling_lock);
+	if (!told_any)
+		told_any = !gb_net_read(&told, GB_NET_ALL);
+	st = told_any ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+	mutex_unlock(&telling_lock);
+
+	mutex_lock(&waiting_lock);
+	if (NT_SUCCESS(st) && !listen_locked())
+		st = STATUS_INSUFFICIENT_RESOURCES;
+	*r = (struct registration){ .file = file, .handle = ++last_handle, .module = module, .table = (u32)ask.table };
+	if (NT_SUCCESS(st) && put_user(r->handle, (u64 __user *)u64_to_user_ptr(ask.handle)))
+		st = STATUS_ACCESS_VIOLATION;
+	if (NT_SUCCESS(st)) {
+		list_add_tail(&r->node, &registrations);
+		*used = sizeof(ask);
+	}
+	mutex_unlock(&waiting_lock);
+	if (!NT_SUCCESS(st))
+		kfree(r);
+	return st;
+}
+
+/* Ends the registration with a handle, or all of a file. */
+static bool deregister(PVOID file, u64 handle)
+{
+	struct registration *r, *next;
+	bool found = false;
+
+	mutex_lock(&waiting_lock);
+	list_for_each_entry_safe(r, next, &registrations, node)
+		if (r->file == file && (!handle || r->handle == handle)) {
+			list_del(&r->node);
+			kfree(r);
+			found = true;
+		}
+	mutex_unlock(&waiting_lock);
+	return found;
+}
+
+static NTSTATUS answer_deregistration(PVOID file, u64 in, u32 in_size, u64 *used)
+{
+	struct deregistration_request ask;
+
+	if (!gb_se_process_has_sid(gb_ps_current_process(), &service_sid))
+		return STATUS_ACCESS_DENIED;
+	if (in_size < sizeof(ask))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&ask, u64_to_user_ptr(in), sizeof(ask)))
+		return STATUS_ACCESS_VIOLATION;
+	if (!ask.handle || !deregister(file, ask.handle))
+		return STATUS_INVALID_PARAMETER;
+	*used = sizeof(ask);
+	return STATUS_SUCCESS;
+}
+
+void gb_nsi_close(PVOID file)
+{
+	gb_nsi_cancel(file, NULL, NULL);
+	deregister(file, 0);
 }
 
 bool gb_nsi_waits(u32 code)
@@ -962,7 +1293,7 @@ NTSTATUS gb_nsi_wait(PVOID file, u64 in, u32 in_size, gb_lock_done_fn done, void
 {
 	struct wait_request ask;
 	struct waiting *w;
-	size_t i;
+	u32 lists;
 	u8 module;
 	NTSTATUS st;
 
@@ -973,22 +1304,17 @@ NTSTATUS gb_nsi_wait(PVOID file, u64 in, u32 in_size, gb_lock_done_fn done, void
 	st = find_module(ask.module, &module);
 	if (!NT_SUCCESS(st))
 		return st;
-	for (i = 0; i < ARRAY_SIZE(watched); i++)
-		if (watched[i].module == module && watched[i].table == (u32)ask.table)
-			break;
-	if (i == ARRAY_SIZE(watched))
+	if (!is_watched(module, (u32)ask.table, &lists))
 		return STATUS_INVALID_PARAMETER;
 	w = kzalloc(sizeof(*w), GFP_KERNEL);
 	if (!w)
 		return STATUS_INSUFFICIENT_RESOURCES;
 	w->file = file;
-	w->lists = watched[i].lists;
+	w->lists = lists;
 	w->done = done;
 	w->context = context;
 	mutex_lock(&waiting_lock);
-	if (!listening)
-		listening = !gb_net_listen(network_changed);
-	if (listening)
+	if (listen_locked())
 		list_add_tail(&w->node, &all_waiting);
 	else
 		st = STATUS_INSUFFICIENT_RESOURCES;
@@ -1019,16 +1345,26 @@ unsigned int gb_nsi_cancel(PVOID file, gb_lock_match_fn match, void *arg)
 
 void gb_nsi_exit(void)
 {
+	struct registration *r, *next;
 	LIST_HEAD(over);
 
 	gb_net_stop_listening();
+	cancel_work_sync(&telling_work);
 	mutex_lock(&waiting_lock);
 	list_splice_init(&all_waiting, &over);
+	list_for_each_entry_safe(r, next, &registrations, node)
+		kfree(r);
+	INIT_LIST_HEAD(&registrations);
 	mutex_unlock(&waiting_lock);
 	end_waits(&over, GB_STATUS_CANCELLED);
+	gb_lrpc_close(service);
+	service = NULL;
+	if (told_any)
+		gb_net_free(&told);
+	told_any = false;
 }
 
-NTSTATUS gb_nsi_ioctl(u32 code, u64 in, u32 in_size, u64 out, u32 out_size, u64 *used)
+NTSTATUS gb_nsi_ioctl(PVOID file, u32 code, u64 in, u32 in_size, u64 out, u32 out_size, u64 *used)
 {
 	BUILD_BUG_ON(sizeof(struct card_rw) != 0x444 || offsetof(struct card_rw, address) != 0x218);
 	BUILD_BUG_ON(sizeof(struct card_dynamic) != 0xd8 || offsetof(struct card_dynamic, in_octets) != 0x50);
@@ -1048,6 +1384,8 @@ NTSTATUS gb_nsi_ioctl(u32 code, u64 in, u32 in_size, u64 out, u32 out_size, u64 
 	BUILD_BUG_ON(sizeof(struct route6_dynamic) != 32 || sizeof(struct route_static) != 8);
 	BUILD_BUG_ON(sizeof(struct list_request) != 0x70 || sizeof(struct row_request) != 0x68);
 	BUILD_BUG_ON(sizeof(struct value_request) != 0x50 || sizeof(struct wait_request) != 0x28);
+	BUILD_BUG_ON(sizeof(struct registration_request) != 0x48 || sizeof(struct deregistration_request) != 0x28);
+	BUILD_BUG_ON(sizeof(service_sid) != 32);
 	BUILD_BUG_ON(sizeof(struct card_rw) + sizeof(struct card_dynamic) + sizeof(struct card_static) + 32 > LARGEST_ROW);
 
 	*used = 0;
@@ -1061,7 +1399,11 @@ NTSTATUS gb_nsi_ioctl(u32 code, u64 in, u32 in_size, u64 out, u32 out_size, u64 
 	case IOCTL_SET_PARAMETER:
 	case IOCTL_SET_ROW:
 		return STATUS_ACCESS_DENIED;
+	case IOCTL_REGISTER:
+		return answer_registration(file, in, in_size, used);
+	case IOCTL_DEREGISTER:
+		return answer_deregistration(file, in, in_size, used);
 	default:
-		return STATUS_INVALID_DEVICE_REQUEST;
+		return STATUS_NOT_IMPLEMENTED;
 	}
 }

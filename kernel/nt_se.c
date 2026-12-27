@@ -5078,6 +5078,23 @@ NTSTATUS gb_se_query_token_kernel(HANDLE token_h, ULONG info_class, PVOID buf,
 	return st;
 }
 
+bool gb_se_process_has_sid(PEPROCESS process, const void *sid)
+{
+	const u8 *raw = sid;
+	struct gb_se_token *token = gb_se_reference_primary_token(process);
+	struct gb_se_sid wanted;
+	bool has;
+
+	if (!token)
+		return false;
+	gb_se_sid_set(&wanted, raw, (u8)(8U + (size_t)raw[1] * 4U));
+	down_read(&token->lock);
+	has = gb_se_token_matches_sid_locked(token, &wanted, false);
+	up_read(&token->lock);
+	gb_se_dereference_token(token);
+	return has;
+}
+
 NTSTATUS gb_se_check_token_membership_kernel(HANDLE token_h, PVOID sid,
 					     BOOLEAN *is_member)
 {

@@ -7,13 +7,15 @@
 #include "nt_lock.h"
 
 /* A request of the current program. @used: the bytes for its status block */
-NTSTATUS gb_nsi_ioctl(u32 code, u64 in, u32 in_size, u64 out, u32 out_size, u64 *used);
+NTSTATUS gb_nsi_ioctl(PVOID file, u32 code, u64 in, u32 in_size, u64 out, u32 out_size, u64 *used);
 
 /* Requests that wait for a change of the network, and the one that ends them. They work like waits for locks. */
 bool gb_nsi_waits(u32 code);
 bool gb_nsi_cancels(u32 code);
 NTSTATUS gb_nsi_wait(PVOID file, u64 in, u32 in_size, gb_lock_done_fn done, void *context);
 unsigned int gb_nsi_cancel(PVOID file, gb_lock_match_fn match, void *arg);
+/* Ends all that a file waits for and is registered for. */
+void gb_nsi_close(PVOID file);
 void gb_nsi_exit(void);
 
 #endif

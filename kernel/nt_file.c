@@ -2627,7 +2627,7 @@ static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 		if (f->filp)
 			gb_unlock_all(f, NULL);
 		if (f->dev_kind == GB_FILE_DEV_NSI)
-			gb_nsi_cancel(f, NULL, NULL);
+			gb_nsi_close(f);
 		gb_afd_close(f->afd);
 		gb_cmnotify_close(f->cmnotify);
 		if (f->dev_kind == GB_FILE_DEV_DEVQUERY)
@@ -8598,7 +8598,7 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 		st = gb_file_mountmgr_ioctl(ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
 	} else if (f->dev_kind == GB_FILE_DEV_NSI) {
 		st = gb_nsi_cancels(ioctl_code) ? gb_file_nsi_cancel(f, in_ptr, in_len) :
-		     gb_nsi_ioctl(ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
+		     gb_nsi_ioctl(f, ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
 	} else if (f->is_volume) {
 		st = gb_file_volume_ioctl(f, ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
 	} else if (f->filp && f->dev_kind == GB_FILE_DEV_NONE) {

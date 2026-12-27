@@ -375,6 +375,13 @@ the moment of the question. The layouts and the refusals are measured on Windows
 - Settings that Linux does not have are those of a new installation of Windows.
 - Linux does not tell the speed of a card here: every Ethernet card has 1 Gbit/s.
 - Programs wait for a change of a table, as on Windows; netlink tells when to wake them.
+- A program that wants to hear about every change registers with the service `nsi`, and only this service
+  may register with the device. For each entry that came, went or changed, the kernel calls the service, which
+  tells the programs. What changed comes from comparing the network with how it was the last time; counters
+  and lifetimes that run down are no change. `samples/network_changes` plays the service.
+- These calls are local RPC (`nt_lrpc.c`, on Windows `msrpc.sys`): the kernel asks the endpoint mapper for
+  the port of an interface, connects, binds, and sends its parameters in NDR. The layouts are measured
+  between `rpcrt4` and `rpcrt4` on Windows 11. Parameters and answers have to fit into one message.
 - Not done: changes to the network, multicast addresses, neighbours, open connections, and 32-bit programs.
 
 ### K7: sections, mapped views, and files

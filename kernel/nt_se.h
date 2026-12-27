@@ -209,6 +209,8 @@ NTSTATUS gb_se_set_process_token_pid(u32 pid, HANDLE token_handle);
 NTSTATUS gb_se_set_thread_impersonation_token(PETHREAD thread, u64 info_ptr, u32 len);
 NTSTATUS gb_se_set_process_access_token(PEPROCESS proc, u64 info_ptr, u32 len);
 
+/* Whether a program runs as a user, or in a group that is switched on; impersonation does not count */
+bool     gb_se_process_has_sid(PEPROCESS process, const void *sid);
 /* Copies the raw User SID bytes from a referenced kernel Token object (used by nt_alpc.c). */
 size_t   gb_se_copy_token_user_sid(PVOID token, u8 *out, size_t cap);
 /* Impersonates a referenced primary or impersonation token on the calling thread. */
