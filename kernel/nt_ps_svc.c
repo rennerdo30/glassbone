@@ -58,6 +58,7 @@
 #define GB_PROCESS_VM_OPERATION   0x00000008U
 #define GB_PROCESS_VM_READ        0x00000010U
 #define GB_PROCESS_VM_WRITE       0x00000020U
+#define GB_PROCESS_CREATE_PROCESS 0x00000080U
 #define GB_PROCESS_ALL_ACCESS     0x001FFFFFU
 #define GB_THREAD_ALL_ACCESS      0x001FFFFFU
 #define GB_THREAD_TERMINATE       0x00000001U
@@ -774,6 +775,27 @@ static NTSTATUS gb_ps_resolve_process_handle(HANDLE h, PEPROCESS *out_proc,
 		*out_access = granted;
 	*need_deref = true;
 	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_ps_reference_parent(HANDLE parent, PEPROCESS *out)
+{
+	ACCESS_MASK granted;
+	bool referenced;
+	NTSTATUS st = gb_ps_resolve_process_handle(parent ?: GB_CURRENT_PROCESS_HANDLE, out, &granted, &referenced);
+
+	if (!NT_SUCCESS(st))
+		return st;
+	if (!referenced && !gb_ps_reference(*out))
+		return STATUS_PROCESS_IS_TERMINATING;
+	if (!(granted & GB_PROCESS_CREATE_PROCESS))
+		st = STATUS_ACCESS_DENIED;
+	else if (gb_ps_signaled(*out))
+		st = STATUS_PROCESS_IS_TERMINATING;
+	if (!NT_SUCCESS(st)) {
+		gb_ps_dereference(*out);
+		*out = NULL;
+	}
+	return st;
 }
 
 static NTSTATUS gb_ps_resolve_thread_handle(HANDLE h, PETHREAD *out_thread,

@@ -215,13 +215,13 @@ fn is_console_pseudo(h: u64) -> bool {
 
 fn spawn(
     cmd: &mut Command,
-    token: u64,
+    attr: &Attributes,
     flags: u32,
     protection: u8,
-    selected: Vec<u64>,
     env: Option<&[u8]>,
     parameters: Option<&[u8]>,
 ) -> Result<Child, i32> {
+    let (token, parent, selected) = (attr.token, attr.parent, &attr.handles);
     let inherit = flags & 4 != 0 || !selected.is_empty();
     // gbexec's console pseudo handles are not kernel-table entries. Every
     // child resolves them itself, so they never enter the kernel's list. A
@@ -256,6 +256,7 @@ fn spawn(
             },
             options: flags,
             access: u32::from(protection),
+            parent,
             ..Default::default()
         };
         if let Err(st) = handle_op(&mut op) {
@@ -287,7 +288,8 @@ fn spawn(
         cmd.env("GLASSBONE_WIN_ENV_FD", file.as_raw_fd().to_string());
         transfer.push(file);
     }
-    let ticket = if inherit {
+    // The objects of this loader are not those of another parent.
+    let ticket = if inherit && parent == 0 {
         let mut entries = Vec::new();
         let allowed: HashSet<_> = selected.iter().map(|v| v & !3).collect();
         let ticket = with_nt(|st| -> Result<File, i32> {
@@ -465,6 +467,8 @@ fn read_environment(address: u64) -> Result<Option<Vec<u8>>, i32> {
     Err(STATUS_INVALID_PARAMETER)
 }
 
+/// `PsAttributeParentProcess`: the process that the new one belongs to and inherits from (`nt_child.c`)
+const PS_ATTRIBUTE_PARENT_PROCESS: u64 = 0;
 /// `PsAttributeJobList`: the jobs a process joins before its first instruction.
 const PS_ATTRIBUTE_JOB_LIST: u64 = 19;
 const JOB_LIST_LIMIT: usize = 4096;
@@ -561,6 +565,7 @@ fn standard_subsystem(info: [u8; 8]) -> Result<Option<u32>, i32> {
 #[derive(Default)]
 struct Attributes {
     image: String,
+    parent: u64,
     token: u64,
     error_mode: Option<u32>,
     handles: Vec<u64>,
@@ -588,10 +593,15 @@ impl Attributes {
             let n = word(&slot, 8) as usize;
             let value = word(&slot, 16);
             let used = word(&slot, 24);
-            if matches!(id, 2 | 3 | 5 | 6 | 9..=11 | PS_ATTRIBUTE_JOB_LIST) && !seen.insert(id) {
+            if matches!(
+                id,
+                PS_ATTRIBUTE_PARENT_PROCESS | 2 | 3 | 5 | 6 | 9..=11 | PS_ATTRIBUTE_JOB_LIST
+            ) && !seen.insert(id)
+            {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             match id {
+                PS_ATTRIBUTE_PARENT_PROCESS if n == 8 && value != 0 => result.parent = value,
                 2 if n == 8 && value != 0 => result.token = value,
                 3 if n >= 16 && value != 0 => result.client = (value, used),
                 5 if n >= 2 && value != 0 => result.image = string(value, n)?,
@@ -613,7 +623,14 @@ impl Attributes {
                     result.jobs.resize(n / 8, 0);
                     transfer(value, result.jobs.as_mut_ptr() as u64, n, false)?;
                 }
-                2 | 3 | 5 | 6 | 9..=11 | PS_ATTRIBUTE_PROTECTION_LEVEL | PS_ATTRIBUTE_JOB_LIST => {
+                PS_ATTRIBUTE_PARENT_PROCESS
+                | 2
+                | 3
+                | 5
+                | 6
+                | 9..=11
+                | PS_ATTRIBUTE_PROTECTION_LEVEL
+                | PS_ATTRIBUTE_JOB_LIST => {
                     return Err(STATUS_INVALID_PARAMETER);
                 }
                 _ => {}
@@ -1128,10 +1145,9 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     }
     let child = spawn(
         &mut cmd,
-        attr.token,
+        &attr,
         flags,
         level,
-        attr.handles,
         env.as_deref(),
         captured.as_deref(),
     )?;
@@ -1341,6 +1357,18 @@ mod tests {
         let short = [40u64, 0x2000a, 4, raw.as_ptr() as u64, 0];
         assert!(matches!(
             Attributes::capture(short.as_ptr() as u64),
+            Err(STATUS_INVALID_PARAMETER)
+        ));
+    }
+
+    #[test]
+    fn parent_is_captured() {
+        let attrs = [40u64, 0x60000, 8, 0x1234, 0];
+        let parsed = Attributes::capture(attrs.as_ptr() as u64).unwrap();
+        assert_eq!(parsed.parent, 0x1234);
+        let none = [40u64, 0x60000, 8, 0, 0];
+        assert!(matches!(
+            Attributes::capture(none.as_ptr() as u64),
             Err(STATUS_INVALID_PARAMETER)
         ));
     }

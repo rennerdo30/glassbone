@@ -273,7 +273,9 @@ struct gb_load_image_set {
 #define GB_HANDLE_OP_INHERIT 8
 /* Prepare returns a single-use descriptor for a direct child. 'handle' is
  * the primary token (0 inherits), 'options' carries PROCESS_CREATE_FLAGS and
- * 'access' the child's PS_PROTECTION, 0 for a normal process.
+ * 'access' the child's PS_PROTECTION, 0 for a normal process. 'parent' is a
+ * handle of the process that the child belongs to and inherits from, 0 for the
+ * creator; it needs PROCESS_CREATE_PROCESS.
  * Adopt consumes the descriptor in 'handle', returning the session in 'kind'
  * and the protection in 'access'.
  */
@@ -326,6 +328,7 @@ struct gb_handle_op {
 	__u32 kind;       /* out: kind of the entry (DUPLICATE: of the source) */
 	__u32 source_pid; /* DUPLICATE: process of `handle`, 0: the caller (target_pid alike) */
 	__u32 options;    /* DUPLICATE: GB_DUPLICATE_* */
+	__u64 parent;     /* PREPARE_CHILD and PREPARE_INHERIT */
 };
 
 /*

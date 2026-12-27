@@ -2826,6 +2826,32 @@ void gb_ps_set_process_session_id(PEPROCESS process, u32 session_id)
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 }
 
+void gb_ps_inherit_attributes(PEPROCESS child, PEPROCESS parent)
+{
+	const u8 idle = 1, normal = 2, below_normal = 5; /* PROCESS_PRIORITY_CLASS_* */
+	struct gb_ps_object *to, *from;
+	unsigned long flags;
+	u8 class = normal;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	to = gb_ps_from_body(child);
+	from = gb_ps_from_body(parent);
+	if (to && from && to->is_process && from->is_process) {
+		u64 *belongs_to = gb_ps_at(to, L.eprocess_inherited_from_unique_process_id);
+
+		/* Until the console host is known this is the creator; csrss takes the process from nobody else. */
+		to->attrs.console_host_process = *belongs_to;
+		to->attrs.console_host_set = true;
+		*belongs_to = *(u64 *)gb_ps_at(from, L.eprocess_unique_process_id);
+		to->attrs.default_hard_error_mode = READ_ONCE(from->attrs.default_hard_error_mode);
+		/* Only what is slower than normal goes on to the children. */
+		if (from->attrs.priority_class == idle || from->attrs.priority_class == below_normal)
+			class = from->attrs.priority_class;
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	gb_ps_set_priority_class(child, class);
+}
+
 struct gb_child_session *gb_ps_get_child_session(PEPROCESS process)
 {
 	struct gb_child_session *session = NULL;

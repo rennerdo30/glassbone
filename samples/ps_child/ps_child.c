@@ -45,6 +45,8 @@
 #define THREAD_CONTEXT     0x0010U
 #define THREAD_LIMITED     0x0800U
 #define SAME_ACCESS        2U
+#define PROCESS_ENDS       ((int32_t)0xc000010a)
+#define CLASS_BELOW_NORMAL 5U /* PROCESS_PRIORITY_CLASS_BELOW_NORMAL */
 
 static int fd;
 static uint64_t snapshot_event, unselected_event;
@@ -505,6 +507,94 @@ static void test_protection(void)
 	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
 }
 
+/*
+ * A creator may name another process as the parent. What the child has then, was measured on Windows 11: number, handles,
+ * priority and error mode are those of that process. csrss still wants to hear who the creator was.
+ */
+static void other_parent(int socket)
+{
+	uint64_t oa[6] = { sizeof(oa), 0, 0, 2, 0, 0 }, event = 0, filler;
+	const uint8_t below_normal[2] = { 0, CLASS_BELOW_NORMAL };
+	const uint32_t errors = 0; /* the message for hard errors stays away */
+
+	alarm(10);
+	close(fd);
+	fd = open(GLASSBONE_DEVICE_PATH, O_RDWR | O_CLOEXEC);
+	CHECK(fd >= 0);
+	register_image();
+	CHECK(CALL("NtSetInformationProcess", CURRENT_PROCESS, 18, PTR(below_normal), sizeof(below_normal)) == 0);
+	CHECK(CALL("NtSetInformationProcess", CURRENT_PROCESS, 12, PTR(&errors), sizeof(errors)) == 0);
+	for (int i = 0; i < 20; i++) /* a number that the creator does not have */
+		CHECK(CALL("NtCreateEvent", PTR(&filler), 1, 0, 0, 0) == 0);
+	CHECK(CALL("NtCreateEvent", PTR(&event), 1, PTR(oa), 0, 1) == 0);
+	CHECK(send(socket, &event, sizeof(event), 0) == sizeof(event));
+	CHECK(recv(socket, &event, sizeof(event), 0) == 0);
+	_exit(0);
+}
+
+static void child_of_another(int ticket, pid_t creator, pid_t parent, uint64_t event)
+{
+	uint64_t basic[6] = { 0 }, owner = 0;
+	uint32_t errors = 1;
+	uint8_t class[2] = { 0 };
+	int32_t info[2] = { 0 };
+
+	alarm(10);
+	close(fd);
+	fd = open(GLASSBONE_DEVICE_PATH, O_RDWR | O_CLOEXEC);
+	CHECK(fd >= 0);
+	operation(GB_HANDLE_OP_ADOPT_CHILD, ticket, 0, 0);
+	register_image();
+	CHECK(CALL("NtQueryInformationProcess", CURRENT_PROCESS, 0, PTR(basic), sizeof(basic), 0) == 0);
+	CHECK(basic[5] == (uint64_t)parent * ID_UNIT);
+	CHECK(CALL("NtQueryInformationProcess", CURRENT_PROCESS, 49, PTR(&owner), sizeof(owner), 0) == 0);
+	CHECK(owner == (uint64_t)creator * ID_UNIT);
+	CHECK(CALL("NtQueryEvent", event, 0, PTR(info), sizeof(info), 0) == 0 && info[1] == 1);
+	CHECK(CALL("NtQueryInformationProcess", CURRENT_PROCESS, 18, PTR(class), sizeof(class), 0) == 0);
+	CHECK(class[1] == CLASS_BELOW_NORMAL);
+	CHECK(CALL("NtQueryInformationProcess", CURRENT_PROCESS, 12, PTR(&errors), sizeof(errors), 0) == 0 && !errors);
+	_exit(0);
+}
+
+static void test_other_parent(void)
+{
+	struct gb_child_inheritance request = { 0 };
+	struct gb_handle_op op = { .op = GB_HANDLE_OP_PREPARE_INHERIT, .handle = PTR(&request) };
+	uint64_t event = 0, all = 0, limited = 0;
+	const pid_t creator = getpid();
+	int pair[2], status;
+	pid_t parent, child;
+
+	CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+	parent = fork();
+	CHECK(parent >= 0);
+	if (!parent) {
+		close(pair[0]);
+		other_parent(pair[1]);
+	}
+	close(pair[1]);
+	CHECK(recv(pair[0], &event, sizeof(event), 0) == sizeof(event));
+	CHECK(open_by_id("NtOpenProcess", parent, 0, PROCESS_LIMITED, &limited) == 0);
+	CHECK(open_by_id("NtOpenProcess", parent, 0, PROCESS_ALL, &all) == 0);
+	op.parent = limited;
+	CHECK(!ioctl(fd, GLASSBONE_IOC_HANDLE, &op) && op.nt_status == ACCESS_DENIED);
+	op.parent = all;
+	op.handle = PTR(&request);
+	CHECK(!ioctl(fd, GLASSBONE_IOC_HANDLE, &op) && !op.nt_status);
+	child = fork();
+	CHECK(child >= 0);
+	if (!child)
+		child_of_another((int)op.handle, creator, parent, event);
+	close((int)op.handle);
+	CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+	close(pair[0]);
+	CHECK(waitpid(parent, &status, 0) == parent && WIFEXITED(status) && !WEXITSTATUS(status));
+	op.handle = PTR(&request);
+	CHECK(!ioctl(fd, GLASSBONE_IOC_HANDLE, &op) && op.nt_status == PROCESS_ENDS);
+	operation(GB_HANDLE_OP_CLOSE, limited, 0, 0);
+	operation(GB_HANDLE_OP_CLOSE, all, 0, 0);
+}
+
 int main(void)
 {
 	uint64_t token, first_id, parent_id, zero_id, one_id;
@@ -566,9 +656,10 @@ int main(void)
 	CHECK(reap_last());
 	CHECK(reap_last());
 	test_protection();
+	test_other_parent();
 	test_kinship();
 	test_child_and_impersonation_tokens();
 	close(fd);
-	puts("ps_child: PASS (inherited slot reuse, token checks, single use, concurrent sessions 0/1, descendant, protection)");
+	puts("ps_child: PASS (inherited slot reuse, token checks, single use, concurrent sessions 0/1, descendant, protection, another parent)");
 	return 0;
 }

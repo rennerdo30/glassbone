@@ -204,6 +204,8 @@ pub struct GbHandleOp {
     pub source_pid: u32,
     /// GB_HANDLE_OP_DUPLICATE: `GB_DUPLICATE_*`.
     pub options: u32,
+    /// GB_HANDLE_OP_PREPARE_CHILD and _INHERIT: the process the child belongs to (0: this process).
+    pub parent: u64,
 }
 
 /// Boots the kernel on a Windows installation: the machine hives of
@@ -884,7 +886,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbImageSetEntry>(), 152);
         assert_eq!(core::mem::size_of::<GbImageAlias>(), 256);
         assert_eq!(core::mem::size_of::<GbLoadImageSet>(), 48);
-        assert_eq!(core::mem::size_of::<GbHandleOp>(), 40);
+        assert_eq!(core::mem::size_of::<GbHandleOp>(), 48);
         assert_eq!(core::mem::size_of::<GbChildInheritance>(), 24);
         assert_eq!(core::mem::size_of::<GbServiceLookup>(), 72);
         assert_eq!(core::mem::size_of::<GbServiceCall>(), 152);

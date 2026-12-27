@@ -2,6 +2,10 @@
 /* Initial process identity travels across fork/exec in a single-use file.
  * The creator resolves token handles and checks privileges in its own context.
  * Only a direct child can consume the file, before its first image notification.
+ *
+ * A creator may name another process as the parent (Appinfo does so for programs that run with more rights). As on
+ * Windows 11 token, handles, jobs, priority and error mode are then those of that process, and only the environment,
+ * the standard handles and the parameters come from the creator.
  */
 #include <linux/anon_inodes.h>
 #include <linux/file.h>
@@ -121,7 +125,7 @@ struct file *gb_child_prepare(struct gb_handle_op *op)
 {
 	struct gb_child_identity *c;
 	struct file *file;
-	PEPROCESS proc = gb_ps_current_process();
+	PEPROCESS proc = gb_ps_current_process(), from;
 	bool create = op->options & GB_PROCESS_CREATE_SESSION;
 	bool inherit = op->op == GB_HANDLE_OP_PREPARE_INHERIT;
 	struct gb_child_inheritance request = { .token = op->handle };
@@ -153,15 +157,15 @@ struct file *gb_child_prepare(struct gb_handle_op *op)
 	if (!c)
 		return NULL;
 	c->parent = get_pid(task_tgid(current));
-	if (!gb_ps_reference(proc)) {
-		op->nt_status = STATUS_PROCESS_IS_TERMINATING;
+	op->nt_status = gb_ps_reference_parent((HANDLE)(uintptr_t)op->parent, &from);
+	if (!NT_SUCCESS(op->nt_status))
 		goto fail;
-	}
-	c->parent_process = proc;
+	c->parent_process = from;
+	op->nt_status = STATUS_INSUFFICIENT_RESOURCES;
 	c->protection = (u8)op->access;
 	c->breakaway = op->options & GB_PROCESS_CREATE_BREAKAWAY;
 	if (c->breakaway) {
-		op->nt_status = gb_ps_job_check_breakaway(proc);
+		op->nt_status = gb_ps_job_check_breakaway(from);
 		if (!NT_SUCCESS(op->nt_status))
 			goto fail;
 		op->nt_status = STATUS_INSUFFICIENT_RESOURCES;
@@ -172,7 +176,7 @@ struct file *gb_child_prepare(struct gb_handle_op *op)
 			goto fail;
 	}
 	c->sid = create ? c->session->id : U32_MAX;
-	op->nt_status = gb_se_prepare_child_token(proc, (HANDLE)(uintptr_t)request.token,
+	op->nt_status = gb_se_prepare_child_token(from, (HANDLE)(uintptr_t)request.token,
 						   &c->sid, &c->token);
 	if (!NT_SUCCESS(op->nt_status))
 		goto fail;
@@ -181,7 +185,7 @@ struct file *gb_child_prepare(struct gb_handle_op *op)
 		goto fail;
 	}
 	if (!create) {
-		c->session = gb_ps_get_child_session(proc);
+		c->session = gb_ps_get_child_session(from);
 		if (c->session && c->session->id != c->sid) {
 			gb_child_session_put(c->session);
 			c->session = NULL;
@@ -190,7 +194,7 @@ struct file *gb_child_prepare(struct gb_handle_op *op)
 			c->session = gb_session_acquire(c->sid, false);
 	}
 	if (inherit) {
-		op->nt_status = gb_ob_capture_inheritance(proc, request.handles, request.count,
+		op->nt_status = gb_ob_capture_inheritance(from, request.handles, request.count,
 							  &c->inheritance);
 		if (!NT_SUCCESS(op->nt_status))
 			goto fail;
@@ -243,6 +247,7 @@ void gb_child_adopt(struct gb_handle_op *op)
 	if (NT_SUCCESS(op->nt_status))
 		op->nt_status = gb_ps_job_inherit(c->parent_process, proc, c->breakaway);
 	if (NT_SUCCESS(op->nt_status)) {
+		gb_ps_inherit_attributes(proc, c->parent_process);
 		gb_ps_set_child_session(proc, c->session);
 		gb_ps_set_protection(proc, c->protection);
 		op->kind = c->sid;

@@ -297,6 +297,15 @@ Service, for example, ends at once when it is not protected.
 - Linux is outside of this. Its root user can read every process.
 - `samples/ps_child` tests the rules.
 
+#### A parent that is not the creator
+
+`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` names the process that a new one belongs to (`nt_child.c`). Appinfo starts programs
+with more rights that way, for the program that asked. Token, handles, jobs, priority class and error mode come from the
+parent then; environment, parameters and standard handles from the creator, whom csrss still asks for
+(`ProcessConsoleHostProcess`). win32k looks at the parent, too: a new window may only come to the front if the parent of
+its program had that right. Without this Task Manager and the question of UAC opened behind other windows. Not done: the
+processor mask, which no process has yet.
+
 #### Shell programs
 
 Only a shell program may put windows into the bands above normal windows, where the taskbar and

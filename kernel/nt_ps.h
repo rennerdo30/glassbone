@@ -354,6 +354,10 @@ bool gb_ps_mark_wnf_active(PEPROCESS process);
 u32  gb_ps_process_session_id(PEPROCESS process);
 void gb_ps_set_process_session_id(PEPROCESS process, u32 session_id);
 struct gb_child_session *gb_ps_get_child_session(PEPROCESS process);
+/* The process that a new one is to belong to: @parent, or the caller for NULL. Referenced. */
+NTSTATUS gb_ps_reference_parent(HANDLE parent, PEPROCESS *out);
+/* What a new process takes from the one it belongs to, besides token, handles, jobs and session */
+void gb_ps_inherit_attributes(PEPROCESS child, PEPROCESS parent);
 void gb_ps_set_child_session(PEPROCESS process, struct gb_child_session *session);
 
 /* Whether W32 ProcessCallout(create) has run for this process (independent of NtUserProcessConnect). */
