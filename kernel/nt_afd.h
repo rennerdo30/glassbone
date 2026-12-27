@@ -61,6 +61,22 @@ unsigned int gb_afd_cancel(struct gb_afd *ep, bool (*match)(struct gb_afd_reques
 void gb_afd_release_request(struct gb_afd_request *r); /* what nt_afd.c allocated for it */
 NTSTATUS gb_file_afd_get(HANDLE h, PVOID *ref, struct gb_afd **ep);
 
+/* A socket in the tables of connections and ports (\Device\Nsi) */
+#define GB_AFD_INET_BYTES 28U /* SOCKADDR_INET */
+struct gb_afd_entry {
+	u8 local[GB_AFD_INET_BYTES], peer[GB_AFD_INET_BYTES];
+	u32 state; /* MIB_TCP_STATE */
+	bool both; /* takes connections of IPv4, too */
+	bool scaled;
+	u8 send_scale, receive_scale;
+	u32 process;
+	u32 since; /* it is in this state, in milliseconds */
+	u64 made;  /* when, as Windows counts time */
+};
+#define GB_AFD_LISTENS 2U /* MIB_TCP_STATE_LISTEN */
+/* All open sockets of TCP or UDP of Windows programs. The caller frees the list (kvfree). */
+int gb_afd_snapshot(bool tcp, struct gb_afd_entry **list, u32 *count);
+
 /* nt_afd_sort.c */
 struct sockaddr_storage;
 int gb_afd_source_address(struct sockaddr_storage *a, int length);

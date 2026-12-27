@@ -431,7 +431,9 @@ the moment of the question. The layouts and the refusals are measured on Windows
 - These calls are local RPC (`nt_lrpc.c`, on Windows `msrpc.sys`): the kernel asks the endpoint mapper for
   the port of an interface, connects, binds, and sends its parameters in NDR. The layouts are measured
   between `rpcrt4` and `rpcrt4` on Windows 11. Parameters and answers have to fit into one message.
-- Not done: changes to the network, multicast addresses, neighbours and open connections.
+- The tables of TCP connections and UDP ports have the sockets of Windows programs (`gb_afd_snapshot`), with the
+  program that made them. Programs look up there who connects to them. Sockets of Linux are not in them.
+- Not done: changes to the network, multicast addresses and neighbours.
 
 ### K7: sections, mapped views, and files
 

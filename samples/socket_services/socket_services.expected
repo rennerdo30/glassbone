@@ -445,3 +445,26 @@ try 253 times: 00000000
 try 254 times: 00000000
 try 255 times: 00000000
 of a connection: c0000184 c0000184
+== tables
+listeners: 00000000
+  port 0: family 2 address ends with 1, peer family 2 port none, state 2 1 6, of this program, one family
+  port 1: family 23 address ends with 0, peer family 23 port none, state 2 1 6, of this program, both families
+connections: 00000000
+  port 0: family 2 address ends with 1, peer family 2 port ours, state 5 1 0, of this program, one family
+  port 1: family 2 address ends with 1, peer family 2 port ours, state 5 1 0, of this program, one family
+both: 00000000
+  port 0: family 2 address ends with 1, peer family 2 port none, state 2 1 6, of this program, one family
+  port 1: family 23 address ends with 0, peer family 23 port none, state 2 1 6, of this program, both families
+ports: 00000000
+  port 0: family 2 address ends with 1, peer family 0 port none, state 0 0 0, of this program, one family
+  port 1: family 23 address ends with 0, peer family 0 port none, state 0 0 0, of this program, one family
+  port 2: family 2 address ends with 1, peer family 2 port ours, state 0 0 0, of this program, one family
+no room: 00000105
+one side finishes: 00000000
+after one side has finished: 00000000
+  port 0: family 2 address ends with 1, peer family 2 port ours, state 7 1 0, of this program, one family
+  port 1: family 2 address ends with 1, peer family 2 port ours, state 8 1 0, of this program, one family
+after the end: 00000000
+small parts: c0000023 c0000023
+large parts: 00000000
+a wrong key: c000000d

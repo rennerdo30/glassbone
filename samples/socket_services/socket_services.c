@@ -1211,6 +1211,128 @@ static void wishes(void)
 	shut(h);
 }
 
+/* ---- The tables of connections and ports ---- */
+
+#define TABLE_ROWS 2000
+static struct {
+	uint8_t key[TABLE_ROWS][56], dynamic[TABLE_ROWS][32], fixed[TABLE_ROWS][32];
+} g_table;
+
+static uint32_t ask_table(uint32_t module, uint32_t table, uint32_t key, uint32_t dynamic, uint32_t fixed, uint64_t *count)
+{
+	struct { uint64_t data; uint32_t size, pad; } none = { 0, 0, 0 };
+	const uint32_t id[6] = { 24, 1, 0xeb004a00U + module, 0x11d49b1aU, 0x50002391U, 0xbc597704U };
+	struct {
+		uint64_t unknown[2], module, table;
+		uint32_t store, action;
+		struct { uint64_t data; uint32_t size, pad; } part[4];
+		uint64_t count;
+	} ask = { { 0, 0 }, PTR(id), table, 1, 1, { { PTR(g_table.key), key, 0 }, { none.data, 0, 0 },
+		  { dynamic ? PTR(g_table.dynamic) : 0, dynamic, 0 }, { fixed ? PTR(g_table.fixed) : 0, fixed, 0 } }, *count };
+	const uint32_t access = g_access;
+	struct iosb io;
+	uint64_t nsi;
+	uint32_t st;
+
+	g_access = 0x100000;
+	st = open_raw(&nsi, "\\Device\\Nsi", 0, 0, &io);
+	g_access = access;
+	if (st >> 31)
+		return st;
+	fresh(6);
+	st = settled(6, control(nsi, 6, 0x12001bU, &ask, sizeof(ask), &ask, sizeof(ask)));
+	*count = ask.count;
+	shut(nsi);
+	return st;
+}
+
+/* The rows whose own port is one of ours, in the order of our ports */
+static void show_table(const char *what, uint32_t module, uint32_t table, const uint16_t *ports, uint32_t n)
+{
+	const uint32_t key = module == 2 ? 28 : 56, dynamic = module == 2 ? 32 : 24;
+	uint64_t count = TABLE_ROWS;
+	const uint32_t st = ask_table(module, table, key, dynamic, 32, &count);
+	uint32_t i, k, p, v[8], pid;
+
+	say("%s: %08x", what, st);
+	for (p = 0; !(st >> 31) && p < n; p++)
+		for (i = 0; i < count && i < TABLE_ROWS; i++) {
+			const uint8_t *row = g_table.key[0] + i * key, *peer = module == 2 ? g_table.dynamic[0] + i * dynamic : row + 28;
+			uint16_t port, to;
+
+			memcpy(&port, row + 2, 2);
+			memcpy(&to, peer + 2, 2);
+			if (port != ports[p])
+				continue;
+			for (k = 0; k < n && ports[k] != to; k++)
+				;
+			memcpy(v, module == 2 ? g_table.fixed[0] + i * 32 : g_table.dynamic[0] + i * dynamic, module == 2 ? 32 : 24);
+			memcpy(&pid, g_table.fixed[0] + i * 32 + (module == 2 ? 0 : 12), 4);
+#ifdef _WIN32
+			pid = pid == GetCurrentProcessId();
+#else
+			pid = pid == (uint32_t)getpid() * 4;
+#endif
+			say("  port %u: family %u address ends with %u, peer family %u port %s, state %u %u %u, %s, %s", p, row[0],
+			    row[0] == V4 ? row[7] : row[23], peer[0], !to ? "none" : k < n ? "ours" : "?", module == 2 ? 0 : v[0],
+			    module == 2 ? 0 : v[1], module == 2 ? 0 : v[3], pid ? "of this program" : "OF ANOTHER PROGRAM",
+			    module != 2 && g_table.fixed[0][i * 32 + 3] ? "both families" : "one family");
+		}
+}
+
+static void tables(void)
+{
+	uint64_t a, b, listener = sock(V4, STREAM), both = sock(V6, STREAM), bound = sock(V4, STREAM), c = sock(V4, DATAGRAM),
+		 d = sock(V6, DATAGRAM), e = sock(V4, DATAGRAM), count;
+	struct address at[8] = { { 0 } }, any = { 0 };
+	uint16_t ports[8];
+	uint32_t zero = 0, i;
+
+	say("== tables");
+	at[0] = at[2] = at[3] = at[5] = loopback(0);
+	any.family = V6;
+	at[1] = at[4] = any;
+	transport(both, 1, 41, 27, &zero, 4, 0, 0); /* IPV6_V6ONLY off */
+	bind_to(listener, &at[0], 2);
+	bind_to(both, &at[1], 2);
+	bind_to(bound, &at[2], 2);
+	bind_to(c, &at[3], 2);
+	bind_to(d, &at[4], 2);
+	bind_to(e, &at[5], 2);
+	listen_on(listener, 5);
+	listen_on(both, 5);
+	connect_to(e, &at[3]);
+	pair(&a, &b, NULL);
+	fresh(0);
+	settled(0, control(a, 0, ADDRESS, 0, 0, &at[6], SIZE_V4));
+	fresh(0);
+	settled(0, control(b, 0, ADDRESS, 0, 0, &at[7], SIZE_V4));
+	for (i = 0; i < 8; i++)
+		ports[i] = at[i].port;
+	show_table("listeners", 3, 5, ports, 3);
+	show_table("connections", 3, 4, ports + 6, 2);
+	show_table("both", 3, 3, ports, 3);
+	show_table("ports", 2, 1, ports + 3, 3);
+	count = 1;
+	say("no room: %08x", ask_table(3, 3, 56, 24, 32, &count));
+	disconnect("one side finishes", a, 1);
+	until(b, END_OF_DATA);
+	show_table("after one side has finished", 3, 4, ports + 6, 2);
+	shut(a);
+	shut(b);
+	shut(listener);
+	show_table("after the end", 3, 5, ports, 1);
+	count = TABLE_ROWS;
+	say("small parts: %08x %08x", ask_table(3, 3, 56, 20, 32, &count), ask_table(3, 3, 56, 24, 28, &count));
+	say("large parts: %08x", ask_table(3, 3, 56, 32, 32, &count));
+	say("a wrong key: %08x", ask_table(3, 3, 60, 24, 32, &count));
+	shut(both);
+	shut(bound);
+	shut(c);
+	shut(d);
+	shut(e);
+}
+
 /* ---- Handles with less than all rights ---- */
 
 static void rights(void)
@@ -2009,6 +2131,7 @@ int main(int argc, char **argv)
 	super();
 	sorting();
 	wishes();
+	tables();
 	if (!g_expected)
 		return 0;
 	printf("socket_services: %u lines as on Windows, %u different\n", g_same, g_different);

@@ -281,6 +281,7 @@ void gb_net_free(struct gb_net_info *info)
 	kfree(info->cards);
 	kfree(info->addresses);
 	kfree(info->routes);
+	kvfree(info->sockets);
 	memset(info, 0, sizeof(*info));
 }
 

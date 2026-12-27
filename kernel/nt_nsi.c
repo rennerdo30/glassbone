@@ -23,6 +23,7 @@
 #include <linux/uaccess.h>
 #include <net/flow.h>
 #include <net/ipv6.h>
+#include "nt_afd.h"
 #include "nt_exports.h"
 #include "nt_lrpc.h"
 #include "nt_netinfo.h"
@@ -294,7 +295,7 @@ struct row {
 };
 
 /* Which list of the network a table shows */
-enum source { NOTHING, CARDS, ADDRESSES, ROUTES };
+enum source { NOTHING, CARDS, ADDRESSES, ROUTES, SOCKETS };
 
 struct table {
 	u8 module;
@@ -600,6 +601,55 @@ static void fill_announced_servers(const struct table *table, const struct gb_ne
 	*(u64 *)row->part[KEY] = card_luid(&info->cards[entry]);
 }
 
+/* Connections and listeners of TCP, ports of UDP */
+struct connection_key {
+	u8 local[GB_AFD_INET_BYTES], peer[GB_AFD_INET_BYTES];
+};
+struct connection_dynamic {
+	u32 state, alive, unknown;
+	u32 offload; /* 6 where there is no connection */
+	u32 since;   /* milliseconds */
+	u32 pad;
+};
+struct connection_static {
+	u8 scaled, unknown[2], both;
+	u32 send_scale, receive_scale;
+	u32 process;
+	u64 made, module;
+};
+struct port_dynamic {
+	u8 peer[GB_AFD_INET_BYTES];
+	u32 unknown;
+};
+struct port_static {
+	u32 process, unknown;
+	u64 made, module, unknown2;
+};
+
+static void fill_connection(const struct table *table, const struct gb_net_info *info, u32 entry, struct row *row)
+{
+	const struct gb_afd_entry *e = &info->sockets[entry];
+	const bool listens = e->state == GB_AFD_LISTENS;
+	struct connection_key *key = (struct connection_key *)row->part[KEY];
+
+	memcpy(key->local, e->local, sizeof(key->local));
+	memcpy(key->peer, e->peer, sizeof(key->peer));
+	*(struct connection_dynamic *)row->part[DYNAMIC] = (struct connection_dynamic){
+		.state = e->state, .alive = 1, .offload = listens ? 6 : 0, .since = e->since };
+	*(struct connection_static *)row->part[STATIC] = (struct connection_static){
+		.scaled = e->scaled, .both = e->both, .send_scale = e->send_scale, .receive_scale = e->receive_scale,
+		.process = e->process, .made = e->made };
+}
+
+static void fill_port(const struct table *table, const struct gb_net_info *info, u32 entry, struct row *row)
+{
+	const struct gb_afd_entry *e = &info->sockets[entry];
+
+	memcpy(row->part[KEY], e->local, sizeof(e->local));
+	memcpy(((struct port_dynamic *)row->part[DYNAMIC])->peer, e->peer, sizeof(e->peer));
+	*(struct port_static *)row->part[STATIC] = (struct port_static){ .process = e->process, .made = e->made };
+}
+
 /* ---- Tables ---- */
 
 enum nsi_module { IPV4 = 0x00, IPV6 = 0x01, UDP = 0x02, TCP = 0x03, NDIS = 0x11 };
@@ -616,6 +666,10 @@ static const struct module_id any_module = {
 	.guid = { 0xeb004a00U, 0x9b1a, 0x11d4, { 0x91, 0x23, 0x00, 0x50, 0x04, 0x77, 0x59, 0xbc } },
 };
 
+#define TABLE_CONNECTIONS_ALL 3U /* with the listeners */
+#define TABLE_CONNECTIONS     4U
+#define TABLE_LISTENERS       5U
+
 static const struct table tables[] = {
 	{ NDIS, 0, false, CARDS, { 8, sizeof(struct card_rw), sizeof(struct card_dynamic), sizeof(struct card_static) }, fill_card },
 	{ NDIS, 1, false, CARDS, { 8, 0, sizeof(struct brief_dynamic), sizeof(struct brief_static) }, fill_brief },
@@ -627,17 +681,17 @@ static const struct table tables[] = {
 	{ IPV4, 16, false, ROUTES, { sizeof(struct route4_key), sizeof(struct route_rw), sizeof(struct route4_dynamic), sizeof(struct route_static) }, fill_route },
 	{ IPV6, 16, true, ROUTES, { sizeof(struct route6_key), sizeof(struct route_rw), sizeof(struct route6_dynamic), sizeof(struct route_static) }, fill_route },
 	{ IPV6, 33, true, CARDS, { 8, 0, ANNOUNCED_SERVERS_SIZE, 0 }, fill_announced_servers },
-	/* Always empty: anycast and multicast addresses, neighbours, open connections and ports */
+	{ UDP, 1, false, SOCKETS, { GB_AFD_INET_BYTES, 0, sizeof(struct port_dynamic), sizeof(struct port_static) }, fill_port },
+	{ TCP, TABLE_CONNECTIONS_ALL, false, SOCKETS, { sizeof(struct connection_key), 0, sizeof(struct connection_dynamic), sizeof(struct connection_static) }, fill_connection },
+	{ TCP, TABLE_CONNECTIONS, false, SOCKETS, { sizeof(struct connection_key), 0, sizeof(struct connection_dynamic), sizeof(struct connection_static) }, fill_connection },
+	{ TCP, TABLE_LISTENERS, false, SOCKETS, { sizeof(struct connection_key), 0, sizeof(struct connection_dynamic), sizeof(struct connection_static) }, fill_connection },
+	/* Always empty: anycast and multicast addresses, neighbours */
 	{ IPV4, 8, false, NOTHING, { 16, 0, 0, 0 } },
 	{ IPV6, 8, true, NOTHING, { 24, 0, 0, 0 } },
 	{ IPV4, 9, false, NOTHING, { 16, 0, 12, 4 } },
 	{ IPV6, 9, true, NOTHING, { 24, 0, 12, 4 } },
 	{ IPV4, 11, false, NOTHING, { 24, 32, 16, 4 } },
 	{ IPV6, 11, true, NOTHING, { 32, 32, 16, 4 } },
-	{ UDP, 1, false, NOTHING, { 28, 0, 32, 32 } },
-	{ TCP, 3, false, NOTHING, { 56, 0, 0, 0 } },
-	{ TCP, 4, false, NOTHING, { 56, 0, 0, 0 } },
-	{ TCP, 5, false, NOTHING, { 56, 0, 0, 0 } },
 };
 
 /*
@@ -750,9 +804,19 @@ static u32 lists_for(enum source source)
 	return source == ADDRESSES ? GB_NET_ADDRESSES : source == ROUTES ? GB_NET_ROUTES : 0;
 }
 
+static int read_lists(const struct table *table, struct gb_net_info *info)
+{
+	if (table->source != SOCKETS)
+		return gb_net_read(info, lists_for(table->source));
+	memset(info, 0, sizeof(*info));
+	return gb_afd_snapshot(table->module == TCP, &info->sockets, &info->socket_count);
+}
+
 static u32 entry_count(const struct table *table, const struct gb_net_info *info)
 {
 	switch (table->source) {
+	case SOCKETS:
+		return info->socket_count;
 	case CARDS:
 		return info->card_count;
 	case ADDRESSES:
@@ -767,6 +831,8 @@ static u32 entry_count(const struct table *table, const struct gb_net_info *info
 /* One list holds the entries of both protocols. */
 static bool entry_belongs(const struct table *table, const struct gb_net_info *info, u32 entry)
 {
+	if (table->source == SOCKETS && table->module == TCP && table->number != TABLE_CONNECTIONS_ALL)
+		return (info->sockets[entry].state == GB_AFD_LISTENS) == (table->number == TABLE_LISTENERS);
 	if (table->source == ADDRESSES)
 		return info->addresses[entry].v6 == table->v6;
 	return table->source != ROUTES || info->routes[entry].v6 == table->v6;
@@ -827,7 +893,7 @@ static NTSTATUS check_sizes(const struct table *table, const struct part_request
 			continue;
 		if (wanted[i].size < table->sizes[i])
 			return STATUS_BUFFER_TOO_SMALL;
-		if (wanted[i].size > table->sizes[i])
+		if (wanted[i].size > table->sizes[i] && table->source != SOCKETS)
 			return STATUS_WRONG_SIZE;
 	}
 	return STATUS_SUCCESS;
@@ -839,7 +905,7 @@ static NTSTATUS copy_row(const struct table *table, const struct row *row, const
 	int i;
 
 	for (i = first; i < PARTS; i++)
-		if (wanted[i].size && copy_to_user(u64_to_user_ptr(wanted[i].data + at * table->sizes[i]), row->part[i],
+		if (wanted[i].size && copy_to_user(u64_to_user_ptr(wanted[i].data + at * wanted[i].size), row->part[i],
 						   table->sizes[i]))
 			return STATUS_ACCESS_VIOLATION;
 	return STATUS_SUCCESS;
@@ -893,7 +959,7 @@ static NTSTATUS answer_list(u64 in, u32 in_size, u64 out, u64 *used)
 	if (!row_init(table, &row))
 		return STATUS_INSUFFICIENT_RESOURCES;
 	if (table->source != NOTHING && ask.about.store) {
-		if (gb_net_read(&info, lists_for(table->source))) {
+		if (read_lists(table, &info)) {
 			kfree(row.part[KEY]);
 			return STATUS_INSUFFICIENT_RESOURCES;
 		}
@@ -960,7 +1026,7 @@ static NTSTATUS find_row(const struct table *table, u64 key, struct row *row)
 	if (table->source == NOTHING)
 		return st;
 	clean_key(table, wanted);
-	if (!row_init(table, row) || gb_net_read(&info, lists_for(table->source)))
+	if (!row_init(table, row) || read_lists(table, &info))
 		return STATUS_INSUFFICIENT_RESOURCES;
 	if (find_entry(table, &info, wanted, row))
 		st = STATUS_SUCCESS;
@@ -1692,6 +1758,8 @@ NTSTATUS gb_nsi_ioctl(PVOID file, u32 code, u64 in, u32 in_size, u64 out, u32 ou
 	BUILD_BUG_ON(sizeof(struct way4) != 0x68 || sizeof(struct way6) != 0x98);
 	BUILD_BUG_ON(sizeof(struct value_request) != 0x50 || sizeof(struct wait_request) != 0x28);
 	BUILD_BUG_ON(sizeof(struct registration_request) != 0x48 || sizeof(struct deregistration_request) != 0x28);
+	BUILD_BUG_ON(sizeof(struct connection_dynamic) != 24 || sizeof(struct connection_static) != 32);
+	BUILD_BUG_ON(sizeof(struct port_dynamic) != 32 || sizeof(struct port_static) != 32);
 	BUILD_BUG_ON(sizeof(service_sid) != 32);
 	BUILD_BUG_ON(sizeof(struct card_rw) + sizeof(struct card_dynamic) + sizeof(struct card_static) + 32 > LARGEST_ROW);
 

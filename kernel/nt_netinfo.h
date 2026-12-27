@@ -48,11 +48,14 @@ struct gb_net_route {
 	u32 metric;
 };
 
+struct gb_afd_entry;
 struct gb_net_info {
 	struct gb_net_card *cards;
 	struct gb_net_address *addresses;
 	struct gb_net_route *routes;
 	u32 card_count, address_count, route_count;
+	struct gb_afd_entry *sockets; /* of Windows programs, instead of the rest */
+	u32 socket_count;
 };
 
 /* The lists: which to read besides the cards, and which have changed */

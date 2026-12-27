@@ -144,9 +144,17 @@ struct afd_option_value {
 };
 
 #define AFD_KEPT_OPTIONS 32U
+#define AFD_TIME_1970 116444736000000000ULL /* in hundreds of nanoseconds since 1601 */
+
+static DEFINE_SPINLOCK(afd_all_lock);
+static LIST_HEAD(afd_all); /* every socket, until its memory is freed */
+static u32 afd_all_count;
 
 struct gb_afd {
 	struct kref refs;
+	struct list_head all;
+	u32 process; /* that made it */
+	u64 made;    /* its connection, when it was accepted */
 	bool helper;
 	struct socket *sock;
 	struct file *file;
@@ -382,6 +390,12 @@ static void afd_release(struct kref *refs)
 {
 	struct gb_afd *ep = container_of(refs, struct gb_afd, refs);
 
+	spin_lock(&afd_all_lock);
+	if (!list_empty(&ep->all)) {
+		list_del(&ep->all);
+		afd_all_count--;
+	}
+	spin_unlock(&afd_all_lock);
 	kvfree(ep->context);
 	kfree(ep);
 }
@@ -439,6 +453,7 @@ static int afd_use_socket(struct gb_afd *ep, struct socket *sock)
 		return PTR_ERR(file);
 	afd_drop_socket(ep);
 	ep->sock = sock;
+	ep->made = ktime_get_real_ns() / 100 + AFD_TIME_1970;
 	ep->file = file;
 	init_waitqueue_func_entry(&ep->wait, afd_wake);
 	add_wait_queue(&sock->wq.wait, &ep->wait);
@@ -514,6 +529,7 @@ NTSTATUS gb_afd_open(struct gb_afd **out, bool helper, u64 ea, u32 len)
 	if (!ep)
 		return STATUS_NO_MEMORY;
 	kref_init(&ep->refs);
+	INIT_LIST_HEAD(&ep->all);
 	mutex_init(&ep->lock);
 	for (i = 0; i < AFD_QUEUES; i++)
 		INIT_LIST_HEAD(&ep->queue[i]);
@@ -541,6 +557,11 @@ NTSTATUS gb_afd_open(struct gb_afd **out, bool helper, u64 ea, u32 len)
 		return afd_error(err);
 	}
 	afd_set_standards(ep);
+	ep->process = (u32)(uintptr_t)gb_ps_process_id(gb_ps_current_process());
+	spin_lock(&afd_all_lock);
+	list_add_tail(&ep->all, &afd_all);
+	afd_all_count++;
+	spin_unlock(&afd_all_lock);
 	*out = ep;
 	return STATUS_SUCCESS;
 }
@@ -2703,6 +2724,105 @@ NTSTATUS gb_afd_control(struct gb_afd *ep, const u64 *a, struct gb_afd_request *
 				    (u32)a[5], (u32)a[7], (u32)a[9], !!a[2], !!a[1], ep->helper, !!a[3], (u32)st,
 				    st == STATUS_PENDING ? 0 : *info);
 	return st;
+}
+
+/* ---- Tables of connections and ports ---- */
+
+/* SOCKADDR_INET. A connection of IPv4 over a socket of IPv6 is one of IPv4. */
+static void afd_inet(u8 *to, const struct sockaddr_storage *from)
+{
+	const struct sockaddr_in6 *six = (const void *)from;
+	struct sockaddr_in four = { .sin_family = AF_INET, .sin_port = six->sin6_port };
+	struct sockaddr_storage a = *from;
+
+	BUILD_BUG_ON(sizeof(*six) != GB_AFD_INET_BYTES);
+	memset(to, 0, GB_AFD_INET_BYTES);
+	if (from->ss_family == AF_INET6 && ipv6_addr_v4mapped(&six->sin6_addr)) {
+		four.sin_addr.s_addr = six->sin6_addr.s6_addr32[3];
+		memcpy(to, &four, sizeof(four));
+		return;
+	}
+	afd_windows_address(&a);
+	memcpy(to, &a, afd_address_length(from));
+}
+
+static u32 afd_tcp_state(const struct sock *sk)
+{
+	switch (READ_ONCE(sk->sk_state)) {
+	case TCP_LISTEN: return GB_AFD_LISTENS;
+	case TCP_SYN_SENT: return 3;
+	case TCP_SYN_RECV: return 4;
+	case TCP_ESTABLISHED: return 5;
+	case TCP_FIN_WAIT1: return 6;
+	case TCP_FIN_WAIT2: return 7;
+	case TCP_CLOSE_WAIT: return 8;
+	case TCP_CLOSING: return 9;
+	case TCP_LAST_ACK: return 10;
+	default: return 0; /* not in the table: Windows lists no socket that is only bound */
+	}
+}
+
+static bool afd_describe(struct gb_afd *ep, bool tcp, struct gb_afd_entry *e)
+{
+	struct sockaddr_storage local = {}, peer = {};
+	struct sock *sk;
+
+	memset(e, 0, sizeof(*e));
+	if (!ep->sock || ep->type != (tcp ? SOCK_STREAM : SOCK_DGRAM) || !ep->bound)
+		return false;
+	sk = ep->sock->sk;
+	if (tcp) {
+		e->state = afd_tcp_state(sk);
+		if (!e->state)
+			return false;
+	}
+	if (kernel_getsockname(ep->sock, (struct sockaddr *)&local) < 0)
+		return false;
+	afd_inet(e->local, &local);
+	if (kernel_getpeername(ep->sock, (struct sockaddr *)&peer) >= 0)
+		afd_inet(e->peer, &peer);
+	else if (tcp)
+		memcpy(e->peer, e->local, sizeof(u16)); /* the family */
+	e->both = e->state == GB_AFD_LISTENS && ep->linux_family == AF_INET6 && !ipv6_only_sock(sk);
+	if (tcp && e->state != GB_AFD_LISTENS) {
+		e->scaled = tcp_sk(sk)->rx_opt.wscale_ok;
+		e->send_scale = tcp_sk(sk)->rx_opt.snd_wscale;
+		e->receive_scale = tcp_sk(sk)->rx_opt.rcv_wscale;
+		e->since = (u32)min_t(time64_t, ktime_get_boottime_seconds() - ep->connected_at, U32_MAX / MSEC_PER_SEC) * MSEC_PER_SEC;
+	}
+	e->process = ep->process;
+	e->made = ep->made;
+	return true;
+}
+
+int gb_afd_snapshot(bool tcp, struct gb_afd_entry **list, u32 *count)
+{
+	u32 room = READ_ONCE(afd_all_count) + 16, found = 0, i, n = 0; /* some may come meanwhile */
+	struct gb_afd **every = kvmalloc_array(room, sizeof(*every), GFP_KERNEL);
+	struct gb_afd *ep;
+
+	*count = 0;
+	*list = kvcalloc(room, sizeof(**list), GFP_KERNEL);
+	if (!every || !*list) {
+		kvfree(every);
+		kvfree(*list);
+		*list = NULL;
+		return -ENOMEM;
+	}
+	spin_lock(&afd_all_lock);
+	list_for_each_entry(ep, &afd_all, all)
+		if (n < room && kref_get_unless_zero(&ep->refs))
+			every[n++] = ep;
+	spin_unlock(&afd_all_lock);
+	for (i = 0; i < n; i++) {
+		mutex_lock(&every[i]->lock);
+		found += afd_describe(every[i], tcp, &(*list)[found]);
+		mutex_unlock(&every[i]->lock);
+		kref_put(&every[i]->refs, afd_release);
+	}
+	kvfree(every);
+	*count = found;
+	return 0;
 }
 
 /* ---- The end of a socket ---- */
