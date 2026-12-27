@@ -8,9 +8,8 @@
 
 use super::creation;
 use super::{STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
-use crate::runtime::{WOW64_MODE, kernel_close_handle, kernel_service, kernel_service_call_slice};
+use crate::runtime::{kernel_close_handle, kernel_service, kernel_service_call_slice};
 use crate::startup;
-use core::sync::atomic::Ordering;
 
 pub const LAUNCH_SERVER: u32 = 0x0050_0037;
 
@@ -67,11 +66,8 @@ fn unicode_string(block: &mut [u8], offset: usize, text: &[u16]) -> Result<(), i
 }
 
 fn launch(server: u64, parameters: u64) -> Result<(), i32> {
-    let mut block = if WOW64_MODE.load(Ordering::Relaxed) == 0 {
-        creation::read::<{ startup::SIZE64 }>(parameters)?
-    } else {
-        startup::widen(&creation::read::<{ startup::SIZE32 }>(parameters)?)
-    };
+    // For a 32-bit program wow64.dll asks, also with 64-bit parameters.
+    let mut block = creation::read::<{ startup::SIZE64 }>(parameters)?;
     let console = inheritable(server)?;
     let image = creation::parameters_string(&block, IMAGE_PATH_NAME)?;
     let command: Vec<u16> = format!("{image} {:#x}", console.0).encode_utf16().collect();
