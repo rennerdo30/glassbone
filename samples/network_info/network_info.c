@@ -34,6 +34,7 @@
 #define PENDING            0x00000103U
 #define CANCELLED          0xc0000120U
 #define NOT_FOUND          0xc0000225U
+#define UNREACHABLE        0xc000023cU
 
 #define LIST               0x12001bU
 #define GET_ROW            0x12000fU
@@ -210,15 +211,27 @@ static void test_refusals(void)
 	check(value(NDIS, 2, &none, 4, 2, data, 8, 0) == NAME_NOT_FOUND, "a number without a card");
 	check(value(NDIS, 2, &one, 4, 2, data, 4, 4) == INVALID_PARAMETER, "half a key");
 	check(value(NDIS, 1, &loopback, 8, 2, data, 4, 0x238) == INVALID_PARAMETER, "a value past the end");
+	count = 100;
+	check(list(IPV6, 33, SIZES(8, 0, 0x34c), &count) == INVALID_PARAMETER, "announced name servers have no list");
+	check(row(IPV6, 33, &loopback, SIZES(8, 0, 0x34c)) == SUCCESS && !word(room[2]), "no router announced a name server");
+	check(row(IPV6, 33, &nobody, SIZES(8, 0, 0x34c)) == NOT_FOUND, "nor to a card that is not there");
 	check(value(NDIS, 1, &loopback, 8, 7, data, 4, 0) == INVALID_PARAMETER, "a part that no row has");
 }
 
 static void test_networks(void)
 {
-	uint32_t data[2] = { 9, 9 }, session = 1;
+	const uint32_t session = 1, network = 1, unknown = 2;
+	uint32_t data[4] = { 9, 9 }, identifier[4] = { 0 };
 
 	check(value(NDIS, 8, NULL, 0, 0, data, 4, 0) == SUCCESS && data[0] == 1, "the network of the thread");
-	check(value(NDIS, 7, &session, 4, 0, data, 4, 0) == NAME_NOT_FOUND, "no session has a network of its own");
+	check(value(NDIS, 9, &session, 4, 0, data, 4, 0) == NAME_NOT_FOUND, "no session has a network of its own");
+	check(value(NDIS, 7, &network, 4, 0, identifier, 16, 0x654) == SUCCESS && identifier[0], "the identifier of a network");
+	check(value(NDIS, 7, &unknown, 4, 0, data, 16, 0x654) == NAME_NOT_FOUND, "a network that is not there");
+	data[0] = 9;
+	check(value(NDIS, 11, identifier, 16, 2, data, 4, 0) == SUCCESS && data[0] == network, "back to its number");
+	check(value(NDIS, 11, identifier, 16, 0, data, 4, 0) == INVALID_PARAMETER, "the number is in the fixed part only");
+	identifier[0]++;
+	check(value(NDIS, 11, identifier, 16, 2, data, 4, 0) == NAME_NOT_FOUND, "an identifier without a network");
 	check(row(NDIS, 8, NULL, SIZES(0, 8)) == SUCCESS && word(room[1]) == 1 && !word(room[1] + 4), "both values at once");
 	check(row(NDIS, 8, NULL, SIZES(0, 4)) == BUFFER_TOO_SMALL, "not enough room for both");
 }
@@ -284,6 +297,94 @@ static void test_addresses(void)
 }
 
 /* The way out, as /proc/net/route tells it */
+/* Table 0 of the ip modules: the best way to an address */
+struct way4 {
+	uint32_t network;
+	uint8_t to[4];
+	uint32_t zone;
+	uint8_t from[4];
+	uint32_t from_zone, rest;
+	uint64_t card;
+};
+struct way6 {
+	uint32_t network;
+	uint8_t to[16];
+	uint32_t zone;
+	uint8_t from[16];
+	uint32_t from_zone, rest;
+	uint64_t card;
+};
+#define WAY4 SIZES(sizeof(struct way4), 0, 0x68)
+#define WAY6 SIZES(sizeof(struct way6), 0, 0x98)
+
+static struct way4 way4(const char *to, const char *from)
+{
+	struct way4 key = { .network = 1 };
+
+	inet_pton(AF_INET, to, key.to);
+	if (from)
+		inet_pton(AF_INET, from, key.from);
+	return key;
+}
+
+/* @gateway, @luid: the default route of Linux, 0 when it has none */
+static void test_ways(uint32_t gateway, uint64_t luid)
+{
+	struct way4 key = way4("127.0.0.1", NULL);
+	struct way6 key6 = { .network = 1, .to = { [15] = 1 } };
+	const uint8_t *got = room[2];
+	char own[INET_ADDRSTRLEN];
+	uint32_t number = 0, i, sum = 0;
+
+	check(row(IPV4, 0, &key, WAY4) == SUCCESS && got[8] == 32 && word(got + 4) == htonl(INADDR_LOOPBACK) &&
+	      word(got + 0x58) == 1 && word(got + 0x60) == htonl(INADDR_LOOPBACK) && got[0x44] == 1, "the way to this machine");
+	check(value(IPV4, 0, &key, sizeof(key), 1, &number, 4, 0x58) == SUCCESS && number == 1, "only the number of its card");
+	check(value(IPV4, 0, &key, sizeof(key), 1, &number, 0x10, 0x60) == INVALID_PARAMETER, "a value past the end of a way");
+	check(value(IPV4, 0, &key, sizeof(key), 0, &number, 4, 0) == NOT_SUPPORTED, "a way has only one part");
+	check(value(IPV4, 0, &key, sizeof(key), 3, &number, 4, 0) == INVALID_PARAMETER, "a part that no way has");
+	check(row(IPV4, 0, &key, SIZES(0x1c, 0, 0x68)) == INVALID_PARAMETER, "half a question for a way");
+	check(row(IPV4, 0, &key, SIZES(0x20, 0, 0x64)) == BUFFER_TOO_SMALL, "not enough room for a way");
+	check(row(IPV4, 0, &key, SIZES(0x20, 0, 0x70)) == SUCCESS, "more room than a way needs");
+	key.network = 2;
+	check(row(IPV4, 0, &key, WAY4) == NOT_FOUND, "a way in a network that is not there");
+	key = way4("127.0.0.53", NULL);
+	check(row(IPV4, 0, &key, WAY4) == SUCCESS && got[8] == 8 && word(got + 0x60) == htonl(INADDR_LOOPBACK) && !got[0x44],
+	      "the way to another address of the loopback card");
+	key = way4("1.1.1.1", "9.9.9.9");
+	check(row(IPV4, 0, &key, WAY4) == NOT_FOUND, "from an address that this machine does not have");
+	key = way4("1.1.1.1", "127.0.0.1");
+	check(row(IPV4, 0, &key, WAY4) == UNREACHABLE, "to others from the loopback address");
+	key = way4("1.1.1.1", NULL);
+	key.card = LOOPBACK_LUID;
+	check(row(IPV4, 0, &key, WAY4) == UNREACHABLE, "to others over the loopback card");
+	key.card = 0x6abcde000000ULL;
+	check(row(IPV4, 0, &key, WAY4) == NOT_FOUND, "over a card that is not there");
+	check(row(IPV6, 0, &key6, WAY6) == SUCCESS && got[0x14] == 128 && word(got + 0x7c) == 1 &&
+	      !memcmp(got + 0x84, key6.to, 16), "the way to this machine with IPv6");
+	if (!luid)
+		return;
+	key = way4("1.1.1.1", NULL);
+	check(row(IPV4, 0, &key, WAY4) == SUCCESS && !got[8] && word(got + 0x28) == gateway && !memcmp(got + 0x18, &luid, 8) &&
+	      word(got + 0x50) == gateway && word(got + 0x60), "the way to others");
+	inet_ntop(AF_INET, got + 0x60, own, sizeof(own));
+	key = way4("0.0.0.0", NULL);
+	check(row(IPV4, 0, &key, WAY4) == SUCCESS && !got[8] && word(got + 0x28) == gateway, "the way to nobody is the same");
+	key = way4(own, NULL);
+	check(row(IPV4, 0, &key, WAY4) == SUCCESS && got[8] == 32 && !memcmp(got + 0x18, &luid, 8) &&
+	      !memcmp(got + 0x60, key.to, 4), "the way to the own address");
+	key = way4("1.1.1.1", own);
+	check(row(IPV4, 0, &key, WAY4) == SUCCESS && !memcmp(got + 0x60, key.from, 4), "to others from the own address");
+	key = way4("127.0.0.1", own);
+	check(row(IPV4, 0, &key, WAY4) == INVALID_PARAMETER, "to the loopback card from the address of another one");
+	key = way4("255.255.255.255", NULL);
+	check(row(IPV4, 0, &key, WAY4) == SUCCESS && got[8] == 32 && !memcmp(got + 0x18, &luid, 8), "the way to everybody near");
+	key = way4("224.0.0.251", NULL);
+	check(row(IPV4, 0, &key, WAY4) == SUCCESS && word(got + 0x60), "a group has a source address");
+	for (i = 0; i < 0x60; i++)
+		sum += got[i];
+	check(!sum, "but no route");
+}
+
 static void test_routes(void)
 {
 	char line[256], name[IFNAMSIZ];
@@ -317,6 +418,7 @@ static void test_routes(void)
 	check(list(IPV6, 16, SIZES(72, 32, 32, 8), &count) == SUCCESS, "a list of IPv6 routes");
 	count = MAX_ROWS;
 	check(list(IPV4, 8, SIZES(16), &count) == SUCCESS && !count, "an empty table");
+	test_ways(gateway, luid);
 }
 
 struct wait {
