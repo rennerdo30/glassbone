@@ -362,6 +362,7 @@ struct gb_se_token {
 	u32 child_process_flags;
 	u32 bno_isolation_enabled;
 	struct gb_se_sid user;
+	u32 user_attributes; /* 0, or GB_SE_GROUP_USE_FOR_DENY_ONLY */
 	struct gb_se_sid owner;
 	struct gb_se_sid primary_group;
 	struct gb_se_sid integrity;
@@ -737,14 +738,38 @@ static NTSTATUS gb_se_alloc_token(struct gb_se_token **out)
 }
 
 /*
- * Whether a new token is elevated: it is LocalSystem's, or it has one of the groups or
- * privileges that User Account Control removes from an administrator's filtered token
+ * Whether a group is one that User Account Control takes away from an administrator
  * (Microsoft, "User Account Control architecture").
  */
-static bool gb_se_grants_elevation(const struct gb_se_token *tok)
+static bool gb_se_group_elevates(const struct gb_se_sid *sid)
 {
 	static const u32 builtin[] = { 544, 547, 548, 549, 550, 551, 553, 554, 556, 569 };
 	static const u32 domain[] = { 512, 516, 517, 518, 519, 520 };
+	const u32 *rids = NULL;
+	u32 count = 0, authority, rid, i;
+
+	if (sid->len < 12 || sid->bytes[7] != 5) /* SECURITY_NT_AUTHORITY */
+		return false;
+	memcpy(&authority, sid->bytes + 8, sizeof(authority));
+	memcpy(&rid, sid->bytes + sid->len - sizeof(rid), sizeof(rid));
+	if (sid->len == 12)
+		return rid == 114; /* a local account that is an administrator */
+	if (authority == 32 && sid->len == 16) { /* BUILTIN */
+		rids = builtin;
+		count = ARRAY_SIZE(builtin);
+	} else if (authority == 21) { /* an account domain */
+		rids = domain;
+		count = ARRAY_SIZE(domain);
+	}
+	for (i = 0; i < count; i++)
+		if (rids[i] == rid)
+			return true;
+	return false;
+}
+
+/* Whether a new token is elevated: it is LocalSystem's, or it has one of these groups or privileges. */
+static bool gb_se_grants_elevation(const struct gb_se_token *tok)
+{
 	/* CreateToken, Tcb, TakeOwnership, LoadDriver, Backup, Restore, Debug, Impersonate, Relabel */
 	static const u64 privileges[] = { 2, 7, 9, 10, 17, 18, 20, 29, 32 };
 	u32 i, j;
@@ -753,25 +778,10 @@ static bool gb_se_grants_elevation(const struct gb_se_token *tok)
 		return true;
 	for (i = 0; i < tok->group_count; i++) {
 		const struct gb_se_group *g = &tok->groups[i];
-		const u32 *rids = NULL;
-		u32 count = 0, authority, rid;
 
-		if (!(g->attributes & GB_SE_GROUP_ENABLED) ||
-		    (g->attributes & GB_SE_GROUP_USE_FOR_DENY_ONLY) || g->sid.len < 16 ||
-		    g->sid.bytes[7] != 5) /* SECURITY_NT_AUTHORITY */
-			continue;
-		memcpy(&authority, g->sid.bytes + 8, sizeof(authority));
-		memcpy(&rid, g->sid.bytes + g->sid.len - sizeof(rid), sizeof(rid));
-		if (authority == 32 && g->sid.len == 16) { /* BUILTIN */
-			rids = builtin;
-			count = ARRAY_SIZE(builtin);
-		} else if (authority == 21) { /* an account domain */
-			rids = domain;
-			count = ARRAY_SIZE(domain);
-		}
-		for (j = 0; j < count; j++)
-			if (rids[j] == rid)
-				return true;
+		if ((g->attributes & GB_SE_GROUP_ENABLED) && !(g->attributes & GB_SE_GROUP_USE_FOR_DENY_ONLY) &&
+		    gb_se_group_elevates(&g->sid))
+			return true;
 	}
 	for (i = 0; i < tok->privilege_count; i++)
 		for (j = 0; j < ARRAY_SIZE(privileges); j++)
@@ -958,6 +968,7 @@ static NTSTATUS gb_se_duplicate_token_obj(struct gb_se_token *src, u32 new_type,
 	dst->child_process_flags = src->child_process_flags;
 	dst->bno_isolation_enabled = src->bno_isolation_enabled;
 	dst->user = src->user;
+	dst->user_attributes = src->user_attributes;
 	dst->owner = src->owner;
 	dst->primary_group = src->primary_group;
 	dst->integrity = src->integrity;
@@ -1205,7 +1216,7 @@ static bool gb_se_token_matches_sid_locked(const struct gb_se_token *tok,
 {
 	u32 i;
 
-	if (gb_se_sid_equal(&tok->user, sid))
+	if (gb_se_sid_equal(&tok->user, sid) && (for_deny || !(tok->user_attributes & GB_SE_GROUP_USE_FOR_DENY_ONLY)))
 		return true;
 	for (i = 0; i < tok->group_count; i++) {
 		u32 a = tok->groups[i].attributes;
@@ -2955,6 +2966,7 @@ NTSTATUS gb_se_query_information_kernel(PVOID token, u32 info_class,
 			return STATUS_NO_MEMORY;
 		}
 		*(u64 *)buf = (u64)(uintptr_t)(buf + 16);
+		*(u32 *)(buf + 8) = tok->user_attributes;
 		memcpy(buf + 16, tok->user.bytes, tok->user.len);
 		*out_info = buf;
 		break;
@@ -4155,6 +4167,22 @@ NTSTATUS gb_svc_NtCreateTokenEx(const u64 *a)
 	return gb_se_create_token_common(a, true);
 }
 
+/* The group no longer grants anything, and it cannot be the owner of new objects. */
+static void gb_se_only_denies(struct gb_se_token *tok, struct gb_se_group *g)
+{
+	g->attributes &= ~(GB_SE_GROUP_MANDATORY | GB_SE_GROUP_ENABLED_BY_DEFAULT | GB_SE_GROUP_ENABLED |
+			   GB_SE_GROUP_OWNER);
+	g->attributes |= GB_SE_GROUP_USE_FOR_DENY_ONLY;
+	if (gb_se_sid_equal(&tok->owner, &g->sid))
+		tok->owner = tok->user;
+}
+
+/* What a limited user keeps: Shutdown, ChangeNotify, Undock, IncreaseWorkingSet, TimeZone */
+static bool gb_se_limited_user_keeps(u64 luid)
+{
+	return luid == 19 || luid == GB_SE_CHANGE_NOTIFY_PRIVILEGE || luid == 25 || luid == 33 || luid == 34;
+}
+
 NTSTATUS gb_svc_NtFilterToken(const u64 *a)
 {
 	HANDLE existing_h = (HANDLE)(uintptr_t)a[0];
@@ -4172,6 +4200,8 @@ NTSTATUS gb_svc_NtFilterToken(const u64 *a)
 
 	if (!out_ptr)
 		return STATUS_ACCESS_VIOLATION;
+	if ((flags & GB_FILTER_SANDBOX_INERT) && !gb_se_single_privilege_check(7, UserMode)) /* SeTcbPrivilege */
+		flags &= ~GB_FILTER_SANDBOX_INERT; /* ignored without a word */
 
 	st = gb_se_ref_token_handle(existing_h, &src, NULL);
 	if (!NT_SUCCESS(st))
@@ -4190,7 +4220,7 @@ NTSTATUS gb_svc_NtFilterToken(const u64 *a)
 	st = gb_se_duplicate_token_obj(src, src->token_type, src->impersonation_level, false,
 				       !(flags & GB_FILTER_SANDBOX_INERT) &&
 				       (disable_cnt || restr_cnt || del_cnt ||
-					(flags & GB_FILTER_DISABLE_MAX_PRIVILEGE)), &dst);
+					(flags & (GB_FILTER_DISABLE_MAX_PRIVILEGE | GB_FILTER_LUA_TOKEN))), &dst);
 	if (!NT_SUCCESS(st))
 		goto out_free;
 
@@ -4198,10 +4228,11 @@ NTSTATUS gb_svc_NtFilterToken(const u64 *a)
 		dst->sandbox_inert = 1;
 	if (flags & GB_FILTER_LUA_TOKEN)
 		dst->elevated = 0;
-	if (restr_cnt > 0 || disable_cnt > 0 || (flags & GB_FILTER_WRITE_RESTRICTED))
+	if (restr_cnt > 0 || disable_cnt > 0 || del_cnt > 0 ||
+	    (flags & (GB_FILTER_WRITE_RESTRICTED | GB_FILTER_DISABLE_MAX_PRIVILEGE | GB_FILTER_LUA_TOKEN)))
 		dst->is_restricted = 1;
 	if (flags & GB_FILTER_WRITE_RESTRICTED) {
-		if (!src->is_restricted || src->write_restricted)
+		if (!src->restricted_sid_count || src->write_restricted)
 			dst->write_restricted = 1;
 	} else if (restr_cnt > 0) {
 		dst->write_restricted = 0;
@@ -4213,19 +4244,26 @@ NTSTATUS gb_svc_NtFilterToken(const u64 *a)
 		restr_sids = NULL;
 	}
 
-	/* Disable specified SIDs (mark USE_FOR_DENY_ONLY) */
-	for (i = 0; i < dst->group_count; i++) {
-		for (j = 0; j < disable_cnt; j++) {
-			if (gb_se_sid_equal(&dst->groups[i].sid, &disable_sids[j].sid)) {
-				dst->groups[i].attributes &=
-					~(GB_SE_GROUP_ENABLED | GB_SE_GROUP_ENABLED_BY_DEFAULT |
-					  GB_SE_GROUP_OWNER);
-				dst->groups[i].attributes |= GB_SE_GROUP_USE_FOR_DENY_ONLY;
-			}
-		}
+	for (j = 0; j < disable_cnt; j++) {
+		if (gb_se_sid_equal(&dst->user, &disable_sids[j].sid))
+			dst->user_attributes = GB_SE_GROUP_USE_FOR_DENY_ONLY;
+		for (i = 0; i < dst->group_count; i++)
+			if (gb_se_sid_equal(&dst->groups[i].sid, &disable_sids[j].sid))
+				gb_se_only_denies(dst, &dst->groups[i]);
 	}
+	for (i = 0; (flags & GB_FILTER_LUA_TOKEN) && i < dst->group_count; i++)
+		if (gb_se_group_elevates(&dst->groups[i].sid))
+			gb_se_only_denies(dst, &dst->groups[i]);
 
 	/* Delete privileges */
+	if (flags & GB_FILTER_LUA_TOKEN) {
+		u32 keep = 0;
+
+		for (i = 0; i < dst->privilege_count; i++)
+			if (gb_se_limited_user_keeps(dst->privileges[i].luid))
+				dst->privileges[keep++] = dst->privileges[i];
+		dst->privilege_count = keep;
+	}
 	if (flags & GB_FILTER_DISABLE_MAX_PRIVILEGE) {
 		u32 keep = 0;
 
@@ -4772,7 +4810,7 @@ static NTSTATUS gb_se_query_token_common(HANDLE tok_h, u32 info_class, u64 out_p
 	down_read(&tok->lock);
 	switch (info_class) {
 	case GB_TOKEN_INFO_USER:
-		st = gb_se_out_sid_struct(is_kernel, out_ptr, len, ret_ptr, 16, 0, &tok->user);
+		st = gb_se_out_sid_struct(is_kernel, out_ptr, len, ret_ptr, 16, tok->user_attributes, &tok->user);
 		break;
 	case GB_TOKEN_INFO_GROUPS:
 		st = gb_se_out_groups(is_kernel, out_ptr, len, ret_ptr, tok->groups,

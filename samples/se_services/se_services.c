@@ -602,6 +602,60 @@ static void test_impersonation_and_duplicate(void)
 	close_handle(tok_prim);
 }
 
+/* What a filtered token loses. @flags and @without: as for NtFilterToken; the rest: what Windows 11 leaves */
+static void check_filtered(uint64_t tok, uint32_t flags, const uint8_t *without, const uint8_t *owner, uint32_t admins,
+			   uint32_t user, uint32_t restrictions, uint32_t privileges, const char *what)
+{
+	struct { uint32_t count, pad; struct sid_and_attrs g[1]; } off = { 1, 0, { { (uint64_t)(uintptr_t)without, 0, 0 } } };
+	uint64_t half = 0, buf[128];
+	uint64_t a[6] = { tok, flags, without ? (uint64_t)(uintptr_t)&off : 0, 0, 0, (uint64_t)(uintptr_t)&half };
+	uint64_t q[5] = { 0, 0, (uint64_t)(uintptr_t)buf, sizeof(buf), (uint64_t)(uintptr_t)&off.pad };
+	const struct sid_and_attrs *g = (const struct sid_and_attrs *)(buf + 1);
+	int32_t st = svc_call("NtFilterToken", a, 6);
+
+	CHECK(!st, "%s: 0x%x", what, st);
+	q[0] = half;
+	q[1] = 4; /* TokenOwner */
+	st = svc_call("NtQueryInformationToken", q, 5);
+	CHECK(!st && !memcmp((const void *)(uintptr_t)buf[0], owner, 8 + owner[1] * 4), "%s: the owner", what);
+	q[1] = 2; /* TokenGroups */
+	st = svc_call("NtQueryInformationToken", q, 5);
+	CHECK(!st && g[1].attrs == admins, "%s: administrators %#x instead of %#x", what, g[1].attrs, admins);
+	q[1] = 1; /* TokenUser */
+	st = svc_call("NtQueryInformationToken", q, 5);
+	CHECK(!st && (uint32_t)buf[1] == user, "%s: the user %#x instead of %#x", what, (uint32_t)buf[1], user);
+	q[1] = 3; /* TokenPrivileges */
+	st = svc_call("NtQueryInformationToken", q, 5);
+	CHECK(!st && (uint32_t)buf[0] == privileges, "%s: %u privileges instead of %u", what, (uint32_t)buf[0], privileges);
+	CHECK((uint8_t)token_u32(half, 21) == restrictions, "%s: restrictions %#x", what, token_u32(half, 21)); /* one byte */
+	CHECK(token_u32(half, 15) == 0, "%s: only the system may leave the software restrictions", what);
+	close_handle(half);
+}
+
+static void test_filtered_owner(void)
+{
+	struct { uint32_t count, pad; struct sid_and_attrs g[2]; } groups = { 2, 0, {
+		{ (uint64_t)(uintptr_t)SID_EVERYONE, 7, 0 }, { (uint64_t)(uintptr_t)SID_ADMINS, 15, 0 } } };
+	struct { uint32_t count; struct luid_and_attrs p[3]; } privs = { 3, { { 23, 3 }, { 20, 0 }, { 19, 0 } } };
+	struct sid_and_attrs user = { (uint64_t)(uintptr_t)SID_CUSTOM_A, 0, 0 };
+	uint64_t owner = (uint64_t)(uintptr_t)SID_ADMINS, group = (uint64_t)(uintptr_t)SID_EVERYONE, tok = 0, id = 0x999;
+	int64_t never = INT64_MAX;
+	uint8_t source[16] = "GBTEST  ";
+	uint64_t a[13] = { (uint64_t)(uintptr_t)&tok, 0x000F01FF, 0, TOKEN_PRIMARY, (uint64_t)(uintptr_t)&id,
+			   (uint64_t)(uintptr_t)&never, (uint64_t)(uintptr_t)&user, (uint64_t)(uintptr_t)&groups,
+			   (uint64_t)(uintptr_t)&privs, (uint64_t)(uintptr_t)&owner, (uint64_t)(uintptr_t)&group, 0,
+			   (uint64_t)(uintptr_t)source };
+	const int32_t st = svc_call("NtCreateToken", a, 13);
+
+	CHECK(!st && tok, "an administrator's token: 0x%x", st);
+	check_filtered(tok, 0, NULL, SID_ADMINS, 15, 0, 0, 3, "nothing taken away");
+	check_filtered(tok, 0, SID_ADMINS, SID_CUSTOM_A, 0x10, 0, 1, 3, "without administrators");
+	check_filtered(tok, 0, SID_CUSTOM_A, SID_ADMINS, 15, 0x10, 1, 3, "without the user");
+	check_filtered(tok, 4, NULL, SID_CUSTOM_A, 0x10, 0, 1, 2, "as a limited user");
+	check_filtered(tok, 1, NULL, SID_ADMINS, 15, 0, 1, 1, "without privileges");
+	close_handle(tok);
+}
+
 static void test_privileges_groups_filter_compare(void)
 {
 	uint64_t t1 = make_custom_token(TOKEN_PRIMARY, 0x1111ULL, 1);
@@ -2575,6 +2629,7 @@ int main(void)
 	test_elevation();
 	test_impersonation_and_duplicate();
 	test_privileges_groups_filter_compare();
+	test_filtered_owner();
 	test_access_check();
 	test_process_token_replace_and_handle_ioctl();
 	test_lowbox_anonymous_and_security_object();
