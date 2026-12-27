@@ -35,6 +35,7 @@
 #include <linux/pagemap.h>
 #include <linux/sizes.h>
 #include <linux/xattr.h>
+#include <linux/uio.h>
 
 #include "nt_file.h"
 #include "nt_lock.h"
@@ -5607,6 +5608,31 @@ static bool gb_file_io_is_locked(struct gb_file *f, u64 key_ptr, loff_t pos, u64
 	return gb_lock_blocks_io(&owner, (u64)pos, len, write);
 }
 
+/*
+ * Between a file and the memory of the caller. Linux moves less than 2 GiB at a time, so go on until
+ * everything is there or the file ends: a program takes a short count for the end of the file.
+ */
+static ssize_t gb_file_move_user(struct file *filp, u64 user, u32 len, loff_t *pos, bool write)
+{
+	size_t done = 0;
+
+	while (done < len) {
+		const size_t part = min_t(size_t, len - done, MAX_RW_COUNT);
+		struct iov_iter iter;
+		ssize_t moved;
+
+		iov_iter_ubuf(&iter, write ? ITER_SOURCE : ITER_DEST, (void __user *)(uintptr_t)(user + done), part);
+		moved = write ? vfs_iter_write(filp, &iter, pos, 0) : vfs_iter_read(filp, &iter, pos, 0);
+		if (moved < 0)
+			return done && moved != -EFAULT ? (ssize_t)done : moved;
+		done += moved;
+		/* A pipe or a terminal gives what it has. */
+		if (!moved || ((size_t)moved < part && !S_ISREG(file_inode(filp)->i_mode)))
+			break;
+	}
+	return (ssize_t)done;
+}
+
 /* NtReadFile(File, Event, ApcRoutine, ApcCtx, Iosb, Buf, Len, ByteOff, Key) */
 NTSTATUS gb_svc_NtReadFile(const u64 *a)
 {
@@ -5621,14 +5647,13 @@ NTSTATUS gb_svc_NtReadFile(const u64 *a)
 	struct gb_file *f;
 	s64 req_off = -2LL;
 	bool has_off = false;
-	u8 *kbuf = NULL;
 	loff_t pos;
 	ssize_t nr = 0;
 	bool locked;
 	NTSTATUS st;
 
 	if (len > 0 && !buf_ptr)
-		return STATUS_INVALID_PARAMETER;
+		return STATUS_ACCESS_VIOLATION;
 	if (off_ptr) {
 		if (copy_from_user(&req_off, (const void __user *)(uintptr_t)off_ptr,
 				   sizeof(req_off)))
@@ -5659,35 +5684,21 @@ NTSTATUS gb_svc_NtReadFile(const u64 *a)
 		return STATUS_ACCESS_DENIED;
 	}
 
-	if (len > 0) {
-		size_t chunk = min_t(size_t, len, 16U * 1024U * 1024U);
-
-		kbuf = kvmalloc(chunk, GFP_KERNEL);
-		if (!kbuf) {
-			gb_ob_dereference(obj);
-			return STATUS_NO_MEMORY;
-		}
-		len = (u32)chunk;
-	}
-
 	mutex_lock(&f->io_lock);
 	pos = (has_off && req_off >= 0) ? (loff_t)req_off : f->filp->f_pos;
 	locked = gb_file_io_is_locked(f, a[8], pos, len, false);
 	if (len > 0 && !locked)
-		nr = gb_file_kread_safe(f->filp, kbuf, len, &pos);
-	if (nr >= 0) {
+		nr = gb_file_move_user(f->filp, buf_ptr, len, &pos, false);
+	if (nr > 0) { /* Nothing else moves the position, not even a read of no bytes. */
 		f->filp->f_pos = pos;
 		f->fo.current_byte_offset = (s64)pos;
 	}
 	mutex_unlock(&f->io_lock);
 
-	if (nr > 0 && copy_to_user((void __user *)(uintptr_t)buf_ptr, kbuf, (size_t)nr)) {
-		kvfree(kbuf);
+	if (nr == -EFAULT) {
 		gb_ob_dereference(obj);
 		return STATUS_ACCESS_VIOLATION;
 	}
-	kvfree(kbuf);
-
 	if (locked)
 		st = GB_STATUS_FILE_LOCK_CONFLICT;
 	else if (nr == -EACCES || nr == -EBADF)
@@ -5719,14 +5730,11 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 	struct gb_file *f;
 	s64 req_off = -2LL;
 	bool has_off = false;
-	u8 *kbuf = NULL;
 	loff_t pos;
 	ssize_t nw = 0;
 	bool locked;
 	NTSTATUS st;
 
-	if (len > 0 && !buf_ptr)
-		return STATUS_INVALID_PARAMETER;
 	if (off_ptr) {
 		if (copy_from_user(&req_off, (const void __user *)(uintptr_t)off_ptr,
 				   sizeof(req_off)))
@@ -5757,20 +5765,11 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 		return STATUS_ACCESS_DENIED;
 	}
 
-	if (len > 0) {
-		size_t chunk = min_t(size_t, len, 16U * 1024U * 1024U);
-
-		kbuf = kvmalloc(chunk, GFP_KERNEL);
-		if (!kbuf) {
-			gb_ob_dereference(obj);
-			return STATUS_NO_MEMORY;
-		}
-		if (copy_from_user(kbuf, (const void __user *)(uintptr_t)buf_ptr, chunk)) {
-			kvfree(kbuf);
-			gb_ob_dereference(obj);
-			return STATUS_ACCESS_VIOLATION;
-		}
-		len = (u32)chunk;
+	/* With a buffer that is not all there nothing is written. */
+	if (len > 0 && (!buf_ptr || fault_in_readable((const char __user *)(uintptr_t)buf_ptr, len))) {
+		gb_file_write_iosb_user(iosb_ptr, GB_STATUS_INVALID_USER_BUFFER, 0);
+		gb_ob_dereference(obj);
+		return GB_STATUS_INVALID_USER_BUFFER;
 	}
 
 	mutex_lock(&f->io_lock);
@@ -5782,15 +5781,13 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 		pos = f->filp->f_pos;
 	locked = gb_file_io_is_locked(f, a[8], pos, len, true);
 	if (len > 0 && !locked)
-		nw = gb_file_kwrite_safe(f->filp, kbuf, len, &pos);
-	if (nw >= 0) {
-		if (len > 0 && !locked)
-			gb_file_was_written(f);
+		nw = gb_file_move_user(f->filp, buf_ptr, len, &pos, true);
+	if (nw > 0) {
+		gb_file_was_written(f);
 		f->filp->f_pos = pos;
 		f->fo.current_byte_offset = (s64)pos;
 	}
 	mutex_unlock(&f->io_lock);
-	kvfree(kbuf);
 
 	if (locked)
 		st = GB_STATUS_FILE_LOCK_CONFLICT;

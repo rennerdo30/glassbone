@@ -1535,6 +1535,69 @@ static void test_file_names(void)
 	      "a folder has no backslash at the end, but the top one is one");
 }
 
+static int64_t position_of(uint64_t h)
+{
+	int64_t at = -1;
+	struct iosb io = { 0 };
+
+	svc_call(svc_lookup("NtQueryInformationFile"), (uint64_t[11]){ h, (uintptr_t)&io, (uintptr_t)&at, sizeof(at), 14 });
+	return at;
+}
+
+/* One call moves any number of bytes, and one with a bad buffer moves nothing. As on Windows 11 */
+static void test_large_transfers(const char *dir)
+{
+	enum { BIG = (40 << 20) + 3, HALF = 0x10000, SOME = 4096 };
+	const int32_t rd = svc_lookup("NtReadFile"), wr = svc_lookup("NtWriteFile");
+	uint8_t *out = malloc(BIG), *in = malloc(BIG);
+	uint8_t *half = mmap(NULL, 2 * HALF, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	const struct { const char *what; int write; uintptr_t buffer; uint32_t bytes, status; int told; } bad[] = {
+		{ "read half a buffer", 0, (uintptr_t)half, 2 * HALF, 0xC0000005U, 0 },
+		{ "read into nothing", 0, 0x10, SOME, 0xC0000005U, 0 },
+		{ "read to address 0", 0, 0, SOME, 0xC0000005U, 0 },
+		{ "write half a buffer", 1, (uintptr_t)half, 2 * HALF, 0xC00000E8U, 1 },
+		{ "write from nothing", 1, 0x10, SOME, 0xC00000E8U, 1 },
+		{ "write from address 0", 1, 0, SOME, 0xC00000E8U, 1 },
+		{ "read no bytes", 0, 0, 0, 0, 1 },
+		{ "write no bytes", 1, 0, 0, 0, 1 },
+	};
+	struct iosb io = { 0 };
+	int64_t start = 0;
+	uint64_t h = 0, left = 0;
+	char name[320];
+	uint32_t i, st;
+
+	snprintf(name, sizeof(name), "%s\\large.bin", dir);
+	open_as(name, ACCESS_READ | ACCESS_WRITE | ACCESS_ATTRIBUTES, ATTR_NORMAL, FILE_OVERWRITE_IF_ANY,
+		FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, &h);
+	if (!out || !in || half == MAP_FAILED || munmap(half + HALF, HALF)) {
+		check(0, "memory for large transfers");
+		return;
+	}
+	for (i = 0; i < BIG; i++)
+		out[i] = (uint8_t)(i * 7 + (i >> 16));
+	st = svc_call(wr, (uint64_t[11]){ h, 0, 0, 0, (uintptr_t)&io, (uintptr_t)out, BIG });
+	check(!st && !io.status && io.info == BIG && position_of(h) == BIG, "40 MiB are written in one call");
+	st = svc_call(rd, (uint64_t[11]){ h, 0, 0, 0, (uintptr_t)&io, (uintptr_t)in, BIG, (uintptr_t)&start });
+	check(!st && !io.status && io.info == BIG && !memcmp(in, out, BIG), "and read in one call");
+	for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		io.status = UNTOUCHED;
+		io.info = UNTOUCHED;
+		st = svc_call(bad[i].write ? wr : rd, (uint64_t[11]){ h, 0, 0, 0, (uintptr_t)&io, bad[i].buffer, bad[i].bytes,
+								      bad[i].write ? 0 : (uintptr_t)&start });
+		check(st == bad[i].status && position_of(h) == BIG &&
+		      (bad[i].told ? (uint32_t)io.status == st && !io.info : (uint32_t)io.status == UNTOUCHED), bad[i].what);
+	}
+	close_handle(h);
+	if (!open_shared(name, ACCESS_DELETE, 7, FILE_OPEN, 0, &left)) {
+		delete_by(left, 13, 1);
+		close_handle(left);
+	}
+	munmap(half, HALF);
+	free(out);
+	free(in);
+}
+
 /* A section cannot be larger than its file unless it is writable: then the file grows. As on Windows 11 */
 static void test_section_sizes(const char *dir)
 {
@@ -2106,6 +2169,7 @@ int main(void)
 	test_reparse_points(dir_nt);
 	test_share_modes(dir_nt);
 	test_section_sizes(dir_nt);
+	test_large_transfers(dir_nt);
 	test_file_attributes(dir_nt);
 	test_missing_drives();
 	test_file_names();
