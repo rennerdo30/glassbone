@@ -1719,8 +1719,9 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                             let title = read_lstr(w32_args[3]);
                             let _ = writeln!(
                                 std::io::stderr(),
-                                "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, cls1='{cls1}', cls2='{cls2}', title='{title}') -> 0x0",
-                                w32_args[0]
+                                "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, cls1='{cls1}', cls2='{cls2}', title='{title}', all={:x?}) -> 0x0, error {}",
+                                &w32_args[..w32_args.len().min(17)],
+                                teb_last_error()
                             );
                         } else if nm == "NtUserEnumDisplaySettings"
                             && w32_ret == 0
@@ -2360,6 +2361,15 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
     uc.uc_mcontext.gregs[REG_RAX] = (status as u32) as i64;
     user_apc::deliver(uc);
     sud_set(SUD_BLOCK);
+}
+
+/// What GetLastError would return on this thread
+fn teb_last_error() -> u32 {
+    let error: u32;
+    unsafe {
+        core::arch::asm!("mov {:e}, gs:[0x68]", out(reg) error, options(nostack, readonly));
+    }
+    error
 }
 
 /// OutputDebugString raises an exception with the text for a debugger. Traces show it.
