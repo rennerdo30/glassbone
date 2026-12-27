@@ -490,10 +490,13 @@ bool gb_sysinfo_handles_class(u32 info_class)
  * Some programs have a thread that asks for a policy and start it anew whenever it ends, Explorer
  * for example. With an answer that takes no time this went on two hundred times a second. A program
  * has a number of questions free; from then on each one takes its time, and the answer is the same.
+ * That holds for young threads only: a thread that lives on may have windows, and Windows ends a
+ * program whose windows do not answer.
  */
 #define GB_POLICY_FREE_QUESTIONS 64ULL
 #define GB_POLICY_PRICE_NS       NSEC_PER_SEC
 #define GB_POLICY_LONGEST_NS     (5ULL * NSEC_PER_SEC)
+#define GB_POLICY_YOUNG_NS       (2ULL * NSEC_PER_SEC)
 
 static void gb_sysinfo_refuse_policy(void)
 {
@@ -502,7 +505,7 @@ static void gb_sysinfo_refuse_policy(void)
 	const u64 now = ktime_get_ns(), credit = GB_POLICY_FREE_QUESTIONS * GB_POLICY_PRICE_NS;
 	u64 until;
 
-	if (!attrs)
+	if (!attrs || now - current->start_time > GB_POLICY_YOUNG_NS)
 		return;
 	spin_lock(&lock);
 	until = max(attrs->policy_paid_until, now > credit ? now - credit : 0U) + GB_POLICY_PRICE_NS;
