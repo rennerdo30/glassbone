@@ -520,6 +520,50 @@ static void files(uint64_t input, uint64_t output, uint64_t event)
 	CALL("NtResetEvent", event, 0);
 }
 
+static const char *signaled(void)
+{
+	return now(g_server) ? "not signaled" : "signaled";
+}
+
+/*
+ * The server waits for its next message at the file itself, while other threads answer earlier ones through the same
+ * file. Only the end of a request that had to wait may signal it.
+ */
+static void signals(uint64_t output)
+{
+	struct job j = { .what = WRITE_FILE, .h = output, .data = "abc", .size = 3 };
+	struct iosb io = { 0 };
+	struct message m = { 0 }, second = { 0 };
+	uint8_t got[4] = "";
+	uint32_t st;
+
+	st = CALL("NtDeviceIoControlFile", g_server, 0, 0, 0, PTR(&io), READ_IO, 0, 0, PTR(&m), sizeof(m));
+	say("ask for a message: %08x, the file is %s", st, signaled());
+	move(&m, READ_INPUT, got, 3, 0, NULL);
+	say("a refused request: the file is %s", signaled());
+	j.thread = spawn(&j);
+	st = CALL("NtWaitForSingleObject", g_server, 0, 0);
+	say("the message comes: %08x, %08x, the file is %s", st, (uint32_t)io.status, signaled());
+	st = move(&m, READ_INPUT, got, 3, 0, NULL);
+	say("read its input: %08x, the file is %s", st, signaled());
+	st = CALL("NtDeviceIoControlFile", g_server, 0, 0, 0, PTR(&io), READ_IO, 0, 0, PTR(&second), sizeof(second));
+	say("ask for the next one: %08x, the file is %s", st, signaled());
+	st = move(&m, READ_INPUT, got, 3, 0, NULL);
+	say("read the input of the first: %08x, the file is %s", st, signaled());
+	answer(&m, 0, 3, NULL, 0);
+	st = complete();
+	say("complete the first: %08x, the file is %s", st, signaled());
+	join(j.thread);
+	/* The next message ends the waiting request. */
+	j.thread = spawn(&j);
+	CALL("NtWaitForSingleObject", g_server, 0, 0);
+	say("the next message: %08x, the file is %s", (uint32_t)io.status, signaled());
+	answer(&second, 0, 3, NULL, 0);
+	st = complete();
+	say("complete it: %08x, the file is %s", st, signaled());
+	join(j.thread);
+}
+
 int main(int argc, char **argv)
 {
 	static const char *const objects[] = { "\\CurrentIn", "\\CurrentOut", "\\ScreenBuffer", "\\Console" };
@@ -580,6 +624,7 @@ int main(int argc, char **argv)
 	}
 	user_requests(connection, output);
 	files(input, output, event);
+	signals(output);
 	j = (struct job){ .what = WRITE_FILE, .h = connection, .data = "x", .size = 1 };
 	work(&j);
 	say("write to the connection: %08x", j.st);

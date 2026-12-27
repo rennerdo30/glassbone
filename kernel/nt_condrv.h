@@ -50,6 +50,12 @@ void gb_condrv_free(struct gb_condrv_handle *h);  /* the last reference */
 /* The event that a wait on the file waits for, or NULL for the file's own */
 PVOID gb_condrv_event(const struct gb_condrv_handle *h);
 
+/*
+ * Whether a request is always over at once. Such a one leaves the file's signal alone: conhost.exe waits at its file for
+ * the next message while another of its threads completes earlier ones there.
+ */
+bool gb_condrv_is_immediate(const struct gb_condrv_handle *h, u32 code);
+
 /* These start a request: STATUS_PENDING, or what it came to at once. */
 NTSTATUS gb_condrv_control(struct gb_condrv_handle *h, u32 code, u64 in, u32 in_size, u64 out, u32 out_size,
 			   struct gb_condrv_request *r, u64 *info);

@@ -121,6 +121,15 @@ flush: server: 00000000, 40 bytes: flush object 222 in 0 out 0 []
 flush: 00000000, info 0
 wait for the input 00000102, for the output 00000102
 with the server's event: the input 00000000, the output 00000000
+ask for a message: 00000103, the file is not signaled
+a refused request: the file is not signaled
+the message comes: 00000000, 00000000, the file is signaled
+read its input: 00000000, the file is signaled
+ask for the next one: 00000103, the file is not signaled
+read the input of the first: 00000000, the file is not signaled
+complete the first: 00000000, the file is not signaled
+the next message: 00000000, the file is signaled
+complete it: 00000000, the file is signaled
 write to the connection: c00000bb
 write to \Output without a console: c0000008
 closed: server: 00000000, 40 bytes: close object 1001 in 0 out 0 []

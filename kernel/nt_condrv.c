@@ -1088,6 +1088,11 @@ static NTSTATUS con_server_request(struct con_server *s, u32 code, u64 in, u32 i
 	return CON_NO_REQUEST;
 }
 
+bool gb_condrv_is_immediate(const struct gb_condrv_handle *h, u32 code)
+{
+	return h->kind == CON_SERVER ? code != CON_READ_IO : code == CON_GET_SERVER_PID;
+}
+
 NTSTATUS gb_condrv_control(struct gb_condrv_handle *h, u32 code, u64 in, u32 in_size, u64 out, u32 out_size,
 			   struct gb_condrv_request *r, u64 *info)
 {

@@ -9816,6 +9816,15 @@ static NTSTATUS gb_condrv_file_control(struct gb_file *f, const u64 *a)
 		gb_ob_dereference(f);
 		return STATUS_ACCESS_VIOLATION;
 	}
+	if (gb_condrv_is_immediate(f->condrv, (u32)a[5])) {
+		struct gb_condrv_request none = { .mm = current->mm };
+
+		st = gb_condrv_control(f->condrv, (u32)a[5], a[6], (u32)a[7], a[8], (u32)a[9], &none, &info);
+		gb_file_write_iosb_user(a[4], st, info);
+		gb_file_complete_io(f, (HANDLE)(uintptr_t)a[1], a[2], a[3], a[4], st, info);
+		gb_ob_dereference(f);
+		return st;
+	}
 	st = gb_condrv_request(f, a, &r);
 	if (!NT_SUCCESS(st))
 		return st;

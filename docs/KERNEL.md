@@ -573,6 +573,7 @@ the moment of the question. The layouts and the refusals are measured on Windows
     standard handles can be handed down.
   - The server's process is the one that hands over the event, not the one that made the file. csrss compares the
     two before it does anything about Ctrl+C.
+  - The server waits for its next message at the file itself. Requests that are over at once do not signal it.
   - A new program gets a copy of its creator's console handle, and of the creator's standard handles if it does
     not inherit any (`child_handles` in `nt_syscalls/creation.rs`).
 - `NtCreateThreadEx` with another process (`nt_thread.c`): only a task of a process can give it another Linux
