@@ -60,6 +60,7 @@
 #include "nt_nls.h"
 #include "nt_cmnotify.h"
 #include "nt_ke.h"
+#include "nt_pause.h"
 #include "nt_ps.h"
 #include "seh.h"
 #include "nt_ob.h"
@@ -22280,14 +22281,12 @@ static ULONG NTAPI nt_PsIsProcessBeingDebugged(PEPROCESS proc)
 
 static NTSTATUS NTAPI nt_PsSuspendProcess(PEPROCESS proc)
 {
-	(void)proc;
-	return STATUS_SUCCESS;
+	return gb_pause_process(proc, true);
 }
 
 static NTSTATUS NTAPI nt_PsResumeProcess(PEPROCESS proc)
 {
-	(void)proc;
-	return STATUS_SUCCESS;
+	return gb_pause_process(proc, false);
 }
 
 static NTSTATUS NTAPI nt_PsWrapApcWow64Thread(PVOID *apc_ctx, PVOID *apc_routine)

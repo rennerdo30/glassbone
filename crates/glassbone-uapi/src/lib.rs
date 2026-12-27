@@ -159,6 +159,12 @@ pub const GB_HANDLE_OP_REGISTER_THREAD: u32 = 13;
 /// Wait for the first NULL NtTerminateProcess request to drain peer threads.
 pub const GB_HANDLE_OP_WAIT_RUNDOWN: u32 = 14;
 pub const GB_HANDLE_OP_TAKE_TEB: u32 = 15;
+/// Tells the kernel where the address of this thread's saved registers is while the loader works for it.
+pub const GB_HANDLE_OP_REGISTER_FRAME: u32 = 16;
+/// Stands still until the thread may go on; from the handler of [`GB_PAUSE_SIGNAL`].
+pub const GB_HANDLE_OP_PAUSE: u32 = 17;
+/// Tells the kernel where the CONTEXT is with which this thread will begin.
+pub const GB_HANDLE_OP_FIRST_CONTEXT: u32 = 18;
 
 /// Only termination calls return a disposition and the full NT exit status.
 pub const GB_TERMINATE_ACTION_INDEX: usize = 2;
@@ -168,6 +174,7 @@ pub const GB_TERMINATE_EXIT_THREAD: u64 = 1;
 pub const GB_TERMINATE_EXIT_GROUP: u64 = 2;
 pub const GB_TERMINATE_DRAIN_PEERS: u64 = 3;
 pub const GB_TERMINATE_SIGNAL: i32 = 37;
+pub const GB_PAUSE_SIGNAL: i32 = 38;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -475,6 +482,8 @@ pub const GB_WORKER_JOIN: u32 = 2;
 pub const GB_WORKER_DROP: u32 = 3;
 pub const GB_WORKER_TRY: u32 = 4;
 pub const GB_WORKER_HOLD: u32 = 5;
+/// The creator of this thread wants it held at its start.
+pub const GB_WORKER_ARM: u32 = 6;
 pub const GB_WORKER_HELD: u32 = 0x8000_0000;
 
 #[repr(C)]

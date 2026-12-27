@@ -8,7 +8,7 @@ use super::{
 };
 use crate::runtime::{GB_FD, TRACE_SYSCALLS, ioctl, kernel_service, kernel_service_call};
 use glassbone_uapi::{
-    GB_WORKER_DROP, GB_WORKER_HELD, GB_WORKER_HOLD, GB_WORKER_JOIN, GB_WORKER_WAIT,
+    GB_WORKER_ARM, GB_WORKER_DROP, GB_WORKER_HELD, GB_WORKER_HOLD, GB_WORKER_JOIN, GB_WORKER_WAIT,
     GLASSBONE_IOC_WORKER_START, GbWorkerStart,
 };
 use std::io::{Error, ErrorKind, Write};
@@ -44,6 +44,11 @@ pub(crate) fn attach_worker(ticket: u64) -> Option<bool> {
     worker_start(GB_WORKER_JOIN, ticket)
         .ok()
         .map(|req| req.flags & GB_WORKER_HELD != 0)
+}
+
+/// The creator of this thread wants it held: from here on the kernel counts, and [`wait_for_creator`] waits.
+pub(crate) fn hold_start() -> bool {
+    worker_start(GB_WORKER_ARM, 0).is_ok()
 }
 
 /// Returns true once the thread may run.

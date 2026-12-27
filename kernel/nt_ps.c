@@ -41,6 +41,7 @@
 
 #include "../include/glassbone_uapi.h"
 #include "nt_ps.h"
+#include "nt_pause.h"
 #include "nt_thread.h"
 #include "nt_scheduler.h"
 #include "nt_child.h"
@@ -212,6 +213,8 @@ struct gb_ps_object {
 		wait_queue_head_t rundown_wait;  /* processes */
 	};
 	atomic_t             start_count;
+	struct gb_ps_pause   pause;      /* threads */
+	bool                 pausable;   /* processes */
 	u32                  cookie;     /* processes: ProcessCookie */
 	u8                   image_info[64]; /* SECTION_IMAGE_INFORMATION at registration */
 	bool                 image_info_valid;
@@ -423,6 +426,7 @@ static void gb_ps_free_rcu(struct rcu_head *head)
 	put_pid(obj->pid);
 	kfree(obj->image_path);
 	kfree(obj->thread_name);
+	gb_pause_free(&obj->pause);
 	kfree(obj->tls);
 	/* Process exit closed the handles (only module unload leaves entries) */
 	gb_ob_free_handle_table_memory(obj->handle_table);
@@ -470,6 +474,7 @@ static struct gb_ps_object *gb_ps_alloc(bool process)
 		obj->attrs.page_priority = 5;
 	} else {
 		init_waitqueue_head(&obj->start_wait);
+		gb_pause_init(&obj->pause);
 		atomic_set(&obj->start_count, GB_START_UNARMED);
 		gb_ke_thread_init(&obj->ke);
 	}
@@ -1396,6 +1401,45 @@ NTSTATUS gb_ps_wait_for_start(PETHREAD thread)
 		STATUS_SUCCESS : STATUS_THREAD_IS_TERMINATING;
 }
 
+struct gb_ps_pause *gb_ps_pause_of(PETHREAD thread)
+{
+	struct gb_ps_object *obj = gb_ps_start_object(thread);
+
+	return obj ? &obj->pause : NULL;
+}
+
+bool gb_ps_waits_for_start(PETHREAD thread)
+{
+	struct gb_ps_object *obj = gb_ps_start_object(thread);
+
+	return obj && atomic_read(&obj->start_count) > 0;
+}
+
+bool gb_ps_end_before_start(PETHREAD thread, NTSTATUS status)
+{
+	struct gb_ps_object *obj = gb_ps_start_object(thread);
+	unsigned long flags;
+
+	if (!obj || atomic_read(&obj->start_count) <= 0)
+		return false;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj->thread_exit_status = status;
+	obj->thread_exit_pending = true;
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	gb_ps_cancel_start(thread);
+	return true;
+}
+
+void gb_ps_set_pausable(PEPROCESS process)
+{
+	WRITE_ONCE(container_of((u8 *)process, struct gb_ps_object, body[0])->pausable, true);
+}
+
+bool gb_ps_is_pausable(PEPROCESS process)
+{
+	return READ_ONCE(container_of((u8 *)process, struct gb_ps_object, body[0])->pausable);
+}
+
 NTSTATUS gb_ps_suspend_count(PETHREAD thread, u32 *out)
 {
 	struct gb_ps_object *obj = gb_ps_start_object(thread);
@@ -1408,7 +1452,7 @@ NTSTATUS gb_ps_suspend_count(PETHREAD thread, u32 *out)
 	count = atomic_read_acquire(&obj->start_count);
 	if (count == GB_START_TERMINATED)
 		return STATUS_THREAD_IS_TERMINATING;
-	*out = count == GB_START_UNARMED ? 0 : count;
+	*out = count > 0 ? count : gb_pause_count(thread);
 	return STATUS_SUCCESS;
 }
 
@@ -1419,26 +1463,21 @@ NTSTATUS gb_ps_adjust_suspend_count(PETHREAD thread, bool suspend, u32 __user *p
 
 	if (!obj)
 		return STATUS_INVALID_HANDLE;
-	if (gb_ps_signaled(thread))
-		return STATUS_THREAD_IS_TERMINATING;
 	for (;;) {
 		old = atomic_read_acquire(&obj->start_count);
-		if (old == GB_START_TERMINATED)
-			return STATUS_THREAD_IS_TERMINATING;
-		/* Only a thread still held in its creation wait can be suspended
-		 * here. Suspending running code requires a separate APC path.
-		 */
-		if (suspend && old <= 0)
-			return STATUS_NOT_SUPPORTED;
+		/* Resuming an ended thread does nothing, and says so. */
+		if (old == GB_START_TERMINATED || gb_ps_signaled(thread))
+			return suspend ? STATUS_THREAD_IS_TERMINATING :
+			       previous && put_user(0U, previous) ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+		if (old <= 0) /* it runs */
+			return gb_pause_change(thread, suspend, previous);
 		if (suspend && old == GB_MAXIMUM_SUSPEND_COUNT)
 			return GB_STATUS_SUSPEND_COUNT_EXCEEDED;
 		/* Write before committing: a bad output pointer must not start
 		 * the child. Retry with the winning count if another handle raced.
 		 */
-		if (previous && put_user((u32)max(old, 0), previous))
+		if (previous && put_user((u32)old, previous))
 			return STATUS_ACCESS_VIOLATION;
-		if (old <= 0)
-			return STATUS_SUCCESS;
 		next = suspend ? old + 1 : old - 1;
 		if (atomic_cmpxchg(&obj->start_count, old, next) == old)
 			break;

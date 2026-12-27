@@ -278,6 +278,26 @@ on it. The rules are measured on Windows 11, and `samples/transactions` checks t
   `NtDuplicateObject`. `lsass.exe`, `services.exe`, and all 7 running Windows 11 services run
   on it.
 
+#### Pausing threads
+
+`NtSuspendThread`, the registers of other threads and `NtTerminateThread` for another thread are one mechanism
+(`nt_pause.c`). A thread has to stand still in its own code, never in the loader, where it may hold a lock.
+
+- `gbexec` does all its work for a Windows thread in signal handlers, and these block `GB_PAUSE_SIGNAL`. Linux delivers
+  the signal at the moment the thread is back in Windows code. All registers are in the signal frame then. The handler
+  waits in the kernel, and sigreturn loads what others have changed in the frame meanwhile.
+- A thread that waits in a system call counts as paused: it cannot get back to its code before the signal. Its registers
+  are in the frame of the system call. New ones are kept until it comes by, because its wait may end at any moment.
+- The display driver of the loader is called without a system call. A thread that is in there stops when it comes out.
+- A thread that somebody ends stops the same way and then ends itself. Its wait in a system service is cut short. Not
+  done: a wait in a window call goes on until a message comes.
+- A thread that is created suspended waits in the kernel, whoever created it. The CONTEXT with which it will begin is in
+  its memory (`GB_HANDLE_OP_FIRST_CONTEXT`), and `NtSetContextThread` changes it there.
+- `ThreadWow64Context` of a thread in 32-bit code comes from the signal frame, too (`nt_context32.c`). In 64-bit code
+  `wow64cpu.dll` has saved the 32-bit registers itself.
+- `samples/thread_pause` plays the part of the loader and tests all this. Under load a pause with a look at the registers
+  takes 17 us, on Windows 11 14 us. Not done: hardware breakpoints in the debug registers.
+
 #### Protected processes
 
 A process carries the `PS_PROTECTION` byte that Windows gives it: what its creator asks for

@@ -253,7 +253,8 @@ int main(void)
 	CHECK(change(thread, 1, NULL) == UNSUPPORTED);
 	CHECK(write(channel, "q", 1) == 1);
 	reap(child, channel, 0);
-	CHECK(change(thread, 0, &old) == EXITED);
+	CHECK(change(thread, 1, &old) == EXITED);
+	CHECK(change(thread, 0, &old) == 0 && old == 0); /* as Windows 11 says */
 	CHECK(query(thread, &old, 4, NULL) == EXITED);
 	drop(thread);
 	drop(query_only);
@@ -267,7 +268,7 @@ int main(void)
 	CHECK(service("NtSetInformationProcess", proc, 9, 0, 16, 0) == DENIED);
 	CHECK(service("NtTerminateProcess", proc, 1, 0, 0, 0) == 0);
 	reap(child, channel, 1);
-	CHECK(change(thread, 0, NULL) == EXITED && change(thread, 1, NULL) == EXITED);
+	CHECK(change(thread, 0, NULL) == 0 && change(thread, 1, NULL) == EXITED);
 	drop(proc);
 	drop(thread);
 	close(fd);

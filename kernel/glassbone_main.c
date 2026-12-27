@@ -23,6 +23,7 @@
 #include "nt_ob.h"
 #include "nt_child.h"
 #include "nt_se.h"
+#include "nt_pause.h"
 #include "nt_ps.h"
 #include "nt_ke.h"
 #include "nt_services.h"
@@ -510,6 +511,13 @@ static long gb_ioctl_handle(struct file *filp, unsigned long arg)
 		else
 			op.nt_status = gb_ps_wait_for_rundown();
 		rc = 0;
+	} else if (op.op == GB_HANDLE_OP_REGISTER_FRAME || op.op == GB_HANDLE_OP_PAUSE) {
+		op.nt_status = op.op == GB_HANDLE_OP_PAUSE ? gb_pause_here(op.handle, &op.kind) :
+							     gb_pause_register(op.handle);
+		rc = 0;
+	} else if (op.op == GB_HANDLE_OP_FIRST_CONTEXT) {
+		op.nt_status = gb_pause_first_context(op.handle);
+		rc = 0;
 	} else if (op.op == GB_HANDLE_OP_TAKE_TEB) {
 		op.handle = gb_ps_take_teb();
 		op.nt_status = STATUS_SUCCESS;
@@ -582,7 +590,9 @@ static long gb_ioctl_service_call(unsigned long arg)
 
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 		return -EFAULT;
+	gb_pause_in_service(true);
 	rc = gb_service_call_ioctl(&req);
+	gb_pause_in_service(false);
 	if (rc)
 		return rc;
 	req.user_apc = gb_ke_user_apc_due();

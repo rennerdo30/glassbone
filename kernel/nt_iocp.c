@@ -491,6 +491,8 @@ int gb_iocp_worker_start(unsigned long arg)
 			return rc;
 		req.flags = GB_WORKER_HELD;
 		return copy_to_user(p, &req, sizeof(req)) ? -EFAULT : 0;
+	case GB_WORKER_ARM:
+		return NT_SUCCESS(gb_ps_hold_start(gb_ps_current_thread())) ? 0 : -ECANCELED;
 	case GB_WORKER_HOLD:
 		return NT_SUCCESS(gb_ps_wait_for_start(gb_ps_current_thread())) ? 0 : -ECANCELED;
 	default:

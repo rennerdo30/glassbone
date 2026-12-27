@@ -300,6 +300,7 @@ struct KernelSigAction {
 struct MContext {
     gregs: [i64; 23],
     fpregs: *mut u8,
+    _reserved: [u64; 8],
 }
 
 #[repr(C)]
@@ -311,6 +312,7 @@ struct UContext {
     _pad0: i32,
     uc_stack_size: usize,
     uc_mcontext: MContext,
+    uc_sigmask: u64,
 }
 
 global_asm!(
@@ -335,16 +337,33 @@ global_asm!(
     "  syscall",
     "  ud2",
     "2: ret",
+    // tgkill(getpid(), gettid(), GB_PAUSE_SIGNAL), when system calls belong to the Windows program again
+    ".globl gb_pause_myself",
+    "gb_pause_myself:",
+    "  mov eax, 39",
+    "  syscall",
+    "  mov edi, eax",
+    "  mov eax, 186",
+    "  syscall",
+    "  mov esi, eax",
+    "  mov edx, {pause}",
+    "  mov eax, 234",
+    "  syscall",
+    "  ret",
     "gb_sigreturn_restorer_end:",
+    pause = const glassbone_uapi::GB_PAUSE_SIGNAL,
 );
 
 unsafe extern "C" {
     fn gb_sigreturn_restorer();
     fn gb_sigreturn_restorer_end();
     fn gb_rundown_entry(sig: i32, info: *mut c_void, uctx: *mut c_void);
+    pub(crate) fn gb_pause_myself();
 }
 
 pub(crate) const RUNDOWN_MASK: u64 = 1 << (glassbone_uapi::GB_TERMINATE_SIGNAL - 1);
+/// What waits until a handler is done: the loader may hold a lock then.
+const HANDLER_MASK: u64 = RUNDOWN_MASK | runtime::PAUSE_MASK;
 
 unsafe extern "C" fn child_exit_notice(_: i32, _: *mut c_void, _: *mut c_void) {
     nt_syscalls::creation::child_changed();
@@ -361,9 +380,19 @@ fn install_lifetime_signals() -> std::io::Result<()> {
         handler: child_exit_notice,
         flags: SA_SIGINFO | SA_RESTORER | SA_ONSTACK | SA_RESTART | 1, // SA_NOCLDSTOP
         restorer: gb_sigreturn_restorer,
-        mask: RUNDOWN_MASK,
+        mask: HANDLER_MASK,
     };
-    for (sig, action) in [(glassbone_uapi::GB_TERMINATE_SIGNAL, rundown), (17, child)] {
+    let pause = KernelSigAction {
+        handler: gb_pause_entry,
+        flags: SA_SIGINFO | SA_RESTORER | SA_ONSTACK | SA_RESTART,
+        restorer: gb_sigreturn_restorer,
+        mask: 0, // no lock is held there, and a paused thread can be ended
+    };
+    for (sig, action) in [
+        (glassbone_uapi::GB_TERMINATE_SIGNAL, rundown),
+        (glassbone_uapi::GB_PAUSE_SIGNAL, pause),
+        (17, child),
+    ] {
         if unsafe {
             syscall(
                 SYS_RT_SIGACTION,
@@ -506,7 +535,20 @@ struct SyscallTraceGuard;
 impl Drop for SyscallTraceGuard {
     fn drop(&mut self) {
         TL_IN_SYSCALL.set(false);
+        runtime::set_frame(0);
     }
+}
+
+/// The kernel wants this thread to stand still (`nt_pause.c`). It is in Windows code, or in a display driver of the
+/// loader, which Windows code calls without a system call.
+unsafe extern "C" fn gb_pause_handler(_sig: i32, _info: *mut c_void, uctx: *mut c_void) {
+    let prev = sud_swap(SUD_ALLOW);
+    if prev == SUD_ALLOW {
+        runtime::pause_later();
+        return;
+    }
+    runtime::stand_still(uctx as u64);
+    sud_set(prev);
 }
 
 unsafe extern "C" fn gb_sigusr1_handler(_sig: i32, _info: *mut c_void, _uctx: *mut c_void) {
@@ -755,6 +797,48 @@ unsafe extern "C" fn gb_crash_entry(_sig: i32, _info: *mut c_void, _uctx: *mut c
         "ret",
         recover = sym recover_gs_base_if_zero,
         handler = sym gb_crash_handler,
+    );
+}
+
+/// As [`gb_sigsys_entry`]
+#[unsafe(naked)]
+unsafe extern "C" fn gb_pause_entry(_sig: i32, _info: *mut c_void, _uctx: *mut c_void) {
+    naked_asm!(
+        "push r12",
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "sub rsp, 8",
+        "xor r12d, r12d",
+        "mov r12w, fs",
+        "rdgsbase rax",
+        "test rax, rax",
+        "jnz 1f",
+        "call {recover}",
+        "1:",
+        "test r12w, r12w",
+        "jz 2f",
+        "rdgsbase rax",
+        "test rax, rax",
+        "jz 2f",
+        "mov rax, gs:[0x1f80]",
+        "test rax, rax",
+        "jz 2f",
+        "wrfsbase rax",
+        "2:",
+        "add rsp, 8",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "call {handler}",
+        "test r12w, r12w",
+        "jz 3f",
+        "mov fs, r12w",
+        "3:",
+        "pop r12",
+        "ret",
+        recover = sym recover_gs_base_if_zero,
+        handler = sym gb_pause_handler,
     );
 }
 
@@ -1486,6 +1570,9 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
     sud_set(SUD_ALLOW);
 
     let uc = unsafe { &mut *(uctx as *mut UContext) };
+    runtime::set_frame(uctx as u64);
+    // A thread can be paused from its first system call on: from then on it only leaves the loader through here.
+    uc.uc_sigmask &= !runtime::PAUSE_MASK;
     // Windows KiSystemCall64 masks EAX to 14 bits (stripping wow64cpu turbo-thunk high bits e.g. 0x7000e -> 0x000e).
     let raw_ssn = (uc.uc_mcontext.gregs[REG_RAX] as u32) & 0x3FFF;
     let ssn = resolve_canonical_ssn(raw_ssn);
@@ -2127,6 +2214,13 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
             sud_set(SUD_BLOCK);
             return;
         }
+        if matches!(nt_name, "NtGetContextThread" | "NtSetContextThread")
+            && let Some(status) = nt_syscalls::registers_of_running_thread(nt_name, &args)
+        {
+            uc.uc_mcontext.gregs[REG_RAX] = (status as u32) as i64;
+            sud_set(SUD_BLOCK);
+            return;
+        }
         if nt_name == "NtGetContextThread" && args[1] != 0 {
             let h = args[0];
             let dst = args[1] as *mut u8;
@@ -2206,14 +2300,10 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                             w64(0x68, drs[4]);
                             w64(0x70, drs[5]);
                         }
-                        nt_syscalls::save_thread_ctx64(
-                            tid,
-                            core::slice::from_raw_parts(dst, 0x4D0),
-                        );
                     }
                     nt_syscalls::STATUS_SUCCESS
                 } else {
-                    nt_syscalls::get_remote_thread_ctx64(tid, dst, req_flags)
+                    nt_syscalls::STATUS_INVALID_HANDLE
                 }
             } else {
                 nt_syscalls::STATUS_INVALID_HANDLE
@@ -2228,7 +2318,11 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
             let mut rip_redirected = false;
             let status = if let Some((tid, is_cur)) = nt_syscalls::resolve_thread_handle_tid(h) {
                 let req_flags = unsafe { ptr::read_unaligned(src.add(0x30) as *const u32) };
-                nt_syscalls::set_remote_thread_ctx64(tid, src, req_flags);
+                if (req_flags & 0x10) != 0 {
+                    // CONTEXT_DEBUG_REGISTERS
+                    let drs = unsafe { ptr::read_unaligned(src.add(0x48) as *const [u64; 6]) };
+                    nt_syscalls::set_thread_dr(tid, drs);
+                }
                 if is_cur {
                     let r64 = |off: usize| -> i64 {
                         unsafe { ptr::read_unaligned(src.add(off) as *const i64) }
@@ -3348,8 +3442,6 @@ fn spawn_win32_thread_cb(start: runtime::ThreadStart) -> Option<u32> {
     let (tid_ready, tid_receiver) = std::sync::mpsc::sync_channel(1);
     let done = Arc::new((Mutex::new(None::<u32>), Condvar::new()));
     let done_c = Arc::clone(&done);
-    let gate = Arc::new((Mutex::new(suspended), Condvar::new()));
-    let gate_c = Arc::clone(&gate);
     let peb_addr = MAIN_PEB_ADDR.load(Ordering::Acquire);
     let tls_tmpls = TLS_TEMPLATES
         .lock()
@@ -3372,12 +3464,12 @@ fn spawn_win32_thread_cb(start: runtime::ThreadStart) -> Option<u32> {
             };
             // Unblock SIGSYS/crash signals in case this thread was spawned from inside
             // gb_sigsys_handler (clone() inherits the caller's blocked signal mask!).
-            let empty_mask: u64 = 0;
+            let first_mask: u64 = runtime::PAUSE_MASK; // see gb_sigsys_handler
             unsafe {
                 syscall(
                     SYS_RT_SIGPROCMASK,
                     2i64, // SIG_SETMASK
-                    &empty_mask as *const u64,
+                    &first_mask as *const u64,
                     0usize,
                     8usize,
                 );
@@ -3515,28 +3607,16 @@ fn spawn_win32_thread_cb(start: runtime::ThreadStart) -> Option<u32> {
                     };
                     held = by_other_process;
                 }
-                nt_syscalls::register_thread_teb(tid, teb as u64);
-                nt_syscalls::register_thread_done(tid, Arc::clone(&done_c), Arc::clone(&gate_c));
-                if tid_ready.send(tid).is_err() {
-                    nt_syscalls::unregister_thread_teb(tid);
-                    return;
-                }
-                drop(tid_ready);
-                if held && !nt_syscalls::wait_for_creator() {
-                    nt_syscalls::unregister_thread_teb(tid);
-                    return;
-                }
-                {
-                    let (lock, cvar) = &*gate_c;
-                    if let Ok(mut s) = lock.lock() {
-                        while *s {
-                            s = match cvar.wait(s) {
-                                Ok(v) => v,
-                                Err(_) => break,
-                            };
-                        }
+                if suspended {
+                    if !nt_syscalls::hold_start() {
+                        return;
                     }
+                    held = true;
                 }
+                nt_syscalls::register_thread_teb(tid, teb as u64);
+                nt_syscalls::register_thread_done(tid, Arc::clone(&done_c));
+                // Its creator goes on once its first registers are there: it may look at them at once.
+                let ready = move || tid_ready.send(tid).is_ok();
                 if full_win {
                     let ldr_init = LDR_INIT_THUNK_ADDR.load(Ordering::Acquire);
                     let nt_base = NTDLL_BASE_ADDR.load(Ordering::Acquire);
@@ -3574,39 +3654,6 @@ fn spawn_win32_thread_cb(start: runtime::ThreadStart) -> Option<u32> {
                                 w64(0x88, param); // Rdx = Argument
                                 w64(0x98, first_rsp); // Rsp
                                 w64(0xF8, rtl_start); // Rip = RtlUserThreadStart
-                                // Apply any NtSetContextThread overrides written while suspended
-                                if let Some(saved) = nt_syscalls::take_pending_thread_ctx64(tid)
-                                    && saved.len() >= 0x4D0
-                                {
-                                    let r64s = |off: usize| -> u64 {
-                                        u64::from_le_bytes([
-                                            saved[off],
-                                            saved[off + 1],
-                                            saved[off + 2],
-                                            saved[off + 3],
-                                            saved[off + 4],
-                                            saved[off + 5],
-                                            saved[off + 6],
-                                            saved[off + 7],
-                                        ])
-                                    };
-                                    let s_rcx = r64s(0x80);
-                                    let s_rdx = r64s(0x88);
-                                    let s_rip = r64s(0xF8);
-                                    let s_rsp = r64s(0x98);
-                                    if s_rcx != 0 {
-                                        w64(0x80, s_rcx);
-                                    }
-                                    if s_rdx != 0 {
-                                        w64(0x88, s_rdx);
-                                    }
-                                    if s_rip != 0 {
-                                        w64(0xF8, s_rip);
-                                    }
-                                    if s_rsp != 0 {
-                                        w64(0x98, s_rsp);
-                                    }
-                                }
                             }
                             let mut worker_wow_fs_sel: u16 = 0;
                             if wow64 {
@@ -3694,15 +3741,20 @@ fn spawn_win32_thread_cb(start: runtime::ThreadStart) -> Option<u32> {
                                     narrow_side = Some((stack32, cpu_area, bridge_stk, linux_fs));
                                 }
                             }
-                            sud_set(SUD_BLOCK);
-                            unsafe {
-                                stacks::run(
-                                    ldr_init as usize,
-                                    ctx_mem as usize,
-                                    nt_base as usize,
-                                    ldr_rsp as usize,
-                                    worker_wow_fs_sel,
-                                );
+                            runtime::register_first_context(ctx_mem as u64);
+                            if !ready() || held && !nt_syscalls::wait_for_creator() {
+                                nt_syscalls::unregister_thread_teb(tid);
+                            } else {
+                                sud_set(SUD_BLOCK);
+                                unsafe {
+                                    stacks::run(
+                                        ldr_init as usize,
+                                        ctx_mem as usize,
+                                        nt_base as usize,
+                                        ldr_rsp as usize,
+                                        worker_wow_fs_sel,
+                                    );
+                                }
                             }
                             // The thread has ended. Its TEB stays: the kernel gives it out again
                             // when win32k does not need it any more.
@@ -3726,6 +3778,10 @@ fn spawn_win32_thread_cb(start: runtime::ThreadStart) -> Option<u32> {
                             return;
                         }
                     }
+                }
+                if !ready() || held && !nt_syscalls::wait_for_creator() {
+                    nt_syscalls::unregister_thread_teb(tid);
+                    return;
                 }
                 if full_win {
                     sud_set(SUD_BLOCK);
@@ -3975,7 +4031,7 @@ fn main() -> ExitCode {
         handler: gb_crash_entry,
         flags: SA_SIGINFO | SA_RESTORER | SA_ONSTACK,
         restorer: gb_sigreturn_restorer,
-        mask: RUNDOWN_MASK,
+        mask: HANDLER_MASK,
     };
     for sig in [SIGSEGV, SIGILL, SIGBUS, SIGFPE, 5] {
         unsafe {
@@ -3992,13 +4048,13 @@ fn main() -> ExitCode {
         handler: gb_sigusr1_handler,
         flags: SA_SIGINFO | SA_RESTORER | SA_ONSTACK | SA_RESTART,
         restorer: gb_sigreturn_restorer,
-        mask: RUNDOWN_MASK,
+        mask: HANDLER_MASK,
     };
     let usr2_sa = KernelSigAction {
         handler: gb_sigusr2_handler,
         flags: SA_SIGINFO | SA_RESTORER | SA_ONSTACK | SA_RESTART,
         restorer: gb_sigreturn_restorer,
-        mask: RUNDOWN_MASK,
+        mask: HANDLER_MASK,
     };
     unsafe {
         syscall(
@@ -4049,12 +4105,12 @@ fn main() -> ExitCode {
     // NtCreateUserProcess from inside a parent's gb_sigsys_handler (execve preserves
     // the caller's blocked signal mask!).
     {
-        let empty_mask: u64 = 0;
+        let first_mask: u64 = runtime::PAUSE_MASK; // see gb_sigsys_handler
         unsafe {
             syscall(
                 SYS_RT_SIGPROCMASK,
                 2i64, // SIG_SETMASK
-                &empty_mask as *const u64,
+                &first_mask as *const u64,
                 0usize,
                 8usize,
             );
@@ -4068,7 +4124,7 @@ fn main() -> ExitCode {
         handler: gb_sigsys_entry,
         flags: SA_SIGINFO | SA_RESTORER | SA_ONSTACK | SA_NODEFER,
         restorer: gb_sigreturn_restorer,
-        mask: RUNDOWN_MASK,
+        mask: HANDLER_MASK,
     };
     if unsafe {
         syscall(
@@ -4585,6 +4641,7 @@ fn main() -> ExitCode {
                     eprintln!("gbexec: missing kernel device for process registration");
                     return ExitCode::FAILURE;
                 }
+                runtime::register_first_context(ctx_mem as u64);
                 // Other processes may start threads here from the registration on, even while
                 // the first thread is still suspended.
                 if !nt_syscalls::ensure_starter() {
@@ -4627,10 +4684,14 @@ fn main() -> ExitCode {
                 core::arch::asm!(
                     "mov rsp, {sp}",
                     "sub rsp, 0x20",
+                    "mov dword ptr [rsp], {control}", // see stacks::enter
+                    "fninit",
+                    "fldcw [rsp]",
                     "call {entry}",
                     "ud2",
                     sp = in(reg) ldr_rsp,
                     entry = in(reg) ldr_init,
+                    control = const stacks::FIRST_CONTROL_WORD,
                     in("rcx") ctx_mem as u64,
                     in("rdx") nt_base as u64,
                     in("r8") 0u64,

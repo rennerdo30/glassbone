@@ -168,13 +168,15 @@ struct gb_register_image_guarded {
  * entering the loader. DROP returns an unconsumed reservation on failure.
  * JOIN answers with GB_WORKER_HELD in the flags when another process created
  * the thread. Such a thread uses HOLD before it runs any Windows code: it
- * returns once the creator, or whoever resumes it, lets the thread go.
+ * returns once the creator, or whoever resumes it, lets the thread go. ARM
+ * does the same for a thread whose creator in the same process wants it held.
  */
 #define GB_WORKER_WAIT  1U
 #define GB_WORKER_JOIN  2U
 #define GB_WORKER_DROP  3U
 #define GB_WORKER_TRY   4U
 #define GB_WORKER_HOLD  5U
+#define GB_WORKER_ARM   6U
 #define GB_WORKER_HELD  0x80000000U
 
 struct gb_worker_start {
@@ -303,6 +305,22 @@ struct gb_load_image_set {
  * win32k still looks at it after the end of the thread.
  */
 #define GB_HANDLE_OP_TAKE_TEB 15
+/* For NtSuspendThread. The calling thread has a handler for GB_PAUSE_SIGNAL,
+ * which it blocks while it works for the Windows program. 'handle' is the
+ * address of a word: that of the saved registers (ucontext) while it works,
+ * 0 otherwise.
+ */
+#define GB_HANDLE_OP_REGISTER_FRAME 16
+/* From that handler: stands still until the thread may go on. 'handle' is the
+ * address of its ucontext, which others may change meanwhile. Again after
+ * STATUS_KERNEL_APC (0x100). STATUS_THREAD_IS_TERMINATING: somebody ends the
+ * thread, and 'kind' is its exit status. With 'handle' 0 only this is asked.
+ */
+#define GB_HANDLE_OP_PAUSE 17
+/* 'handle' is the address of the CONTEXT with which the calling thread will
+ * begin, for others that look at a thread that is held at its start.
+ */
+#define GB_HANDLE_OP_FIRST_CONTEXT 18
 struct gb_child_inheritance {
 	__u64 token;
 	__u64 handles;
@@ -352,6 +370,7 @@ struct gb_handle_op {
 #define GB_TERMINATE_EXIT_GROUP   2
 #define GB_TERMINATE_DRAIN_PEERS  3
 #define GB_TERMINATE_SIGNAL       37 /* Linux x86-64 RT signal, SI_KERNEL */
+#define GB_PAUSE_SIGNAL           38
 
 struct gb_service_lookup {
 	char  name[GB_SERVICE_NAME_MAX];

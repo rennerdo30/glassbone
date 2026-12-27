@@ -11,6 +11,7 @@
 #include "nt_services.h"
 #include "nt_cm.h"
 #include "nt_file.h"
+#include "nt_pause.h"
 #include "nt_system_info.h"
 #include "../include/glassbone_uapi.h"
 
@@ -275,6 +276,10 @@ static const struct gb_service gb_services[] = {
 	{ "NtRaiseHardError",            gb_svc_NtRaiseHardError },
 	{ "NtResumeThread",              gb_svc_NtResumeThread },
 	{ "NtSuspendThread",             gb_svc_NtSuspendThread },
+	{ "NtResumeProcess",             gb_svc_NtResumeProcess },
+	{ "NtSuspendProcess",            gb_svc_NtSuspendProcess },
+	{ "NtGetContextThread",          gb_svc_NtGetContextThread },
+	{ "NtSetContextThread",          gb_svc_NtSetContextThread },
 	{ "NtQueueApcThread",            gb_svc_NtQueueApcThread },
 	{ "NtQueueApcThreadEx",          gb_svc_NtQueueApcThreadEx },
 	{ "NtQueueApcThreadEx2",         gb_svc_NtQueueApcThreadEx2 },

@@ -37,7 +37,8 @@ pub(crate) mod creation;
 mod kernel_alpc;
 mod kernel_file;
 mod kernel_iocp;
-pub(crate) use kernel_iocp::{attach_worker, ensure_starter, wait_for_creator};
+pub(crate) use kernel_iocp::{attach_worker, ensure_starter, hold_start, wait_for_creator};
+pub(crate) use kernel_ps::end_this_thread;
 mod kernel_ps;
 mod kernel_registry;
 mod kernel_section;
@@ -76,6 +77,7 @@ const OBJ_INHERIT_ATTR: u32 = 0x2;
 pub const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
 pub const STATUS_NO_SUCH_FILE: i32 = 0xC000_000Fu32 as i32;
 pub const STATUS_END_OF_FILE: i32 = 0xC000_0011u32 as i32;
+pub const STATUS_ACCESS_VIOLATION: i32 = 0xC000_0005u32 as i32;
 pub const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
 pub const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
 pub const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
@@ -427,7 +429,6 @@ pub fn unregister_thread_teb(tid: u32) {
         st.thread_tebs.retain(|(t, _)| *t != tid);
         st.thread_sync.remove(&tid);
         st.thread_dr.remove(&tid);
-        st.thread_ctx64.remove(&tid);
         st.thread_wow64_ctx.remove(&tid);
     });
 }
@@ -491,176 +492,42 @@ pub fn get_thread_dr(tid: u32) -> [u64; 6] {
     with_nt(|st| st.thread_dr.get(&tid).copied().unwrap_or([0u64; 6]))
 }
 
-pub fn save_thread_ctx64(tid: u32, ctx_bytes: &[u8]) {
-    if ctx_bytes.len() < 0x4D0 {
-        return;
-    }
-    with_nt(|st| {
-        st.thread_ctx64.insert(tid, ctx_bytes[..0x4D0].to_vec());
-    });
+pub fn set_thread_dr(tid: u32, registers: [u64; 6]) {
+    with_nt(|st| st.thread_dr.insert(tid, registers));
 }
 
-pub fn take_pending_thread_ctx64(tid: u32) -> Option<Vec<u8>> {
-    with_nt(|st| st.thread_ctx64.get(&tid).cloned())
+/// `NtGetContextThread` and `NtSetContextThread` for another thread: the kernel stops it for that. None for the calling
+/// thread.
+pub fn registers_of_running_thread(service: &str, args: &[u64; 11]) -> Option<i32> {
+    const STATUS_NOT_SUPPORTED: i32 = 0xc000_00bbu32 as i32;
+    let id = crate::runtime::kernel_service(service)?;
+    let status = crate::runtime::kernel_service_call(id, args);
+    (status != STATUS_NOT_SUPPORTED).then_some(status)
 }
 
-/// Populate a 64-bit `CONTEXT` (0x4D0 bytes) for another thread from saved `thread_ctx64`,
-/// `thread_wow64_ctx`, `thread_tebs`, and `thread_dr`.
-pub fn get_remote_thread_ctx64(tid: u32, dst: *mut u8, req_flags: u32) -> i32 {
-    if dst.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let (saved64, saved32, teb_opt, drs) = with_nt(|st| {
-        let s64 = st.thread_ctx64.get(&tid).cloned();
-        let s32 = st.thread_wow64_ctx.get(&tid).cloned();
-        let teb = st
-            .thread_tebs
-            .iter()
-            .find(|(t, _)| *t == tid)
-            .map(|(_, addr)| *addr);
-        let dr = st.thread_dr.get(&tid).copied().unwrap_or([0u64; 6]);
-        (s64, s32, teb, dr)
-    });
-    let mut buf = if let Some(s) = saved64
-        && s.len() >= 0x4D0
-    {
-        s[..0x4D0].to_vec()
-    } else {
-        let mut b = vec![0u8; 0x4D0];
-        // Safe defaults: segments, EFlags=0x202, MXCSR=0x1F80, stack from TEB64 if known
-        b[0x34..0x38].copy_from_slice(&0x1F80u32.to_le_bytes());
-        b[0x38..0x3A].copy_from_slice(&0x0033u16.to_le_bytes()); // SegCs
-        b[0x3A..0x3C].copy_from_slice(&0x002Bu16.to_le_bytes()); // SegDs
-        b[0x3C..0x3E].copy_from_slice(&0x002Bu16.to_le_bytes()); // SegEs
-        b[0x3E..0x40].copy_from_slice(&0x0053u16.to_le_bytes()); // SegFs
-        b[0x40..0x42].copy_from_slice(&0x002Bu16.to_le_bytes()); // SegGs
-        b[0x42..0x44].copy_from_slice(&0x002Bu16.to_le_bytes()); // SegSs
-        b[0x44..0x48].copy_from_slice(&0x0000_0202u32.to_le_bytes()); // EFlags
-        b[0x100..0x102].copy_from_slice(&0x027Fu16.to_le_bytes()); // FltSave.ControlWord
-        b[0x118..0x11C].copy_from_slice(&0x1F80u32.to_le_bytes()); // FltSave.MxCsr
-        if let Some(teb64) = teb_opt
-            && teb64 > 0x10000
-        {
-            let stk_base = unsafe { *((teb64 as usize + 0x08) as *const u64) };
-            if stk_base > 0x10000 {
-                b[0x98..0xA0].copy_from_slice(&stk_base.saturating_sub(0x80).to_le_bytes());
-            }
-        }
-        // If WoW64 context exists, project 32-bit GPRs/EIP/ESP into 64-bit slots as well
-        if let Some(c32) = saved32
-            && c32.len() >= 0xCC
-        {
-            let r32 = |off: usize| {
-                u32::from_le_bytes([c32[off], c32[off + 1], c32[off + 2], c32[off + 3]]) as u64
-            };
-            b[0xB0..0xB8].copy_from_slice(&r32(0x9C).to_le_bytes()); // Rdi
-            b[0xA8..0xB0].copy_from_slice(&r32(0xA0).to_le_bytes()); // Rsi
-            b[0x90..0x98].copy_from_slice(&r32(0xA4).to_le_bytes()); // Rbx
-            b[0x88..0x90].copy_from_slice(&r32(0xA8).to_le_bytes()); // Rdx
-            b[0x80..0x88].copy_from_slice(&r32(0xAC).to_le_bytes()); // Rcx
-            b[0x78..0x80].copy_from_slice(&r32(0xB0).to_le_bytes()); // Rax
-            b[0xA0..0xA8].copy_from_slice(&r32(0xB4).to_le_bytes()); // Rbp
-            b[0xF8..0x100].copy_from_slice(&r32(0xB8).to_le_bytes()); // Rip
-            b[0x44..0x48].copy_from_slice(&(r32(0xC0) as u32).to_le_bytes()); // EFlags
-            b[0x98..0xA0].copy_from_slice(&r32(0xC4).to_le_bytes()); // Rsp
-        }
-        b
+/// Lets a thread go that was held at its start only until its creator had a handle to it.
+fn let_thread_begin(tid: u32) {
+    const THREAD_SUSPEND_RESUME: u64 = 2;
+    let cid = [u64::from(crate::runtime::current_win_pid()), u64::from(tid)];
+    let mut handle = 0u64;
+    let open = [
+        &mut handle as *mut u64 as u64,
+        THREAD_SUSPEND_RESUME,
+        0,
+        cid.as_ptr() as u64,
+    ];
+    let call = |name, args: &[u64]| {
+        crate::runtime::kernel_service(name)
+            .map(|id| crate::runtime::kernel_service_call_slice(id, args))
     };
-
-    // Always write requested ContextFlags back
-    buf[0x30..0x34].copy_from_slice(&(req_flags | 0x0010_0000).to_le_bytes());
-    if (req_flags & 0x10) != 0 {
-        // CONTEXT_DEBUG_REGISTERS
-        buf[0x48..0x50].copy_from_slice(&drs[0].to_le_bytes());
-        buf[0x50..0x58].copy_from_slice(&drs[1].to_le_bytes());
-        buf[0x58..0x60].copy_from_slice(&drs[2].to_le_bytes());
-        buf[0x60..0x68].copy_from_slice(&drs[3].to_le_bytes());
-        buf[0x68..0x70].copy_from_slice(&drs[4].to_le_bytes());
-        buf[0x70..0x78].copy_from_slice(&drs[5].to_le_bytes());
+    if call("NtOpenThread", &open) == Some(STATUS_SUCCESS) {
+        call("NtResumeThread", &[handle, 0]);
+        crate::runtime::kernel_close_handle(handle);
     }
-    unsafe {
-        ptr::copy_nonoverlapping(buf.as_ptr(), dst, 0x4D0);
-    }
-    STATUS_SUCCESS
 }
 
-/// Merge a 64-bit `CONTEXT` (0x4D0 bytes) into a remote thread's saved context & DR0-DR7.
-pub fn set_remote_thread_ctx64(tid: u32, src: *const u8, req_flags: u32) -> i32 {
-    if src.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let src_slice = unsafe { core::slice::from_raw_parts(src, 0x4D0) };
-    with_nt(|st| {
-        if (req_flags & 0x10) != 0 {
-            let r64 = |off: usize| -> u64 {
-                u64::from_le_bytes([
-                    src_slice[off],
-                    src_slice[off + 1],
-                    src_slice[off + 2],
-                    src_slice[off + 3],
-                    src_slice[off + 4],
-                    src_slice[off + 5],
-                    src_slice[off + 6],
-                    src_slice[off + 7],
-                ])
-            };
-            st.thread_dr.insert(
-                tid,
-                [
-                    r64(0x48),
-                    r64(0x50),
-                    r64(0x58),
-                    r64(0x60),
-                    r64(0x68),
-                    r64(0x70),
-                ],
-            );
-        }
-        let entry = st
-            .thread_ctx64
-            .entry(tid)
-            .or_insert_with(|| vec![0u8; 0x4D0]);
-        if entry.len() < 0x4D0 {
-            entry.resize(0x4D0, 0);
-        }
-        entry[0x30..0x34].copy_from_slice(&src_slice[0x30..0x34]);
-        if (req_flags & 0x01) != 0 {
-            // CONTEXT_CONTROL: SegCs, SegSs, EFlags, Rsp, Rip
-            entry[0x38..0x3A].copy_from_slice(&src_slice[0x38..0x3A]);
-            entry[0x42..0x44].copy_from_slice(&src_slice[0x42..0x44]);
-            entry[0x44..0x48].copy_from_slice(&src_slice[0x44..0x48]);
-            entry[0x98..0xA0].copy_from_slice(&src_slice[0x98..0xA0]);
-            entry[0xF8..0x100].copy_from_slice(&src_slice[0xF8..0x100]);
-        }
-        if (req_flags & 0x02) != 0 {
-            // CONTEXT_INTEGER: Rax..R15 (0x78..0xF8, preserving Rsp if control not set)
-            entry[0x78..0x98].copy_from_slice(&src_slice[0x78..0x98]);
-            entry[0xA0..0xF8].copy_from_slice(&src_slice[0xA0..0xF8]);
-        }
-        if (req_flags & 0x04) != 0 {
-            // CONTEXT_SEGMENTS
-            entry[0x3A..0x42].copy_from_slice(&src_slice[0x3A..0x42]);
-        }
-        if (req_flags & 0x08) != 0 {
-            // CONTEXT_FLOATING_POINT: MxCsr + FXSAVE (512 bytes including XMM0-XMM15)
-            entry[0x34..0x38].copy_from_slice(&src_slice[0x34..0x38]);
-            entry[0x100..0x300].copy_from_slice(&src_slice[0x100..0x300]);
-        }
-        if (req_flags & 0x10) != 0 {
-            entry[0x48..0x78].copy_from_slice(&src_slice[0x48..0x78]);
-        }
-    });
-    STATUS_SUCCESS
-}
-
-pub fn register_thread_done(
-    tid: u32,
-    done: Arc<(Mutex<Option<u32>>, Condvar)>,
-    gate: Arc<(Mutex<bool>, Condvar)>,
-) {
-    with_nt(|st| {
-        st.thread_sync.insert(tid, (done, gate));
-    });
+pub fn register_thread_done(tid: u32, done: ThreadDone) {
+    with_nt(|st| st.thread_sync.insert(tid, done));
 }
 
 fn is_wow64_d3d9_image(win_path: &str, raw: &[u8]) -> bool {
@@ -910,8 +777,7 @@ enum NtObject {
     SymLink(String),
     Thread {
         tid: u32,
-        done: Arc<(Mutex<Option<u32>>, Condvar)>,
-        gate: Arc<(Mutex<bool>, Condvar)>,
+        done: ThreadDone,
     },
     DebugObject {
         flags: u32,
@@ -1020,20 +886,17 @@ impl NtObject {
             Self::Directory => Self::Directory,
             Self::NamedDirectory(s) => Self::NamedDirectory(s.clone()),
             Self::SymLink(s) => Self::SymLink(s.clone()),
-            Self::Thread { tid, done, gate } => Self::Thread {
+            Self::Thread { tid, done } => Self::Thread {
                 tid: *tid,
                 done: Arc::clone(done),
-                gate: Arc::clone(gate),
             },
             Self::DebugObject { flags } => Self::DebugObject { flags: *flags },
         }
     }
 }
 
-type ThreadSyncPair = (
-    Arc<(Mutex<Option<u32>>, Condvar)>,
-    Arc<(Mutex<bool>, Condvar)>,
-);
+/// The exit status of a thread, once it has one
+type ThreadDone = Arc<(Mutex<Option<u32>>, Condvar)>;
 
 #[inline]
 fn norm_nt_handle(h: u64) -> u64 {
@@ -1098,9 +961,8 @@ struct NtState {
     keyed_waiters: HashMap<usize, Arc<(Mutex<bool>, Condvar)>>,
     thread_tebs: Vec<(u32, u64)>,
     thread_wow64_ctx: HashMap<u32, Vec<u8>>,
-    thread_ctx64: HashMap<u32, Vec<u8>>,
     thread_dr: HashMap<u32, [u64; 6]>,
-    thread_sync: HashMap<u32, ThreadSyncPair>,
+    thread_sync: HashMap<u32, ThreadDone>,
     file_iocps: HashMap<u64, (IocpQueue, u64)>,
     file_iocp_modes: HashMap<u64, u8>,
     section_paths: HashMap<u64, String>,
@@ -1234,7 +1096,6 @@ impl NtState {
             keyed_waiters: HashMap::new(),
             thread_tebs: Vec::new(),
             thread_wow64_ctx: HashMap::new(),
-            thread_ctx64: HashMap::new(),
             thread_dr: HashMap::new(),
             thread_sync: HashMap::new(),
             file_iocps: HashMap::new(),
@@ -7266,18 +7127,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let new_h = if src == u64::MAX - 1 {
                 // NtCurrentThread (-2) -> allocate a real waitable Thread handle
                 let tid = crate::runtime::current_win_tid();
-                let (done, gate) = with_nt(|st| {
-                    st.thread_sync
-                        .entry(tid)
-                        .or_insert_with(|| {
-                            (
-                                Arc::new((Mutex::new(None::<u32>), Condvar::new())),
-                                Arc::new((Mutex::new(false), Condvar::new())),
-                            )
-                        })
-                        .clone()
-                });
-                alloc_handle(NtObject::Thread { tid, done, gate })
+                let done = with_nt(|st| st.thread_sync.entry(tid).or_default().clone());
+                alloc_handle(NtObject::Thread { tid, done })
             } else if src == u64::MAX {
                 // NtCurrentProcess (-1)
                 alloc_handle(NtObject::Directory)
@@ -8208,7 +8059,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 let st_code = with_nt(|st| {
                     st.thread_sync
                         .get(&tid)
-                        .and_then(|(done, _)| done.0.lock().ok().and_then(|g| *g))
+                        .and_then(|done| done.0.lock().ok().and_then(|g| *g))
                 })
                 .unwrap_or(0x0000_0103); // STATUS_PENDING (STILL_ACTIVE = 259)
                 (tid, st_code)
@@ -8867,30 +8718,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             STATUS_SUCCESS
         }
         "NtCreateUserProcess" => creation::nt_create_user_process(args),
-        "NtGetContextThread" => {
-            let h = args[0];
-            let dst = args[1] as *mut u8;
-            if dst.is_null() {
-                return STATUS_INVALID_PARAMETER;
-            }
-            let Some((tid, _)) = resolve_thread_handle_tid(h) else {
-                return STATUS_INVALID_HANDLE;
-            };
-            let req_flags = unsafe { ptr::read_unaligned(dst.add(0x30) as *const u32) };
-            get_remote_thread_ctx64(tid, dst, req_flags)
-        }
-        "NtSetContextThread" => {
-            let h = args[0];
-            let src = args[1] as *const u8;
-            if src.is_null() {
-                return STATUS_INVALID_PARAMETER;
-            }
-            let Some((tid, _)) = resolve_thread_handle_tid(h) else {
-                return STATUS_INVALID_HANDLE;
-            };
-            let req_flags = unsafe { ptr::read_unaligned(src.add(0x30) as *const u32) };
-            set_remote_thread_ctx64(tid, src, req_flags)
-        }
+        // The system call handler has done it, but for a missing CONTEXT.
+        "NtGetContextThread" | "NtSetContextThread" => STATUS_ACCESS_VIOLATION,
         "NtSetSystemInformation" => {
             let status = crate::runtime::kernel_service(name)
                 .map_or(STATUS_INVALID_INFO_CLASS, |id| {
@@ -8962,8 +8791,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             } else {
                 None
             };
-            // Pause briefly on the start gate when opening a real kernel Thread
-            // handle so the child's _ETHREAD is guaranteed live during NtOpenThread.
+            // Held until there is a handle to it, so that it cannot end before.
             let spawn_suspended = caller_suspended || open_id.is_some();
             let thread = crate::runtime::ThreadStart {
                 routine: start,
@@ -8976,14 +8804,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 },
             };
             if let Some(tid) = crate::runtime::spawn_thread(thread) {
-                let (done, gate) = with_nt(|st| {
-                    st.thread_sync.get(&tid).cloned().unwrap_or_else(|| {
-                        (
-                            Arc::new((Mutex::new(None::<u32>), Condvar::new())),
-                            Arc::new((Mutex::new(false), Condvar::new())),
-                        )
-                    })
-                });
                 // Populate PS_ATTRIBUTE_CLIENT_ID (0x10003) if requested by CreateRemoteThreadEx
                 if !attr_list.is_null() {
                     let mut total_b = [0u8; 8];
@@ -9069,17 +8889,15 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     }
                 }
                 if !caller_suspended && spawn_suspended {
-                    let (lock, cvar) = &*gate;
-                    if let Ok(mut s) = lock.lock() {
-                        *s = false;
-                        cvar.notify_all();
-                    }
+                    let_thread_begin(tid);
                 }
                 if !out_h.is_null() {
                     let h = if kernel_h != 0 {
                         kernel_h
                     } else {
-                        alloc_handle(NtObject::Thread { tid, done, gate })
+                        let done =
+                            with_nt(|st| st.thread_sync.get(&tid).cloned()).unwrap_or_default();
+                        alloc_handle(NtObject::Thread { tid, done })
                     };
                     unsafe { *out_h = h };
                 }
@@ -9096,15 +8914,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             } else {
                 crate::runtime::current_win_tid()
             };
-            let (done, gate) = with_nt(|st| {
-                st.thread_sync.get(&tid).cloned().unwrap_or_else(|| {
-                    (
-                        Arc::new((Mutex::new(None::<u32>), Condvar::new())),
-                        Arc::new((Mutex::new(false), Condvar::new())),
-                    )
-                })
-            });
-            let h = alloc_handle(NtObject::Thread { tid, done, gate });
+            let done = with_nt(|st| st.thread_sync.get(&tid).cloned()).unwrap_or_default();
+            let h = alloc_handle(NtObject::Thread { tid, done });
             if !out_h.is_null() {
                 unsafe { *out_h = h };
             }
@@ -9114,67 +8925,12 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtQueryDebugFilterState" => i32::from(dbgprint_enabled()),
         "NtResumeThread" | "NtSuspendThread" => {
             let h = norm_nt_handle(args[0]);
-            if kernel_sync::is_kernel_handle(h) || h == u64::MAX - 1 {
-                let Some(id) = crate::runtime::kernel_service(name) else {
-                    return STATUS_NOT_IMPLEMENTED;
-                };
-                if name == "NtResumeThread" && kernel_sync::is_kernel_handle(h) {
-                    let tid_opt = kernel_ps::kernel_thread_tid(h);
-                    let mut k_prev: u32 = 0;
-                    let mut k_args = *args;
-                    k_args[1] = (&mut k_prev as *mut u32) as u64;
-                    let st = crate::runtime::kernel_service_call(id, &k_args);
-                    if st == STATUS_SUCCESS {
-                        let mut total_prev = k_prev;
-                        if let Some(tid) = tid_opt
-                            && let Some(gate) =
-                                with_nt(|s| s.thread_sync.get(&tid).map(|(_, g)| Arc::clone(g)))
-                        {
-                            let (lock, cvar) = &*gate;
-                            if let Ok(mut suspended) = lock.lock()
-                                && *suspended
-                            {
-                                total_prev = total_prev.saturating_add(1);
-                                if k_prev == 0 {
-                                    *suspended = false;
-                                    cvar.notify_all();
-                                }
-                            }
-                        }
-                        if args[1] != 0
-                            && let Err(wst) = creation::write(args[1], &total_prev.to_le_bytes())
-                        {
-                            return wst;
-                        }
-                    }
-                    return st;
-                }
-                return crate::runtime::kernel_service_call(id, args);
-            }
-            // Only same-process gbexec worker threads have a local start gate.
-            let Some(gate) = with_nt(|st| match st.handles.get(&h) {
-                Some(NtObject::Thread { gate, .. }) => Some(Arc::clone(gate)),
-                _ => None,
-            }) else {
+            if !kernel_sync::is_kernel_handle(h) && h != u64::MAX - 1 {
                 return STATUS_INVALID_HANDLE;
-            };
-            if name == "NtSuspendThread" {
-                return 0xc000_00bbu32 as i32; // STATUS_NOT_SUPPORTED
             }
-            let (lock, cvar) = &*gate;
-            let Ok(mut suspended) = lock.lock() else {
-                return STATUS_UNSUCCESSFUL;
-            };
-            if args[1] != 0
-                && let Err(st) = creation::write(args[1], &u32::from(*suspended).to_le_bytes())
-            {
-                return st;
-            }
-            if *suspended {
-                *suspended = false;
-                cvar.notify_all();
-            }
-            STATUS_SUCCESS
+            crate::runtime::kernel_service(name).map_or(STATUS_NOT_IMPLEMENTED, |id| {
+                crate::runtime::kernel_service_call(id, args)
+            })
         }
         "NtQuerySecurityObject" | "NtSetSecurityObject" => STATUS_NOT_IMPLEMENTED,
         "NtTraceEvent" => {

@@ -264,6 +264,15 @@ NTSTATUS gb_ps_hold_start(PETHREAD thread);
 void gb_ps_cancel_start(PETHREAD thread);
 NTSTATUS gb_ps_wait_for_start(PETHREAD thread);
 NTSTATUS gb_ps_suspend_count(PETHREAD thread, u32 *out);
+/* For nt_pause.c. NULL when it is not a thread. */
+struct gb_ps_pause *gb_ps_pause_of(PETHREAD thread);
+/* Whether the thread still waits for its creator to let it begin */
+bool gb_ps_waits_for_start(PETHREAD thread);
+/* Ends a thread that is still held at its start. False when it is not. */
+bool gb_ps_end_before_start(PETHREAD thread, NTSTATUS status);
+/* Whether the threads of a process know GB_PAUSE_SIGNAL: others would die of it. */
+void gb_ps_set_pausable(PEPROCESS process);
+bool gb_ps_is_pausable(PEPROCESS process);
 NTSTATUS gb_ps_adjust_suspend_count(PETHREAD thread, bool suspend, u32 __user *previous);
 
 /* Fills in the Windows identity of the calling process after gbexec registered it. */

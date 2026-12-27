@@ -485,6 +485,9 @@ thread_local! {
     static RETURN_TO: Cell<usize> = const { Cell::new(0) };
 }
 
+/// The x87 unit of a Windows thread computes with 53 bits, that of a Linux thread with 64.
+pub const FIRST_CONTROL_WORD: i32 = 0x27F;
+
 #[unsafe(naked)]
 unsafe extern "sysv64" fn enter(
     _saved: *mut usize,
@@ -510,12 +513,16 @@ unsafe extern "sysv64" fn enter(
         "2:",
         "mov rsp, r8",
         "sub rsp, 0x20",
+        "mov dword ptr [rsp], {control}",
+        "fninit",
+        "fldcw [rsp]",
         "mov rax, rsi",
         // LdrInitializeThunk(context, ntdll), with the calling convention of Windows
         "xchg rcx, rdx",
         "xor r8d, r8d",
         "call rax",
         "ud2",
+        control = const FIRST_CONTROL_WORD,
     );
 }
 

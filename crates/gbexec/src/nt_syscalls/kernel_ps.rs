@@ -101,13 +101,15 @@ fn disposition(status: i32, action: u64, code: u64) -> Result<Disposition, i32> 
     }
 }
 
+/// Somebody else has ended this thread. It does the rest itself, as if it had asked for it.
+pub(crate) fn end_this_thread(code: u32) -> ! {
+    let _ = terminate("NtTerminateThread", CURRENT_THREAD, code);
+    finish_thread(code)
+}
+
 fn finish_thread(code: u32) -> ! {
     let tid = runtime::current_win_tid();
-    let done = with_nt(|st| {
-        st.thread_sync
-            .get(&tid)
-            .map(|(d, _)| std::sync::Arc::clone(d))
-    });
+    let done = with_nt(|st| st.thread_sync.get(&tid).map(std::sync::Arc::clone));
     if let Some(done) = done
         && let Ok(mut status) = done.0.lock()
     {
@@ -241,6 +243,8 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             Some(call_kernel(name, &adj).unwrap_or(STATUS_NOT_IMPLEMENTED))
         }
         "NtGetNextThread"
+        | "NtSuspendProcess"
+        | "NtResumeProcess"
         | "NtReadVirtualMemory"
         | "NtWriteVirtualMemory"
         | "NtQueryInformationProcess" => {

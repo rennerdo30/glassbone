@@ -31,6 +31,7 @@
 #include "nt_file.h"
 #include "nt_job.h"
 #include "nt_ps.h"
+#include "nt_pause.h"
 #include "nt_ke.h"
 #include "nt_iocp.h"
 #include "nt_scheduler.h"
@@ -63,6 +64,7 @@
 #define GB_THREAD_ALL_ACCESS      0x001FFFFFU
 #define GB_THREAD_TERMINATE       0x00000001U
 #define GB_THREAD_SUSPEND_RESUME  0x00000002U
+#define GB_THREAD_GET_CONTEXT     0x00000008U
 #define GB_THREAD_SET_CONTEXT     0x00000010U
 #define GB_THREAD_SET_INFO        0x00000020U
 #define GB_THREAD_QUERY_INFO      0x00000040U
@@ -172,6 +174,7 @@ static_assert(sizeof(struct gb_process_priority_ex_u) == 4);
 #define GB_THRD_INFO_HIDE_FROM_DEBUGGER  17U
 #define GB_THRD_INFO_IS_TERMINATED       20U
 #define GB_THRD_INFO_SUSPEND_COUNT       35U
+#define GB_THRD_INFO_WOW64_CONTEXT       29U
 #define GB_THRD_INFO_NAME                38U
 #define GB_THRD_INFO_SCHEDULER_SLOT      57U
 
@@ -337,6 +340,7 @@ static_assert(sizeof(struct gb_ps_extension) == 0x170 && offsetof(struct gb_ps_e
 #define GB_THREAD_RUNNING      2U
 #define GB_THREAD_WAITING      5U
 #define GB_WAIT_EXECUTIVE      0U
+#define GB_WAIT_SUSPENDED      5U
 #define GB_WAIT_USER_REQUEST   6U
 #define GB_NS_PER_100NS        100U
 #define GB_PS_SPARE_THREADS    16U
@@ -388,6 +392,7 @@ static NTSTATUS gb_ps_append_thread(struct gb_ps_snapshot *s, SYSTEM_PROCESS_INF
 	struct gb_ps_long_thread row = { };
 	SYSTEM_THREAD_INFORMATION *ti = &row.thread;
 	struct task_struct *t;
+	u32 paused;
 
 	if (gb_ps_is_system_thread(thread) ||
 	    (READ_ONCE(*(u32 *)gb_ps_field(thread, l->ethread_cross_thread_flags)) &
@@ -412,6 +417,10 @@ static NTSTATUS gb_ps_append_thread(struct gb_ps_snapshot *s, SYSTEM_PROCESS_INF
 	ti->ContextSwitches = (u32)(READ_ONCE(t->nvcsw) + READ_ONCE(t->nivcsw));
 	ti->ThreadState = task_is_running(t) ? GB_THREAD_RUNNING : GB_THREAD_WAITING;
 	ti->WaitReason = task_is_running(t) ? GB_WAIT_EXECUTIVE : GB_WAIT_USER_REQUEST;
+	if (NT_SUCCESS(gb_ps_suspend_count(thread, &paused)) && paused) {
+		ti->ThreadState = GB_THREAD_WAITING;
+		ti->WaitReason = GB_WAIT_SUSPENDED;
+	}
 	put_task_struct(t);
 	row.teb = READ_ONCE(*(u64 *)gb_ps_field(thread, l->kthread_teb));
 	if (s->open)
@@ -1185,7 +1194,7 @@ NTSTATUS gb_svc_NtTerminateThread(u64 *a)
 	else if (thread == gb_ps_current_thread())
 		st = gb_ps_self_exit(a, GB_PS_EXIT_THREAD);
 	else
-		st = gb_ps_signaled(thread) ? STATUS_THREAD_IS_TERMINATING : STATUS_NOT_SUPPORTED;
+		st = gb_ps_signaled(thread) ? STATUS_THREAD_IS_TERMINATING : gb_pause_end(thread, (NTSTATUS)(u32)a[1]);
 	if (deref)
 		gb_ps_dereference(thread);
 	return st;
@@ -3349,6 +3358,12 @@ NTSTATUS gb_svc_NtQueryInformationThread(const u64 *a)
 			st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &address, sizeof(address));
 		break;
 	}
+	case GB_THRD_INFO_WOW64_CONTEXT:
+		st = !(granted & GB_THREAD_GET_CONTEXT) ? STATUS_ACCESS_DENIED :
+							  gb_pause_context32(thread, buf_ptr, buf_len, false);
+		if (NT_SUCCESS(st) && ret_ptr)
+			st = gb_ps_write_u32_user(ret_ptr, buf_len);
+		break;
 	case GB_THRD_INFO_SUSPEND_COUNT: {
 		u32 count;
 
@@ -3487,6 +3502,7 @@ NTSTATUS gb_svc_NtSetInformationThread(const u64 *a)
 	case GB_THRD_INFO_HIDE_FROM_DEBUGGER:
 	case GB_THRD_INFO_NAME:
 	case GB_THRD_INFO_SCHEDULER_SLOT:
+	case GB_THRD_INFO_WOW64_CONTEXT:
 		break;
 	default:
 		return STATUS_NOT_IMPLEMENTED;
@@ -3500,6 +3516,10 @@ NTSTATUS gb_svc_NtSetInformationThread(const u64 *a)
 	case GB_THRD_INFO_SCHEDULER_SLOT:
 		st = granted & GB_THREAD_SET_INFO ?
 			gb_scheduler_set(thread, info_ptr, len) : STATUS_ACCESS_DENIED;
+		break;
+	case GB_THRD_INFO_WOW64_CONTEXT:
+		st = !(granted & GB_THREAD_SET_CONTEXT) ? STATUS_ACCESS_DENIED :
+							  gb_pause_context32(thread, info_ptr, len, true);
 		break;
 	case GB_THRD_INFO_IMPERSONATION_TOKEN:
 		st = gb_se_set_thread_impersonation_token(thread, info_ptr, len);

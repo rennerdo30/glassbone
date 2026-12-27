@@ -416,6 +416,60 @@ pub fn alloc_teb32_ldt(teb32_addr: u32) -> Option<u16> {
     }
 }
 
+thread_local! {
+    /// Where the registers of the Windows program are while the loader works for this thread (`nt_pause.c`)
+    static FRAME: Cell<u64> = const { Cell::new(0) };
+    /// The thread was to stand still while it was in a display driver of the loader.
+    static PAUSE_LATER: Cell<bool> = const { Cell::new(false) };
+}
+
+pub const PAUSE_MASK: u64 = 1 << (glassbone_uapi::GB_PAUSE_SIGNAL - 1);
+
+pub fn set_frame(address: u64) {
+    FRAME.set(address);
+}
+
+/// Until this the kernel does not send [`glassbone_uapi::GB_PAUSE_SIGNAL`].
+fn register_frame() {
+    let _ = thread_operation(
+        glassbone_uapi::GB_HANDLE_OP_REGISTER_FRAME,
+        FRAME.with(Cell::as_ptr) as u64,
+    );
+}
+
+pub fn pause_later() {
+    PAUSE_LATER.set(true);
+}
+
+const STATUS_KERNEL_APC: i32 = 0x100;
+
+/// Stands still in the handler of the signal, until the thread may go on. Does not come back if somebody ends the
+/// thread. With `frame` 0 only this is asked.
+pub fn stand_still(frame: u64) {
+    const STATUS_THREAD_IS_TERMINATING: i32 = 0xc000_004bu32 as i32;
+    loop {
+        let mut op = GbHandleOp {
+            op: glassbone_uapi::GB_HANDLE_OP_PAUSE,
+            handle: frame,
+            ..Default::default()
+        };
+        let fd = GB_FD.load(Ordering::Acquire);
+        if fd < 0 || unsafe { ioctl(fd, glassbone_uapi::GLASSBONE_IOC_HANDLE, &mut op) } != 0 {
+            return;
+        }
+        match op.nt_status {
+            STATUS_KERNEL_APC => {}
+            STATUS_THREAD_IS_TERMINATING => crate::nt_syscalls::end_this_thread(op.kind),
+            _ => return,
+        }
+    }
+}
+
+/// Where the CONTEXT is with which this thread will begin, for others that look at it while it is held.
+pub fn register_first_context(address: u64) {
+    let _ = thread_operation(glassbone_uapi::GB_HANDLE_OP_FIRST_CONTEXT, address);
+}
+
 pub struct SudGuard(u8, bool, bool);
 
 impl SudGuard {
@@ -447,6 +501,10 @@ impl Drop for SudGuard {
     fn drop(&mut self) {
         if self.1 {
             sud_set(self.0);
+            // Back in the Windows program, as far as the handler can tell.
+            if self.0 == SUD_BLOCK && PAUSE_LATER.replace(false) {
+                unsafe { crate::gb_pause_myself() };
+            }
         }
         if self.2 {
             let sel = read_gs_u64(TEB64_WOW32_FS_SEL_OFF) as u16;
@@ -754,6 +812,10 @@ pub fn kernel_service_reply(id: u32, args: &[u64]) -> GbServiceCall {
         req.nt_status = STATUS_UNSUCCESSFUL;
     } else {
         note_user_apc(req.user_apc);
+        // The wait ended early, perhaps because somebody ends this thread.
+        if req.nt_status == STATUS_KERNEL_APC {
+            stand_still(0);
+        }
     }
     req
 }
@@ -842,7 +904,10 @@ fn thread_operation(kind: u32, teb: u64) -> i32 {
 
 pub fn kernel_register_thread(teb: u64) -> Result<(), i32> {
     match thread_operation(glassbone_uapi::GB_HANDLE_OP_REGISTER_THREAD, teb) {
-        0 => Ok(()),
+        0 => {
+            register_frame();
+            Ok(())
+        }
         status => Err(status),
     }
 }
