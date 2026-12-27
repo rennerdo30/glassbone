@@ -107,7 +107,6 @@
 #define GB_REG_NOTIFY_CHANGE_LAST_SET   0x00000004U
 #define GB_REG_NOTIFY_CHANGE_SECURITY   0x00000008U
 #define GB_REG_NOTIFY_CHANGE_MASK       0x0000000FU
-#define GB_CM_MAX_WATCHES               512U
 
 /* NtCreateKey / NtOpenKeyEx options and dispositions */
 #define GB_REG_OPTION_VOLATILE     0x00000001U
@@ -1653,12 +1652,12 @@ struct gb_cm_watch {
 	struct mm_struct  *wait_mm;
 	struct task_struct *wait_task;
 	size_t             chars;
-	WCHAR              path[GB_CM_MAX_PATH];
+	WCHAR              path[];
 };
 
+/* A session has thousands of these, so there is no limit besides the memory of who asks. */
 static DEFINE_SPINLOCK(gb_cm_watch_lock);
 static LIST_HEAD(gb_cm_watches);
-static u32 gb_cm_watch_count;
 static bool gb_cm_stopping;
 
 /* `tx`: the transaction that made the change; until its commit only its own watches see it. */
@@ -1840,8 +1839,6 @@ static void gb_cm_notify_watches(const struct gb_tx *tx, const WCHAR *path, size
 		if ((!tx || w->tx == tx) && gb_cm_watch_matches(w, path, chars, event_bits)) {
 			w->active = false;
 			list_move_tail(&w->node, &fired);
-			if (gb_cm_watch_count > 0)
-				gb_cm_watch_count--;
 		}
 	}
 	spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
@@ -1866,8 +1863,6 @@ static void gb_cm_cancel_watches_for_key(struct gb_cm_key *key_obj)
 		if (!key_obj || w->key_obj == key_obj) {
 			w->active = false;
 			list_move_tail(&w->node, &dead);
-			if (gb_cm_watch_count > 0)
-				gb_cm_watch_count--;
 		}
 	}
 	spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
@@ -3272,6 +3267,7 @@ static NTSTATUS gb_cm_notify_common(HANDLE key_h, HANDLE ev_h, u64 iosb_ptr, u32
 	struct gb_cm_key *k;
 	struct gb_cm_watch *w;
 	unsigned long flags;
+	size_t chars;
 	NTSTATUS st;
 
 	if (gb_ob_is_kernel_handle(key_h))
@@ -3294,14 +3290,15 @@ static NTSTATUS gb_cm_notify_common(HANDLE key_h, HANDLE ev_h, u64 iosb_ptr, u32
 		gb_ke_reset_event((PKEVENT)ev_obj);
 	}
 
-	w = kzalloc(sizeof(*w), GFP_KERNEL);
+	k = key_obj;
+	chars = min_t(size_t, k->chars, GB_CM_MAX_PATH - 1);
+	w = kzalloc(struct_size(w, path, chars + 1), GFP_KERNEL_ACCOUNT);
 	if (!w) {
 		if (ev_obj)
 			gb_ob_dereference(ev_obj);
 		gb_ob_dereference(key_obj);
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
-	k = key_obj;
 	INIT_LIST_HEAD(&w->node);
 	w->key_obj = k;
 	w->tx = k->tx;
@@ -3317,9 +3314,8 @@ static NTSTATUS gb_cm_notify_common(HANDLE key_h, HANDLE ev_h, u64 iosb_ptr, u32
 	w->wait_mm = current->mm;
 	get_task_struct(current);
 	w->wait_task = current;
-	w->chars = min_t(size_t, k->chars, GB_CM_MAX_PATH - 1);
-	memcpy(w->path, k->path, w->chars * sizeof(WCHAR));
-	w->path[w->chars] = 0;
+	w->chars = chars;
+	memcpy(w->path, k->path, chars * sizeof(WCHAR)); /* the end is zero already */
 
 	if (unlikely(gb_trace_session))
 		gb_cm_trace_audio_path(w->path, w->chars, "watch", NULL, 0,
@@ -3328,19 +3324,17 @@ static NTSTATUS gb_cm_notify_common(HANDLE key_h, HANDLE ev_h, u64 iosb_ptr, u32
 
 	if (async_mode) {
 		spin_lock_irqsave(&gb_cm_watch_lock, flags);
-		if (gb_cm_stopping || gb_cm_watch_count >= GB_CM_MAX_WATCHES) {
-			st = gb_cm_stopping ? STATUS_NOTIFY_CLEANUP : STATUS_INSUFFICIENT_RESOURCES;
+		if (gb_cm_stopping) {
 			spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
 			put_task_struct(w->wait_task);
 			if (w->ev_obj)
 				gb_ob_dereference(w->ev_obj);
 			kfree(w);
 			gb_ob_dereference(key_obj);
-			return st;
+			return STATUS_NOTIFY_CLEANUP;
 		}
 		w->active = true;
 		list_add_tail(&w->node, &gb_cm_watches);
-		gb_cm_watch_count++;
 		spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
 		gb_ob_dereference(key_obj);
 		return STATUS_PENDING;
@@ -3355,19 +3349,17 @@ static NTSTATUS gb_cm_notify_common(HANDLE key_h, HANDLE ev_h, u64 iosb_ptr, u32
 		w->sync_status = &done_st;
 
 		spin_lock_irqsave(&gb_cm_watch_lock, flags);
-		if (gb_cm_stopping || gb_cm_watch_count >= GB_CM_MAX_WATCHES) {
-			st = gb_cm_stopping ? STATUS_NOTIFY_CLEANUP : STATUS_INSUFFICIENT_RESOURCES;
+		if (gb_cm_stopping) {
 			spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
 			put_task_struct(w->wait_task);
 			if (w->ev_obj)
 				gb_ob_dereference(w->ev_obj);
 			kfree(w);
 			gb_ob_dereference(key_obj);
-			return st;
+			return STATUS_NOTIFY_CLEANUP;
 		}
 		w->active = true;
 		list_add_tail(&w->node, &gb_cm_watches);
-		gb_cm_watch_count++;
 		spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
 		gb_ob_dereference(key_obj);
 
@@ -3379,8 +3371,6 @@ static NTSTATUS gb_cm_notify_common(HANDLE key_h, HANDLE ev_h, u64 iosb_ptr, u32
 			if (w->active) {
 				w->active = false;
 				list_del_init(&w->node);
-				if (gb_cm_watch_count > 0)
-					gb_cm_watch_count--;
 				removed = true;
 			}
 			spin_unlock_irqrestore(&gb_cm_watch_lock, flags);

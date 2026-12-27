@@ -23,6 +23,8 @@
 #define CALL(s, ...) service(s, (uint64_t[11]){ __VA_ARGS__ })
 
 #define SUCCESS            0U
+#define TIMEOUT            0x102U
+#define PENDING            0x103U
 #define ACCESS_DENIED      0xC0000022U
 #define NAME_NOT_FOUND     0xC0000034U
 #define PATH_NOT_FOUND     0xC000003AU
@@ -45,6 +47,8 @@
 
 #define BIG_BYTES          50000U /* four segments in version 1.5 */
 #define MANY_KEYS          1203U  /* more than one list holds */
+#define WATCHED_KEYS       40U
+#define WATCHES            100U   /* of each: a desktop has thousands in all */
 #define MAX_CHARS          300
 
 struct ustr { uint16_t length, maximum; uint32_t pad; uint64_t text; };
@@ -794,6 +798,40 @@ static void test_save(void)
 	test_saved("saved13.dat", "version 1.3");
 }
 
+/* RegNotifyChangeKeyValue: many programs watch many keys, and each hears about its own only. */
+static void test_watches(void)
+{
+	static struct iosb io;
+	uint64_t root, key[WATCHED_KEYS], event[2] = { 0 };
+	const uint32_t number = 1, last_set = 4;
+	int64_t now = 0, soon = -10000000;
+	uint32_t i, k, begun = 0;
+	char name[20];
+
+	unlink(path_of("watch.dat"));
+	check_status(load("watch", "watch.dat", APP_HIVE, KEY_ALL, &root), SUCCESS, "a hive to watch");
+	for (i = 0; i < 2; i++)
+		CALL("NtCreateEvent", PTR(&event[i]), 0x1F0003, 0, 0, 0);
+	for (i = 0; i < WATCHED_KEYS; i++) {
+		snprintf(name, sizeof(name), "Watched%u", i);
+		key[i] = create_key(root, name, 0);
+	}
+	for (k = 0; k < WATCHES; k++)
+		for (i = 0; i < WATCHED_KEYS; i++)
+			begun += CALL("NtNotifyChangeKey", key[i], event[i == 7], 0, 0, PTR(&io), last_set, 0, 0, 0, 1) == PENDING;
+	check(begun == WATCHES * WATCHED_KEYS, "watch thousands of times");
+	check_status(CALL("NtWaitForSingleObject", event[0], 0, PTR(&now)), TIMEOUT, "nothing has changed");
+	set_value(key[7], "Number", 4, &number, sizeof(number));
+	check_status(CALL("NtWaitForSingleObject", event[1], 0, PTR(&soon)), SUCCESS, "a change is told");
+	check_status(CALL("NtWaitForSingleObject", event[0], 0, PTR(&now)), TIMEOUT, "but not to those who watch other keys");
+	for (i = 0; i < WATCHED_KEYS; i++)
+		release(key[i]);
+	check_status(CALL("NtWaitForSingleObject", event[0], 0, PTR(&soon)), SUCCESS, "closing a key ends its watches");
+	for (i = 0; i < 2; i++)
+		release(event[i]);
+	release(root);
+}
+
 int main(int argc, char **argv)
 {
 	uint32_t i;
@@ -813,6 +851,7 @@ int main(int argc, char **argv)
 	test_named();
 	test_security();
 	test_save();
+	test_watches();
 	printf("registry_files: %d passed, %d failed\n", passed, failed);
 	return failed != 0;
 }
