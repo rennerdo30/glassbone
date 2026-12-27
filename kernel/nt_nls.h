@@ -32,6 +32,9 @@ size_t gb_name_to_wide(const char *name, size_t len, WCHAR *wide, size_t cap);
 /* The order of names in a folder; 0 is the same name for Windows, whatever the case. */
 int gb_name_compare(const char *a, size_t a_len, const char *b, size_t b_len);
 
+/* The same for all spellings of a name */
+u32 gb_name_hash(const char *name, size_t len);
+
 static inline bool gb_name_equal(const char *a, size_t a_len, const char *b, size_t b_len)
 {
 	return !gb_name_compare(a, a_len, b, b_len);

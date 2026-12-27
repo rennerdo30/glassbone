@@ -1317,6 +1317,7 @@ static void tables(void)
 	say("no room: %08x", ask_table(3, 3, 56, 24, 32, &count));
 	disconnect("one side finishes", a, 1);
 	until(b, END_OF_DATA);
+	wait_event(g_requests[8].event ? g_requests[8].event : fresh(8)->event, -3000000); /* for the acknowledgement: 0.3 s */
 	show_table("after one side has finished", 3, 4, ports + 6, 2);
 	shut(a);
 	shut(b);

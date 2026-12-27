@@ -46,6 +46,7 @@
 #include "nt_afd.h"
 #include "nt_audio.h"
 #include "nt_cmnotify.h"
+#include "nt_dirindex.h"
 #include "nt_condrv.h"
 #include "nt_cm.h"
 
@@ -445,59 +446,65 @@ static int gb_vfs_unlink_or_rmdir(const char *linux_path)
 
 /* ---- Case-insensitive Linux path resolution ---- */
 
-struct gb_file_ci_ctx {
-	struct dir_context ctx;
-	const char *target;
-	size_t target_len;
-	char *matched;
-	size_t matched_sz;
-	bool found;
-	bool saw_any;
-};
-
-static bool gb_file_ci_filldir(struct dir_context *ctx, const char *name, int namelen,
-			       loff_t offset, u64 ino, unsigned int d_type)
-{
-	struct gb_file_ci_ctx *mc = container_of(ctx, struct gb_file_ci_ctx, ctx);
-
-	(void)offset;
-	(void)ino;
-	(void)d_type;
-	mc->saw_any = true;
-	if (gb_name_equal(name, namelen, mc->target, mc->target_len)) {
-		size_t copy = min_t(size_t, (size_t)namelen, mc->matched_sz - 1);
-
-		memcpy(mc->matched, name, copy);
-		mc->matched[copy] = '\0';
-		mc->found = true;
-		return false;
-	}
-	return true;
-}
-
 static bool gb_file_find_ci_entry(const char *dir_path, const char *name, size_t name_len,
 				  char *out_match, size_t out_sz)
 {
-	struct file *dir;
-	struct gb_file_ci_ctx mc;
+	enum gb_dirindex_answer answer;
+	struct path dir;
 
-	dir = filp_open(dir_path[0] ? dir_path : "/", O_RDONLY | O_DIRECTORY, 0);
-	if (IS_ERR(dir))
+	if (kern_path(dir_path[0] ? dir_path : "/", LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &dir))
 		return false;
-	mc.ctx.actor = gb_file_ci_filldir;
-	mc.ctx.pos = 0;
-	mc.target = name;
-	mc.target_len = name_len;
-	mc.matched = out_match;
-	mc.matched_sz = out_sz;
-	mc.found = false;
-	for (;;) {
-		mc.saw_any = false;
-		if (iterate_dir(dir, &mc.ctx) < 0 || mc.found || !mc.saw_any)
-			break;
+	answer = gb_dirindex_find(&dir, name, name_len, out_match, out_sz, true);
+	path_put(&dir);
+	return answer == GB_DIRINDEX_FOUND;
+}
+
+/*
+ * The spelling of a name in the folder @dir, whose path is in @probe up to @end. Linux is asked first, except for
+ * a folder whose names are known: most questions are for files that are not there.
+ */
+static bool gb_file_spell_name(const struct path *dir, char *probe, size_t end, const char *name, size_t len,
+			       char *match, size_t room)
+{
+	enum gb_dirindex_answer answer = gb_dirindex_find(dir, name, len, match, room, false);
+	struct path there;
+
+	if (answer != GB_DIRINDEX_UNKNOWN)
+		return answer == GB_DIRINDEX_FOUND;
+	if (len >= room || end + len + 2 > PATH_MAX)
+		return false;
+	probe[end] = '/';
+	memcpy(probe + end + 1, name, len);
+	probe[end + 1 + len] = '\0';
+	if (!kern_path(probe, LOOKUP_FOLLOW, &there)) {
+		path_put(&there);
+		memcpy(match, name, len);
+		match[len] = '\0';
+		return true;
 	}
-	filp_close(dir, NULL);
-	return mc.found;
+	return gb_dirindex_find(dir, name, len, match, room, true) == GB_DIRINDEX_FOUND;
+}
+
+/* The part of a path up to the last name, when Linux knows it as it is written; its length, or 0 */
+static size_t gb_file_known_parent(const char *path, char *probe)
+{
+	size_t len = strlen(path), i, n = 0;
+	struct path there;
+
+	while (len && path[len - 1] == '/')
+		len--;
+	while (len && path[len - 1] != '/')
+		len--;
+	for (i = 0; i < len && n < PATH_MAX - 1; i++) /* without double strokes */
+		if (path[i] != '/' || !n || probe[n - 1] != '/')
+			probe[n++] = path[i];
+	while (n && probe[n - 1] == '/')
+		n--;
+	probe[n] = '\0';
+	if (!n || strstr(probe, "/.") || kern_path(probe, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &there))
+		return 0;
+	path_put(&there);
+	return len; /* of @path, where the last name begins */
 }
 
 /*
@@ -510,87 +517,67 @@ static bool gb_file_resolve_ci(const char *in_path, char *out_path, size_t out_s
 {
 	const char *p = in_path;
 	size_t cur_len = 0;
-	char comp[256], match[256];
+	char match[NAME_MAX + 1];
 	char *probe;
-	struct path testp;
+	bool found = false;
 
 	if (!in_path || in_path[0] != '/' || out_sz < 4)
 		return false;
 	probe = kmalloc(PATH_MAX, GFP_KERNEL);
 	if (!probe)
 		return false;
-
-	out_path[0] = '\0';
+	p += gb_file_known_parent(in_path, probe);
+	if (p != in_path) {
+		cur_len = strlen(probe);
+		if (cur_len + 1 >= out_sz)
+			goto out;
+		memcpy(out_path, probe, cur_len);
+	}
+	out_path[cur_len] = '\0';
 	while (*p == '/')
 		p++;
 	if (*p == '\0') {
-		strscpy(out_path, "/", out_sz);
-		kfree(probe);
-		return true;
+		if (!cur_len)
+			strscpy(out_path, "/", out_sz);
+		found = true;
+		goto out;
 	}
 
 	while (*p) {
 		const char *slash = strchr(p, '/');
 		size_t len = slash ? (size_t)(slash - p) : strlen(p);
-		bool is_last;
 		const char *next = slash ? slash : p + len;
+		struct path dir;
+		bool spelled;
 
 		while (*next == '/')
 			next++;
-		is_last = (*next == '\0');
-
 		if (len == 0 || (len == 1 && p[0] == '.')) {
 			p = next;
 			continue;
 		}
-		if (len >= sizeof(comp)) {
-			kfree(probe);
-			return false;
+		if (len > NAME_MAX || kern_path(cur_len ? out_path : "/", LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &dir))
+			goto out;
+		memcpy(probe, out_path, cur_len);
+		spelled = gb_file_spell_name(&dir, probe, cur_len, p, len, match, sizeof(match));
+		path_put(&dir);
+		if (!spelled) {
+			if (*next || !allow_missing_leaf)
+				goto out;
+			memcpy(match, p, len);
+			match[len] = '\0';
 		}
-		memcpy(comp, p, len);
-		comp[len] = '\0';
-
-		snprintf(probe, PATH_MAX, "%s/%s", out_path, comp);
-		if (kern_path(probe, LOOKUP_FOLLOW, &testp) == 0) {
-			path_put(&testp);
-			strscpy(match, comp, sizeof(match));
-		} else {
-			char lower[256];
-			size_t j;
-			bool diff = false;
-
-			for (j = 0; j < len; j++) {
-				lower[j] = comp[j] >= 'A' && comp[j] <= 'Z' ? comp[j] + 32 : comp[j];
-				if (lower[j] != comp[j])
-					diff = true;
-			}
-			lower[len] = '\0';
-			snprintf(probe, PATH_MAX, "%s/%s", out_path, lower);
-			if (diff && kern_path(probe, LOOKUP_FOLLOW, &testp) == 0) {
-				path_put(&testp);
-				strscpy(match, lower, sizeof(match));
-			} else if (!gb_file_find_ci_entry(out_path[0] ? out_path : "/",
-							  comp, len, match, sizeof(match))) {
-				if (is_last && allow_missing_leaf) {
-					strscpy(match, comp, sizeof(match));
-				} else {
-					kfree(probe);
-					return false;
-				}
-			}
-		}
-
-		if (cur_len + 1 + strlen(match) + 1 >= out_sz) {
-			kfree(probe);
-			return false;
-		}
+		if (cur_len + 1 + strlen(match) + 1 >= out_sz)
+			goto out;
 		out_path[cur_len++] = '/';
 		strcpy(out_path + cur_len, match);
 		cur_len += strlen(match);
 		p = next;
 	}
+	found = true;
+out:
 	kfree(probe);
-	return true;
+	return found;
 }
 
 static const char *gb_file_match_writable_win_subpath(const char *sub)
@@ -10218,6 +10205,7 @@ int gb_file_init(void)
 
 void gb_file_exit(void)
 {
+	gb_dirindex_forget();
 	gb_parked_requests_sweep();
 	gb_pipe_exit();
 	gb_nsi_exit();

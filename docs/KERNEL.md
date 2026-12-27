@@ -375,7 +375,9 @@ apps from a package get a `CoreWindow` in the window bands of the shell.
   port. `TpWorkerFactory` coordinates thread-pool queues, `MinThreads` / `MaxThreads`, and
   `NtWaitForWorkViaWorkerFactory` (including deferred ALPC sends). `gbexec` routes all
   `Nt*IoCompletion*`, `Nt*WaitCompletionPacket`, and `Nt*WorkerFactory*` syscalls to
-  `glassbone.ko` (`nt_syscalls/kernel_iocp.rs`).
+  `glassbone.ko` (`nt_syscalls/kernel_iocp.rs`). A packet wakes one thread, the one that began to
+  wait last, as in Windows. One that leaves without taking anything wakes the next if there is still
+  a packet. When every packet woke all threads of a port, that was most of the time of a start.
 - **K6c — Advanced Local Procedure Call (`nt_alpc.c`):** Registers the real Object Manager
   `ALPC Port` type and implements all 23 `NtAlpc*` system services directly in kernel memory
   with zero Unix domain sockets (`/tmp/gb_alpc` is no longer created): named connection ports,
@@ -461,8 +463,10 @@ the moment of the question. The layouts and the refusals are measured on Windows
   (`IoFileObjectType`) whose body starts with the layout-exact x64 `_FILE_OBJECT` (`0xD8`
   bytes) backed by Linux VFS `struct file *`, resolving `\SystemRoot\`, `C:\Windows\`, and
   `\Device\HarddiskVolume1\Windows\` against the booted installation (`gb_cm_get_system_root`)
-  with writable overlay directories (`Temp`, `System32\Microsoft\Protect`) and multi-page
-  case-insensitive `iterate_dir` lookup. Exposes `NtCreateFile`, `NtOpenFile`, `NtReadFile`,
+  with writable overlay directories (`Temp`, `System32\Microsoft\Protect`). Names are
+  case-insensitive: when Linux does not know a name as it is written, it is looked up in an index of
+  the folder's names (`nt_dirindex.c`), which is made once and holds as long as the folder does not
+  change. Reading `System32` again for each name was a large part of a start. Exposes `NtCreateFile`, `NtOpenFile`, `NtReadFile`,
   `NtWriteFile`, `NtCopyFileChunk`, `NtQueryInformationFile`, `NtSetInformationFile` (including `vfs_truncate`
   and K6b `FileCompletionInformation` IOCP posting), `NtFlushBuffersFile[Ex]`,
   `NtQueryDirectoryFile[Ex]`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`, and

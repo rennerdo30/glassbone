@@ -135,7 +135,7 @@ struct gb_iocp_obj {
 };
 
 struct gb_wait_pkt_obj {
-	struct list_head global_node; /* in gb_wait_pkts while armed */
+	struct hlist_node global_node; /* in gb_wait_pkts while armed */
 	bool armed;                   /* waiting for target_obj to signal */
 	bool in_iocp_queue;           /* inline_pkt currently sits in iocp->packets */
 	PVOID target_obj;             /* referenced waitable object */
@@ -171,7 +171,14 @@ struct gb_wf_obj {
 
 /* Global list of armed WaitCompletionPackets (IRQ-safe spinlock, never held across sleep). */
 static DEFINE_SPINLOCK(gb_wait_pkt_lock);
-static LIST_HEAD(gb_wait_pkts);
+/* Armed packets, by the object they wait for */
+#define GB_WAIT_PKT_HASH_BITS 9
+static struct hlist_head gb_wait_pkts[1 << GB_WAIT_PKT_HASH_BITS];
+
+static struct hlist_head *gb_wait_pkts_of(const void *object)
+{
+	return &gb_wait_pkts[hash_ptr(object, GB_WAIT_PKT_HASH_BITS)];
+}
 static DEFINE_SPINLOCK(gb_iocp_all_lock);
 static LIST_HEAD(gb_iocp_all_list);
 
@@ -218,7 +225,7 @@ static NTSTATUS gb_wait_pkt_cancel(struct gb_wait_pkt_obj *wp, bool take_queued)
 
 	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
 	if (wp->armed) {
-		list_del_init(&wp->global_node);
+		hlist_del_init(&wp->global_node);
 		wp->armed = false;
 		st = STATUS_SUCCESS;
 	} else if (wp->iocp_obj) {
@@ -614,18 +621,21 @@ static u32 gb_iocp_pop_batch(struct gb_iocp_obj *iocp, struct gb_iocp_entry_u *o
  */
 void gb_iocp_on_object_signaled(DISPATCHER_HEADER *hdr)
 {
-	struct gb_wait_pkt_obj *wp, *tmp;
+	struct gb_wait_pkt_obj *wp;
+	struct hlist_node *tmp;
+	struct hlist_head *waiting;
 	unsigned long flags;
 
 	if (!hdr)
 		return;
 
-	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
-	if (list_empty(&gb_wait_pkts)) {
-		spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
+	/* Every object that is signaled comes here, and nearly none has a packet waiting: gb_wait_pkt_associate() */
+	smp_mb();
+	waiting = gb_wait_pkts_of(hdr);
+	if (hlist_empty(waiting))
 		return;
-	}
-	list_for_each_entry_safe(wp, tmp, &gb_wait_pkts, global_node) {
+	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
+	hlist_for_each_entry_safe(wp, tmp, waiting, global_node) {
 		struct gb_iocp_obj *iocp;
 
 		if (wp->target_obj != (PVOID)hdr)
@@ -633,7 +643,7 @@ void gb_iocp_on_object_signaled(DISPATCHER_HEADER *hdr)
 		if (!gb_ke_try_consume(hdr))
 			break;
 
-		list_del_init(&wp->global_node);
+		hlist_del_init(&wp->global_node);
 		wp->armed = false;
 		iocp = wp->iocp_obj;
 		if (iocp && !wp->in_iocp_queue) {
@@ -663,6 +673,7 @@ static bool gb_iocp_is_waitable_target(PVOID obj)
 static NTSTATUS gb_wait_pkt_associate(struct gb_wait_pkt_obj *wp, struct gb_iocp_obj *iocp,
 				      PVOID target, const struct gb_iocp_entry_u *entry, bool *fired)
 {
+	struct hlist_node *before, *last = NULL;
 	PVOID old_target, old_iocp;
 	unsigned long flags;
 
@@ -685,15 +696,22 @@ static NTSTATUS gb_wait_pkt_associate(struct gb_wait_pkt_obj *wp, struct gb_iocp
 	wp->inline_pkt.status = entry->io_status;
 	wp->inline_pkt.info = entry->io_info;
 
+	hlist_for_each(before, gb_wait_pkts_of(target)) /* the first one that waits is the first one served */
+		last = before;
+	if (last)
+		hlist_add_behind(&wp->global_node, last);
+	else
+		hlist_add_head(&wp->global_node, gb_wait_pkts_of(target));
+	smp_mb(); /* an object that is signaled from now on finds the packet, one from before is seen here */
 	*fired = gb_ke_try_consume((DISPATCHER_HEADER *)target);
 	if (*fired) {
+		hlist_del_init(&wp->global_node);
 		spin_lock(&iocp->lock);
 		wp->in_iocp_queue = true;
 		gb_iocp_enqueue_locked(iocp, &wp->inline_pkt);
 		spin_unlock(&iocp->lock);
 	} else {
 		wp->armed = true;
-		list_add_tail(&wp->global_node, &gb_wait_pkts);
 	}
 	spin_unlock_irqrestore(&gb_wait_pkt_lock, flags);
 
@@ -714,6 +732,13 @@ static NTSTATUS gb_iocp_write_handle_user(u64 out_ptr, HANDLE h)
 		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 }
 
+/* Whether a worker of a factory has something to return to its program for. */
+static bool gb_wf_has_work(struct gb_wf_obj *wf, struct gb_iocp_obj *iocp)
+{
+	return READ_ONCE(wf->shutdown) || READ_ONCE(iocp->depth) > 0 ||
+	       READ_ONCE(wf->pending_releases) > 0 || gb_iocp_kthread_stopping();
+}
+
 /* Whether a wait on the port has something to return to its caller for. */
 static bool gb_iocp_wait_over(struct gb_iocp_obj *iocp, PETHREAD cur, bool alertable)
 {
@@ -721,46 +746,98 @@ static bool gb_iocp_wait_over(struct gb_iocp_obj *iocp, PETHREAD cur, bool alert
 	       (alertable && gb_ke_has_user_apcs(cur)) || gb_iocp_kthread_stopping();
 }
 
+/*
+ * A thread that waits at a port. Only one is woken for a packet, the one that came last: its memory is still in
+ * the caches, and the others can time out. It is asked in gb_iocp_wake() whether there is something for it, so
+ * that no wake-up goes to a thread that cannot use it.
+ */
+struct gb_iocp_waiter {
+	struct wait_queue_entry entry;
+	struct gb_iocp_obj *iocp;
+	struct gb_wf_obj *wf; /* a worker of this factory, or NULL: a thread that removes packets itself */
+	PETHREAD thread;
+	bool alertable;
+};
+
+static bool gb_iocp_waiter_is_done(const struct gb_iocp_waiter *w)
+{
+	return w->wf ? gb_wf_has_work(w->wf, w->iocp) : gb_iocp_wait_over(w->iocp, w->thread, w->alertable);
+}
+
+static int gb_iocp_wake(struct wait_queue_entry *entry, unsigned int mode, int sync, void *key)
+{
+	struct gb_iocp_waiter *w = container_of(entry, struct gb_iocp_waiter, entry);
+
+	return gb_iocp_waiter_is_done(w) ? autoremove_wake_function(entry, mode, sync, key) : 0;
+}
+
+/* 0: look again; -ETIME: @deadline is over; -ERESTARTSYS: a signal */
+static int gb_iocp_sleep(struct gb_iocp_waiter *w, const ktime_t *deadline)
+{
+	struct wait_queue_head *queue = &w->iocp->wq;
+	bool over = false, done;
+	unsigned long flags;
+	int rc = 0;
+
+	init_wait(&w->entry);
+	w->entry.func = gb_iocp_wake;
+	for (;;) {
+		spin_lock_irqsave(&queue->lock, flags);
+		set_current_state(TASK_INTERRUPTIBLE);
+		done = gb_iocp_waiter_is_done(w);
+		if (!done && !over && !signal_pending(current) && list_empty(&w->entry.entry))
+			__add_wait_queue_exclusive(queue, &w->entry); /* in front of the others */
+		spin_unlock_irqrestore(&queue->lock, flags);
+		if (done || over || signal_pending(current))
+			break;
+		if (deadline)
+			over = !schedule_hrtimeout((ktime_t *)deadline, HRTIMER_MODE_ABS);
+		else
+			schedule();
+		if (list_empty_careful(&w->entry.entry))
+			break; /* chosen for something, which has to be looked for in any case */
+	}
+	__set_current_state(TASK_RUNNING);
+	spin_lock_irqsave(&queue->lock, flags);
+	if (!list_empty(&w->entry.entry)) {
+		list_del_init(&w->entry.entry);
+		if (!done)
+			rc = over ? -ETIME : -ERESTARTSYS;
+	} else if (!done && signal_pending(current) && !gb_iocp_waiter_is_done(w)) {
+		rc = -ERESTARTSYS;
+	}
+	spin_unlock_irqrestore(&queue->lock, flags);
+	return rc;
+}
+
+/* A thread that leaves without having taken anything may have been the one that was woken for a packet. */
+static void gb_iocp_pass_on(struct gb_iocp_obj *iocp)
+{
+	if (READ_ONCE(iocp->depth) > 0)
+		wake_up_interruptible(&iocp->wq);
+}
+
 static int gb_iocp_wait_for_data(struct gb_iocp_obj *iocp, const s64 *nt_timeout, bool alertable)
 {
 	PETHREAD cur = gb_ps_current_thread();
+	struct gb_iocp_waiter w = { .iocp = iocp, .thread = cur, .alertable = alertable };
 	ktime_t deadline = 0;
 	int rc;
 
 	if (gb_iocp_kthread_stopping())
 		return -EINTR;
-	if (!nt_timeout) {
-		gb_ke_set_iocp_wait_task(cur, current);
-		rc = wait_event_interruptible(iocp->wq, gb_iocp_wait_over(iocp, cur, alertable));
-		gb_ke_set_iocp_wait_task(cur, NULL);
-		return gb_iocp_kthread_stopping() ? -EINTR : rc;
-	}
-	if (!gb_ke_compute_deadline(*nt_timeout, &deadline))
+	if (nt_timeout && !gb_ke_compute_deadline(*nt_timeout, &deadline))
 		return -ETIMEDOUT;
-
-	for (;;) {
-		ktime_t now, rem;
-
-		if (gb_iocp_kthread_stopping())
-			return -EINTR;
-		if (gb_iocp_wait_over(iocp, cur, alertable))
-			return 0;
-		now = ktime_get();
-		if (ktime_compare(now, deadline) >= 0)
-			return -ETIMEDOUT;
-		rem = ktime_sub(deadline, now);
-		gb_ke_set_iocp_wait_task(cur, current);
-		rc = wait_event_interruptible_hrtimeout(
-			iocp->wq, gb_iocp_wait_over(iocp, cur, alertable), rem);
-		gb_ke_set_iocp_wait_task(cur, NULL);
-		if (gb_iocp_kthread_stopping())
-			return -EINTR;
-		if (rc == 0)
-			return 0;
-		if (rc == -ETIME)
-			return -ETIMEDOUT;
-		return rc; /* -ERESTARTSYS */
-	}
+	if (nt_timeout && !gb_iocp_wait_over(iocp, cur, alertable) && ktime_compare(ktime_get(), deadline) >= 0)
+		return -ETIMEDOUT;
+	gb_ke_set_iocp_wait_task(cur, current);
+	rc = gb_iocp_sleep(&w, nt_timeout ? &deadline : NULL);
+	gb_ke_set_iocp_wait_task(cur, NULL);
+	if (rc)
+		gb_iocp_pass_on(iocp);
+	if (gb_iocp_kthread_stopping())
+		return -EINTR;
+	return rc == -ETIME ? -ETIMEDOUT : rc;
 }
 
 NTSTATUS gb_iocp_create_kernel(PHANDLE out_h, ACCESS_MASK desired,
@@ -882,7 +959,7 @@ NTSTATUS gb_wait_pkt_create_kernel(PHANDLE out_h, ACCESS_MASK desired, ULONG att
 	if (!NT_SUCCESS(st))
 		return st;
 	wp = obj;
-	INIT_LIST_HEAD(&wp->global_node);
+	INIT_HLIST_NODE(&wp->global_node);
 	INIT_LIST_HEAD(&wp->inline_pkt.node);
 	wp->inline_pkt.is_inline = true;
 	wp->inline_pkt.owner_wait_pkt = wp;
@@ -1137,6 +1214,7 @@ NTSTATUS gb_svc_NtRemoveIoCompletionEx(const u64 *a)
 		if (alertable && gb_ke_test_alert()) {
 			if (entries != stack_entries)
 				kfree(entries);
+			gb_iocp_pass_on(iocp);
 			gb_ob_dereference(obj);
 			return STATUS_USER_APC;
 		}
@@ -1242,7 +1320,7 @@ NTSTATUS gb_svc_NtCreateWaitCompletionPacket(const u64 *a)
 	if (!NT_SUCCESS(st))
 		return st;
 	wp = obj;
-	INIT_LIST_HEAD(&wp->global_node);
+	INIT_HLIST_NODE(&wp->global_node);
 	INIT_LIST_HEAD(&wp->inline_pkt.node);
 	wp->inline_pkt.is_inline = true;
 	wp->inline_pkt.owner_wait_pkt = wp;
@@ -1672,12 +1750,6 @@ NTSTATUS gb_svc_NtWorkerFactoryWorkerReady(const u64 *a)
 	return STATUS_SUCCESS;
 }
 
-static bool gb_wf_has_work(struct gb_wf_obj *wf, struct gb_iocp_obj *iocp)
-{
-	return READ_ONCE(wf->shutdown) || READ_ONCE(iocp->depth) > 0 ||
-	       READ_ONCE(wf->pending_releases) > 0 || gb_iocp_kthread_stopping();
-}
-
 /* x64 WORKER_FACTORY_DEFERRED_WORK. The caller still owns both the
  * descriptor and the message. Capture with the same user-mode checks as
  * NtAlpcSendWaitReceivePort, after acquiring the factory wait grant.
@@ -1814,7 +1886,9 @@ NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a)
 		}
 		spin_unlock_irqrestore(&wf->lock, flags);
 
-		rc = wait_event_interruptible(iocp->wq, gb_wf_has_work(wf, iocp));
+		rc = gb_iocp_sleep(&(struct gb_iocp_waiter){ .iocp = iocp, .wf = wf }, NULL);
+		if (rc)
+			gb_iocp_pass_on(iocp);
 		if (gb_iocp_kthread_stopping()) {
 			st = STATUS_ALERTED;
 			break;

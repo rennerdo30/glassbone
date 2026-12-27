@@ -231,12 +231,15 @@ static bool gb_cmo_is_below(const WCHAR *p, size_t n, const WCHAR *top, size_t t
 	return n >= tn && (n == tn || p[tn] == '\\') && gb_cmo_eq(p, tn, top, tn);
 }
 
+/* A key is opened in several steps, and each looks for the whole path: this has to be quick. */
+#define GB_CMO_HASH_FACTOR 0x01000193U
+
 static u32 gb_cmo_hash(const WCHAR *p, size_t n, u32 h)
 {
 	size_t i;
 
 	for (i = 0; i < n; i++)
-		h = jhash_1word(gb_cmo_up(p[i]), h);
+		h = (h ^ gb_cmo_up(p[i])) * GB_CMO_HASH_FACTOR;
 	return h;
 }
 

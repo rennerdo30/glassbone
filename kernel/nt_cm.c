@@ -178,6 +178,7 @@ struct gb_cm_key {
 	struct gb_cm_loaded *from; /* the mount's */
 	bool            is_volatile;
 	bool            is_link; /* opened/created as the symbolic link key itself */
+	bool            watched; /* somebody has waited for a change through this object */
 	size_t          chars;
 	WCHAR           path[GB_CM_MAX_PATH];
 };
@@ -320,6 +321,7 @@ static NTSTATUS gb_cm_resolve_opts(struct gb_cmo_layer *layer, const WCHAR *in, 
 
 	key->tx = NULL;
 	key->layer = layer;
+	key->watched = false;
 	if (chars >= GB_CM_MAX_PATH)
 		return STATUS_OBJECT_NAME_INVALID;
 	buf = kmalloc_array(GB_CM_MAX_PATH * 3, sizeof(WCHAR), GFP_KERNEL);
@@ -1875,9 +1877,11 @@ static void gb_cm_cancel_watches_for_key(struct gb_cm_key *key_obj)
 
 static void gb_cm_key_close_proc(PEPROCESS process, PVOID object, ULONG handle_count)
 {
+	struct gb_cm_key *key = object;
+
 	(void)process;
-	if (object && handle_count <= 1U)
-		gb_cm_cancel_watches_for_key((struct gb_cm_key *)object);
+	if (key && handle_count <= 1U && READ_ONCE(key->watched))
+		gb_cm_cancel_watches_for_key(key);
 }
 
 /* Runs without gb_cm_lock: the last key of an app hive unloads it. */
@@ -3334,6 +3338,8 @@ static NTSTATUS gb_cm_notify_common(HANDLE key_h, HANDLE ev_h, u64 iosb_ptr, u32
 			return STATUS_NOTIFY_CLEANUP;
 		}
 		w->active = true;
+		if (w->key_obj)
+			WRITE_ONCE(w->key_obj->watched, true);
 		list_add_tail(&w->node, &gb_cm_watches);
 		spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
 		gb_ob_dereference(key_obj);
@@ -3359,6 +3365,8 @@ static NTSTATUS gb_cm_notify_common(HANDLE key_h, HANDLE ev_h, u64 iosb_ptr, u32
 			return STATUS_NOTIFY_CLEANUP;
 		}
 		w->active = true;
+		if (w->key_obj)
+			WRITE_ONCE(w->key_obj->watched, true);
 		list_add_tail(&w->node, &gb_cm_watches);
 		spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
 		gb_ob_dereference(key_obj);

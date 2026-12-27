@@ -17,6 +17,7 @@
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include "nt_dirindex.h"
 #include "nt_nls.h"
 
 #define NLS_FILE        "System32/l_intl.nls"
@@ -105,6 +106,7 @@ void gb_nls_load(const char *windows_dir)
 	kvfree(words);
 	if (ok) {
 		smp_store_release(&nls, t);
+		gb_dirindex_forget(); /* its hashes are those of the old table */
 	} else {
 		pr_warn("glassbone[nls]: %s/" NLS_FILE " is no case table\n", windows_dir);
 		kvfree(t);
@@ -240,6 +242,20 @@ int gb_name_compare(const char *a, size_t a_len, const char *b, size_t b_len)
 		if (ua != ub && gb_upcase_wchar(ua) != gb_upcase_wchar(ub))
 			return gb_upcase_wchar(ua) < gb_upcase_wchar(ub) ? -1 : 1;
 	}
+}
+
+#define FNV_START 2166136261U
+#define FNV_PRIME 16777619U
+
+u32 gb_name_hash(const char *name, size_t len)
+{
+	const u8 *p = (const u8 *)name;
+	WCHAR half = 0, unit;
+	u32 hash = FNV_START;
+
+	while (next_unit(&p, &len, &half, &unit))
+		hash = (hash ^ gb_upcase_wchar(unit)) * FNV_PRIME;
+	return hash;
 }
 
 static bool name_is(const char *name, size_t len, const WCHAR *wide, size_t chars)

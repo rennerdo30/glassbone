@@ -11,10 +11,12 @@
 #define GB_HCELL_NIL         0xFFFFFFFFU
 #define GB_HIVE_KEY_SYM_LINK 0x0010U /* nk cell flag: KEY_SYM_LINK */
 
+#define GB_HIVE_FOUND_BITS 12
 struct gb_hive {
-	u8    *data;     /* the whole file */
+	u8    *data;     /* the whole file; it never changes */
 	size_t len;
 	u32    root;     /* root key cell */
+	u32   *found;    /* subkeys that were found before, by parent and name; only a hint; may be NULL */
 };
 
 /* A value of a key */

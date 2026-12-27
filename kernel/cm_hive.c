@@ -18,6 +18,7 @@
  */
 #include <linux/kernel.h>
 #include <linux/fs.h>
+#include <linux/hash.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/string.h>
@@ -31,6 +32,7 @@
 #define GB_HIVE_ROOT_OFF    0x24
 #define GB_NK_FLAGS         0x02
 #define GB_NK_LAST_WRITE    0x04
+#define GB_NK_PARENT        0x10
 #define GB_NK_SUBKEYS       0x14
 #define GB_NK_SUBKEY_LIST   0x1c
 #define GB_NK_VALUES        0x24
@@ -139,6 +141,7 @@ int gb_hive_load_file(struct file *f, struct gb_hive **out)
 		return rc;
 	}
 	memcpy(&h->root, h->data + GB_HIVE_ROOT_OFF, sizeof(h->root));
+	h->found = kvcalloc(1U << GB_HIVE_FOUND_BITS, sizeof(*h->found), GFP_KERNEL);
 	*out = h;
 	return 0;
 }
@@ -172,6 +175,7 @@ void gb_hive_free(struct gb_hive *hive)
 {
 	if (!hive)
 		return;
+	kvfree(hive->found);
 	vfree(hive->data);
 	kfree(hive);
 }
@@ -397,7 +401,7 @@ static u32 gb_hive_find_in_list(const struct gb_hive *h, u32 list, int depth,
 u32 gb_hive_find_subkey(const struct gb_hive *h, u32 nk, const WCHAR *name, size_t chars)
 {
 	struct gb_lookup q = { .name = name, .chars = chars, .hinted = true };
-	u32 sz;
+	u32 sz, cell, *hint;
 	size_t i;
 	const u8 *c = gb_nk(h, nk, &sz);
 
@@ -408,7 +412,19 @@ u32 gb_hive_find_subkey(const struct gb_hive *h, u32 nk, const WCHAR *name, size
 			q.hinted = false;
 		q.hash = q.hash * GB_LH_HASH_MUL + gb_upcase_wchar(name[i]);
 	}
-	return gb_hive_find_in_list(h, gb_u32(c, sz, GB_NK_SUBKEY_LIST, GB_HCELL_NIL), 0, &q);
+	/* Classes and interfaces have thousands of brothers. */
+	hint = h->found ? &h->found[hash_32(q.hash ^ nk, GB_HIVE_FOUND_BITS)] : NULL;
+	cell = hint ? READ_ONCE(*hint) : 0;
+	if (cell) {
+		c = gb_nk(h, cell, &sz);
+		if (c && gb_u32(c, sz, GB_NK_PARENT, GB_HCELL_NIL) == nk && gb_name_matches(h, cell, &q))
+			return cell;
+		c = gb_nk(h, nk, &sz);
+	}
+	cell = gb_hive_find_in_list(h, gb_u32(c, sz, GB_NK_SUBKEY_LIST, GB_HCELL_NIL), 0, &q);
+	if (hint && cell != GB_HCELL_NIL)
+		WRITE_ONCE(*hint, cell);
+	return cell;
 }
 
 /* Entries of a subkey list (an "ri" list counts the entries of its sublists) */
