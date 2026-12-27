@@ -25,7 +25,7 @@
 static int fd;
 static uint64_t worker_id;
 static pthread_barrier_t gate;
-static uint8_t data[16384] __attribute__((aligned(8)));
+static uint8_t data[1024 * 1024] __attribute__((aligned(8)));
 
 static uint64_t cid(pid_t pid)
 {
@@ -109,7 +109,7 @@ static uint32_t u32_at(const uint8_t *p)
 static void snapshot(int registered, uint64_t child, uint64_t worker_tid, uint32_t handles)
 {
 	static const char16_t parent_name[] = u"a-long-test-\u03a9-name.exe";
-	uint32_t need = 0, got = 0, offset = 0, self = 0, children = 0, system = 0;
+	uint32_t need = 0, got = 0, offset = 0, self = 0, children = 0, system = 0, idle = 0;
 
 	CHECK(query(NULL, 0, &need) == MISMATCH && need >= 0x100 && need < sizeof(data));
 	memset(data, 0xa5, sizeof(data));
@@ -137,6 +137,15 @@ static void snapshot(int registered, uint64_t child, uint64_t worker_tid, uint32
 		name_len = u32_at(p + 0x38) & 0xffff;
 		name_cap = u32_at(p + 0x38) >> 16;
 		name = u64_at(p + 0x40);
+		if (!pid) { /* a thread for each processor, and no name */
+			CHECK(!offset && !ppid && !name && !name_len);
+			CHECK(count == (uint32_t)sysconf(_SC_NPROCESSORS_ONLN));
+			for (uint32_t i = 0; i < count; i++)
+				CHECK(!u64_at(p + 0x100 + 0x50 * i + 0x28));
+			idle++;
+			offset += bytes;
+			continue;
+		}
 		CHECK(name == (uintptr_t)(p + 0x100 + 0x50 * count));
 		CHECK(name_cap == name_len + 2 && name_cap <= bytes - 0x100 - 0x50 * count);
 		CHECK(!memcmp((void *)(uintptr_t)(name + name_len), "\0", 2));
@@ -146,11 +155,15 @@ static void snapshot(int registered, uint64_t child, uint64_t worker_tid, uint32
 
 			CHECK(u64_at(t + 0x28) == pid && u64_at(t + 0x10) != 0);
 			CHECK(u64_at(t + 0x20) == 0);
+			if (pid == 4) { /* the kernel's own */
+				CHECK(tid && !(tid & 3));
+				continue;
+			}
 			CHECK(tid == pid || (pid == cid(getpid()) && tid == worker_tid));
 			tid_mask |= tid == pid ? 1 : 2;
 		}
 		if (pid == 4) {
-			CHECK(!ppid && !count && !u32_at(p + 0x64));
+			CHECK(!ppid && count > 2 && !u32_at(p + 0x64));
 			system++;
 		} else if (pid == cid(getpid())) {
 			CHECK(registered && !ppid && u32_at(p + 0x64) == 7);
@@ -166,7 +179,7 @@ static void snapshot(int registered, uint64_t child, uint64_t worker_tid, uint32
 		}
 		offset += bytes;
 	}
-	CHECK(offset == need && system == 1 && self == (uint32_t)registered && children == !!child);
+	CHECK(offset == need && idle == 1 && system == 1 && self == (uint32_t)registered && children == !!child);
 }
 
 int main(void)

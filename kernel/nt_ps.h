@@ -170,7 +170,7 @@ struct gb_ps_job {
 
 struct gb_ps_job_usage {
 	u64 user_ns, kernel_ns, cycles;
-	u64 page_faults, context_switches;
+	u64 page_faults, hard_faults, context_switches;
 	u64 reads, writes, read_bytes, written_bytes;
 	u64 disk_read_bytes, disk_written_bytes;
 	u64 private_bytes, peak_private_bytes, shared_bytes; /* of the running members */
@@ -329,8 +329,8 @@ NTSTATUS  gb_ps_check_protection(PEPROCESS opener, PEPROCESS target, ACCESS_MASK
 				 bool thread);
 bool      gb_nt_registered_image(struct task_struct *task, char *dst, size_t cap);
 bool      gb_nt_process_runs_file(PEPROCESS process, const struct file *filp);
-NTSTATUS  gb_ps_query_system_process_info(const u64 *a);
-NTSTATUS  gb_ps_query_system_process_info_kernel(PVOID buf, ULONG len, PULONG ret_len);
+NTSTATUS  gb_ps_query_system_process_info(const u64 *a, bool extended);
+NTSTATUS  gb_ps_query_system_process_info_kernel(PVOID buf, ULONG len, PULONG ret_len, bool extended);
 
 /* Thread name storage (ThreadNameInformation = 38) */
 NTSTATUS gb_ps_set_thread_name(PETHREAD thread, const WCHAR *name, u16 bytes);
@@ -473,6 +473,23 @@ NTSTATUS gb_ps_job_is_member(PEPROCESS process, struct gb_ps_job *job);
 /* Stop all threads of the members, also of those that join later, or let them go on. */
 NTSTATUS gb_ps_job_freeze(struct gb_ps_job *job, bool on);
 void gb_ps_job_usage(struct gb_ps_job *job, struct gb_ps_job_usage *out);
+
+/* What a program has used so far, or had used when it ended; ended threads included */
+void gb_ps_usage(PEPROCESS process, struct gb_ps_job_usage *out);
+void gb_ps_thread_times(PETHREAD thread, u64 *user_ns, u64 *kernel_ns);
+u32  gb_ps_most_threads(PEPROCESS process);
+bool gb_ps_am_last_thread(PETHREAD thread);
+u64  gb_ps_cycles(u64 run_ns);
+/* Windows system time at which a task started */
+u64  gb_ps_task_start_time(struct task_struct *task);
+
+/* In bytes. Of an ended program only the peaks are left. */
+struct gb_ps_memory {
+	u64 virtual_size, peak_virtual;
+	u64 working_set, peak_working_set, private_working_set;
+	u64 commit, peak_commit, shared_commit;
+};
+void gb_ps_memory(PEPROCESS process, struct gb_ps_memory *out);
 NTSTATUS gb_ps_job_terminate(struct gb_ps_job *job, NTSTATUS exit_status);
 struct gb_ps_job *gb_ps_job_reference_for_process(PEPROCESS process);
 NTSTATUS gb_ps_job_query_pids(struct gb_ps_job *job, u64 *out, u32 max_pids,

@@ -29,6 +29,7 @@
 #include <linux/mman.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/swap.h>
 #include <linux/string.h>
 #include <linux/tick.h>
 #include <linux/timekeeping.h>
@@ -530,6 +531,21 @@ u64 gb_sysinfo_online_cpu_mask(u32 *out_count)
 	return mask;
 }
 
+u32 gb_sysinfo_idle_times(u64 *out, u32 room)
+{
+	unsigned int cpu;
+	u32 count = 0;
+
+	cpus_read_lock();
+	for_each_online_cpu(cpu) {
+		if (count == room)
+			break;
+		out[count++] = div_u64(gb_sysinfo_cpu_idle_ns(cpu), 100U);
+	}
+	cpus_read_unlock();
+	return count;
+}
+
 void gb_sysinfo_snapshot_basic(struct gb_sysinfo_basic *out)
 {
 	struct sysinfo si;
@@ -635,24 +651,26 @@ void gb_sysinfo_snapshot_processor(struct gb_sysinfo_processor *out)
 #endif
 }
 
-struct gb_sysinfo_memory {
-	u64 total, available, resident_available, committed, shared, limit, peak;
-};
-
-/* Linux does not expose vm_commit_limit to modules on all supported
- * kernels. Use physical capacity or, under overcommit, the actual charge
- * as the floor. Report peak sampled charge since this module was loaded. */
-static void gb_sysinfo_memory_snapshot(struct gb_sysinfo_memory *out)
+/*
+ * Windows lets programs commit what memory and page file hold, and makes the page file larger when that
+ * runs out. Linux lets them have more than that and counts more: reservations of its own programs that
+ * nobody will ever use. So the limit is what is committed now and what there is to back more, or memory and
+ * free swap, whichever is larger. Programs warn of little memory when they come near the limit; that is then so.
+ * The peak is that of the samples since the module was loaded.
+ */
+void gb_sysinfo_memory_snapshot(struct gb_sysinfo_memory *out)
 {
 	u64 pages = totalram_pages(), committed = vm_memory_committed();
 	long available = si_mem_available();
+	u64 swap = (u64)max(get_nr_swap_pages(), 0L) << PAGE_SHIFT;
+
 
 	out->total = pages << PAGE_SHIFT;
 	out->available = min_t(u64, max(available, 0L), pages) << PAGE_SHIFT;
 	out->resident_available = out->available;
 	out->committed = committed << PAGE_SHIFT;
 	out->shared = (u64)global_node_page_state(NR_SHMEM) << PAGE_SHIFT;
-	out->limit = max(out->total, out->committed);
+	out->limit = max(out->total, out->committed + out->available) + swap;
 	out->peak = gb_sysinfo_update_peak_commit(committed) << PAGE_SHIFT;
 }
 

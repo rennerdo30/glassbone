@@ -304,6 +304,7 @@ struct gb_win_proc {
 	struct inode       *image_inode; /* the file of the program, whatever its name is now */
 	struct rw_semaphore image_lock; /* protects loader_images and watch lifetimes */
 	struct list_head    loader_images;
+	atomic64_t          image_commit; /* bytes of the program files that are copied on write */
 	pid_t               tgid;
 	struct task_struct *leader;
 	struct mm_struct   *registered_mm; /* identity only, paired with exec and leader lifetime */
@@ -5853,7 +5854,9 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 		return gb_sysinfo_query_kernel(info_class, sys_info, sys_info_len, ret_len);
 	switch (info_class) {
 	case 5: /* SystemProcessInformation */
-		return gb_ps_query_system_process_info_kernel(sys_info, sys_info_len, ret_len);
+		return gb_ps_query_system_process_info_kernel(sys_info, sys_info_len, ret_len, false);
+	case 57: /* SystemExtendedProcessInformation */
+		return gb_ps_query_system_process_info_kernel(sys_info, sys_info_len, ret_len, true);
 	case 11: /* SystemModuleInformation */
 		return gb_host_query_modules((PRTL_PROCESS_MODULES)sys_info,
 					     sys_info_len, ret_len);
@@ -6468,11 +6471,18 @@ struct gb_image_watch {
 	char path[GLASSBONE_MAX_WIN_PATH];
 	struct mmu_interval_notifier interval;
 	bool retired;
+	struct gb_win_proc *wp; /* it owns the image */
+	atomic64_t charge;      /* in wp->image_commit */
 	u32 header_len;
 	u8 *header;
 	unsigned int count;
 	struct gb_image_span spans[97]; /* headers plus at most 96 sections */
 };
+
+static void gb_image_set_charge(struct gb_image_watch *image, u64 charge)
+{
+	atomic64_add(charge - atomic64_xchg(&image->charge, charge), &image->wp->image_commit);
+}
 
 static bool gb_image_invalidate(struct mmu_interval_notifier *interval,
 				const struct mmu_notifier_range *range, unsigned long seq)
@@ -6482,8 +6492,10 @@ static bool gb_image_invalidate(struct mmu_interval_notifier *interval,
 	/* Protections, COW and page migration do not replace the allocation.
 	 * No secondary translations are cached, only this one-way latch.
 	 */
-	if (range->event == MMU_NOTIFY_UNMAP || range->event == MMU_NOTIFY_RELEASE)
+	if (range->event == MMU_NOTIFY_UNMAP || range->event == MMU_NOTIFY_RELEASE) {
 		WRITE_ONCE(image->retired, true);
+		gb_image_set_charge(image, 0);
+	}
 	/* The per-mm registration owns the whole list. Its release work
 	 * unregisters every interval after this invalidation finishes.
 	 */
@@ -6498,6 +6510,7 @@ static void gb_unwatch_image(struct gb_image_watch *image)
 {
 	if (image) {
 		mmu_interval_notifier_remove(&image->interval);
+		gb_image_set_charge(image, 0);
 		kvfree(image->header);
 		kfree(image);
 	}
@@ -6674,6 +6687,7 @@ static struct gb_image_watch *gb_watch_image(struct gb_win_proc *wp, unsigned lo
 	struct gb_image_watch *image;
 	struct pe_dos_header dos;
 	struct gb_image_prefix prefix;
+	u64 charge = 0;
 	int err;
 	u32 nt;
 	bool valid;
@@ -6685,6 +6699,7 @@ static struct gb_image_watch *gb_watch_image(struct gb_win_proc *wp, unsigned lo
 	image = kzalloc(sizeof(*image), GFP_KERNEL_ACCOUNT);
 	if (!image)
 		return ERR_PTR(-ENOMEM);
+	image->wp = wp;
 	image->base = base;
 	image->size = size;
 	strscpy(image->path, path, sizeof(image->path));
@@ -6719,10 +6734,14 @@ static struct gb_image_watch *gb_watch_image(struct gb_win_proc *wp, unsigned lo
 	mmap_read_lock(mm);
 	valid = !READ_ONCE(image->retired) &&
 		gb_image_header_bytes(mm, base, image->header, image->header_len, false) &&
-		gb_image_layout(mm, image, nt, &prefix);
+		gb_image_layout(mm, image, nt, &prefix) && gb_image_extent(mm, image, &charge);
 	mmap_read_unlock(mm);
-	if (valid)
+	if (valid) {
+		gb_image_set_charge(image, charge);
+		if (READ_ONCE(image->retired)) /* set before the callback takes the charge away */
+			gb_image_set_charge(image, 0);
 		return image;
+	}
 	goto fail;
 unlock:
 	mmap_read_unlock(mm);
@@ -6908,6 +6927,18 @@ out:
 	return err;
 }
 
+u64 gb_nt_image_commit(struct task_struct *task, struct mm_struct *mm)
+{
+	struct gb_win_proc *wp = gb_get_image_process(task, mm);
+	s64 commit = 0;
+
+	if (wp) {
+		commit = atomic64_read(&wp->image_commit);
+		gb_win_proc_put(wp);
+	}
+	return max_t(s64, commit, 0);
+}
+
 bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm,
 				  unsigned long addr, struct gb_registered_image_info *out, u64 *commit)
 {
@@ -6997,6 +7028,11 @@ bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm
 				  unsigned long addr, struct gb_registered_image_info *out, u64 *commit)
 {
 	return false;
+}
+
+u64 gb_nt_image_commit(struct task_struct *task, struct mm_struct *mm)
+{
+	return 0;
 }
 #endif
 

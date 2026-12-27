@@ -547,7 +547,11 @@ NTSTATUS gb_svc_NtQuerySystemInformation(const u64 *a)
 		return gb_pagefile_query(a[1], len, a[3], info_class == GB_SYSINFO_PAGEFILE_EX);
 	switch (info_class) {
 	case 5: /* SystemProcessInformation */
-		return gb_ps_query_system_process_info(a);
+		return gb_ps_query_system_process_info(a, false);
+	case 0x39: /* SystemExtendedProcessInformation */
+		return gb_ps_query_system_process_info(a, true);
+	case 0x94: /* SystemFullProcessInformation: with tokens, for administrators. Nobody gets it here. */
+		return STATUS_ACCESS_DENIED;
 	case 9: /* SystemFlagsInformation */
 		data = &global_flags;
 		need = sizeof(global_flags);

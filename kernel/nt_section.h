@@ -24,8 +24,8 @@ NTSTATUS gb_section_loader_image(HANDLE h, u32 protect, struct gb_image *out, ch
 int gb_section_init(void);
 void gb_section_exit(void);
 
-/* Drops view-tracking records belonging to an exiting process (tgid). */
-void gb_section_on_process_exit(u32 tgid);
+/* Drops view-tracking records belonging to an exiting process (tgid). The most that it had committed */
+u64 gb_section_on_process_exit(u32 tgid);
 
 /* Returns a referenced data backing for shared views. Images are never shareable
  * as writable data and therefore return NULL.
@@ -33,6 +33,13 @@ void gb_section_on_process_exit(u32 tgid);
 struct file *gb_section_ref_file(HANDLE sec_h, u64 *out_size);
 NTSTATUS gb_section_ref_port_file(HANDLE h, bool kernel, struct file **out, u64 *size);
 struct mm_struct;
+
+/* What the allocations and views of a program come to, in bytes. Its program files are not in it. */
+struct gb_section_usage {
+	u64 commit, peak_commit; /* private memory that is committed, and views that are copied on write */
+	u64 shared_commit;       /* the sections of the page file that it has made */
+};
+void gb_section_usage(struct mm_struct *mm, u32 tgid, struct gb_section_usage *out);
 void gb_section_unmap_shared_file(struct mm_struct *mm, struct file *file, u64 offset,
 				  unsigned long base, unsigned long length);
 

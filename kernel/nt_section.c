@@ -15,6 +15,8 @@
 #include <linux/mutex.h>
 #include <linux/refcount.h>
 #include <linux/list.h>
+#include <linux/hashtable.h>
+#include <linux/interval_tree_generic.h>
 #include <linux/ctype.h>
 #include <linux/cred.h>
 #include <linux/sched/signal.h>
@@ -163,6 +165,8 @@ struct gb_section {
 	bool readonly;
 	bool is_file_backed;
 	u64 shared_base; /* where that is at home */
+	struct gb_sec_space *payer; /* the program that made a section of the page file, and its size there */
+	u64 paid;
 };
 
 /* Windows reserve/commit and guard state need not coincide with VMA
@@ -179,6 +183,7 @@ struct gb_private_state {
 #ifdef CONFIG_MMU_NOTIFIER
 	struct mmu_interval_notifier interval;
 #endif
+	struct gb_sec_view *view;
 	struct gb_private_run *runs;
 	u32 count;
 	bool reported, placeholder, retired;
@@ -187,7 +192,12 @@ struct gb_private_state {
 };
 
 struct gb_sec_view {
-	struct list_head node;
+	struct list_head node; /* only on the way out */
+	struct rb_node rb;     /* in space->views */
+	u64 subtree_last;
+	u64 order;             /* a later one is newer */
+	struct gb_sec_space *space;
+	atomic64_t charge;     /* what it adds to space->commit */
 	u32 tgid;
 	struct mm_struct *mm; /* retained identity, never kept live by the view */
 	u32 win_prot;
@@ -217,8 +227,170 @@ struct gb_sec_sys_view {
 };
 
 static DEFINE_MUTEX(gb_sec_lock);
-static LIST_HEAD(gb_sec_views);
 static LIST_HEAD(gb_sec_sys_views);
+
+/*
+ * What one program has mapped, by address, and the memory that it comes to: private memory that is
+ * committed and views that are copied on write, as Windows 11 counts it (measured). Programs have
+ * thousands of allocations. gb_sec_lock protects all but the sums.
+ */
+struct gb_sec_space {
+	refcount_t refs; /* the table, each view, and each section of the page file that the program made */
+	struct hlist_node hash;
+	struct mm_struct *mm;
+	u32 tgid;
+	struct rb_root_cached views;
+	u32 count, runs; /* of private allocations */
+	u32 sweep_at;    /* the count at which allocations that are gone are looked for */
+	atomic64_t commit, shared;
+	u64 peak;
+};
+
+#define GB_SEC_SPACE_BITS  8
+#define GB_SEC_FIRST_SWEEP 1024U
+
+static DEFINE_HASHTABLE(gb_sec_spaces, GB_SEC_SPACE_BITS); /* by tgid */
+static u64 gb_sec_order;
+
+#define GB_SEC_FIRST(v) ((v)->base)
+#define GB_SEC_LAST(v)  ((v)->base + (v)->size - 1)
+INTERVAL_TREE_DEFINE(struct gb_sec_view, rb, u64, subtree_last, GB_SEC_FIRST, GB_SEC_LAST,
+		     static, gb_sec_tree)
+
+static struct gb_sec_view *gb_sec_first_in(struct gb_sec_space *space, u64 first, u64 last)
+{
+	return space ? gb_sec_tree_iter_first(&space->views, first, last) : NULL;
+}
+
+/* Every view at an address. Memory that Linux has replaced can still have its old one. */
+#define gb_sec_for_each_at(v, space, address)                    \
+	for ((v) = gb_sec_first_in(space, address, address); (v); \
+	     (v) = gb_sec_tree_iter_next(v, address, address))
+
+static struct gb_sec_space *gb_sec_find_space(const struct mm_struct *mm, u32 tgid)
+{
+	struct gb_sec_space *space;
+
+	lockdep_assert_held(&gb_sec_lock);
+	hash_for_each_possible(gb_sec_spaces, space, hash, tgid)
+		if (space->mm == mm && space->tgid == tgid)
+			return space;
+	return NULL;
+}
+
+static struct gb_sec_space *gb_sec_get_space(struct mm_struct *mm, u32 tgid)
+{
+	struct gb_sec_space *space = gb_sec_find_space(mm, tgid);
+
+	if (!space) {
+		space = kzalloc(sizeof(*space), GFP_KERNEL | __GFP_NOFAIL);
+		refcount_set(&space->refs, 1);
+		mmgrab(mm);
+		space->mm = mm;
+		space->tgid = tgid;
+		space->views = RB_ROOT_CACHED;
+		space->sweep_at = GB_SEC_FIRST_SWEEP;
+		hash_add(gb_sec_spaces, &space->hash, tgid);
+	}
+	refcount_inc(&space->refs);
+	return space;
+}
+
+static void gb_sec_put_space(struct gb_sec_space *space)
+{
+	if (space && refcount_dec_and_test(&space->refs)) {
+		mmdrop(space->mm);
+		kfree(space);
+	}
+}
+
+static u64 gb_sec_view_commit(const struct gb_sec_view *v)
+{
+	u64 pos = v->base, sum = 0;
+	u32 i, protect = v->win_prot & 0xffU;
+
+	if (v->placeholder)
+		return 0;
+	if (v->sec)
+		return !v->sec->image_source &&
+		       (protect == GB_PAGE_WRITECOPY || protect == GB_PAGE_EXECUTE_WRITECOPY) ? v->size : 0;
+	if (!v->priv)
+		return v->size;
+	for (i = 0; i < v->priv->count; i++) {
+		if (v->priv->runs[i].state)
+			sum += v->priv->runs[i].end - pos;
+		pos = v->priv->runs[i].end;
+	}
+	return sum;
+}
+
+static void gb_sec_set_charge(struct gb_sec_view *v, u64 charge)
+{
+	atomic64_add(charge - atomic64_xchg(&v->charge, charge), &v->space->commit);
+}
+
+/* gb_sec_lock held, after each change to a view that is in its space */
+static void gb_sec_charge(struct gb_sec_view *v)
+{
+	gb_sec_set_charge(v, gb_sec_view_commit(v));
+	/* Linux may have taken the memory away meanwhile, without this lock */
+	if (v->priv && READ_ONCE(v->priv->retired))
+		gb_sec_set_charge(v, 0);
+	v->space->peak = max_t(u64, v->space->peak, atomic64_read(&v->space->commit));
+}
+
+static void gb_sec_link_locked(struct gb_sec_view *v)
+{
+	lockdep_assert_held(&gb_sec_lock);
+	if (!v->space)
+		v->space = gb_sec_get_space(v->mm, v->tgid);
+	v->order = ++gb_sec_order;
+	gb_sec_tree_insert(v, &v->space->views);
+	if (v->priv) {
+		v->space->count++;
+		v->space->runs += v->priv->count;
+	}
+	gb_sec_charge(v);
+}
+
+static void gb_sec_unlink_locked(struct gb_sec_view *v)
+{
+	lockdep_assert_held(&gb_sec_lock);
+	gb_sec_tree_remove(v, &v->space->views);
+	if (v->priv) {
+		v->space->count--;
+		v->space->runs -= v->priv->count;
+	}
+	gb_sec_set_charge(v, 0);
+}
+
+/* Takes all views out of a space */
+static void gb_sec_empty_space(struct gb_sec_space *space, struct list_head *dead)
+{
+	struct rb_node *node;
+
+	while ((node = rb_first_cached(&space->views))) {
+		struct gb_sec_view *v = rb_entry(node, struct gb_sec_view, rb);
+
+		gb_sec_unlink_locked(v);
+		list_add_tail(&v->node, dead);
+	}
+}
+
+void gb_section_usage(struct mm_struct *mm, u32 tgid, struct gb_section_usage *out)
+{
+	struct gb_sec_space *space;
+
+	memset(out, 0, sizeof(*out));
+	mutex_lock(&gb_sec_lock);
+	space = gb_sec_find_space(mm, tgid);
+	if (space) {
+		out->commit = max_t(s64, atomic64_read(&space->commit), 0);
+		out->peak_commit = max(space->peak, out->commit);
+		out->shared_commit = max_t(s64, atomic64_read(&space->shared), 0);
+	}
+	mutex_unlock(&gb_sec_lock);
+}
 
 static size_t gb_sec_read_to_va(struct file *f, void *va, size_t len, loff_t *pos,
 				ssize_t *out_err)
@@ -426,6 +598,21 @@ static void gb_sec_delete(PVOID obj)
 		fput(sec->file);
 		sec->file = NULL;
 	}
+	if (sec->payer) {
+		atomic64_sub(sec->paid, &sec->payer->shared);
+		gb_sec_put_space(sec->payer);
+	}
+}
+
+/* gb_sec_lock held. The memory of a section of the page file counts for the program that made it. */
+static void gb_sec_pay(struct gb_section *sec)
+{
+	if (sec->is_file_backed || sec->image_source || !(sec->alloc_attrs & GB_SEC_COMMIT) || !current->mm)
+		return;
+	if (!sec->payer)
+		sec->payer = gb_sec_get_space(current->mm, task_tgid_vnr(current));
+	atomic64_add(sec->max_size - sec->paid, &sec->payer->shared);
+	sec->paid = sec->max_size;
 }
 
 static const struct gb_ob_native_procs gb_sec_procs = {
@@ -550,7 +737,7 @@ static NTSTATUS gb_sec_data_range(const struct gb_section *sec, u64 size, u64 of
 static void gb_sec_link_view(struct gb_sec_view *v)
 {
 	mutex_lock(&gb_sec_lock);
-	list_add_tail(&v->node, &gb_sec_views);
+	gb_sec_link_locked(v);
 	mutex_unlock(&gb_sec_lock);
 }
 
@@ -574,26 +761,46 @@ static void gb_sec_drop_view(struct gb_sec_view *v)
 		gb_ob_dereference(v->sec);
 	if (v->placeholder)
 		fput(v->placeholder);
+	gb_sec_put_space(v->space);
 	mmdrop(v->mm);
 	kfree(v);
 }
 
-void gb_section_on_process_exit(u32 tgid)
+static void gb_sec_drop_views(struct list_head *dead)
 {
 	struct gb_sec_view *v, *tmp;
-	LIST_HEAD(dead);
 
-	mutex_lock(&gb_sec_lock);
-	list_for_each_entry_safe(v, tmp, &gb_sec_views, node) {
-		if (v->tgid == tgid)
-			list_move(&v->node, &dead);
-	}
-	mutex_unlock(&gb_sec_lock);
-
-	list_for_each_entry_safe(v, tmp, &dead, node) {
+	list_for_each_entry_safe(v, tmp, dead, node) {
 		list_del(&v->node);
 		gb_sec_drop_view(v);
 	}
+}
+
+u64 gb_section_on_process_exit(u32 tgid)
+{
+	struct gb_sec_space *space;
+	struct hlist_node *next;
+	HLIST_HEAD(gone);
+	LIST_HEAD(dead);
+	u64 peak = 0;
+
+	mutex_lock(&gb_sec_lock);
+	hash_for_each_possible_safe(gb_sec_spaces, space, next, hash, tgid) {
+		if (space->tgid != tgid)
+			continue;
+		peak = max(peak, space->peak);
+		gb_sec_empty_space(space, &dead);
+		hash_del(&space->hash);
+		hlist_add_head(&space->hash, &gone);
+	}
+	mutex_unlock(&gb_sec_lock);
+
+	gb_sec_drop_views(&dead);
+	hlist_for_each_entry_safe(space, next, &gone, hash) {
+		hlist_del(&space->hash);
+		gb_sec_put_space(space);
+	}
+	return peak;
 }
 
 struct file *gb_section_ref_file(HANDLE sec_h, u64 *out_size)
@@ -1494,7 +1701,7 @@ static unsigned long gb_sec_vm_mmap_for(struct mm_struct *target_mm, struct file
 	return req.mapped;
 }
 
-/* The caller detached v from gb_sec_views and holds a live mm. Only
+/* The caller detached v from its space and holds a live mm. Only
  * kernel-created shmem is installed through this helper, never a host file.
  */
 static NTSTATUS gb_sec_swap_view(struct gb_sec_view *v, struct file *new_file,
@@ -1531,20 +1738,30 @@ static void gb_sec_restore_view(struct gb_sec_view *v)
 		gb_sec_drop_view(v);
 }
 
+/* gb_sec_lock held. The newest view of a section at an address */
+static struct gb_sec_view *gb_sec_section_view_at(struct mm_struct *mm, u32 tgid, u64 addr)
+{
+	struct gb_sec_view *v, *found = NULL;
+
+	gb_sec_for_each_at(v, gb_sec_find_space(mm, tgid), addr)
+		if (v->sec && (!found || v->order > found->order))
+			found = v;
+	return found;
+}
+
 static struct gb_sec_view *gb_sec_take_placeholder(struct mm_struct *mm, u32 tgid,
 						   u64 addr, u64 len)
 {
 	struct gb_sec_view *v, *found = NULL;
 
 	mutex_lock(&gb_sec_lock);
-	list_for_each_entry(v, &gb_sec_views, node) {
-		if (v->placeholder && v->mm == mm && v->tgid == tgid &&
-		    v->base == addr && v->size == len) {
-			list_del(&v->node);
+	gb_sec_for_each_at(v, gb_sec_find_space(mm, tgid), addr) {
+		if (v->placeholder && v->base == addr && v->size == len &&
+		    (!found || v->order > found->order))
 			found = v;
-			break;
-		}
 	}
+	if (found)
+		gb_sec_unlink_locked(found);
 	mutex_unlock(&gb_sec_lock);
 	return found;
 }
@@ -1934,7 +2151,7 @@ NTSTATUS gb_section_unmap_process(PEPROCESS proc, PVOID base_addr)
 	struct mm_struct *target_mm = NULL;
 	u32 tgid;
 	u64 addr = (u64)(uintptr_t)base_addr;
-	struct gb_sec_view *v, *found = NULL;
+	struct gb_sec_view *found;
 	NTSTATUS st;
 
 	if (proc && proc == gb_ps_system_process())
@@ -1946,22 +2163,15 @@ NTSTATUS gb_section_unmap_process(PEPROCESS proc, PVOID base_addr)
 		return st;
 
 	mutex_lock(&gb_sec_lock);
-	list_for_each_entry(v, &gb_sec_views, node) {
-		if (v->sec && v->mm == target_mm && v->tgid == tgid &&
-		    addr >= v->base && addr - v->base < v->size) {
-			list_del(&v->node);
-			found = v;
-			break;
-		}
-	}
+	found = gb_sec_section_view_at(target_mm, tgid, addr);
+	if (found)
+		gb_sec_unlink_locked(found);
 	mutex_unlock(&gb_sec_lock);
 
 	st = GB_STATUS_NOT_MAPPED_VIEW;
 	if (found) {
 		if (gb_sec_vm_munmap_for(target_mm, found->base, found->size)) {
-			mutex_lock(&gb_sec_lock);
-			list_add_tail(&found->node, &gb_sec_views);
-			mutex_unlock(&gb_sec_lock);
+			gb_sec_link_view(found);
 			st = STATUS_UNSUCCESSFUL;
 		} else {
 			gb_sec_drop_view(found);
@@ -2021,8 +2231,14 @@ static bool gb_private_invalidated(struct mmu_interval_notifier *interval,
 	    (range->event == MMU_NOTIFY_UNMAP &&
 	     !(atomic_read(&p->updating) &&
 	       range->start >= READ_ONCE(p->update_start) &&
-	       range->end <= READ_ONCE(p->update_end))))
-		WRITE_ONCE(p->retired, true);
+	       range->end <= READ_ONCE(p->update_end)))) {
+		s64 charge;
+
+		smp_store_mb(p->retired, true); /* gb_sec_charge sees it, or its charge is taken back here */
+		charge = atomic64_xchg(&p->view->charge, 0);
+		if (charge)
+			atomic64_sub(charge, &p->view->space->commit);
+	}
 	return true;
 }
 
@@ -2066,6 +2282,7 @@ static int gb_private_watch(struct gb_sec_view *v, struct mm_struct *mm, bool re
 	p = kzalloc(sizeof(*p), GFP_KERNEL_ACCOUNT);
 	if (!p)
 		return -ENOMEM;
+	p->view = v;
 	p->reported = reported;
 	p->runs = kvmalloc_array(source ? source->count : 1, sizeof(*p->runs), GFP_KERNEL_ACCOUNT);
 	if (!p->runs) {
@@ -2150,8 +2367,15 @@ static bool gb_private_matches(struct mm_struct *mm, u64 pos, u64 end, u32 state
 	return true;
 }
 
-static int gb_private_change(struct gb_sec_view *v, const struct gb_private_vm *req, u32 state,
-			     u32 total)
+static void gb_private_set_runs(struct gb_sec_view *v, struct gb_private_run **runs, u32 count)
+{
+	v->space->runs += count - v->priv->count;
+	swap(v->priv->runs, *runs);
+	v->priv->count = count;
+	gb_sec_charge(v);
+}
+
+static int gb_private_change(struct gb_sec_view *v, const struct gb_private_vm *req, u32 state)
 {
 	struct gb_private_state *p = v->priv;
 	struct gb_private_run *next;
@@ -2167,15 +2391,13 @@ static int gb_private_change(struct gb_sec_view *v, const struct gb_private_vm *
 	gb_private_append(next, &count, end, state);
 	gb_private_copy(next, &count, p, end, v->base + v->size);
 	mmap_read_lock(v->mm);
-	if (total - p->count + count > GB_PRIVATE_MAX_RUNS)
+	if (v->space->runs - p->count + count > GB_PRIVATE_MAX_RUNS)
 		err = -ENOSPC;
 	else if (READ_ONCE(p->retired) ||
 		 !gb_private_matches(v->mm, req->base, end, state, req->protect))
 		err = -ESTALE;
-	else {
-		swap(p->runs, next);
-		p->count = count;
-	}
+	else
+		gb_private_set_runs(v, &next, count);
 	mmap_read_unlock(v->mm);
 	kvfree(next);
 	return err;
@@ -2207,20 +2429,41 @@ static int gb_private_forget(struct gb_sec_view *v, u64 base, u64 end, struct li
 		mmap_read_unlock(v->mm);
 		return -ESTALE;
 	}
-	list_for_each_entry_safe(part, tmp, &parts, node)
-		list_move_tail(&part->node, &gb_sec_views);
-	list_move(&v->node, dead);
+	gb_sec_unlink_locked(v);
+	list_add(&v->node, dead);
+	list_for_each_entry_safe(part, tmp, &parts, node) {
+		list_del(&part->node);
+		gb_sec_link_locked(part);
+	}
 	mmap_read_unlock(v->mm);
 	return 0;
 }
 
+/* gb_sec_lock held. Allocations that Linux has unmapped without a word to the kernel module */
+static void gb_private_sweep(struct gb_sec_space *space, struct list_head *dead)
+{
+	struct rb_node *node, *next;
+
+	for (node = rb_first_cached(&space->views); node; node = next) {
+		struct gb_sec_view *v = rb_entry(node, struct gb_sec_view, rb);
+
+		next = rb_next(node);
+		if (v->priv && READ_ONCE(v->priv->retired)) {
+			gb_sec_unlink_locked(v);
+			list_add(&v->node, dead);
+		}
+	}
+	space->sweep_at = max(GB_SEC_FIRST_SWEEP, 2 * space->count);
+}
+
 static int gb_private_update(struct mm_struct *mm, u32 tgid, struct gb_private_vm req)
 {
-	struct gb_sec_view *v, *tmp, *found = NULL;
-	u32 state, views = 0, total = 0;
+	struct gb_sec_view *v, *next, *found = NULL;
+	struct gb_sec_space *space;
+	u32 state;
 	u64 end;
 	LIST_HEAD(dead);
-	bool create;
+	bool create, full;
 	int err = 0;
 
 	if (!req.size || !IS_ALIGNED(req.base | req.size, PAGE_SIZE) ||
@@ -2244,17 +2487,20 @@ static int gb_private_update(struct mm_struct *mm, u32 tgid, struct gb_private_v
 		state = 0;
 
 	mutex_lock(&gb_sec_lock);
-	list_for_each_entry_safe(v, tmp, &gb_sec_views, node) {
-		if (v->mm != mm || v->tgid != tgid || !v->priv)
+	space = gb_sec_find_space(mm, tgid);
+	if (space && (space->count >= min(space->sweep_at, GB_PRIVATE_MAX_VIEWS) ||
+		      space->runs >= GB_PRIVATE_MAX_RUNS))
+		gb_private_sweep(space, &dead);
+	full = space && (space->count >= GB_PRIVATE_MAX_VIEWS || space->runs >= GB_PRIVATE_MAX_RUNS);
+	for (v = gb_sec_first_in(space, req.base, end - 1); v; v = next) {
+		next = gb_sec_tree_iter_next(v, req.base, end - 1);
+		if (!v->priv)
 			continue;
 		if (READ_ONCE(v->priv->retired)) {
-			list_move(&v->node, &dead);
+			gb_sec_unlink_locked(v);
+			list_add(&v->node, &dead);
 			continue;
 		}
-		views++;
-		total += v->priv->count;
-		if (req.base >= v->base + v->size || end <= v->base)
-			continue;
 		/* The target may protect an allocation placed by a driver. Its
 		 * owner and release path must remain kernel controlled.
 		 */
@@ -2266,7 +2512,7 @@ static int gb_private_update(struct mm_struct *mm, u32 tgid, struct gb_private_v
 		found = v;
 	}
 	if (create) {
-		if (views >= GB_PRIVATE_MAX_VIEWS || total >= GB_PRIVATE_MAX_RUNS) {
+		if (full) {
 			err = -ENOSPC;
 			goto out;
 		}
@@ -2282,28 +2528,24 @@ static int gb_private_update(struct mm_struct *mm, u32 tgid, struct gb_private_v
 			list_add(&v->node, &dead);
 			err = -ESTALE;
 		} else {
-			list_add_tail(&v->node, &gb_sec_views);
+			gb_sec_link_locked(v);
 		}
 		mmap_read_unlock(mm);
 	} else if (!found) {
 		err = -ENOENT;
 	} else if (req.op == GB_PRIVATE_RELEASE) {
-		if (req.base != found->base && end != found->base + found->size &&
-		    (views >= GB_PRIVATE_MAX_VIEWS || total >= GB_PRIVATE_MAX_RUNS))
+		if (full && req.base != found->base && end != found->base + found->size)
 			err = -ENOSPC;
 		else
 			err = gb_private_forget(found, req.base, end, &dead);
 	} else if (found->priv->placeholder) {
 		err = -EINVAL;
 	} else {
-		err = gb_private_change(found, &req, state, total);
+		err = gb_private_change(found, &req, state);
 	}
 out:
 	mutex_unlock(&gb_sec_lock);
-	list_for_each_entry_safe(v, tmp, &dead, node) {
-		list_del(&v->node);
-		gb_sec_drop_view(v);
-	}
+	gb_sec_drop_views(&dead);
 	return err;
 }
 
@@ -2338,8 +2580,7 @@ static int gb_private_set_run_locked(struct gb_sec_view *v, u64 start, u64 end, 
 	gb_private_copy(next, &count, p, v->base, start);
 	gb_private_append(next, &count, end, state);
 	gb_private_copy(next, &count, p, end, v->base + v->size);
-	swap(p->runs, next);
-	p->count = count;
+	gb_private_set_runs(v, &next, count);
 	kvfree(next);
 	return 0;
 }
@@ -2516,48 +2757,32 @@ static NTSTATUS gb_sec_existing_vm(struct mm_struct *mm, u32 tgid,
 
 	mutex_lock(&gb_sec_private_vm_lock);
 	mutex_lock(&gb_sec_lock);
-	list_for_each_entry(v, &gb_sec_views, node) {
-		unsigned long eff_len = len;
-
+	gb_sec_for_each_at(v, gb_sec_find_space(mm, tgid), addr) {
 		if (v->placeholder || (v->priv && (v->priv->reported || READ_ONCE(v->priv->retired))) ||
-		    v->mm != mm || v->tgid != tgid)
+		    (found && v->order < found->order))
 			continue;
-		if (is_decommit && !eff_len) {
-			if (v->sec || addr != v->base)
-				continue;
-			eff_len = (unsigned long)v->size;
-		}
-		if (addr < v->base || eff_len > v->size || addr - v->base > v->size - eff_len)
+		if (v->sec ? is_release || is_decommit : (is_release || (is_decommit && !len)) && addr != v->base)
 			continue;
-		if (is_release) {
-			if (v->sec || addr != v->base)
-				continue;
-			list_del(&v->node);
-			found = v;
-			st = STATUS_SUCCESS;
-		} else if (is_decommit) {
-			if (v->sec)
-				continue;
-			found = v;
-			len = eff_len;
-			st = STATUS_SUCCESS;
-		} else if (!v->sec) {
-			found = v;
-			st = STATUS_SUCCESS;
-		} else if (!v->sec->image_source) {
-			is_section = true;
-			st = STATUS_SUCCESS;
-		}
-		break;
+		if (len > v->size || addr - v->base > v->size - len)
+			continue;
+		found = v;
 	}
+	if (found && found->sec) {
+		is_section = !found->sec->image_source;
+		found = NULL;
+	}
+	if (found || is_section)
+		st = STATUS_SUCCESS;
+	if (found && is_release)
+		gb_sec_unlink_locked(found);
+	else if (found && is_decommit && !len)
+		len = found->size;
 	mutex_unlock(&gb_sec_lock);
 
 	if (is_release) {
 		if (found) {
 			if (gb_sec_vm_munmap_for(mm, addr, found->size)) {
-				mutex_lock(&gb_sec_lock);
-				list_add_tail(&found->node, &gb_sec_views);
-				mutex_unlock(&gb_sec_lock);
+				gb_sec_link_view(found);
 				st = STATUS_UNSUCCESSFUL;
 			} else {
 				gb_sec_drop_view(found);
@@ -2825,6 +3050,9 @@ NTSTATUS gb_svc_NtCreateSection(const u64 *a)
 			   (file_h ? GB_SEC_FILE : GB_SEC_COMMIT);
 	sec->readonly = (page_prot & 0xFFU) == GB_PAGE_READONLY;
 	sec->is_file_backed = (file_h != NULL);
+	mutex_lock(&gb_sec_lock);
+	gb_sec_pay(sec);
+	mutex_unlock(&gb_sec_lock);
 	if ((alloc_attrs & GB_SEC_BASED) || (has_name && !file_h))
 		sec->data_hint = gb_sec_data_hint();
 	if (file_h != NULL) {
@@ -3133,7 +3361,7 @@ static NTSTATUS gb_sec_unmap_common(HANDLE proc_h, u64 base, u32 flags)
 	struct mm_struct *target_mm = NULL;
 	struct task_struct *target_task = NULL;
 	u32 target_tgid = 0;
-	struct gb_sec_view *v, *found = NULL;
+	struct gb_sec_view *found;
 	NTSTATUS st;
 
 	if (!base)
@@ -3147,30 +3375,21 @@ static NTSTATUS gb_sec_unmap_common(HANDLE proc_h, u64 base, u32 flags)
 		return st;
 
 	mutex_lock(&gb_sec_lock);
-	list_for_each_entry(v, &gb_sec_views, node) {
-		if (v->sec && v->mm == target_mm && v->tgid == target_tgid &&
-		    base >= v->base && base - v->base < v->size) {
-			if ((flags & GB_MEM_PRESERVE_PLACEHOLDER) && base != v->base) {
-				mutex_unlock(&gb_sec_lock);
-				gb_sec_release_process_target(target_mm, target_task);
-				return GB_SEC_CONFLICTING_ADDRESSES;
-			}
-			if (v->sec->image_source && (flags || target_mm != current->mm ||
-						     target_tgid != (u32)task_tgid_vnr(current))) {
-				mutex_unlock(&gb_sec_lock);
-				gb_sec_release_process_target(target_mm, target_task);
-				return STATUS_NOT_SUPPORTED;
-			}
-			list_del(&v->node);
-			found = v;
-			break;
-		}
-	}
+	found = gb_sec_section_view_at(target_mm, target_tgid, base);
+	if (!found)
+		st = GB_STATUS_NOT_MAPPED_VIEW;
+	else if ((flags & GB_MEM_PRESERVE_PLACEHOLDER) && base != found->base)
+		st = GB_SEC_CONFLICTING_ADDRESSES;
+	else if (found->sec->image_source &&
+		 (flags || target_mm != current->mm || target_tgid != (u32)task_tgid_vnr(current)))
+		st = STATUS_NOT_SUPPORTED;
+	else
+		gb_sec_unlink_locked(found);
 	mutex_unlock(&gb_sec_lock);
 
-	if (!found) {
+	if (!NT_SUCCESS(st)) {
 		gb_sec_release_process_target(target_mm, target_task);
-		return GB_STATUS_NOT_MAPPED_VIEW;
+		return st;
 	}
 
 	if (flags & GB_MEM_PRESERVE_PLACEHOLDER) {
@@ -3313,8 +3532,11 @@ NTSTATUS gb_svc_NtExtendSection(const u64 *a)
 	mutex_lock(&gb_sec_lock);
 	if (new_sz > sec->max_size && sec->file) {
 		rc = vfs_truncate(&sec->file->f_path, (loff_t)new_sz);
-		if (rc == 0)
+		if (rc == 0) {
 			sec->max_size = new_sz;
+			if (sec->payer)
+				gb_sec_pay(sec);
+		}
 	}
 	cur_sz = sec->max_size;
 	mutex_unlock(&gb_sec_lock);
@@ -3326,30 +3548,27 @@ NTSTATUS gb_svc_NtExtendSection(const u64 *a)
 		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 }
 
+static struct inode *gb_sec_inode_of(const struct gb_sec_view *v)
+{
+	struct file *backing = v ? v->sec->image_source ?: v->sec->file : NULL;
+
+	return backing ? file_inode(backing) : NULL;
+}
+
 /* NtAreMappedFilesTheSame(PVOID File1MappedAsAnImage, PVOID File2MappedAsFile) */
 NTSTATUS gb_svc_NtAreMappedFilesTheSame(const u64 *a)
 {
 	u64 addr1 = a[0];
 	u64 addr2 = a[1];
 	u32 tgid = (u32)task_tgid_vnr(current);
-	struct gb_sec_view *v;
-	struct inode *in1 = NULL, *in2 = NULL;
+	struct inode *in1, *in2;
 
 	if (!addr1 || !addr2)
 		return GB_STATUS_NOT_SAME_DEVICE;
 
 	mutex_lock(&gb_sec_lock);
-	list_for_each_entry(v, &gb_sec_views, node) {
-		struct file *backing;
-
-		if (v->mm != current->mm || v->tgid != tgid || !v->sec || !v->sec->file)
-			continue;
-		backing = v->sec->image_source ?: v->sec->file;
-		if (!in1 && addr1 >= v->base && addr1 < v->base + v->size)
-			in1 = file_inode(backing);
-		if (!in2 && addr2 >= v->base && addr2 < v->base + v->size)
-			in2 = file_inode(backing);
-	}
+	in1 = gb_sec_inode_of(gb_sec_section_view_at(current->mm, tgid, addr1));
+	in2 = gb_sec_inode_of(gb_sec_section_view_at(current->mm, tgid, addr2));
 	mutex_unlock(&gb_sec_lock);
 
 	return (in1 && in1 == in2) ? STATUS_SUCCESS : GB_STATUS_NOT_SAME_DEVICE;
@@ -3449,30 +3668,58 @@ static bool gb_private_snapshot(struct gb_sec_view *v, u64 page, struct gb_sec_v
 	return true;
 }
 
+static bool gb_private_alive(const struct gb_sec_view *v)
+{
+	return v->priv && !READ_ONCE(v->priv->retired);
+}
+
 static bool gb_private_query(struct mm_struct *mm, u32 tgid, u64 page, struct gb_sec_vm_query *q,
 			     u64 *lower, u64 *upper)
 {
+	struct rb_node *node, *before = NULL;
+	struct gb_sec_space *space;
 	struct gb_sec_view *v;
 	bool found = false;
 
 	mutex_lock(&gb_sec_lock);
-	list_for_each_entry_reverse(v, &gb_sec_views, node) {
-		if (!v->priv || v->mm != mm || v->tgid != tgid || READ_ONCE(v->priv->retired))
-			continue;
-		/* A raw Linux neighbour can be merged into the same VMA. Its
-		 * extent must stop at the Windows allocation boundary too.
-		 */
-		if (page < v->base)
-			*upper = min(*upper, v->base);
-		else if (page >= v->base + v->size)
-			*lower = max(*lower, v->base + v->size);
-		else {
+	space = gb_sec_find_space(mm, tgid);
+	if (!space)
+		goto out;
+	gb_sec_for_each_at(v, space, page) {
+		if (gb_private_alive(v)) {
 			mmap_read_lock(mm);
 			found = gb_private_snapshot(v, page, q);
 			mmap_read_unlock(mm);
+			goto out;
+		}
+	}
+	/* A raw Linux neighbour can be merged into the same VMA. Its
+	 * extent must stop at the Windows allocation boundary too.
+	 */
+	node = space->views.rb_root.rb_node;
+	while (node) {
+		if (rb_entry(node, struct gb_sec_view, rb)->base <= page) {
+			before = node;
+			node = node->rb_right;
+		} else {
+			node = node->rb_left;
+		}
+	}
+	for (node = before ? rb_next(before) : rb_first_cached(&space->views); node; node = rb_next(node)) {
+		v = rb_entry(node, struct gb_sec_view, rb);
+		if (gb_private_alive(v)) {
+			*upper = min(*upper, v->base);
 			break;
 		}
 	}
+	for (node = before; node; node = rb_prev(node)) {
+		v = rb_entry(node, struct gb_sec_view, rb);
+		if (gb_private_alive(v)) {
+			*lower = max(*lower, v->base + v->size);
+			break;
+		}
+	}
+out:
 	mutex_unlock(&gb_sec_lock);
 	return found;
 }
@@ -3485,17 +3732,16 @@ static struct file *gb_sec_query_view(struct mm_struct *mm, u32 tgid, u64 page,
 				      struct gb_sec_vm_query *q, u64 *offset)
 {
 	struct gb_registered_image_info *info = &q->info;
-	struct gb_sec_view *v;
+	struct gb_sec_view *v = NULL, *cur;
 	struct file *file = NULL;
 
 	mutex_lock(&gb_sec_lock);
-	list_for_each_entry_reverse(v, &gb_sec_views, node) {
-		if (v->mm != mm || v->tgid != tgid || page < v->base ||
-		    page - v->base >= v->size || (!v->sec && !v->placeholder))
-			continue;
+	gb_sec_for_each_at(cur, gb_sec_find_space(mm, tgid), page)
+		if ((cur->sec || cur->placeholder) && (!v || cur->order > v->order))
+			v = cur;
+	if (v)
 		file = v->placeholder ?: v->sec->file;
-		if (!file)
-			break;
+	if (file) {
 		get_file(file);
 		*offset = v->offset;
 		info->base = v->base;
@@ -3516,7 +3762,6 @@ static struct file *gb_sec_query_view(struct mm_struct *mm, u32 tgid, u64 page,
 					GB_REGION_FILE : GB_REGION_PAGEFILE;
 			}
 		}
-		break;
 	}
 	mutex_unlock(&gb_sec_lock);
 	return file;
@@ -4104,19 +4349,27 @@ int gb_section_init(void)
 void gb_section_exit(void)
 {
 	gb_image_exit();
-	struct gb_sec_view *v, *vtmp;
 	struct gb_sec_sys_view *sv, *svtmp;
+	struct gb_sec_space *space;
+	struct hlist_node *next;
 	LIST_HEAD(dead_views);
 	LIST_HEAD(dead_sys_views);
+	HLIST_HEAD(gone);
+	int bucket;
 
 	mutex_lock(&gb_sec_lock);
-	list_splice_init(&gb_sec_views, &dead_views);
+	hash_for_each_safe(gb_sec_spaces, bucket, next, space, hash) {
+		gb_sec_empty_space(space, &dead_views);
+		hash_del(&space->hash);
+		hlist_add_head(&space->hash, &gone);
+	}
 	list_splice_init(&gb_sec_sys_views, &dead_sys_views);
 	mutex_unlock(&gb_sec_lock);
 
-	list_for_each_entry_safe(v, vtmp, &dead_views, node) {
-		list_del(&v->node);
-		gb_sec_drop_view(v);
+	gb_sec_drop_views(&dead_views);
+	hlist_for_each_entry_safe(space, next, &gone, hash) {
+		hlist_del(&space->hash);
+		gb_sec_put_space(space);
 	}
 	list_for_each_entry_safe(sv, svtmp, &dead_sys_views, node) {
 		list_del(&sv->node);

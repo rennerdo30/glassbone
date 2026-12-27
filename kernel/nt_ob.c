@@ -31,6 +31,7 @@
 #include <linux/bitmap.h>
 #include <linux/sched/signal.h>
 
+#include "nt_system_info.h"
 #include "nt_ob.h"
 #include "../include/glassbone_uapi.h"
 #include "nt_services.h"
@@ -4335,8 +4336,7 @@ NTSTATUS gb_svc_NtManagePartition(const u64 *a)
 			u64 standby_page_count[8];
 			u64 extra[11];
 		} cfg;
-		struct sysinfo si;
-		u64 total_pages, free_pages, avail_pages, swap_pages, committed;
+		struct gb_sysinfo_memory mem;
 
 		if (buf_len != sizeof(cfg))
 			return STATUS_INFO_LENGTH_MISMATCH;
@@ -4359,20 +4359,15 @@ NTSTATUS gb_svc_NtManagePartition(const u64 *a)
 		cfg.numa_node = U32_MAX;
 		cfg.channel = U32_MAX;
 		cfg.number_of_numa_nodes = 1;
-		si_meminfo(&si);
-		total_pages = si.totalram ? (u64)si.totalram : (u64)totalram_pages();
-		free_pages = (u64)si.freeram;
-		avail_pages = min_t(u64, max(si_mem_available(), 0L), total_pages);
-		swap_pages = (u64)si.totalswap;
-		committed = (u64)vm_memory_committed();
-		cfg.resident_available_pages = avail_pages;
-		cfg.committed_pages = committed;
-		cfg.commit_limit = total_pages + swap_pages;
-		cfg.peak_commitment = committed;
-		cfg.total_number_of_pages = total_pages;
-		cfg.available_pages = avail_pages;
-		cfg.free_pages = free_pages;
-		cfg.standby_pages = avail_pages > free_pages ? avail_pages - free_pages : 0;
+		gb_sysinfo_memory_snapshot(&mem);
+		cfg.resident_available_pages = mem.resident_available >> PAGE_SHIFT;
+		cfg.committed_pages = mem.committed >> PAGE_SHIFT;
+		cfg.commit_limit = mem.limit >> PAGE_SHIFT;
+		cfg.peak_commitment = mem.peak >> PAGE_SHIFT;
+		cfg.total_number_of_pages = mem.total >> PAGE_SHIFT;
+		cfg.available_pages = mem.available >> PAGE_SHIFT;
+		cfg.free_pages = global_zone_page_state(NR_FREE_PAGES);
+		cfg.standby_pages = cfg.available_pages > cfg.free_pages ? cfg.available_pages - cfg.free_pages : 0;
 		cfg.standby_page_count[5] = cfg.standby_pages;
 		st = copy_to_user((void __user *)(uintptr_t)buf_ptr, &cfg, sizeof(cfg)) ?
 		     STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;

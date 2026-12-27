@@ -200,6 +200,15 @@ bool gb_sysinfo_handles_set_class(u32 info_class);
 /* Group-0 online processor affinity mask and count (1..64). */
 u64 gb_sysinfo_online_cpu_mask(u32 *out_count);
 
+/* In bytes */
+struct gb_sysinfo_memory {
+	u64 total, available, resident_available, committed, shared, limit, peak;
+};
+void gb_sysinfo_memory_snapshot(struct gb_sysinfo_memory *out);
+
+/* How long each processor had nothing to do, in units of 100 ns. The number of processors */
+u32 gb_sysinfo_idle_times(u64 *out, u32 room);
+
 /* Direct in-kernel snapshot helpers (no user/driver copyout). */
 void gb_sysinfo_snapshot_basic(struct gb_sysinfo_basic *out);
 void gb_sysinfo_snapshot_processor(struct gb_sysinfo_processor *out);

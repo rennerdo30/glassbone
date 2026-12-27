@@ -56,6 +56,7 @@
 #include "nt_iocp.h"
 #include "nt_job.h"
 #include "nt_win32k_exports.h"
+#include "nt_exports.h"
 #include "driver_host.h"
 
 /* ntkrnlmp.pdb, Windows 11 build 26300 */
@@ -231,6 +232,9 @@ struct gb_ps_object {
 	struct list_head     job_links; /* processes: links into gb_ps_job.members */
 	u32                  frozen_by; /* processes: how many of these jobs are frozen */
 	u64                  etw_notification; /* processes: ETW notification event handle */
+	u32                  most_threads; /* processes: at one time */
+	struct gb_ps_job_usage used; /* once it has ended; threads: the times only */
+	u64                  most_resident, most_committed; /* processes: once it has ended */
 	struct work_struct   teardown; /* processes: closes the handles once the task is gone */
 	struct gb_wfpu_thread wfpu;    /* threads: FPU context of Windows code */
 	struct gb_ke_thread  ke;       /* threads: dispatcher state (mutants, active wait, APC) */
@@ -277,7 +281,6 @@ struct gb_ps_job_link {
 	struct list_head     proc_node;
 	struct gb_ps_job    *job;
 	struct gb_ps_object *proc;
-	struct gb_ps_job_usage used; /* when somebody last asked */
 };
 
 #define GB_JOB_LIMIT_BREAKAWAY_OK        0x00000800U
@@ -342,8 +345,7 @@ static u64 gb_ps_nt_time_now(void)
 	return ktime_get_real_ns() / GB_PS_NS_PER_100NS + GB_PS_NT_EPOCH_BIAS_100NS;
 }
 
-/* Windows system time at which a task started */
-static u64 gb_ps_task_start_time(struct task_struct *task)
+u64 gb_ps_task_start_time(struct task_struct *task)
 {
 	u64 age_ns = ktime_get_boottime_ns() - task->start_boottime;
 
@@ -747,7 +749,7 @@ static struct gb_ps_object *gb_ps_thread_get_in_proc(struct task_struct *task,
 		*(s8 *)gb_ps_at(proc, L.kprocess_base_priority);
 	gb_ps_list_insert_tail(gb_ps_at(proc, L.eprocess_thread_list_head),
 			       gb_ps_at(thread, L.ethread_thread_list_entry));
-	(*(u32 *)gb_ps_at(proc, L.eprocess_active_threads))++;
+	proc->most_threads = max(proc->most_threads, ++*(u32 *)gb_ps_at(proc, L.eprocess_active_threads));
 	thread->pid_hashed = true;
 	hash_add_rcu(gb_ps_by_tid, &thread->by_pid, (unsigned long)tid);
 	hash_add_rcu(gb_ps_by_body, &thread->by_body, (unsigned long)thread->body);
@@ -2603,7 +2605,7 @@ static void gb_ps_teardown_handles(struct work_struct *work)
 		pid_t linux_tgid = gb_ps_process_linux_tgid((PEPROCESS)obj->body);
 
 		if (linux_tgid > 0)
-			gb_section_on_process_exit((u32)linux_tgid);
+			WRITE_ONCE(obj->most_committed, gb_section_on_process_exit((u32)linux_tgid));
 	}
 	/* A process handle may outlive the process. Detach the port at
 	 * teardown, not at the last close of that process handle.
@@ -2740,13 +2742,10 @@ static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **
 	hash_del_rcu(&obj->by_pid);
 	if (obj->is_process) {
 		gb_ps_mark_process_exited(obj);
-		if (READ_ONCE(obj->handle_table) || obj->exception_port ||
-		    obj->wnf_active || obj->has_job) {
-			/* Closing handles runs type procedures: in a worker, holding the object */
-			refcount_inc(&obj->refs);
-			INIT_WORK(&obj->teardown, gb_ps_teardown_handles);
-			queue_work(gb_ps_wq ? gb_ps_wq : system_wq, &obj->teardown);
-		}
+		/* Closing handles runs type procedures: in a worker, holding the object */
+		refcount_inc(&obj->refs);
+		INIT_WORK(&obj->teardown, gb_ps_teardown_handles);
+		queue_work(gb_ps_wq ? gb_ps_wq : system_wq, &obj->teardown);
 	} else {
 		gb_scheduler_thread_exit((PETHREAD)obj->body);
 		gb_ps_finish_thread_locked(obj);
@@ -3274,6 +3273,58 @@ NTSTATUS gb_ps_tls_set(ULONG index, PVOID value)
 	return STATUS_SUCCESS;
 }
 
+u64 gb_ps_cycles(u64 run_ns)
+{
+	return mul_u64_u64_div_u64(run_ns, tsc_khz, USEC_PER_SEC);
+}
+
+/* All threads of a Linux program, with those that have ended. Any context */
+static void gb_ps_measure_group(struct task_struct *task, struct gb_ps_job_usage *u)
+{
+	struct task_struct *t;
+	u64 run_ns;
+
+	memset(u, 0, sizeof(*u));
+	rcu_read_lock();
+	u->user_ns = READ_ONCE(task->signal->utime);
+	u->kernel_ns = READ_ONCE(task->signal->stime);
+	u->hard_faults = READ_ONCE(task->signal->maj_flt);
+	u->page_faults = READ_ONCE(task->signal->min_flt);
+	u->context_switches = READ_ONCE(task->signal->nvcsw) + READ_ONCE(task->signal->nivcsw);
+	run_ns = READ_ONCE(task->signal->sum_sched_runtime);
+#ifdef CONFIG_TASK_XACCT
+	u->reads = READ_ONCE(task->signal->ioac.syscr);
+	u->writes = READ_ONCE(task->signal->ioac.syscw);
+	u->read_bytes = READ_ONCE(task->signal->ioac.rchar);
+	u->written_bytes = READ_ONCE(task->signal->ioac.wchar);
+#endif
+#ifdef CONFIG_TASK_IO_ACCOUNTING
+	u->disk_read_bytes = READ_ONCE(task->signal->ioac.read_bytes);
+	u->disk_written_bytes = READ_ONCE(task->signal->ioac.write_bytes);
+#endif
+	for_each_thread(task, t) {
+		u->user_ns += READ_ONCE(t->utime);
+		u->kernel_ns += READ_ONCE(t->stime);
+		u->hard_faults += READ_ONCE(t->maj_flt);
+		u->page_faults += READ_ONCE(t->min_flt);
+		u->context_switches += READ_ONCE(t->nvcsw) + READ_ONCE(t->nivcsw);
+		run_ns += READ_ONCE(t->se.sum_exec_runtime);
+#ifdef CONFIG_TASK_XACCT
+		u->reads += READ_ONCE(t->ioac.syscr);
+		u->writes += READ_ONCE(t->ioac.syscw);
+		u->read_bytes += READ_ONCE(t->ioac.rchar);
+		u->written_bytes += READ_ONCE(t->ioac.wchar);
+#endif
+#ifdef CONFIG_TASK_IO_ACCOUNTING
+		u->disk_read_bytes += READ_ONCE(t->ioac.read_bytes);
+		u->disk_written_bytes += READ_ONCE(t->ioac.write_bytes);
+#endif
+	}
+	rcu_read_unlock();
+	u->page_faults += u->hard_faults;
+	u->cycles = gb_ps_cycles(run_ns);
+}
+
 static struct tracepoint *gb_ps_exit_tp;
 
 static void gb_ps_find_exit_tp(struct tracepoint *tp, void *priv)
@@ -3295,23 +3346,34 @@ static void gb_ps_exit_probe(void *data, struct task_struct *p)
 	struct pid *tid = task_pid(p);
 	struct pid *tgid = task_tgid(p);
 	bool group_dead = !p->signal || atomic_read(&p->signal->live) == 0;
+	struct gb_ps_job_usage used;
 	unsigned long flags;
 
 	(void)data;
 
 	gb_iocp_worker_exit(p);
+	if (group_dead && p->signal)
+		gb_ps_measure_group(p, &used);
 
 	/* Serialize with the last liveness check before first publication.
 	 * A lockless negative lookup could miss an in-flight insertion.
 	 */
 	spin_lock_irqsave(&gb_ps_lock, flags);
 	thread = gb_ps_find_pid(false, tid);
-	if (thread)
+	if (thread) {
+		thread->used.user_ns = p->utime;
+		thread->used.kernel_ns = p->stime;
 		gb_ps_unhash_locked(thread, &victims);
+	}
 	if (group_dead) {
 		proc = gb_ps_find_pid(true, tgid);
-		if (proc)
+		if (proc) {
+			if (p->signal) {
+				proc->used = used;
+				proc->most_resident = (u64)p->signal->maxrss << PAGE_SHIFT;
+			}
 			gb_ps_unhash_locked(proc, &victims);
+		}
 	}
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 	if (proc)
@@ -3439,41 +3501,22 @@ static u64 gb_ps_mm_bytes(struct mm_struct *mm, int member)
 	return (u64)percpu_counter_sum_positive(&mm->rss_stat[member]) << PAGE_SHIFT;
 }
 
-/* What a running program has used so far, ended threads included */
-static bool gb_ps_measure(struct gb_ps_object *proc, struct gb_ps_job_usage *u)
+/* What a program has used so far, or had used at its end */
+static void gb_ps_measure(struct gb_ps_object *proc, struct gb_ps_job_usage *u)
 {
-	struct task_struct *task = gb_ps_get_task((PEPROCESS)proc->body), *t;
+	struct task_struct *task;
 	struct mm_struct *mm;
-	u64 run_ns;
+	unsigned long flags;
+	bool runs;
 
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	runs = proc->pid_hashed;
+	*u = proc->used;
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	task = runs ? gb_ps_get_task((PEPROCESS)proc->body) : NULL;
 	if (!task)
-		return false;
-	memset(u, 0, sizeof(*u));
-	rcu_read_lock();
-	u->user_ns = READ_ONCE(task->signal->utime);
-	u->kernel_ns = READ_ONCE(task->signal->stime);
-	u->page_faults = READ_ONCE(task->signal->min_flt) + READ_ONCE(task->signal->maj_flt);
-	u->context_switches = READ_ONCE(task->signal->nvcsw) + READ_ONCE(task->signal->nivcsw);
-	run_ns = READ_ONCE(task->signal->sum_sched_runtime);
-	for_each_thread(task, t) {
-		u->user_ns += READ_ONCE(t->utime);
-		u->kernel_ns += READ_ONCE(t->stime);
-		u->page_faults += READ_ONCE(t->min_flt) + READ_ONCE(t->maj_flt);
-		u->context_switches += READ_ONCE(t->nvcsw) + READ_ONCE(t->nivcsw);
-		run_ns += READ_ONCE(t->se.sum_exec_runtime);
-#ifdef CONFIG_TASK_XACCT
-		u->reads += READ_ONCE(t->ioac.syscr);
-		u->writes += READ_ONCE(t->ioac.syscw);
-		u->read_bytes += READ_ONCE(t->ioac.rchar);
-		u->written_bytes += READ_ONCE(t->ioac.wchar);
-#endif
-#ifdef CONFIG_TASK_IO_ACCOUNTING
-		u->disk_read_bytes += READ_ONCE(t->ioac.read_bytes);
-		u->disk_written_bytes += READ_ONCE(t->ioac.write_bytes);
-#endif
-	}
-	rcu_read_unlock();
-	u->cycles = mul_u64_u64_div_u64(run_ns, tsc_khz, USEC_PER_SEC);
+		return;
+	gb_ps_measure_group(task, u);
 	mm = get_task_mm(task);
 	if (mm) {
 		u->private_bytes = gb_ps_mm_bytes(mm, MM_ANONPAGES) + gb_ps_mm_bytes(mm, MM_SWAPENTS);
@@ -3481,7 +3524,69 @@ static bool gb_ps_measure(struct gb_ps_object *proc, struct gb_ps_job_usage *u)
 		mmput(mm);
 	}
 	put_task_struct(task);
-	return true;
+}
+
+void gb_ps_usage(PEPROCESS process, struct gb_ps_job_usage *out)
+{
+	gb_ps_measure(container_of((u8 *)process, struct gb_ps_object, body[0]), out);
+}
+
+void gb_ps_memory(PEPROCESS process, struct gb_ps_memory *out)
+{
+	struct gb_ps_object *proc = container_of((u8 *)process, struct gb_ps_object, body[0]);
+	struct task_struct *task = gb_ps_get_task(process);
+	struct mm_struct *mm = task ? get_task_mm(task) : NULL;
+	struct gb_section_usage mapped;
+	u64 other;
+
+	memset(out, 0, sizeof(*out));
+	if (mm) {
+		out->virtual_size = (u64)READ_ONCE(mm->total_vm) << PAGE_SHIFT;
+		out->peak_virtual = (u64)get_mm_hiwater_vm(mm) << PAGE_SHIFT;
+		out->private_working_set = gb_ps_mm_bytes(mm, MM_ANONPAGES);
+		out->working_set = out->private_working_set + gb_ps_mm_bytes(mm, MM_FILEPAGES) +
+				   gb_ps_mm_bytes(mm, MM_SHMEMPAGES);
+		out->peak_working_set = max(out->working_set, (u64)READ_ONCE(mm->hiwater_rss) << PAGE_SHIFT);
+		gb_section_usage(mm, task_tgid_vnr(task), &mapped);
+		/* Windows counts the page tables too */
+		other = gb_nt_image_commit(task, mm) + mm_pgtables_bytes(mm);
+		out->commit = mapped.commit + other;
+		out->peak_commit = mapped.peak_commit + other;
+		out->shared_commit = mapped.shared_commit;
+		mmput(mm);
+	} else if (process != gb_ps_system_process()) {
+		out->peak_working_set = proc->most_resident;
+		out->peak_commit = READ_ONCE(proc->most_committed);
+	}
+	if (task)
+		put_task_struct(task);
+}
+
+void gb_ps_thread_times(PETHREAD thread, u64 *user_ns, u64 *kernel_ns)
+{
+	struct gb_ps_object *obj = container_of((u8 *)thread, struct gb_ps_object, body[0]);
+	struct task_struct *task;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	task = obj->pid_hashed ? get_pid_task(obj->pid, PIDTYPE_PID) : NULL;
+	*user_ns = task ? READ_ONCE(task->utime) : obj->used.user_ns;
+	*kernel_ns = task ? READ_ONCE(task->stime) : obj->used.kernel_ns;
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	if (task)
+		put_task_struct(task);
+}
+
+u32 gb_ps_most_threads(PEPROCESS process)
+{
+	return READ_ONCE(container_of((u8 *)process, struct gb_ps_object, body[0])->most_threads);
+}
+
+bool gb_ps_am_last_thread(PETHREAD thread)
+{
+	PEPROCESS process = gb_ps_thread_process(thread);
+
+	return process && READ_ONCE(*(u32 *)gb_ps_field(process, L.eprocess_active_threads)) == 1;
 }
 
 static void gb_ps_job_add_usage(struct gb_ps_job_usage *sum, const struct gb_ps_job_usage *u)
@@ -3490,6 +3595,7 @@ static void gb_ps_job_add_usage(struct gb_ps_job_usage *sum, const struct gb_ps_
 	sum->kernel_ns += u->kernel_ns;
 	sum->cycles += u->cycles;
 	sum->page_faults += u->page_faults;
+	sum->hard_faults += u->hard_faults;
 	sum->context_switches += u->context_switches;
 	sum->reads += u->reads;
 	sum->writes += u->writes;
@@ -3509,26 +3615,28 @@ void gb_ps_job_usage(struct gb_ps_job *job, struct gb_ps_job_usage *out)
 	if (job->gone)
 		gb_ps_job_add_usage(out, job->gone);
 	list_for_each_entry(cur, &job->members, job_node) {
-		if (gb_ps_measure(cur->proc, &u))
-			cur->used = u;
-		gb_ps_job_add_usage(out, &cur->used);
-		out->private_bytes += cur->used.private_bytes;
-		out->shared_bytes += cur->used.shared_bytes;
+		gb_ps_measure(cur->proc, &u);
+		gb_ps_job_add_usage(out, &u);
+		out->private_bytes += u.private_bytes;
+		out->shared_bytes += u.shared_bytes;
 	}
 	job->peak_private_bytes = max(job->peak_private_bytes, out->private_bytes);
 	out->peak_private_bytes = job->peak_private_bytes;
 	mutex_unlock(&gb_ps_job_lock);
 }
 
-/* gb_ps_job_lock held. What an ended member had used when somebody last asked stays with the job. */
+/* gb_ps_job_lock held. What an ended member had used stays with the job. */
 static void gb_ps_job_keep_usage(struct gb_ps_job_link *link)
 {
 	struct gb_ps_job *job = link->job;
+	struct gb_ps_job_usage used;
 
 	if (!job->gone)
 		job->gone = kzalloc(sizeof(*job->gone), GFP_KERNEL);
-	if (job->gone)
-		gb_ps_job_add_usage(job->gone, &link->used);
+	if (!job->gone)
+		return;
+	gb_ps_measure(link->proc, &used);
+	gb_ps_job_add_usage(job->gone, &used);
 }
 
 /*

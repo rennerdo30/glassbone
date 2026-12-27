@@ -43,6 +43,8 @@ struct gb_registered_image_info {
 };
 bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm,
 				  unsigned long addr, struct gb_registered_image_info *out, u64 *commit);
+/* The bytes of all program files of a process that are copied on write */
+u64 gb_nt_image_commit(struct task_struct *task, struct mm_struct *mm);
 
 /* Driver lookup for system threads spawned via PsCreateSystemThread */
 struct gb_loaded_driver *gb_nt_thread_driver(void);

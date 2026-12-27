@@ -23,6 +23,8 @@
 #include <linux/uaccess.h>
 #include <linux/nls.h>
 #include <linux/overflow.h>
+#include <linux/timex.h>
+#include <linux/sched/signal.h>
 
 #include "../include/glassbone_uapi.h"
 #include "nt_file.h"
@@ -299,7 +301,25 @@ struct gb_ps_snapshot {
 	u8 *data;
 	u32 used, capacity, limit, last;
 	uintptr_t base;
+	bool extended; /* class 57 */
+	bool open;     /* the caller may see addresses */
 };
+
+/* The threads of class 57 */
+struct gb_ps_long_thread {
+	SYSTEM_THREAD_INFORMATION thread;
+	u64 stack_base, stack_limit, win32_start_address, teb;
+	u64 reserved[3];
+};
+static_assert(sizeof(struct gb_ps_long_thread) == 0x88);
+
+#define GB_THREAD_RUNNING      2U
+#define GB_THREAD_WAITING      5U
+#define GB_WAIT_EXECUTIVE      0U
+#define GB_WAIT_USER_REQUEST   6U
+#define GB_NS_PER_100NS        100U
+#define GB_PS_SPARE_THREADS    16U
+#define GB_IDLE_PRIORITY       1
 
 struct gb_ps_image_name {
 	char utf8[GLASSBONE_MAX_WIN_PATH];
@@ -335,11 +355,17 @@ static NTSTATUS gb_ps_append(struct gb_ps_snapshot *s, const void *data, u32 byt
 	return STATUS_SUCCESS;
 }
 
+static NTSTATUS gb_ps_append_row(struct gb_ps_snapshot *s, const struct gb_ps_long_thread *row)
+{
+	return gb_ps_append(s, row, s->extended ? sizeof(*row) : sizeof(row->thread));
+}
+
 static NTSTATUS gb_ps_append_thread(struct gb_ps_snapshot *s, SYSTEM_PROCESS_INFORMATION *pi,
 				    PETHREAD thread)
 {
 	const struct gb_ps_layout *l = &gb_ps_layout;
-	SYSTEM_THREAD_INFORMATION ti;
+	struct gb_ps_long_thread row = { };
+	SYSTEM_THREAD_INFORMATION *ti = &row.thread;
 	struct task_struct *t;
 
 	if (gb_ps_is_system_thread(thread) ||
@@ -355,21 +381,127 @@ static NTSTATUS gb_ps_append_thread(struct gb_ps_snapshot *s, SYSTEM_PROCESS_INF
 		put_task_struct(t);
 		return STATUS_SUCCESS;
 	}
-	memset(&ti, 0, sizeof(ti));
-	ti.ClientId.UniqueProcess = pi->UniqueProcessId;
-	ti.ClientId.UniqueThread = gb_ps_thread_id(thread);
-	ti.CreateTime.QuadPart = READ_ONCE(*(u64 *)gb_ps_field(thread, l->ethread_create_time));
-	ti.Priority = READ_ONCE(*(s8 *)gb_ps_field(thread, l->kthread_priority));
-	ti.BasePriority = READ_ONCE(*(s8 *)gb_ps_field(thread, l->kthread_base_priority));
-	ti.UserTime.QuadPart = READ_ONCE(t->utime) / 100;
-	ti.KernelTime.QuadPart = READ_ONCE(t->stime) / 100;
-	ti.ContextSwitches = (u32)(READ_ONCE(t->nvcsw) + READ_ONCE(t->nivcsw));
-	ti.ThreadState = task_is_running(t) ? 2 : 5; /* Running / Waiting */
+	ti->ClientId.UniqueProcess = pi->UniqueProcessId;
+	ti->ClientId.UniqueThread = gb_ps_thread_id(thread);
+	ti->CreateTime.QuadPart = READ_ONCE(*(u64 *)gb_ps_field(thread, l->ethread_create_time));
+	ti->Priority = READ_ONCE(*(s8 *)gb_ps_field(thread, l->kthread_priority));
+	ti->BasePriority = READ_ONCE(*(s8 *)gb_ps_field(thread, l->kthread_base_priority));
+	ti->UserTime.QuadPart = READ_ONCE(t->utime) / GB_NS_PER_100NS;
+	ti->KernelTime.QuadPart = READ_ONCE(t->stime) / GB_NS_PER_100NS;
+	ti->ContextSwitches = (u32)(READ_ONCE(t->nvcsw) + READ_ONCE(t->nivcsw));
+	ti->ThreadState = task_is_running(t) ? GB_THREAD_RUNNING : GB_THREAD_WAITING;
+	ti->WaitReason = task_is_running(t) ? GB_WAIT_EXECUTIVE : GB_WAIT_USER_REQUEST;
 	put_task_struct(t);
+	row.teb = READ_ONCE(*(u64 *)gb_ps_field(thread, l->kthread_teb));
+	if (s->open)
+		row.win32_start_address = READ_ONCE(*(u64 *)gb_ps_field(thread, l->ethread_win32_start_address));
 	pi->NumberOfThreads++;
-	pi->UserTime.QuadPart += ti.UserTime.QuadPart;
-	pi->KernelTime.QuadPart += ti.KernelTime.QuadPart;
-	return gb_ps_append(s, &ti, sizeof(ti));
+	return gb_ps_append_row(s, &row);
+}
+
+/* The threads of the System process are the kernel's own: those of Linux. */
+static NTSTATUS gb_ps_append_kernel_threads(struct gb_ps_snapshot *s, SYSTEM_PROCESS_INFORMATION *pi)
+{
+	struct gb_ps_long_thread *rows, *row;
+	u32 room = GB_PS_SPARE_THREADS, count = 0, i;
+	NTSTATUS st = STATUS_SUCCESS;
+	struct task_struct *t;
+	u64 run_ns = 0;
+
+	rcu_read_lock();
+	for_each_process(t)
+		room += !!(READ_ONCE(t->flags) & PF_KTHREAD);
+	rcu_read_unlock();
+	rows = kvcalloc(room, sizeof(*rows), GFP_KERNEL);
+	if (!rows)
+		return STATUS_NO_MEMORY;
+	rcu_read_lock();
+	for_each_process(t) {
+		if (!(READ_ONCE(t->flags) & PF_KTHREAD) || !task_pid_vnr(t))
+			continue;
+		if (count == room)
+			break;
+		row = &rows[count++];
+		row->thread.ClientId.UniqueProcess = pi->UniqueProcessId;
+		row->thread.ClientId.UniqueThread = gb_ps_encode_cid(task_pid_vnr(t));
+		row->thread.CreateTime.QuadPart = gb_ps_task_start_time(t);
+		row->thread.KernelTime.QuadPart = READ_ONCE(t->stime) / GB_NS_PER_100NS;
+		row->thread.Priority = pi->BasePriority;
+		row->thread.BasePriority = pi->BasePriority;
+		row->thread.ContextSwitches = (u32)(READ_ONCE(t->nvcsw) + READ_ONCE(t->nivcsw));
+		row->thread.ThreadState = task_is_running(t) ? GB_THREAD_RUNNING : GB_THREAD_WAITING;
+		pi->KernelTime.QuadPart += row->thread.KernelTime.QuadPart;
+		run_ns += READ_ONCE(t->se.sum_exec_runtime);
+	}
+	rcu_read_unlock();
+	pi->CycleTime = gb_ps_cycles(run_ns);
+	pi->NumberOfThreads = count;
+	pi->NumberOfThreadsHighWatermark = count;
+	for (i = 0; i < count && NT_SUCCESS(st); i++)
+		st = gb_ps_append_row(s, &rows[i]);
+	kvfree(rows);
+	return st;
+}
+
+/* The first entry is not a process: a thread for each processor, with the time that it had nothing to do */
+static NTSTATUS gb_ps_append_idle(struct gb_ps_snapshot *s)
+{
+	SYSTEM_PROCESS_INFORMATION pi = { };
+	struct gb_ps_long_thread row = { };
+	u32 start = s->used, count, i;
+	NTSTATUS st;
+	u64 *idle;
+
+	idle = kcalloc(GB_SYSINFO_MAX_GROUP_CPUS, sizeof(*idle), GFP_KERNEL);
+	if (!idle)
+		return STATUS_NO_MEMORY;
+	count = gb_sysinfo_idle_times(idle, GB_SYSINFO_MAX_GROUP_CPUS);
+	st = gb_ps_append(s, NULL, sizeof(pi));
+	row.thread.Priority = GB_IDLE_PRIORITY;
+	row.thread.ThreadState = GB_THREAD_RUNNING;
+	for (i = 0; i < count && NT_SUCCESS(st); i++) {
+		row.thread.KernelTime.QuadPart = idle[i];
+		pi.KernelTime.QuadPart += idle[i];
+		st = gb_ps_append_row(s, &row);
+	}
+	kfree(idle);
+	pi.NumberOfThreads = count;
+	pi.CycleTime = gb_ps_cycles(pi.KernelTime.QuadPart * GB_NS_PER_100NS);
+	pi.CreateTime.QuadPart = READ_ONCE(*(u64 *)gb_ps_field(gb_ps_system_process(),
+							       gb_ps_layout.eprocess_create_time));
+	if (NT_SUCCESS(st) && s->used <= s->limit) {
+		pi.NextEntryOffset = s->used - start;
+		memcpy(s->data + start, &pi, sizeof(pi));
+		s->last = start;
+	}
+	return st;
+}
+
+static void gb_ps_fill_usage(SYSTEM_PROCESS_INFORMATION *pi, PEPROCESS proc)
+{
+	struct gb_ps_job_usage used;
+	struct gb_ps_memory mem;
+
+	gb_ps_usage(proc, &used);
+	pi->UserTime.QuadPart = used.user_ns / GB_NS_PER_100NS;
+	pi->KernelTime.QuadPart = used.kernel_ns / GB_NS_PER_100NS;
+	pi->CycleTime = used.cycles;
+	pi->PageFaultCount = (u32)used.page_faults;
+	pi->HardFaultCount = (u32)used.hard_faults;
+	pi->ReadOperationCount.QuadPart = used.reads;
+	pi->WriteOperationCount.QuadPart = used.writes;
+	pi->ReadTransferCount.QuadPart = used.read_bytes;
+	pi->WriteTransferCount.QuadPart = used.written_bytes;
+	pi->NumberOfThreadsHighWatermark = max(gb_ps_most_threads(proc), pi->NumberOfThreads);
+	gb_ps_memory(proc, &mem);
+	pi->WorkingSetPrivateSize.QuadPart = mem.private_working_set;
+	pi->WorkingSetSize = mem.working_set;
+	pi->PeakWorkingSetSize = mem.peak_working_set;
+	pi->VirtualSize = mem.virtual_size;
+	pi->PeakVirtualSize = mem.peak_virtual;
+	pi->PagefileUsage = mem.commit;
+	pi->PeakPagefileUsage = mem.peak_commit;
+	pi->PrivatePageCount = mem.commit;
 }
 
 static NTSTATUS gb_ps_append_process(struct gb_ps_snapshot *s, PEPROCESS proc,
@@ -420,10 +552,15 @@ static NTSTATUS gb_ps_append_process(struct gb_ps_snapshot *s, PEPROCESS proc,
 	pi.BasePriority = READ_ONCE(*(s8 *)gb_ps_field(proc, l->kprocess_base_priority));
 	pi.SessionId = gb_ps_process_session_id(proc);
 	pi.HandleCount = gb_ob_process_handle_count(proc);
+	if (s->extended)
+		pi.UniqueProcessKey = (uintptr_t)pi.UniqueProcessId;
 
-	/* The NT System object exists, but Linux kernel workers are not Windows
-	 * user threads. A reference to the previous thread is held until next.
-	 */
+	if (system) {
+		st = gb_ps_append_kernel_threads(s, &pi);
+		if (!NT_SUCCESS(st))
+			return st;
+	}
+	/* A reference to the previous thread is held until next. */
 	thread = system ? NULL : gb_ps_next_thread(proc, NULL);
 	while (thread) {
 		PETHREAD next;
@@ -439,6 +576,8 @@ static NTSTATUS gb_ps_append_process(struct gb_ps_snapshot *s, PEPROCESS proc,
 		s->used = start;
 		return STATUS_SUCCESS;
 	}
+	if (!system)
+		gb_ps_fill_usage(&pi, proc);
 	if (chars) {
 		pi.ImageName.Length = chars * sizeof(WCHAR);
 		pi.ImageName.MaximumLength = pi.ImageName.Length + sizeof(WCHAR);
@@ -480,6 +619,12 @@ static void gb_ps_filter_parents(struct gb_ps_snapshot *s)
 	}
 }
 
+/* Windows 11 tells where threads begin only to a caller that may debug everything. */
+static bool gb_ps_may_see_addresses(void)
+{
+	return gb_se_single_privilege_check(GB_SE_DEBUG_PRIVILEGE, UserMode);
+}
+
 static NTSTATUS gb_ps_collect_processes(struct gb_ps_snapshot *s)
 {
 	struct gb_ps_image_name *name;
@@ -489,7 +634,10 @@ static NTSTATUS gb_ps_collect_processes(struct gb_ps_snapshot *s)
 	name = kmalloc(sizeof(*name), GFP_KERNEL);
 	if (!name)
 		return STATUS_NO_MEMORY;
-	st = gb_ps_append_process(s, gb_ps_system_process(), name);
+	s->open = gb_ps_may_see_addresses();
+	st = gb_ps_append_idle(s);
+	if (NT_SUCCESS(st))
+		st = gb_ps_append_process(s, gb_ps_system_process(), name);
 	while (NT_SUCCESS(st)) {
 		PEPROCESS proc;
 
@@ -518,9 +666,9 @@ static NTSTATUS gb_ps_collect_processes(struct gb_ps_snapshot *s)
 	return STATUS_SUCCESS;
 }
 
-NTSTATUS gb_ps_query_system_process_info(const u64 *a)
+NTSTATUS gb_ps_query_system_process_info(const u64 *a, bool extended)
 {
-	struct gb_ps_snapshot s = { .base = a[1], .limit = (u32)a[2] };
+	struct gb_ps_snapshot s = { .base = a[1], .limit = (u32)a[2], .extended = extended };
 	NTSTATUS st = gb_ps_collect_processes(&s);
 
 	if (NT_SUCCESS(st) || st == STATUS_INFO_LENGTH_MISMATCH) {
@@ -535,9 +683,11 @@ NTSTATUS gb_ps_query_system_process_info(const u64 *a)
 	return st;
 }
 
-NTSTATUS gb_ps_query_system_process_info_kernel(PVOID buf, ULONG len, PULONG ret_len)
+NTSTATUS gb_ps_query_system_process_info_kernel(PVOID buf, ULONG len, PULONG ret_len, bool extended)
 {
-	struct gb_ps_snapshot s = { .base = (uintptr_t)buf, .limit = buf ? len : 0 };
+	struct gb_ps_snapshot s = {
+		.base = (uintptr_t)buf, .limit = buf ? len : 0, .extended = extended,
+	};
 	NTSTATUS st = gb_ps_collect_processes(&s);
 
 	if (ret_len && (NT_SUCCESS(st) || st == STATUS_INFO_LENGTH_MISMATCH))
@@ -1467,7 +1617,7 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 			u64 write_bytes;
 			u64 other_bytes;
 		} io;
-		struct task_struct *task;
+		struct gb_ps_job_usage used;
 
 		if (!(granted & (GB_PROCESS_QUERY | GB_PROCESS_QUERY_LIMITED))) {
 			st = STATUS_ACCESS_DENIED;
@@ -1478,16 +1628,11 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 			break;
 		}
 		memset(&io, 0, sizeof(io));
-		task = gb_ps_get_task(proc);
-		if (task) {
-#ifdef CONFIG_TASK_IO_ACCOUNTING
-			io.read_ops = READ_ONCE(task->ioac.syscr);
-			io.write_ops = READ_ONCE(task->ioac.syscw);
-			io.read_bytes = READ_ONCE(task->ioac.rchar);
-			io.write_bytes = READ_ONCE(task->ioac.wchar);
-#endif
-			put_task_struct(task);
-		}
+		gb_ps_usage(proc, &used);
+		io.read_ops = used.reads;
+		io.write_ops = used.writes;
+		io.read_bytes = used.read_bytes;
+		io.write_bytes = used.written_bytes;
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &io, sizeof(io));
 		break;
 	}
@@ -1510,7 +1655,8 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 			u64 private_working_set_size;  /* +0x60 (VM_COUNTERS_EX2) */
 			u64 shared_commit_usage;       /* +0x68 (VM_COUNTERS_EX2) */
 		} vm;
-		struct task_struct *task;
+		struct gb_ps_job_usage used;
+		struct gb_ps_memory mem;
 
 		if (!(granted & (GB_PROCESS_QUERY | GB_PROCESS_QUERY_LIMITED))) {
 			st = STATUS_ACCESS_DENIED;
@@ -1521,30 +1667,18 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 			break;
 		}
 		memset(&vm, 0, sizeof(vm));
-		task = gb_ps_get_task(proc);
-		if (task) {
-			struct mm_struct *mm = get_task_mm(task);
-
-			vm.page_fault_count = (u32)(READ_ONCE(task->min_flt) +
-						    READ_ONCE(task->maj_flt));
-			if (mm) {
-				u64 rss = (u64)get_mm_rss(mm) * (u64)PAGE_SIZE;
-				u64 peak_rss = (u64)READ_ONCE(mm->hiwater_rss) * (u64)PAGE_SIZE;
-				u64 vsize = (u64)READ_ONCE(mm->total_vm) * (u64)PAGE_SIZE;
-				u64 peak_vsize = (u64)READ_ONCE(mm->hiwater_vm) * (u64)PAGE_SIZE;
-
-				vm.working_set_size = rss;
-				vm.peak_working_set_size = max(rss, peak_rss);
-				vm.virtual_size = vsize;
-				vm.peak_virtual_size = max(vsize, peak_vsize);
-				vm.pagefile_usage = rss;
-				vm.peak_pagefile_usage = vm.peak_working_set_size;
-				vm.private_usage = rss;
-				vm.private_working_set_size = rss;
-				mmput(mm);
-			}
-			put_task_struct(task);
-		}
+		gb_ps_usage(proc, &used);
+		gb_ps_memory(proc, &mem);
+		vm.page_fault_count = (u32)used.page_faults;
+		vm.working_set_size = mem.working_set;
+		vm.peak_working_set_size = mem.peak_working_set;
+		vm.virtual_size = mem.virtual_size;
+		vm.peak_virtual_size = mem.peak_virtual;
+		vm.pagefile_usage = mem.commit;
+		vm.peak_pagefile_usage = mem.peak_commit;
+		vm.private_usage = mem.commit;
+		vm.private_working_set_size = mem.private_working_set;
+		vm.shared_commit_usage = mem.shared_commit;
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &vm, buf_len);
 		break;
 	}
@@ -1554,7 +1688,7 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 			u64 accumulated_cycles;
 			u64 current_cycle_count;
 		} cyc;
-		struct task_struct *task;
+		struct gb_ps_job_usage used;
 
 		if (!(granted & (GB_PROCESS_QUERY | GB_PROCESS_QUERY_LIMITED))) {
 			st = STATUS_ACCESS_DENIED;
@@ -1564,14 +1698,9 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 			st = STATUS_INFO_LENGTH_MISMATCH;
 			break;
 		}
-		memset(&cyc, 0, sizeof(cyc));
-		task = gb_ps_get_task(proc);
-		if (task) {
-			u64 ns = READ_ONCE(task->utime) + READ_ONCE(task->stime);
-
-			cyc.accumulated_cycles = ns * 2ULL;
-			put_task_struct(task);
-		}
+		gb_ps_usage(proc, &used);
+		cyc.accumulated_cycles = used.cycles;
+		cyc.current_cycle_count = get_cycles();
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &cyc, sizeof(cyc));
 		break;
 	}
@@ -1633,7 +1762,7 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 	}
 	case GB_PROC_INFO_TIMES: {
 		struct gb_kernel_user_times_u times;
-		struct task_struct *task;
+		struct gb_ps_job_usage used;
 
 		(void)gb_ps_signaled(proc);
 		memset(&times, 0, sizeof(times));
@@ -1641,12 +1770,9 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 			(s64)READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_create_time));
 		times.exit_time =
 			(s64)READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_exit_time));
-		task = gb_ps_get_task(proc);
-		if (task) {
-			times.user_time = (s64)(READ_ONCE(task->utime) / 100ULL);
-			times.kernel_time = (s64)(READ_ONCE(task->stime) / 100ULL);
-			put_task_struct(task);
-		}
+		gb_ps_usage(proc, &used);
+		times.user_time = (s64)(used.user_ns / GB_NS_PER_100NS);
+		times.kernel_time = (s64)(used.kernel_ns / GB_NS_PER_100NS);
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &times, sizeof(times));
 		break;
 	}
@@ -3171,7 +3297,7 @@ NTSTATUS gb_svc_NtQueryInformationThread(const u64 *a)
 	}
 	case GB_THRD_INFO_TIMES: {
 		struct gb_kernel_user_times_u times;
-		struct task_struct *task;
+		u64 user_ns, kernel_ns;
 
 		(void)gb_ps_signaled(thread);
 		memset(&times, 0, sizeof(times));
@@ -3179,12 +3305,9 @@ NTSTATUS gb_svc_NtQueryInformationThread(const u64 *a)
 			(s64)READ_ONCE(*(u64 *)gb_ps_field(thread, l->ethread_create_time));
 		times.exit_time =
 			(s64)READ_ONCE(*(u64 *)gb_ps_field(thread, l->ethread_exit_time));
-		task = gb_ps_get_task(thread);
-		if (task) {
-			times.user_time = (s64)(READ_ONCE(task->utime) / 100ULL);
-			times.kernel_time = (s64)(READ_ONCE(task->stime) / 100ULL);
-			put_task_struct(task);
-		}
+		gb_ps_thread_times(thread, &user_ns, &kernel_ns);
+		times.user_time = (s64)(user_ns / GB_NS_PER_100NS);
+		times.kernel_time = (s64)(kernel_ns / GB_NS_PER_100NS);
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &times, sizeof(times));
 		break;
 	}
@@ -3196,7 +3319,7 @@ NTSTATUS gb_svc_NtQueryInformationThread(const u64 *a)
 	}
 	case GB_THRD_INFO_AM_I_LAST_THREAD:
 	case GB_THRD_INFO_IS_IO_PENDING: {
-		u32 val = 0;
+		u32 val = info_class == GB_THRD_INFO_AM_I_LAST_THREAD && gb_ps_am_last_thread(thread);
 
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &val, sizeof(val));
 		break;

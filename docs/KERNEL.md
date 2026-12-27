@@ -609,6 +609,18 @@ the moment of the question. The layouts and the refusals are measured on Windows
 - `MEM_WRITE_WATCH` (`crates/gbexec/src/write_watch.rs`): Linux keeps the record of written pages, with
   `userfaultfd` and `PAGEMAP_SCAN`. The garbage collector of .NET needs it.
 
+- What a program has mapped is kept per program and by address (`struct gb_sec_space` in `nt_section.c`), with the
+  sum of what it has committed. As on Windows 11, that is private memory that is committed, whatever its protection,
+  views that are copied on write, in full, and the page tables. A section of the page file counts as shared for the
+  program that made it, until the section ends. Memory that Linux takes away without a word counts no more: the
+  MMU notifier takes it out of the sum.
+- `NtQueryInformationProcess` and the process list tell the same numbers, from `gb_ps_usage` and `gb_ps_memory`:
+  time, faults and I/O of all threads, those that have ended too, and at the end of a program what it had used and
+  the most memory that it had (`samples/process_memory`). The first entry of the list is the idle time of each
+  processor, and the threads of `System` are those of the Linux kernel.
+- The commit limit is what is committed plus what there is to back more, because Linux promises more memory than it
+  has. Task Manager warns of little memory near the limit, and that is then so.
+
 - Program images are laid out once for all programs (`nt_image.c`): a sealed memory file per image
   file, with the sections where the section table wants them. A DLL that allows it is relocated in
   the layout, to an address from an area that is reserved for this in every program, and its header
