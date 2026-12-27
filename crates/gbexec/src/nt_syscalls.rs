@@ -9206,17 +9206,22 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             0xC000_0225u32 as i32 // STATUS_NOT_FOUND (no WDAC/AppLocker security policy configured)
         }
         "NtRaiseHardError" => {
-            // Only a number goes to the host log, never a caller's string. The kernel
+            // Only numbers go to the host log, never a caller's string. The kernel
             // validates the request and transmits it to the registered port.
-            let strings = args[2] as u32;
-            let reason = (args[1] as u32 > 0 && strings & 1 == 0)
-                .then(|| creation::read::<4>(args[3]).ok())
-                .flatten()
-                .map_or(String::new(), |v| {
-                    format!(", 0x{:08x}", u32::from_le_bytes(v))
-                });
+            const MAX_PARAMETERS: u64 = 4; // of an unhandled exception: its code and address, and what it accessed
+            let strings = args[2];
+            let names = AddressNames::load();
+            let details: String = (0..(args[1] & 0xffff_ffff).min(MAX_PARAMETERS))
+                .filter(|i| strings >> i & 1 == 0)
+                .filter_map(|i| creation::read::<8>(args[3] + i * 8).ok())
+                .map(u64::from_le_bytes)
+                .map(|value| match names.name(value) {
+                    Some(place) => format!(", {place}"),
+                    None => format!(", {value:#010x}"),
+                })
+                .collect();
             crate::runtime::log_process_event(&format!(
-                "NtRaiseHardError(status={:#010x}{reason})",
+                "NtRaiseHardError(status={:#010x}{details})",
                 args[0] as u32
             ));
             crate::runtime::kernel_service(name).map_or(STATUS_NOT_IMPLEMENTED, |id| {
