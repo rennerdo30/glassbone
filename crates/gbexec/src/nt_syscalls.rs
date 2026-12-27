@@ -1773,12 +1773,24 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, pfx: &str) -> Option<&'a str> 
     }
 }
 
-/// Convert an NT object path (`\??\C:\Windows\...`, `\SystemRoot\...`, `\??\Z:\...`, etc.)
-/// into a host Linux `PathBuf`, resolving `C:\Windows\*` directly into the extracted Windows ISO sysroot.
-/// Linux directory backing the writable `C:` drive.
+/// Where `glassbone.ko` has the writable `C:` drive.
+const KERNEL_DRIVE_C: &str = "/sys/module/glassbone/parameters/drive_c";
+
+/// Linux directory backing the writable `C:` drive. Files are opened by the kernel, so the kernel's
+/// word counts: services and the programs they start have no `HOME`. That is for runs without the module.
 fn drive_c_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".local/state/glassbone/drive_c")
+    static KERNEL: OnceLock<Option<PathBuf>> = OnceLock::new();
+    KERNEL
+        .get_or_init(|| {
+            let dir = std::fs::read_to_string(KERNEL_DRIVE_C).ok()?;
+            let dir = dir.trim_end_matches('\n');
+            dir.starts_with('/').then(|| PathBuf::from(dir))
+        })
+        .clone()
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+            PathBuf::from(home).join(".local/state/glassbone/drive_c")
+        })
 }
 
 /// Win32 name of a host file as Windows code sees it: the sysroot is `C:\Windows`, the
@@ -1876,6 +1888,8 @@ fn resolve_windows_subpath(win_root: &Path, sub: &str) -> PathBuf {
     resolve_ci_path(win_root, sub)
 }
 
+/// Convert an NT object path (`\??\C:\Windows\...`, `\SystemRoot\...`, `\??\Z:\...`, etc.)
+/// into a host Linux `PathBuf`, resolving `C:\Windows\*` directly into the extracted Windows ISO sysroot.
 pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
     let raw_lc = raw.to_ascii_lowercase();
     let leaf = raw_lc.rsplit(['/', '\\']).next().unwrap_or_default();

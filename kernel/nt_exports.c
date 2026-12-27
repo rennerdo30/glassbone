@@ -10193,12 +10193,6 @@ static LONG_PTR NTAPI nt_ObfDereferenceObjectWithTag(PVOID object, ULONG tag)
 	return nt_ObfDereferenceObject(object);
 }
 
-static ULONG NTAPI nt_IoIs32bitProcess(PIRP irp)
-{
-	(void)irp;
-	return 0;
-}
-
 static ULONG NTAPI nt_IoIsWdmVersionAvailable(UCHAR major_ver, UCHAR minor_ver)
 {
 	if (major_ver < 6)
@@ -10212,6 +10206,14 @@ static PEPROCESS NTAPI nt_IoGetRequestorProcess(PIRP irp)
 {
 	(void)irp;
 	return gb_ps_current_process();
+}
+
+/* Whether the pointers in a request are those of a 32-bit program. Without one it is about the caller. */
+static ULONG NTAPI nt_IoIs32bitProcess(PIRP irp)
+{
+	if (irp ? irp->RequestorMode != UserMode : nt_ExGetPreviousMode() != UserMode)
+		return 0;
+	return nt_PsGetProcessWow64Process(nt_IoGetRequestorProcess(irp)) != NULL;
 }
 
 static ULONG NTAPI nt_IoGetRequestorProcessId(PIRP irp)
@@ -16785,8 +16787,7 @@ static HANDLE NTAPI flt_FltGetRequestorProcessIdEx(PVOID cb_data)
 
 static ULONG NTAPI flt_FltIs32bitProcess(PVOID cb_data)
 {
-	(void)cb_data;
-	return 0;
+	return nt_PsGetProcessWow64Process(flt_FltGetRequestorProcess(cb_data)) != NULL;
 }
 
 static NTSTATUS NTAPI flt_FltCreateFile(PVOID filter, PVOID inst, PHANDLE file_h,
