@@ -124,6 +124,8 @@ struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 #define GB_STATUS_NOT_MAPPED_VIEW    ((NTSTATUS)0xC0000019L)
 #define GB_STATUS_MAPPED_ALIGNMENT   ((NTSTATUS)0xC0000220L)
 #define GB_STATUS_INVALID_VIEW_SIZE  ((NTSTATUS)0xC000001FL)
+#define GB_STATUS_SECTION_TOO_BIG    ((NTSTATUS)0xC0000040L)
+#define GB_STATUS_MAPPED_FILE_SIZE_ZERO ((NTSTATUS)0xC000011EL)
 #define GB_STATUS_INVALID_FILE_SEC   ((NTSTATUS)0xC0000020L)
 #define GB_STATUS_INVALID_PAGE_PROT  ((NTSTATUS)0xC0000045L)
 #define GB_STATUS_NOT_SAME_DEVICE    ((NTSTATUS)0xC00000D4L)
@@ -659,6 +661,27 @@ static NTSTATUS gb_sec_build_image(struct gb_section *sec, struct file *source)
 	return STATUS_SUCCESS;
 }
 
+/*
+ * How large a section of a file is: what was asked for, or the file. A writable one makes the file
+ * longer; any other one cannot be larger than it (measured on Windows 11).
+ */
+static NTSTATUS gb_sec_file_size(struct file *file, u64 max_size, u32 page_prot, u64 *size)
+{
+	const u64 file_size = max_t(loff_t, i_size_read(file_inode(file)), 0);
+	const u32 base_prot = page_prot & 0xFFU;
+
+	if (!max_size && !file_size)
+		return GB_STATUS_MAPPED_FILE_SIZE_ZERO;
+	if (max_size > file_size) {
+		if (base_prot != GB_PAGE_READWRITE && base_prot != GB_PAGE_EXECUTE_READWRITE)
+			return GB_STATUS_SECTION_TOO_BIG;
+		if (vfs_truncate(&file->f_path, (loff_t)max_size))
+			return STATUS_ACCESS_DENIED;
+	}
+	*size = max_size ? max_size : file_size;
+	return STATUS_SUCCESS;
+}
+
 static NTSTATUS gb_sec_alloc_object(const UNICODE_STRING *name, ULONG oa_attrs, HANDLE root,
 				    u64 max_size, u32 page_prot, u32 alloc_attrs,
 				    struct file *backing_file, PVOID *out_obj)
@@ -683,20 +706,16 @@ static NTSTATUS gb_sec_alloc_object(const UNICODE_STRING *name, ULONG oa_attrs, 
 		f = NULL;
 		sz = 0;
 	} else if (backing_file) {
-		loff_t fsz = i_size_read(file_inode(backing_file));
 		u32 base_prot = page_prot & 0xFFU;
 		bool need_write = (base_prot == GB_PAGE_READWRITE ||
 				   base_prot == GB_PAGE_EXECUTE_READWRITE);
 
 		if (need_write && !(backing_file->f_mode & FMODE_WRITE))
 			return STATUS_ACCESS_DENIED;
-		if (!max_size && fsz <= 0)
-			return (NTSTATUS)0xC000011EL; /* STATUS_MAPPED_FILE_SIZE_ZERO */
-		sz = max_size ? PAGE_ALIGN(max_size) : PAGE_ALIGN((u64)fsz);
-		if (need_write && max_size > (u64)fsz) {
-			if (vfs_truncate(&backing_file->f_path, (loff_t)max_size) != 0)
-				return STATUS_ACCESS_DENIED;
-		}
+		st = gb_sec_file_size(backing_file, max_size, page_prot, &sz);
+		if (!NT_SUCCESS(st))
+			return st;
+		sz = PAGE_ALIGN(sz);
 		f = get_file(backing_file);
 	} else {
 		sz = max_size ? PAGE_ALIGN(max_size) : PAGE_SIZE;
@@ -2687,8 +2706,6 @@ NTSTATUS gb_svc_NtCreateSection(const u64 *a)
 
 	if (file_h != NULL) {
 		bool is_dir = false;
-		loff_t fsz;
-		bool ro = (page_prot & 0xFFU) == GB_PAGE_READONLY;
 
 		file = gb_file_ref_filp(file_h, &is_dir);
 		if (!file) {
@@ -2700,14 +2717,10 @@ NTSTATUS gb_svc_NtCreateSection(const u64 *a)
 			st = GB_STATUS_INVALID_FILE_SEC;
 			goto out_free_name;
 		}
-		fsz = i_size_read(file_inode(file));
-		final_sz = req_sz ? req_sz : (fsz > 0 ? (u64)fsz : PAGE_SIZE);
-		if (!ro && final_sz > (u64)fsz) {
-			if (vfs_truncate(&file->f_path, (loff_t)final_sz) != 0) {
-				fput(file);
-				st = STATUS_ACCESS_DENIED;
-				goto out_free_name;
-			}
+		st = gb_sec_file_size(file, req_sz, page_prot, &final_sz);
+		if (!NT_SUCCESS(st)) {
+			fput(file);
+			goto out_free_name;
 		}
 	} else {
 		final_sz = req_sz ? PAGE_ALIGN(req_sz) : PAGE_SIZE;

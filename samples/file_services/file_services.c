@@ -1535,6 +1535,58 @@ static void test_file_names(void)
 	      "a folder has no backslash at the end, but the top one is one");
 }
 
+/* A section cannot be larger than its file unless it is writable: then the file grows. As on Windows 11 */
+static void test_section_sizes(const char *dir)
+{
+	static const uint32_t protections[] = { 0x02, 0x08, 0x20, 0x80, 0x04 }; /* the last one is writable */
+	static const int64_t files[] = { 0, 100, 5000 }, sections[] = { -1, 0, 1, 100, 101, 4096, 5000, 8192, 9000 };
+	const int32_t create = svc_lookup("NtCreateSection"), set = svc_lookup("NtSetInformationFile");
+	const int32_t query = svc_lookup("NtQueryInformationFile");
+	uint64_t left = 0;
+	char name[320];
+	size_t p, f, s;
+	int ok = 1;
+
+	snprintf(name, sizeof(name), "%s\\sections.bin", dir);
+	for (p = 0; p < sizeof(protections) / sizeof(protections[0]); p++) {
+		for (f = 0; f < sizeof(files) / sizeof(files[0]); f++) {
+			for (s = 0; s < sizeof(sections) / sizeof(sections[0]); s++) {
+				const int writable = protections[p] == 0x04;
+				const int64_t asked = sections[s] > 0 ? sections[s] : 0;
+				const uint32_t wanted = !asked && !files[f] ? 0xC000011EU /* STATUS_MAPPED_FILE_SIZE_ZERO */ :
+					asked > files[f] && !writable ? 0xC0000040U /* STATUS_SECTION_TOO_BIG */ : STATUS_SUCCESS;
+				const int64_t size = asked > files[f] && writable ? asked : files[f];
+				int64_t end = files[f], request = sections[s];
+				struct file_std_info info = { 0 };
+				struct iosb io = { 0 };
+				uint64_t h = 0, section = 0;
+				uint32_t st;
+
+				open_as(name, ACCESS_READ | ACCESS_WRITE | ACCESS_ATTRIBUTES, ATTR_NORMAL, FILE_OVERWRITE_IF_ANY,
+					FILE_NON_DIRECTORY_FILE, &h);
+				svc_call(set, (uint64_t[11]){ h, (uintptr_t)&io, (uintptr_t)&end, sizeof(end), 20 });
+				st = svc_call(create, (uint64_t[11]){ (uintptr_t)&section, SECTION_ALL_ACCESS, 0,
+						      sections[s] < 0 ? 0 : (uintptr_t)&request, protections[p], SEC_COMMIT, h });
+				svc_call(query, (uint64_t[11]){ h, (uintptr_t)&io, (uintptr_t)&info, sizeof(info), 5 });
+				if (st != wanted || info.eof != size) {
+					printf("  protection %x, file %lld, section %lld: %08x instead of %08x, the file has %lld\n",
+					       protections[p], (long long)files[f], (long long)sections[s], st, wanted,
+					       (long long)info.eof);
+					ok = 0;
+				}
+				if (section)
+					close_handle(section);
+				close_handle(h);
+			}
+		}
+	}
+	check(ok, "a section is no larger than its file, or makes it longer");
+	if (!open_shared(name, ACCESS_DELETE, 7, FILE_OPEN, 0, &left)) {
+		delete_by(left, 13, 1);
+		close_handle(left);
+	}
+}
+
 static void test_file_attributes(const char *dir)
 {
 	static const struct { uint32_t set, file, folder; } values[] = {
@@ -2053,6 +2105,7 @@ int main(void)
 	test_file_security(dir_nt);
 	test_reparse_points(dir_nt);
 	test_share_modes(dir_nt);
+	test_section_sizes(dir_nt);
 	test_file_attributes(dir_nt);
 	test_missing_drives();
 	test_file_names();
