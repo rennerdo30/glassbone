@@ -5140,6 +5140,19 @@ NTSTATUS gb_se_check_token_membership_kernel(HANDLE token_h, PVOID sid,
 
 /* ---- NtSetInformationToken ---- */
 
+struct gb_se_attrs *gb_se_token_attrs(PVOID token)
+{
+	struct gb_se_token *tok = token;
+	struct gb_se_attrs *attrs;
+
+	if (!tok)
+		return NULL;
+	down_read(&tok->lock);
+	attrs = gb_se_attrs_get(tok->attrs);
+	up_read(&tok->lock);
+	return attrs;
+}
+
 /* TokenSecurityAttributes: the arguments, then the privilege, then their meaning */
 static NTSTATUS gb_se_set_security_attributes(struct gb_se_token *tok, ACCESS_MASK granted,
 					      u64 info_ptr, u32 len)

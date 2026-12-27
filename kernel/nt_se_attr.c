@@ -254,6 +254,33 @@ struct gb_se_attrs *gb_se_attrs_get(struct gb_se_attrs *attrs)
 	return attrs;
 }
 
+bool gb_se_attrs_has(const struct gb_se_attrs *attrs, const WCHAR *name, u32 name_bytes)
+{
+	return gb_attrs_find(attrs, (const u8 *)name, name_bytes) != NULL;
+}
+
+bool gb_se_attrs_number(const struct gb_se_attrs *attrs, const WCHAR *name, u32 name_bytes, u64 *value)
+{
+	const struct gb_attr *a = gb_attrs_find(attrs, (const u8 *)name, name_bytes);
+
+	if (!a || !a->count || (a->type != GB_SE_ATTR_INT64 && a->type != GB_SE_ATTR_UINT64))
+		return false;
+	*value = a->values[0].num;
+	return true;
+}
+
+bool gb_se_attrs_text(const struct gb_se_attrs *attrs, const WCHAR *name, u32 name_bytes, u32 index,
+		      const u8 **text, u32 *bytes)
+{
+	const struct gb_attr *a = gb_attrs_find(attrs, (const u8 *)name, name_bytes);
+
+	if (!a || index >= a->count || a->type != GB_SE_ATTR_STRING)
+		return false;
+	*text = a->values[index].data;
+	*bytes = a->values[index].len;
+	return true;
+}
+
 static void gb_attrs_clear(struct gb_se_attrs *attrs)
 {
 	struct gb_attr *a, *next;

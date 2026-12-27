@@ -49,6 +49,13 @@ NTSTATUS gb_se_attrs_for_process(struct gb_se_attrs *parent, u64 process_nr, u64
 NTSTATUS gb_se_attrs_copy_out(struct gb_se_attrs *attrs, u64 names_uptr, u32 nr_names,
 			      bool kernel_buf, u64 buf_ptr, u32 len, u32 *need);
 
+/* For the kernel itself. Names in bytes; a NULL list has nothing. */
+bool gb_se_attrs_has(const struct gb_se_attrs *attrs, const WCHAR *name, u32 name_bytes);
+bool gb_se_attrs_number(const struct gb_se_attrs *attrs, const WCHAR *name, u32 name_bytes, u64 *value);
+/* One of its texts, without a NUL. It lives as long as the list. */
+bool gb_se_attrs_text(const struct gb_se_attrs *attrs, const WCHAR *name, u32 name_bytes, u32 index,
+		      const u8 **text, u32 *bytes);
+
 /* The values of an attribute as literals of a conditional ACE; false if there is none. */
 bool gb_se_attrs_literals(const struct gb_se_attrs *attrs, const u8 *name, u32 name_bytes,
 			  const u8 **literals, u32 *bytes, u32 *count);

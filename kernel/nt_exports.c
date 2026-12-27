@@ -12630,6 +12630,11 @@ static NTSTATUS NTAPI nt_RtlGUIDFromString(const UNICODE_STRING *str, PGUID guid
 	return STATUS_SUCCESS;
 }
 
+NTSTATUS gb_nt_guid_from_string(const UNICODE_STRING *text, GUID *guid)
+{
+	return nt_RtlGUIDFromString(text, guid);
+}
+
 /* RTL_BITMAP */
 static void NTAPI nt_RtlInitializeBitMap(PRTL_BITMAP bm, PULONG buf, ULONG size_bits)
 {

@@ -29,6 +29,7 @@
 #include "nt_ke.h"
 #include "driver_host.h"
 #include "nt_ps.h"
+#include "nt_package.h"
 #include "nt_se.h"
 #include "nt_iocp.h"
 #include "nt_alpc.h"
@@ -1129,16 +1130,6 @@ static NTSTATUS NTAPI w32_PsImpersonateClient(PETHREAD thread, PVOID token,
 	return gb_se_impersonate_token_kernel(token, imp_level);
 }
 
-static NTSTATUS NTAPI w32_PsQueryProcessAttributesByToken(PVOID token, BOOLEAN *is_pkg,
-							  BOOLEAN *is_ac)
-{
-	if (is_pkg)
-		*is_pkg = 0;
-	if (is_ac)
-		*is_ac = 0;
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI w32_PsSetProcessFaultInformation(PEPROCESS proc, PULONG flags)
 {
 	return STATUS_SUCCESS;
@@ -1228,31 +1219,6 @@ static NTSTATUS NTAPI w32_SeIsParentOfChildAppContainer(PVOID parent_sid, PVOID 
 	if (is_parent)
 		*is_parent = 0;
 	return STATUS_SUCCESS;
-}
-
-static ULONG NTAPI w32_SeSecurityAttributePresent(PVOID token, PUNICODE_STRING name)
-{
-	(void)token;
-	if (unlikely(gb_trace_session && (current->flags & PF_KTHREAD))) {
-		static atomic_t secattr_logs = ATOMIC_INIT(0);
-
-		if (atomic_inc_return(&secattr_logs) <= 30) {
-			char nbuf[96] = "<null>";
-
-			if (name && name->Buffer && name->Length) {
-				size_t i, n = min_t(size_t, name->Length / sizeof(WCHAR),
-						    sizeof(nbuf) - 1);
-
-				for (i = 0; i < n; i++)
-					nbuf[i] = name->Buffer[i] < 0x80U ?
-						  (char)name->Buffer[i] : '?';
-				nbuf[n] = '\0';
-			}
-			pr_info("glassbone[se]: kSeSecurityAttributePresent comm=%s pid=%d attr='%s' -> 0\n",
-				current->comm, task_pid_vnr(current), nbuf);
-		}
-	}
-	return 0;
 }
 
 static bool w32_parse_sid_u64(const WCHAR **pp, const WCHAR *end, u64 max_val, u64 *out)
@@ -3053,21 +3019,6 @@ static NTSTATUS NTAPI w32_RtlQueryElevationFlags(PULONG flags)
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI w32_RtlQueryPackageClaims(HANDLE token_h, PVOID pkg_name, PSIZE_T pkg_len,
-						PVOID app_id, PSIZE_T app_len, PVOID dyn_id,
-						PVOID pkg_info, PVOID flags)
-{
-	return STATUS_NOT_FOUND;
-}
-
-static NTSTATUS NTAPI w32_RtlQueryPackageIdentity(HANDLE token_h, PVOID pkg_name, PSIZE_T pkg_len,
-						  PVOID app_id, PSIZE_T app_len, BOOLEAN *packaged)
-{
-	if (packaged)
-		*packaged = 0;
-	return STATUS_NOT_FOUND;
-}
-
 static NTSTATUS NTAPI w32_RtlSetSystemGlobalData(ULONG id, PVOID buf, ULONG size)
 {
 	return STATUS_SUCCESS;
@@ -3519,7 +3470,7 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "ObSetSecurityObjectByPointer",        (void *)w32_ObSetSecurityObjectByPointer },
 	{ "PsImpersonateClient",                 (void *)w32_PsImpersonateClient },
 	{ "PsQueryCurrentApiSetSchema",          (void *)w32_PsQueryCurrentApiSetSchema },
-	{ "PsQueryProcessAttributesByToken",     (void *)w32_PsQueryProcessAttributesByToken },
+	{ "PsQueryProcessAttributesByToken",     (void *)gb_package_token_attributes },
 	{ "PsSetProcessFaultInformation",        (void *)w32_PsSetProcessFaultInformation },
 	{ "SeAuditFipsCryptoSelftests",          (void *)w32_SeAuditFipsCryptoSelftests },
 	{ "SeConvertStringSecurityDescriptorToSecurityDescriptor",
@@ -3531,7 +3482,7 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "SeIsParentOfChildAppContainer",       (void *)w32_SeIsParentOfChildAppContainer },
 	{ "SePrivilegeObjectAuditAlarm",         (void *)w32_SePrivilegeObjectAuditAlarm },
 	{ "SeReportSecurityEventWithSubCategory",(void *)w32_SeReportSecurityEventWithSubCategory },
-	{ "SeSecurityAttributePresent",          (void *)w32_SeSecurityAttributePresent },
+	{ "SeSecurityAttributePresent",          (void *)gb_package_attribute_present },
 	{ "SeSetAuditParameter",                 (void *)w32_SeSetAuditParameter },
 	{ "SeSetSessionIdTokenWithLinked",       (void *)w32_SeSetSessionIdTokenWithLinked },
 	{ "SeTokenImpersonationLevel",           (void *)w32_SeTokenImpersonationLevel },
@@ -3655,8 +3606,8 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "RtlMapSecurityErrorToNtStatus",       (void *)w32_RtlMapSecurityErrorToNtStatus },
 	{ "RtlNumberOfSetBitsInRange",           (void *)w32_RtlNumberOfSetBitsInRange },
 	{ "RtlQueryElevationFlags",              (void *)w32_RtlQueryElevationFlags },
-	{ "RtlQueryPackageClaims",               (void *)w32_RtlQueryPackageClaims },
-	{ "RtlQueryPackageIdentity",             (void *)w32_RtlQueryPackageIdentity },
+	{ "RtlQueryPackageClaims",               (void *)gb_package_claims },
+	{ "RtlQueryPackageIdentity",             (void *)gb_package_identity },
 	{ "RtlSetActiveConsoleId",               (void *)w32_RtlSetActiveConsoleId },
 	{ "RtlSetConsoleSessionForegroundProcessId",(void *)w32_RtlSetConsoleSessionForegroundProcessId },
 	{ "RtlSetSystemGlobalData",              (void *)w32_RtlSetSystemGlobalData },
