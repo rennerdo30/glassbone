@@ -390,6 +390,9 @@ struct gb_alpc_conn {
 	struct gb_alpc_inbox *client_inbox;
 	atomic_t to_server, to_client; /* messages so far; see gb_alpc_counter */
 	bool server_gone; /* the server's end is disconnected or closed */
+	/* Under the lock of the end's inbox: its number is final, nothing comes any more */
+	bool server_over, client_over;
+	bool refusal_counted; /* under the lock of the client's inbox */
 	u64 port_context;
 	bool established;
 	bool disconnected;
@@ -1224,13 +1227,35 @@ static void gb_alpc_capture_sender(struct gb_alpc_msg *m)
  * connection requests. AlpcBasicInformation tells the number and each message carries its own.
  *
  * rpcrt4 disconnects a port, asks for the number, handles that many completions and frees the
- * memory they point to. One packet more than the number says runs into freed memory.
+ * memory they point to. One packet more than the number says runs into freed memory. So the number
+ * is final when the disconnect returns, whatever the other end is doing at that moment.
  */
 static atomic_t *gb_alpc_counter(struct gb_alpc_inbox *in, struct gb_alpc_conn *c, u16 type)
 {
 	if (!c || (type & GB_LPC_TYPE_MASK) == GB_LPC_CONNECTION_REQUEST)
 		return &in->numbered;
 	return in == c->server_inbox ? &c->to_server : &c->to_client;
+}
+
+/* Under the inbox's lock: whether the end of the connection that would get the message is gone. */
+static bool gb_alpc_end_is_over(const struct gb_alpc_inbox *in, const struct gb_alpc_conn *c, u16 type)
+{
+	if (!c || (type & GB_LPC_TYPE_MASK) == GB_LPC_CONNECTION_REQUEST)
+		return false;
+	return in == c->server_inbox ? c->server_over : c->client_over;
+}
+
+/* The last step of a disconnect */
+static void gb_alpc_end_counting(struct gb_alpc_port *port)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&port->inbox->lock, flags);
+	if (port->kind == GB_ALPC_SERVER_COMM)
+		port->conn->server_over = true;
+	else
+		port->conn->client_over = true;
+	spin_unlock_irqrestore(&port->inbox->lock, flags);
 }
 
 static void gb_alpc_inbox_push(struct gb_alpc_inbox *in, struct gb_alpc_msg *m)
@@ -1247,8 +1272,9 @@ static void gb_alpc_inbox_push(struct gb_alpc_inbox *in, struct gb_alpc_msg *m)
 		return;
 	}
 	spin_lock_irqsave(&in->lock, flags);
-	if (in->closed || (m->conn && READ_ONCE(m->conn->disconnected) &&
-			   type != GB_LPC_PORT_CLOSED && type != GB_LPC_CANCELED)) {
+	if (in->closed || gb_alpc_end_is_over(in, m->conn, type) ||
+	    (m->conn && READ_ONCE(m->conn->disconnected) &&
+	     type != GB_LPC_PORT_CLOSED && type != GB_LPC_CANCELED)) {
 		spin_unlock_irqrestore(&in->lock, flags);
 		gb_alpc_msg_free(m);
 		return;
@@ -1812,8 +1838,13 @@ static void gb_alpc_notify_async_connect_failed(struct gb_alpc_conn *c)
 				      c->connect_msg_ctx);
 		return;
 	}
-	atomic_inc(&c->to_client);
 	spin_lock_irqsave(&in->lock, flags);
+	if (c->client_over || c->refusal_counted) {
+		spin_unlock_irqrestore(&in->lock, flags);
+		return;
+	}
+	c->refusal_counted = true; /* a completion port that comes later gets the packet then */
+	atomic_inc(&c->to_client);
 	if (in->iocp_obj) {
 		iocp_ref = in->iocp_obj;
 		gb_ob_reference(iocp_ref);
@@ -1997,8 +2028,11 @@ static bool gb_alpc_disconnect_port_obj(struct gb_alpc_port *port, bool last)
 			gb_alpc_inbox_push(c->server_inbox, closed_msg);
 		}
 	}
-	if (port->inbox && c)
+	if (port->inbox && c) {
+		if (first)
+			gb_alpc_end_counting(port);
 		wake_up_interruptible_all(&port->inbox->wq);
+	}
 	return first;
 }
 
@@ -5536,11 +5570,11 @@ NTSTATUS gb_alpc_NtAlpcSetInformation(bool from_kernel, const u64 *a)
 	port->inbox->iocp_key = assoc.completion_key;
 	list_for_each_entry(m, &port->inbox->msgs, node)
 		n_queued++;
+	if (port->kind == GB_ALPC_CLIENT_COMM && port->conn && port->conn->refusal_counted)
+		n_queued++;
 	gb_ob_reference(iocp_obj);
 	spin_unlock_irqrestore(&port->inbox->lock, flags);
 
-	if (gb_alpc_port_refused(port))
-		n_queued++;
 	for (i = 0; i < n_queued; i++)
 		gb_iocp_post(iocp_obj, assoc.completion_key, 0, STATUS_SUCCESS, 0);
 	gb_ob_dereference(iocp_obj);

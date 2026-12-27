@@ -394,7 +394,9 @@ apps from a package get a `CoreWindow` in the window bands of the shell.
   Every message a port gets has a number and one completion packet, and `AlpcBasicInformation`
   tells the port's last number. `rpcrt4` frees a port's memory after that many completions, so
   the two must never differ: not for disconnects, closes, refused connections or canceled
-  requests (`samples/alpc_counts` compares all of them with Windows 11).
+  requests (`samples/alpc_counts` compares all of them with Windows 11). The number is final when
+  a disconnect returns: what the other end does at the same moment is counted before that, or never.
+  The service host of DCOM crashed otherwise.
   A sender finds the message id and callback id of its message in the context attribute it
   sent, before the receiver can see the message and before a synchronous call waits.
   `rpcrt4` sleeps until they are there before it cancels a call: without them a canceled

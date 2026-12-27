@@ -5,7 +5,8 @@
  * a sender gets back for its message.
  *
  * rpcrt4 frees a port's memory after as many completions as the number says, so the two must agree
- * at all times. Every expected line below was measured on Windows 11 x64.
+ * at all times. Every expected line below was measured on Windows 11 x64. The races have no
+ * expected order; they only check that the two agree in any case.
  *
  * Build: cc -O2 -Wall -Wextra -pthread -I../../include -o alpc_counts alpc_counts.c
  */
@@ -644,6 +645,163 @@ static void test_cancel(void)
 	finish();
 }
 
+/*
+ * Two threads at one connection. Whatever a port gets, it gets before its disconnect returns or never:
+ * rpcrt4 reads the number then, and frees the port's memory after that many packets.
+ */
+#define RACES 3000
+
+enum side { CLIENT, SERVER };
+
+struct race {
+	const char *what;
+	enum side leaves;       /* this end disconnects and reads its number */
+	int request;            /* the client has sent one and the server has received it */
+	void (*other)(void);    /* what the other thread does meanwhile */
+};
+
+static struct message race_message;
+static struct context race_context;
+static uint32_t race_start, race_ready;
+
+static uint32_t number_of(uint64_t port)
+{
+	uint32_t basic[4] = { 0 };
+
+	SVC("NtAlpcQueryInformation", port, INFO_BASIC, PTR(basic), sizeof(basic), 0);
+	return basic[1];
+}
+
+static void server_closes(void)
+{
+	close_handle(&S.h);
+}
+
+static void server_answers(void)
+{
+	send_to(S.h, RELEASE_MESSAGE, &race_message);
+}
+
+static void server_cancels(void)
+{
+	cancel(S.h, race_context);
+}
+
+static void client_closes(void)
+{
+	close_handle(&C.h);
+}
+
+static void client_sends(void)
+{
+	send_to(C.h, RELEASE_MESSAGE, NULL);
+}
+
+static void client_takes_queue(void)
+{
+	give_queue(&C);
+}
+
+/* Both threads start within some nanoseconds, by turns the one and the other a little later. */
+static void meet(unsigned int late)
+{
+	__atomic_add_fetch(&race_ready, 1, __ATOMIC_ACQ_REL);
+	while (!__atomic_load_n(&race_start, __ATOMIC_ACQUIRE))
+		;
+	while (late--)
+		__asm__ volatile("pause");
+}
+
+struct racer {
+	void (*what)(void);
+	unsigned int late;
+};
+
+static void *race_other(void *arg)
+{
+	const struct racer *r = arg;
+
+	meet(r->late);
+	r->what();
+	return NULL;
+}
+
+static void start_race(pthread_t *thread, struct racer *r)
+{
+	__atomic_store_n(&race_ready, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&race_start, 0, __ATOMIC_RELEASE);
+	pthread_create(thread, NULL, race_other, r);
+	while (!__atomic_load_n(&race_ready, __ATOMIC_ACQUIRE))
+		;
+	__atomic_store_n(&race_start, 1, __ATOMIC_RELEASE);
+}
+
+static void test_races(void)
+{
+	static const struct race races[] = {
+		{ "the server closes while the client disconnects", CLIENT, 1, server_closes },
+		{ "the server answers while the client disconnects", CLIENT, 1, server_answers },
+		{ "the server cancels while the client disconnects", CLIENT, 1, server_cancels },
+		{ "the client closes while the server disconnects", SERVER, 1, client_closes },
+		{ "the client sends while the server disconnects", SERVER, 0, client_sends },
+	};
+	struct attributes a;
+	struct message m;
+	pthread_t thread;
+	size_t i;
+	int n;
+
+	for (i = 0; i < sizeof(races) / sizeof(races[0]); i++) {
+		const struct race *r = &races[i];
+		int late = 0, lost = 0;
+
+		for (n = 0; n < RACES; n++) {
+			struct racer other = { r->other, n & 64 ? n & 63 : 0 };
+			struct port *leaver = r->leaves == CLIENT ? &C : &S;
+			uint32_t then, now;
+			unsigned int wait = n & 64 ? 0 : n & 63;
+			int got;
+
+			pair();
+			if (r->request) {
+				send_to(C.h, 0, NULL);
+				receive(L.h, &race_message, &a);
+				race_context = a.context;
+			}
+			start_race(&thread, &other);
+			while (wait--)
+				__asm__ volatile("pause");
+			disconnect(leaver);
+			then = number_of(leaver->h);
+			pthread_join(thread, NULL);
+			now = number_of(leaver->h);
+			late += now != then;
+			if (r->leaves == CLIENT) {
+				got = packets(&C);
+				lost += got + 1 != (int)then; /* the connection's answer came before the queue */
+			}
+			finish();
+		}
+		CHECK(!late && !lost, "%s: %d times counted later, %d times another number of packets, of %d",
+		      r->what, late, lost, RACES);
+	}
+
+	for (n = i = 0; n < RACES; n++) {
+		struct racer other = { client_takes_queue, n & 63 };
+
+		open_listener();
+		connect_to(0);
+		receive(L.h, &m, &a);
+		start_race(&thread, &other);
+		answer_connect(&m, 0);
+		S.h = 0;
+		pthread_join(thread, NULL);
+		i += packets(&C) != 1 || number_of(C.h) != 1;
+		finish();
+	}
+	CHECK(!i, "refused while the client gives its port a queue: %zu times not one packet, of %d", i, RACES);
+}
+
 static uint32_t poll_port(uint64_t port)
 {
 	int64_t now = 0;
@@ -899,6 +1057,7 @@ int main(void)
 	test_endings();
 	test_open_requests();
 	test_cancel();
+	test_races();
 	test_numbers();
 	test_association();
 	test_classes();

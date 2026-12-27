@@ -3881,10 +3881,11 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
         if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
             let _ = writeln!(
                 std::io::stderr(),
-                "[gbexec-nt] MappedImage('{base_name}' @ 0x{:x}, pref=0x{:x}, size={:#x})",
+                "[gbexec-nt] MappedImage('{base_name}' @ 0x{:x}, pref=0x{:x}, size={:#x}, zero_bits={:#x})",
                 mapped as u64,
                 meta.preferred_base,
-                aligned
+                aligned,
+                args[3]
             );
         }
         const STATUS_IMAGE_MACHINE_TYPE_MISMATCH: i32 = 0x4000_000E;
@@ -7077,9 +7078,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 let names = AddressNames::load();
                 let mod_str = names.name(addr).unwrap_or_else(|| format!("0x{addr:x}"));
                 let fc = args[2] & 0xFF;
+                let pid = std::process::id();
+                let program = crate::runtime::program_name(pid);
                 let _ = writeln!(
                     std::io::stderr(),
-                    "[gbexec-nt] NtRaiseException(code=0x{code:08x}, flags=0x{flags:x}, first_chance={fc}, addr={mod_str})"
+                    "[gbexec-nt] {program} ({pid}) NtRaiseException(code=0x{code:08x}, flags=0x{flags:x}, first_chance={fc}, addr={mod_str})"
                 );
                 // The process ends here: say what is needed to find the cause.
                 {
