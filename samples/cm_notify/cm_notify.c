@@ -5,6 +5,7 @@
  * cm_notify on / off toggles only the sample's dedicated device interface.
  */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
 #include <signal.h>
@@ -20,7 +21,7 @@
 #include "glassbone_uapi.h"
 
 #define CHECK(x) do { if (!(x)) { \
-	fprintf(stderr, "FAIL cm_notify line=%d %s\n", __LINE__, #x); \
+	fprintf(stderr, "FAIL cm_notify line=%d errno=%d %s\n", __LINE__, errno, #x); \
 	exit(1); \
 } } while (0)
 #define PTR(p) ((uint64_t)(uintptr_t)(p))

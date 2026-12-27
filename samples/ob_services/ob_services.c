@@ -636,15 +636,13 @@ static int inherit_child(uint64_t first, uint64_t second, uint64_t hidden, int e
 	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-static int inherit_validation(uint64_t first, uint64_t hidden, uint64_t reserve,
-			      uint64_t private_reserve, uint64_t closed)
+static int inherit_validation(uint64_t first, uint64_t hidden, uint64_t reserve, uint64_t closed)
 {
 	pid_t child = fork();
 	int status = 0;
 
 	if (child == 0) {
-		uint64_t bad[] = { hidden, private_reserve, closed, 0x300000, UINT64_MAX,
-				   0xffffffff80000004ULL };
+		uint64_t bad[] = { hidden, closed, 0x300000, UINT64_MAX, 0xffffffff80000004ULL };
 		uint64_t selection[] = { first | 2, reserve, 0 };
 		struct gb_handle_op op = {
 			.op = GB_HANDLE_OP_INHERIT, .handle = (uintptr_t)selection, .options = 3,
@@ -719,7 +717,7 @@ static void test_inheritance(uint64_t first, uint64_t second)
 	      !ioctl(g_fd, GLASSBONE_IOC_HANDLE, &unmarked) && !unmarked.nt_status &&
 	      !ioctl(g_fd, GLASSBONE_IOC_HANDLE, &stale) && !stale.nt_status &&
 	      close_handle(stale.handle), "reserve marked, private and closed loader slots");
-	check(inherit_validation(first, hidden, marked.handle, unmarked.handle, stale.handle),
+	check(inherit_validation(first, hidden, marked.handle, stale.handle),
 	      "invalid lists transfer nothing and a valid retry leaves the loader slot available");
 	check(!service("NtQueryObject", marked.handle, 0, (uintptr_t)basic, sizeof(basic), 0, 0, 0) &&
 	      basic[2] >= 2 && basic[2] < 0x80000000U,

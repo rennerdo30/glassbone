@@ -25,6 +25,7 @@
 #define DISCONNECTED      ((int32_t)0xc0000037)
 #define PRIVILEGE_MISSING ((int32_t)0xc0000061)
 #define MISMATCH          ((int32_t)0xc000021f)
+#define MESSAGE_LOST      ((int32_t)0xc0000701)
 #define TEST_STATUS       0x40000012U
 #define UNWRITTEN         0xfedcba98U
 
@@ -151,7 +152,8 @@ static void exercise(uint64_t port, uint64_t other, enum mode mode)
 		CHECK(CALL("NtAlpcSendWaitReceivePort", port, 0, PTR(buf)) == MISMATCH);
 	}
 	CHECK(pthread_join(thread, NULL) == 0);
-	CHECK(r.status == (mode == GOOD ? 0 : mode == DROP ? DISCONNECTED : MISMATCH));
+	/* a call whose receiver goes away ends as lost, see alpc_counts */
+	CHECK(r.status == (mode == GOOD ? 0 : mode == DROP ? MESSAGE_LOST : MISMATCH));
 	CHECK(r.response == (mode == GOOD ? 6 : UNWRITTEN));
 }
 
