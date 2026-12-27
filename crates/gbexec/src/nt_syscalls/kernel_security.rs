@@ -207,7 +207,7 @@ fn is_current_thread_handle(thread_h: u64) -> bool {
     })
 }
 
-fn call_with_stack_args(name: &str, args: &[u64; 11], total: usize) -> i32 {
+pub(super) fn call_with_stack_args(name: &str, args: &[u64; 11], total: usize) -> i32 {
     let Some(id) = kernel_service(name) else {
         return STATUS_NOT_IMPLEMENTED;
     };

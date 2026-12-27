@@ -152,6 +152,9 @@ NTSTATUS gb_se_check_state_sd(const struct gb_se_captured_sd *sd, u32 access,
 			      const struct gb_generic_mapping *map);
 
 u32      gb_se_token_type_of(PVOID token);
+#define GB_SE_SID_TEXT 184U /* the longest SID as text */
+/* The SID of the app container a process runs in, as text; false for other processes */
+bool     gb_se_app_container_name(PEPROCESS process, char *text, size_t room);
 BOOLEAN  gb_se_token_is_admin(PVOID token);
 NTSTATUS gb_se_query_modified_id(PVOID token, u64 *modified_id);
 NTSTATUS gb_se_query_auth_id(PVOID token, u64 *auth_id);

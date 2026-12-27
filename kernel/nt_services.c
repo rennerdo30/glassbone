@@ -249,6 +249,8 @@ static const struct gb_service gb_services[] = {
 	{ "NtReadFileScatter",          gb_svc_NtReadFileScatter },
 	{ "NtWriteFileGather",          gb_svc_NtWriteFileGather },
 	{ "NtCreatePagingFile",         gb_svc_NtCreatePagingFile },
+	{ "NtCreateNamedPipeFile",      gb_svc_NtCreateNamedPipeFile },
+	{ "NtQueryVolumeInformationFile", gb_svc_NtQueryVolumeInformationFile },
 	{ "NtQueryInformationFile",     gb_svc_NtQueryInformationFile },
 	{ "NtSetInformationFile",       gb_svc_NtSetInformationFile },
 	{ "NtFlushBuffersFile",         gb_svc_NtFlushBuffersFile },

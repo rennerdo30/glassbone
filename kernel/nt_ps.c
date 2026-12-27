@@ -24,7 +24,9 @@
 #include <linux/sched/task.h>
 #include <linux/sched/task_stack.h>
 #include <linux/sched/mm.h>
+#include <linux/highmem.h>
 #include <linux/mm.h>
+#include <linux/pagemap.h>
 #include <linux/cred.h>
 #include <linux/ktime.h>
 #include <linux/string.h>
@@ -1885,6 +1887,39 @@ int gb_ps_access_vm_target(struct gb_ps_vm_target *target,
 		copied = access_process_vm(task, addr, buf, bytes, write ? FOLL_WRITE : 0);
 	up_read(&task->signal->exec_update_lock);
 	return copied;
+}
+
+bool gb_ps_write_memory(struct mm_struct *mm, u64 address, const void *from, size_t length)
+{
+	if (current->mm == mm)
+		return !copy_to_user(u64_to_user_ptr(address), from, length);
+	if (!mmget_not_zero(mm))
+		return false;
+	while (length) {
+		const size_t at = offset_in_page(address), part = min_t(size_t, length, PAGE_SIZE - at);
+		struct page *page = NULL;
+		int locked = 1;
+		long got;
+
+		mmap_read_lock(mm);
+		got = get_user_pages_remote(mm, address - at, 1, FOLL_WRITE, &page,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
+					    NULL,
+#endif
+					    &locked);
+		if (locked)
+			mmap_read_unlock(mm);
+		if (got != 1)
+			break;
+		memcpy_to_page(page, at, from, part);
+		set_page_dirty_lock(page);
+		put_page(page);
+		address += part;
+		from += part;
+		length -= part;
+	}
+	mmput(mm);
+	return !length;
 }
 
 NTSTATUS gb_ps_terminate_process(PEPROCESS process, NTSTATUS exit_status)

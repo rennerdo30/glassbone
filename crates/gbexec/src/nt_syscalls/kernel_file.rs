@@ -4,28 +4,36 @@
 //! Regular filesystem files and directories live as real `File` Object Manager
 //! objects (`IoFileObjectType`, `_FILE_OBJECT` layout at offset 0) in
 //! `glassbone.ko` (`GB_HANDLE_KIND_KERNEL`), backed by Linux VFS `struct file *`.
-//! Virtual devices (`Null`, Ring-0 driver
-//! devices, Named Pipes) and the two Glassbone WDDM drivers use their
-//! specialized handlers in `gbexec`.
+//! Named pipes (`nt_pipe.c`) and the null device are File objects of the
+//! kernel as well. Ring-0 driver devices and the two Glassbone WDDM drivers
+//! use their specialized handlers in `gbexec`.
 
 use super::{
     IoStatusBlock, ObjectAttributes, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS,
-    find_glassbone_driver_device, kernel_sync, read_obj_attr_path,
+    find_glassbone_driver_device, kernel_security, kernel_sync, read_obj_attr_path,
 };
 use crate::runtime::{TRACE_SYSCALLS, kernel_service, kernel_service_call};
 use core::sync::atomic::Ordering;
 use std::io::Write;
 
 const FILE_STANDARD_INFORMATION: u32 = 5;
+const STATUS_KERNEL_APC: i32 = 0x0000_0100;
+const CREATE_NAMED_PIPE_ARGS: usize = 14;
 
 /// Whether the running kernel exposes the K7b File system services.
 pub fn is_available() -> bool {
     kernel_service("NtCreateFile").is_some()
 }
 
+/// A call that a Linux signal took out of its wait is made again: the kernel kept the request.
 fn call_kernel(name: &str, args: &[u64; 11]) -> Option<i32> {
     let id = kernel_service(name)?;
-    Some(kernel_service_call(id, args))
+    loop {
+        let status = kernel_service_call(id, args);
+        if status != STATUS_KERNEL_APC {
+            return Some(status);
+        }
+    }
 }
 
 /// The full NT path of an open file, `\Device\HarddiskVolume1\...`, empty when it has none.
@@ -121,7 +129,7 @@ fn should_skip_kernel_open(oa_ptr: u64) -> bool {
         return true;
     }
     let (root_h, raw_name) = read_obj_attr_path(oa);
-    // Relative opens against a legacy gbexec handle (pipes, etc.) stay on gbexec.
+    // Relative opens against a handle of gbexec stay there.
     if root_h != 0 && !kernel_sync::is_kernel_handle(root_h) {
         return true;
     }
@@ -195,8 +203,13 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             }
             call_kernel(name, args)
         }
-        // Pipes and devices are still served here: the kernel says so for their handles.
-        "NtFsControlFile" => {
+        "NtCreateNamedPipeFile" => Some(kernel_security::call_with_stack_args(
+            name,
+            args,
+            CREATE_NAMED_PIPE_ARGS,
+        )),
+        // Devices and volumes are still served here: the kernel says so for their handles.
+        "NtFsControlFile" | "NtQueryVolumeInformationFile" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
                 return None;
             }

@@ -22,6 +22,9 @@ bool gb_file_begin_cleanup(PVOID file);
 bool gb_file_cleanup_started(PVOID file);
 void gb_nt_last_device_file_reference(PVOID file);
 
+/* The event in a File object that waiting for its handle waits for; NULL for other objects */
+PVOID gb_file_event(PVOID object);
+
 int gb_file_init(void);
 void gb_file_exit(void);
 

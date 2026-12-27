@@ -21,6 +21,7 @@
 #include <linux/build_bug.h>
 #include <linux/sched/signal.h>
 
+#include "nt_file.h"
 #include "nt_ke.h"
 #include "nt_iocp.h"
 #include "nt_alpc.h"
@@ -340,9 +341,16 @@ static bool ke_obj_is_waitable(PVOID object)
 	       t == gb_io_completion_type ||
 	       t == gb_alpc_port_type ||
 	       t == gb_ob_session_type ||
+	       gb_file_event(object) ||
 	       gb_ps_is_process(object) ||
 	       gb_ps_is_thread(object) ||
 	       gb_tm_is_transaction(object);
+}
+
+/* Where the signal of an object is: at its start, but a file has an event in it. */
+static PVOID ke_signal_of(PVOID object)
+{
+	return gb_file_event(object) ?: object;
 }
 
 static NTSTATUS ke_ref_typed(u64 handle_val, POBJECT_TYPE type, ACCESS_MASK needed, PVOID *out)
@@ -1177,7 +1185,7 @@ NTSTATUS gb_svc_NtWaitForSingleObject(const u64 *a)
 	bool alertable = ((u8)a[1]) != 0;
 	s64 timeout_val = 0;
 	const s64 *timeout = NULL;
-	PVOID obj;
+	PVOID obj, signal;
 	NTSTATUS st;
 
 	if (a[2]) {
@@ -1193,7 +1201,8 @@ NTSTATUS gb_svc_NtWaitForSingleObject(const u64 *a)
 		gb_ob_dereference(obj);
 		return STATUS_ALERTED;
 	}
-	st = gb_ke_wait(1, &obj, WaitAny, UserMode, alertable, timeout);
+	signal = ke_signal_of(obj);
+	st = gb_ke_wait(1, &signal, WaitAny, UserMode, alertable, timeout);
 	gb_ob_dereference(obj);
 	return st;
 }
@@ -1210,7 +1219,7 @@ NTSTATUS gb_svc_NtWaitForMultipleObjects(const u64 *a)
 	s64 timeout_val = 0;
 	const s64 *timeout = NULL;
 	u64 handles[GB_KE_MAXIMUM_WAIT_OBJECTS];
-	PVOID objects[GB_KE_MAXIMUM_WAIT_OBJECTS];
+	PVOID objects[GB_KE_MAXIMUM_WAIT_OBJECTS], signals[GB_KE_MAXIMUM_WAIT_OBJECTS];
 	u32 i, refd = 0;
 	NTSTATUS st;
 
@@ -1232,6 +1241,7 @@ NTSTATUS gb_svc_NtWaitForMultipleObjects(const u64 *a)
 		st = ke_ref_waitable(handles[i], &objects[i]);
 		if (st)
 			goto out_deref;
+		signals[i] = ke_signal_of(objects[i]);
 		refd++;
 	}
 
@@ -1239,7 +1249,7 @@ NTSTATUS gb_svc_NtWaitForMultipleObjects(const u64 *a)
 		st = STATUS_ALERTED;
 		goto out_deref;
 	}
-	st = gb_ke_wait(count, objects, wait_type, UserMode, alertable, timeout);
+	st = gb_ke_wait(count, signals, wait_type, UserMode, alertable, timeout);
 
 out_deref:
 	for (i = 0; i < refd; i++)
@@ -1257,7 +1267,7 @@ NTSTATUS gb_svc_NtSignalAndWaitForSingleObject(const u64 *a)
 	s64 timeout_val = 0;
 	const s64 *timeout = NULL;
 	ACCESS_MASK sig_granted = 0;
-	PVOID sig_obj = NULL, wait_obj = NULL;
+	PVOID sig_obj = NULL, wait_obj = NULL, signal;
 	POBJECT_TYPE sig_type;
 	NTSTATUS st;
 
@@ -1292,6 +1302,7 @@ NTSTATUS gb_svc_NtSignalAndWaitForSingleObject(const u64 *a)
 	st = ke_ref_waitable(a[1], &wait_obj);
 	if (st)
 		goto out_sig;
+	signal = ke_signal_of(wait_obj);
 
 	if (sig_type == gb_ke_event_type)
 		(void)gb_ke_set_event((PKEVENT)sig_obj);
@@ -1302,7 +1313,7 @@ NTSTATUS gb_svc_NtSignalAndWaitForSingleObject(const u64 *a)
 
 	if (!st)
 		st = gb_w32_current_aborted() ? STATUS_ALERTED :
-		     gb_ke_wait(1, &wait_obj, WaitAny, UserMode, alertable, timeout);
+		     gb_ke_wait(1, &signal, WaitAny, UserMode, alertable, timeout);
 
 	gb_ob_dereference(wait_obj);
 out_sig:

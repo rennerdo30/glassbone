@@ -3671,8 +3671,8 @@ int main(void)
 			nh = 0;
 		}
 
-		/* 12e. Bare \Device\NamedPipe\ and pipe endpoints stay unintercepted (STATUS_NOT_IMPLEMENTED) */
-		make_ustr(&path_us, path_w, "\\Device\\NamedPipe\\svcctl");
+		/* 12e. A pipe that nobody made (more in samples/pipe_services) */
+		make_ustr(&path_us, path_w, "\\Device\\NamedPipe\\gb-nobody");
 		memset(&io, 0, sizeof(io));
 		memset(args, 0, sizeof(args));
 		args[0] = (uintptr_t)&nh;
@@ -3683,8 +3683,8 @@ int main(void)
 		args[7] = FILE_OPEN;
 		args[8] = FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
 		st = svc_call(s_create, args);
-		check(st == 0xC0000002U /* STATUS_NOT_IMPLEMENTED */ && nh == 0,
-		      "Regular named pipe endpoint \\Device\\NamedPipe\\svcctl stays unintercepted");
+		check(st == STATUS_OBJECT_NAME_NOT_FOUND && nh == 0,
+		      "a pipe that nobody made is not found");
 
 		/* 12f. Uninstalled \Device\* paths (e.g. \Device\SrpDevice) return OBJECT_NAME_NOT_FOUND */
 		make_ustr(&path_us, path_w, "\\Device\\SrpDevice");

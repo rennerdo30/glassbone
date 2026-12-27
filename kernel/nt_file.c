@@ -18,6 +18,7 @@
 #include <linux/ctype.h>
 #include <linux/nls.h>
 #include <linux/fs.h>
+#include <linux/hash.h>
 #include <linux/file.h>
 #include <linux/namei.h>
 #include <linux/mount.h>
@@ -63,6 +64,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #include "nt_iocp.h"
 #include "nt_exports.h"
 #include "nt_nsi.h"
+#include "nt_pipe.h"
 #include "nt_services.h"
 
 /* ---- NT File ABI constants ---- */
@@ -138,10 +140,14 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_FILE_DEV_DEVQUERY          8U
 #define GB_FILE_DEV_CONDRV            9U
 #define GB_FILE_DEV_SWDEVICE          10U
+#define GB_FILE_DEV_PIPE              11U /* an end of a named pipe */
+#define GB_FILE_DEV_PIPES             12U /* the device of all pipes or its folder */
+#define GB_FILE_DEV_NULL              13U
 #define GB_AFD_ENDPOINT "\\Device\\Afd\\Endpoint"
 #define GB_AFD_CONNECT_HELPER "\\Device\\Afd\\AsyncConnectHlp"
 #define GB_MOUNTMGR_PATH "\\Device\\MountPointManager"
 #define GB_NSI_PATH "\\Device\\Nsi"
+#define GB_NULL_PATH "\\Device\\Null"
 
 #define GB_CMNOTIFY_PATH "\\Device\\DeviceApi\\CMNotify"
 #define GB_IOCTL_DEVAPI_GET_DEV_ID_LIST       0x00470803U
@@ -288,6 +294,7 @@ struct gb_file {
 	struct gb_cmnotify *cmnotify;
 	struct gb_audio_handle *audio;
 	struct gb_condrv_handle *condrv;
+	struct gb_pipe_end *pipe;
 	PVOID iocp_obj;                   /* referenced kernel IoCompletion, or NULL */
 	u64 iocp_key;
 	struct gb_dir_ent *dir_entries;
@@ -295,6 +302,8 @@ struct gb_file {
 	size_t dir_cursor;
 	bool dir_scanned;
 };
+
+static DEFINE_SPINLOCK(gb_file_port_lock); /* a file's completion port and its key */
 
 struct gb_file_network_open_info_u {
 	s64 creation_time;
@@ -2619,6 +2628,8 @@ static void gb_file_leave(struct gb_file *f)
 	gb_file_put_entry(&gone);
 }
 
+static void gb_parked_requests_sweep(void);
+
 static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 {
 	struct gb_file *f = obj;
@@ -2637,6 +2648,8 @@ static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 			gb_swdevice_close(f);
 		if (f->condrv)
 			gb_condrv_close(f->condrv);
+		if (f->pipe)
+			gb_pipe_close(f->pipe);
 		if (f->audio) {
 			gb_audio_close(f->audio);
 			f->audio = NULL;
@@ -2647,6 +2660,7 @@ static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 	if (handle_count <= 1 && f->delete_on_close &&
 	    f->dev_kind == GB_FILE_DEV_NPFS_DIR && f->nt_name)
 		gb_npfs_dir_remove_nt(f->nt_name);
+	gb_parked_requests_sweep();
 }
 
 static void gb_file_delete(PVOID obj)
@@ -2671,6 +2685,10 @@ static void gb_file_delete(PVOID obj)
 	if (f->condrv) {
 		gb_condrv_free(f->condrv);
 		f->condrv = NULL;
+	}
+	if (f->pipe) {
+		gb_pipe_free(f->pipe);
+		f->pipe = NULL;
 	}
 	if (f->audio) {
 		gb_audio_close(f->audio);
@@ -3594,6 +3612,69 @@ static size_t gb_file_query_name(PVOID object, WCHAR *buf, size_t buf_chars)
 	return n;
 }
 
+/* The File object of something the kernel serves itself. @shown: its name without the device; @extra: bytes behind it */
+static NTSTATUS gb_file_new_builtin(ULONG oa_attrs, u8 kind, const char *nt_name, const char *shown, size_t extra,
+				    struct gb_file **out)
+{
+	const size_t chars = gb_name_to_wide(shown, strlen(shown), NULL, 0);
+	struct gb_file *f;
+	PVOID obj;
+	NTSTATUS st = gb_ob_create_object(gb_io_file_object_type, NULL, oa_attrs & GB_OBJ_INHERIT, NULL,
+					  sizeof(*f) + extra, &obj);
+
+	if (!NT_SUCCESS(st))
+		return st;
+	f = obj;
+	mutex_init(&f->io_lock);
+	f->fo.type = 5;
+	f->fo.size = (s16)sizeof(f->fo);
+	f->fo.read_access = 1;
+	f->fo.write_access = 1;
+	f->fo.shared_read = 1;
+	f->fo.shared_write = 1;
+	f->fo.irp_list.Flink = &f->fo.irp_list;
+	f->fo.irp_list.Blink = &f->fo.irp_list;
+	gb_ke_initialize_event(&f->fo.lock, SynchronizationEvent, true);
+	gb_ke_initialize_event(&f->fo.event, NotificationEvent, true);
+	f->dev_kind = kind;
+	f->is_dir = kind == GB_FILE_DEV_NPFS_DIR;
+	f->nt_name = kstrdup(nt_name, GFP_KERNEL);
+	f->nt_name_w = kmalloc_array(chars + 1, sizeof(WCHAR), GFP_KERNEL);
+	if (!f->nt_name || !f->nt_name_w) {
+		gb_ob_dereference(obj);
+		return STATUS_NO_MEMORY;
+	}
+	gb_name_to_wide(shown, strlen(shown), f->nt_name_w, chars);
+	f->nt_name_w[chars] = 0;
+	f->fo.file_name.Length = (u16)(chars * sizeof(WCHAR));
+	f->fo.file_name.MaximumLength = (u16)((chars + 1) * sizeof(WCHAR));
+	f->fo.file_name.Buffer = f->nt_name_w;
+	*out = f;
+	return STATUS_SUCCESS;
+}
+
+/* The null device takes no notice of what follows its name. */
+static bool gb_null_is_path(const char *path)
+{
+	static const char * const names[] = { GB_NULL_PATH, "\\??\\NUL", "\\GLOBAL??\\NUL", "\\DosDevices\\NUL" };
+	size_t i, n;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		n = strlen(names[i]);
+		if (!strncasecmp(path, names[i], n) && (!path[n] || path[n] == '\\'))
+			return true;
+	}
+	return false;
+}
+
+PVOID gb_file_event(PVOID object)
+{
+	struct gb_file *f = object;
+
+	/* Sockets do not tell their end there yet. */
+	return gb_ob_type_of(object) == gb_io_file_object_type && !f->afd ? &f->fo.event : NULL;
+}
+
 /* With GB_STATUS_REPARSE_NOT_HANDLED, `out_info` is the tag of the reparse point. */
 static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_attrs,
 				    ACCESS_MASK desired_access, ULONG share_mode, ULONG create_disp,
@@ -3686,6 +3767,10 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 				 !strcasecmp(nt_raw, "\\DosDevices\\Nsi")) {
 				dev_nt_name = GB_NSI_PATH;
 				dk = GB_FILE_DEV_NSI;
+			} else if (gb_null_is_path(nt_raw)) {
+				dev_nt_name = GB_NULL_PATH;
+				dev_info = 0;
+				dk = GB_FILE_DEV_NULL;
 			} else if (gb_audio_match_path(nt_raw, NULL))
 				dk = GB_FILE_DEV_AUDIO;
 		} else {
@@ -3716,57 +3801,17 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 			dk = GB_FILE_DEV_NPFS_DIR;
 		}
 		if (dk != GB_FILE_DEV_NONE) {
-			size_t body_size = sizeof(*f);
-
-			if (dk == GB_FILE_DEV_CMNOTIFY)
-				body_size += gb_cmnotify_size();
-			st = gb_ob_create_object(gb_io_file_object_type, NULL,
-						 oa_attrs & GB_OBJ_INHERIT, NULL,
-						 body_size, &obj);
+			st = gb_file_new_builtin(oa_attrs, dk, dev_nt_name, dev_nt_name,
+						 dk == GB_FILE_DEV_CMNOTIFY ? gb_cmnotify_size() : 0, &f);
 			if (!NT_SUCCESS(st)) {
 				if (parent_obj)
 					gb_ob_dereference(parent_obj);
 				goto out_free;
 			}
-			f = obj;
-			mutex_init(&f->io_lock);
-			f->fo.type = 5;
-			f->fo.size = (s16)sizeof(f->fo);
-			f->fo.read_access = 1;
-			f->fo.write_access = 1;
-			f->fo.shared_read = 1;
-			f->fo.shared_write = 1;
-			f->fo.irp_list.Flink = &f->fo.irp_list;
-			f->fo.irp_list.Blink = &f->fo.irp_list;
-			f->fo.lock.Header.Type = SynchronizationEvent;
-			f->fo.lock.Header.Size = sizeof(KEVENT) / sizeof(u32);
-			f->fo.lock.Header.SignalState = 1;
-			f->fo.lock.Header.WaitListHead.Flink = &f->fo.lock.Header.WaitListHead;
-			f->fo.lock.Header.WaitListHead.Blink = &f->fo.lock.Header.WaitListHead;
-			f->fo.event.Header.Type = NotificationEvent;
-			f->fo.event.Header.Size = sizeof(KEVENT) / sizeof(u32);
-			f->fo.event.Header.SignalState = 1;
-			f->fo.event.Header.WaitListHead.Flink = &f->fo.event.Header.WaitListHead;
-			f->fo.event.Header.WaitListHead.Blink = &f->fo.event.Header.WaitListHead;
-			f->dev_kind = dk;
-			f->is_dir = (dk == GB_FILE_DEV_NPFS_DIR);
+			obj = f;
 			f->delete_on_close = (dk == GB_FILE_DEV_NPFS_DIR) &&
 					     ((create_opts & GB_FILE_DELETE_ON_CLOSE) != 0);
 			f->fo.delete_pending = f->delete_on_close ? 1 : 0;
-			f->nt_name = kstrdup(dev_nt_name, GFP_KERNEL);
-			if (f->nt_name) {
-				size_t n = strlen(f->nt_name), j;
-
-				f->nt_name_w = kmalloc_array(n + 1, sizeof(WCHAR), GFP_KERNEL);
-				if (f->nt_name_w) {
-					for (j = 0; j < n; j++)
-						f->nt_name_w[j] = (WCHAR)(unsigned char)f->nt_name[j];
-					f->nt_name_w[n] = 0;
-					f->fo.file_name.Length = (u16)(n * 2);
-					f->fo.file_name.MaximumLength = (u16)((n + 1) * 2);
-					f->fo.file_name.Buffer = f->nt_name_w;
-				}
-			}
 			f->granted_access = desired_access ? desired_access : GB_FILE_ALL_ACCESS;
 			if (dk == GB_FILE_DEV_AFD || dk == GB_FILE_DEV_CMNOTIFY) {
 				if (!f->nt_name_w) {
@@ -3799,6 +3844,8 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 				}
 				if (!NT_SUCCESS(st))
 					goto device_fail;
+			} else if (dk == GB_FILE_DEV_NULL) {
+				f->granted_access = gb_ob_map_object_access(f, desired_access);
 			} else if (dk == GB_FILE_DEV_DEVQUERY) {
 				st = gb_devquery_open(f);
 				if (!NT_SUCCESS(st)) {
@@ -4936,9 +4983,11 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, ACCESS_MASK granted, u32
 				return STATUS_ACCESS_DENIED;
 			}
 		}
+		spin_lock(&gb_file_port_lock);
 		old = f->iocp_obj;
 		f->iocp_obj = iocp_obj;
 		f->iocp_key = key;
+		spin_unlock(&gb_file_port_lock);
 		if (old)
 			gb_ob_dereference(old);
 		return STATUS_SUCCESS;
@@ -5073,6 +5122,25 @@ static bool gb_dir_scan_filldir(struct dir_context *ctx, const char *name, int n
 	e->mtime = GB_EPOCH_DIFF_100NS;
 	e->changed = GB_EPOCH_DIFF_100NS;
 	return true;
+}
+
+/* All pipes. As Windows shows them: the size is the number of instances. */
+static void gb_dir_scan_pipes(struct gb_dir_scan_ctx *sc)
+{
+	char *name = kmalloc(GLASSBONE_MAX_WIN_PATH, GFP_KERNEL);
+	u32 i, instances, max;
+
+	for (i = 0; name && gb_pipe_name_at(i, name, GLASSBONE_MAX_WIN_PATH, &instances, &max); i++) {
+		const size_t before = sc->count;
+
+		if (!gb_dir_scan_filldir(&sc->ctx, name, strlen(name), 0, 0, 0))
+			break;
+		if (sc->count > before) {
+			sc->entries[before].size = instances;
+			sc->entries[before].attrs = GB_FILE_ATTR_NORMAL;
+		}
+	}
+	kfree(name);
 }
 
 /* The order of NTFS: this folder, its parent, then the names in upper case. */
@@ -5461,8 +5529,9 @@ NTSTATUS gb_file_flush_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb)
 		return st;
 	f = obj;
 	rc = f->filp ? vfs_fsync(f->filp, 0) : 0;
+	st = f->pipe ? gb_pipe_flush(f->pipe) : f->dev_kind == GB_FILE_DEV_NULL ? GB_STATUS_INVALID_DEV_REQ :
+	     (rc == 0 || rc == -EINVAL || rc == -EROFS) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 	gb_ob_dereference(obj);
-	st = (rc == 0 || rc == -EINVAL || rc == -EROFS) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 	if (iosb) {
 		iosb->Status = st;
 		iosb->Information = 0;
@@ -5471,6 +5540,9 @@ NTSTATUS gb_file_flush_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb)
 }
 
 /* ---- NT File System Services ---- */
+
+static NTSTATUS gb_pipe_file_open(HANDLE root_h, const char *raw, ULONG oa_attrs, u64 oa_ptr, ACCESS_MASK access,
+				  ULONG options, HANDLE *out);
 
 /* A new file or folder gets the descriptor its creator gave. With a wrong one it goes again. */
 static NTSTATUS gb_file_set_creator_sd(HANDLE h, u64 oa_ptr)
@@ -5516,6 +5588,16 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 	if (!NT_SUCCESS(st))
 		return st;
 
+	st = gb_pipe_file_open(root_h, nt_name, oa_attrs, oa_ptr, desired, create_opts, &h);
+	if (st != STATUS_NOT_IMPLEMENTED) {
+		kfree(raw_bytes);
+		kfree(nt_name);
+		if (!NT_SUCCESS(st))
+			return st; /* the status block stays as it is */
+		device = true;
+		info = GB_FILE_OPENED;
+		goto opened;
+	}
 	st = gb_file_open_common(root_h, nt_name, oa_attrs, desired, (ULONG)a[is_create ? 6 : 4],
 				 create_disp, create_opts, is_create ? (u32)a[5] : 0, is_create ? a[9] : 0,
 				 is_create ? (u32)a[10] : 0, raw_bytes, raw_len, &h, &info);
@@ -5540,6 +5622,7 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 			return st;
 		}
 	}
+opened:
 	hval = (u64)(uintptr_t)h;
 	if (device && !gb_file_write_iosb_user(iosb_ptr, STATUS_SUCCESS, info)) {
 		gb_ob_close_handle(h);
@@ -5565,6 +5648,12 @@ NTSTATUS gb_svc_NtOpenFile(const u64 *a)
 }
 
 #define GB_FILE_FIRST_ERROR 0xC0000000U /* NT_ERROR: a request that fails at once has no APC */
+
+struct gb_io_request;
+static struct gb_io_request *gb_io_request_resumed(const u64 *a);
+static NTSTATUS gb_io_request_waited(struct gb_io_request *r);
+static NTSTATUS gb_pipe_file_read(struct gb_file *f, ACCESS_MASK granted, const u64 *a);
+static NTSTATUS gb_pipe_file_write(struct gb_file *f, ACCESS_MASK granted, const u64 *a);
 
 /* `apc_routine`: 0, or PIO_APC_ROUTINE(ApcContext, IoStatusBlock, 0) of the calling thread. */
 static void gb_file_complete_io(struct gb_file *f, HANDLE ev_h, u64 apc_routine, u64 apc_ctx,
@@ -5633,6 +5722,27 @@ static ssize_t gb_file_move_user(struct file *filp, u64 user, u32 len, loff_t *p
 	return (ssize_t)done;
 }
 
+#define GB_READ_ACCESS  1U
+#define GB_WRITE_ACCESS 2U
+
+/* The null device: nothing to read, room for everything (samples/null_device). Takes over the reference. */
+static NTSTATUS gb_null_move(struct gb_file *f, ACCESS_MASK granted, const u64 *a, bool write)
+{
+	NTSTATUS st = write ? STATUS_SUCCESS : GB_STATUS_END_OF_FILE;
+	const u64 moved = write ? (u32)a[6] : 0;
+
+	if (!(granted & (write ? GB_WRITE_ACCESS : GB_READ_ACCESS))) {
+		st = STATUS_ACCESS_DENIED;
+	} else if (!f->sync_io && !a[7]) {
+		st = STATUS_INVALID_PARAMETER;
+	} else {
+		gb_file_write_iosb_user(a[4], st, moved);
+		gb_file_complete_io(f, (HANDLE)(uintptr_t)a[1], a[2], a[3], a[4], st, moved);
+	}
+	gb_ob_dereference(f);
+	return st;
+}
+
 /* NtReadFile(File, Event, ApcRoutine, ApcCtx, Iosb, Buf, Len, ByteOff, Key) */
 NTSTATUS gb_svc_NtReadFile(const u64 *a)
 {
@@ -5643,6 +5753,8 @@ NTSTATUS gb_svc_NtReadFile(const u64 *a)
 	u64 buf_ptr = a[5];
 	u32 len = (u32)a[6];
 	u64 off_ptr = a[7];
+	struct gb_io_request *parked = gb_io_request_resumed(a);
+	ACCESS_MASK granted = 0;
 	PVOID obj = NULL;
 	struct gb_file *f;
 	s64 req_off = -2LL;
@@ -5652,6 +5764,8 @@ NTSTATUS gb_svc_NtReadFile(const u64 *a)
 	bool locked;
 	NTSTATUS st;
 
+	if (parked)
+		return gb_io_request_waited(parked);
 	if (len > 0 && !buf_ptr)
 		return STATUS_ACCESS_VIOLATION;
 	if (off_ptr) {
@@ -5660,10 +5774,14 @@ NTSTATUS gb_svc_NtReadFile(const u64 *a)
 			return STATUS_ACCESS_VIOLATION;
 		has_off = true;
 	}
-	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, NULL);
+	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, &granted);
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
+	if (f->pipe)
+		return gb_pipe_file_read(f, granted, a);
+	if (f->dev_kind == GB_FILE_DEV_NULL)
+		return gb_null_move(f, granted, a, false);
 	if (f->condrv) {
 		u64 got = 0;
 
@@ -5726,6 +5844,8 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 	u64 buf_ptr = a[5];
 	u32 len = (u32)a[6];
 	u64 off_ptr = a[7];
+	struct gb_io_request *parked = gb_io_request_resumed(a);
+	ACCESS_MASK granted = 0;
 	PVOID obj = NULL;
 	struct gb_file *f;
 	s64 req_off = -2LL;
@@ -5735,16 +5855,22 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 	bool locked;
 	NTSTATUS st;
 
+	if (parked)
+		return gb_io_request_waited(parked);
 	if (off_ptr) {
 		if (copy_from_user(&req_off, (const void __user *)(uintptr_t)off_ptr,
 				   sizeof(req_off)))
 			return STATUS_ACCESS_VIOLATION;
 		has_off = true;
 	}
-	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, NULL);
+	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, &granted);
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
+	if (f->pipe)
+		return gb_pipe_file_write(f, granted, a);
+	if (f->dev_kind == GB_FILE_DEV_NULL)
+		return gb_null_move(f, granted, a, true);
 	if (f->condrv) {
 		u64 wrote = 0;
 
@@ -6107,6 +6233,45 @@ out:
 	return st;
 }
 
+#define GB_STANDARD_INFO  5U
+#define GB_ACCESS_INFO    8U
+#define GB_POSITION_INFO  14U
+#define GB_MODE_INFO      16U
+
+static NTSTATUS gb_null_query(const struct gb_file *f, ACCESS_MASK granted, u32 info_class, u8 *buf, u32 len, u32 *written)
+{
+	u32 v[6] = {}, size;
+
+	switch (info_class) {
+	case GB_STANDARD_INFO: /* no size, one link */
+		v[4] = 1;
+		size = sizeof(v);
+		break;
+	case GB_ACCESS_INFO:
+		v[0] = granted;
+		size = sizeof(u32);
+		break;
+	case GB_POSITION_INFO:
+		size = sizeof(u64);
+		break;
+	case GB_MODE_INFO:
+		v[0] = f->mode;
+		size = sizeof(u32);
+		break;
+	default:
+		return STATUS_INVALID_INFO_CLASS;
+	}
+	if (len < size)
+		return STATUS_INFO_LENGTH_MISMATCH;
+	memcpy(buf, v, size);
+	*written = size;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_pipe_file_query(struct gb_file *f, ACCESS_MASK granted, u32 info_class, u8 *buf, u32 len,
+				   u32 *written);
+static NTSTATUS gb_pipe_file_set(struct gb_file *f, ACCESS_MASK granted, u32 info_class, const u8 *buf, u32 len);
+
 /* NtQueryInformationFile(File, Iosb, Info, Len, Class) */
 NTSTATUS gb_svc_NtQueryInformationFile(const u64 *a)
 {
@@ -6115,15 +6280,17 @@ NTSTATUS gb_svc_NtQueryInformationFile(const u64 *a)
 	u64 out_ptr = a[2];
 	u32 len = (u32)a[3];
 	u32 info_class = (u32)a[4];
+	ACCESS_MASK granted = 0;
 	PVOID obj = NULL;
 	struct gb_file *f;
 	u8 *kbuf;
 	u32 written = 0;
+	bool untouched;
 	NTSTATUS st;
 
 	if (!out_ptr)
 		return STATUS_INVALID_PARAMETER;
-	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, NULL);
+	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, &granted);
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
@@ -6135,14 +6302,22 @@ NTSTATUS gb_svc_NtQueryInformationFile(const u64 *a)
 		return STATUS_NO_MEMORY;
 	}
 	mutex_lock(&f->io_lock);
-	st = gb_file_query_info_buf(f, info_class, kbuf, len, &written);
+	if (f->pipe)
+		st = gb_pipe_file_query(f, granted, info_class, kbuf, len, &written);
+	else if (f->dev_kind == GB_FILE_DEV_NULL)
+		st = gb_null_query(f, granted, info_class, kbuf, len, &written);
+	else
+		st = gb_file_query_info_buf(f, info_class, kbuf, len, &written);
+	untouched = (f->pipe || f->dev_kind == GB_FILE_DEV_PIPES || f->dev_kind == GB_FILE_DEV_NULL) &&
+		    (u32)st >= GB_FILE_FIRST_ERROR;
 	mutex_unlock(&f->io_lock);
 	gb_ob_dereference(obj);
 
 	if (written > 0 && copy_to_user((void __user *)(uintptr_t)out_ptr, kbuf, written))
 		st = STATUS_ACCESS_VIOLATION;
 	kvfree(kbuf);
-	gb_file_write_iosb_user(iosb_ptr, st, written);
+	if (!untouched)
+		gb_file_write_iosb_user(iosb_ptr, st, written);
 	return st;
 }
 
@@ -6157,6 +6332,7 @@ NTSTATUS gb_svc_NtSetInformationFile(const u64 *a)
 	ACCESS_MASK granted = 0;
 	PVOID obj = NULL;
 	struct gb_file *f;
+	bool untouched;
 	u8 *kbuf;
 	NTSTATUS st;
 
@@ -6179,11 +6355,18 @@ NTSTATUS gb_svc_NtSetInformationFile(const u64 *a)
 		return STATUS_ACCESS_VIOLATION;
 	}
 	mutex_lock(&f->io_lock);
-	st = gb_file_set_info_buf(f, granted, info_class, kbuf, len);
+	if (f->pipe)
+		st = gb_pipe_file_set(f, granted, info_class, kbuf, len);
+	else if (f->dev_kind == GB_FILE_DEV_NULL)
+		st = info_class == GB_POSITION_INFO ? STATUS_SUCCESS : GB_STATUS_INVALID_DEV_REQ;
+	else
+		st = gb_file_set_info_buf(f, granted, info_class, kbuf, len);
+	untouched = (f->pipe || f->dev_kind == GB_FILE_DEV_NULL) && (u32)st >= GB_FILE_FIRST_ERROR;
 	mutex_unlock(&f->io_lock);
 	kvfree(kbuf);
 	gb_ob_dereference(obj);
-	gb_file_write_iosb_user(iosb_ptr, st, 0);
+	if (!untouched)
+		gb_file_write_iosb_user(iosb_ptr, st, 0);
 	return st;
 }
 
@@ -6295,7 +6478,9 @@ static NTSTATUS gb_file_query_dir_common(const u64 *a, bool is_ex)
 		sc.pattern_chars = pat_chars;
 
 		/* Union-scan overlay directory first, then read-only counterpart if any. */
-		{
+		if (f->dev_kind == GB_FILE_DEV_PIPES) {
+			gb_dir_scan_pipes(&sc);
+		} else if (f->dev_kind == GB_FILE_DEV_NONE) {
 			char *ov_dir = kmalloc(PATH_MAX, GFP_KERNEL);
 			char *ro_dir = kmalloc(PATH_MAX, GFP_KERNEL);
 			char *ro_res = kmalloc(PATH_MAX, GFP_KERNEL);
@@ -6609,6 +6794,8 @@ NTSTATUS gb_file_afd_get(HANDLE h, PVOID *ref, struct gb_afd **ep, ACCESS_MASK *
 /* Waits for locks on the file: those of a thread, and those with a status block, or all */
 static unsigned int gb_file_cancel_locks(struct gb_file *f, PETHREAD thread, u64 iosb);
 
+static unsigned int gb_pipe_file_cancel(struct gb_file *f, PETHREAD thread, u64 iosb);
+
 static NTSTATUS gb_cancel_file_io(const u64 *a, bool extended)
 {
 	HANDLE h = (HANDLE)(uintptr_t)a[0];
@@ -6627,7 +6814,11 @@ static NTSTATUS gb_cancel_file_io(const u64 *a, bool extended)
 		gb_ob_dereference(obj);
 		return STATUS_ACCESS_VIOLATION;
 	}
-	if (f->afd) {
+	if (f->pipe) {
+		unsigned int count = gb_pipe_file_cancel(f, extended ? NULL : gb_ps_current_thread(), extended ? a[1] : 0);
+
+		st = count || !extended ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+	} else if (f->afd) {
 		st = gb_afd_cancel(f->afd, extended ? a[1] : 0, extended);
 	} else {
 		/* Only waits for locks outlive the call that issued them. */
@@ -8532,6 +8723,7 @@ static NTSTATUS gb_file_nsi_cancel(struct gb_file *f, u64 in, u32 in_size);
 
 NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 {
+	struct gb_io_request *parked = gb_io_request_resumed(a);
 	HANDLE file_h = (HANDLE)(uintptr_t)a[0];
 	HANDLE ev_h = (HANDLE)(uintptr_t)a[1];
 	u64 apc_ctx = a[3];
@@ -8547,6 +8739,8 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 	u64 info = 0;
 	ACCESS_MASK grant;
 
+	if (parked)
+		return gb_io_request_waited(parked);
 	if (gb_ob_is_kernel_handle(file_h))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, &grant);
@@ -8554,6 +8748,10 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 		return st;
 	f = obj;
 
+	if (f->dev_kind == GB_FILE_DEV_NULL) {
+		gb_ob_dereference(obj);
+		return GB_STATUS_INVALID_DEV_REQ;
+	}
 	if (f->dev_kind == GB_FILE_DEV_DEVQUERY || f->dev_kind == GB_FILE_DEV_SWDEVICE) {
 		st = (f->dev_kind == GB_FILE_DEV_DEVQUERY) ?
 			gb_devquery_ioctl(f, ioctl_code, in_ptr, in_len,
@@ -8610,15 +8808,19 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 	return st;
 }
 
+static NTSTATUS gb_pipe_file_control(struct gb_file *f, ACCESS_MASK granted, const u64 *a);
+static NTSTATUS gb_pipes_folder_control(struct gb_file *f, const u64 *a);
+
 /*
  * NtFsControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FsControlCode,
  *                 InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength)
  * for files, folders and volumes, as measured on Windows 11: a refused request leaves the status
  * block alone. Links of the Linux file system are followed when a path is opened, they are no reparse
- * points here. Pipes are not kernel objects yet: STATUS_NOT_IMPLEMENTED leaves them to gbexec.
+ * points here. STATUS_NOT_IMPLEMENTED leaves the handles of devices to gbexec.
  */
 NTSTATUS gb_svc_NtFsControlFile(const u64 *a)
 {
+	struct gb_io_request *parked = gb_io_request_resumed(a);
 	u32 code = (u32)a[5], out_len = (u32)a[9];
 	ACCESS_MASK granted = 0;
 	PVOID obj = NULL;
@@ -8626,12 +8828,20 @@ NTSTATUS gb_svc_NtFsControlFile(const u64 *a)
 	u64 info = 0;
 	NTSTATUS st;
 
+	if (parked)
+		return gb_io_request_waited(parked);
 	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_io_file_object_type, &obj,
 				       &granted);
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
-	if (f->dev_kind != GB_FILE_DEV_NONE || (!f->filp && !f->is_volume))
+	if (f->pipe)
+		return gb_pipe_file_control(f, granted, a);
+	if (f->dev_kind == GB_FILE_DEV_PIPES || f->dev_kind == GB_FILE_DEV_NPFS_DIR)
+		return gb_pipes_folder_control(f, a);
+	if (f->dev_kind == GB_FILE_DEV_NULL)
+		st = GB_STATUS_INVALID_DEV_REQ;
+	else if (f->dev_kind != GB_FILE_DEV_NONE || (!f->filp && !f->is_volume))
 		st = STATUS_NOT_IMPLEMENTED;
 	else if (!a[4])
 		st = STATUS_ACCESS_VIOLATION;
@@ -8655,65 +8865,114 @@ NTSTATUS gb_svc_NtFsControlFile(const u64 *a)
 	return st;
 }
 
-/* ---- NtLockFile / NtUnlockFile ---- */
+/* ---- Requests that may wait: locks, changes of the network, pipes ---- */
 
-struct gb_lock_request {
+struct gb_io_request {
 	bool synchronous;
 	/* A synchronous handle: the caller waits here. */
 	struct completion over;
 	NTSTATUS status;
-	/* An asynchronous one: what the end of the wait has to tell, and to whom */
+	u64 info;
+	u64 handle;
+	struct list_head parked; /* gb_parked_requests */
+	unsigned int (*cancel)(PVOID file, gb_lock_match_fn match, void *arg);
+	/* What the end of the wait has to tell, and to whom */
+	struct mm_struct *mm;
 	struct task_struct *task;
 	PETHREAD thread;
-	PVOID file, event, port;
-	u64 port_key, apc_routine, apc_ctx, iosb;
+	PVOID file, event;
+	bool to_port;
+	u64 apc_routine, apc_ctx, iosb;
+	struct gb_pipe_request pipe;
 };
 
-static void gb_lock_request_free(struct gb_lock_request *r)
+#define GB_SKIP_PORT_ON_SUCCESS  1U /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS */
+#define GB_SKIP_EVENT_ON_HANDLE  2U /* FILE_SKIP_SET_EVENT_ON_HANDLE */
+
+/* Requests whose thread left its wait for a Linux signal */
+static LIST_HEAD(gb_parked_requests);
+static DEFINE_SPINLOCK(gb_parked_lock);
+
+static void gb_io_request_free(struct gb_io_request *r)
 {
 	if (r->event)
 		gb_ob_dereference(r->event);
-	if (r->port)
-		gb_ob_dereference(r->port);
 	if (r->thread)
 		gb_ps_dereference(r->thread);
-	if (r->task)
-		put_task_struct(r->task);
+	put_task_struct(r->task);
+	mmdrop(r->mm);
 	gb_ob_dereference(r->file);
 	kfree(r);
 }
 
-static void gb_lock_request_done(void *ctx, NTSTATUS st)
+/* The completion port a file has now: Windows looks for it when a request ends, not when it begins. */
+static PVOID gb_file_port(struct gb_file *f, u64 *key)
 {
-	struct gb_lock_request *r = ctx;
-	IO_STATUS_BLOCK iosb = { .Pointer = NULL };
+	PVOID port;
 
+	spin_lock(&gb_file_port_lock);
+	port = f->iocp_obj;
+	*key = f->iocp_key;
+	if (port)
+		gb_ob_reference(port);
+	spin_unlock(&gb_file_port_lock);
+	return port;
+}
+
+static void gb_io_request_tell(struct gb_io_request *r, NTSTATUS st, u64 info)
+{
+	struct gb_file *f = r->file;
+	IO_STATUS_BLOCK iosb = { .Pointer = NULL };
+	u64 key;
+	PVOID port = r->to_port ? gb_file_port(f, &key) : NULL;
+
+	iosb.Status = st;
+	iosb.Information = (ULONG_PTR)info;
+	(void)gb_ps_write_memory(r->mm, r->iosb, &iosb, sizeof(iosb));
+	if (r->event)
+		gb_ke_signal_object((DISPATCHER_HEADER *)r->event);
+	if ((!r->event || r->synchronous) && !(f->completion_modes & GB_SKIP_EVENT_ON_HANDLE))
+		gb_ke_signal_object(&f->fo.event.Header);
+	if (port) {
+		gb_iocp_post(port, key, r->apc_ctx, st, info);
+		gb_ob_dereference(port);
+	}
+	if (r->apc_routine)
+		gb_ke_queue_user_apc(r->thread, r->apc_routine, r->apc_ctx, r->iosb, 0, false);
+}
+
+static void gb_io_request_ends(struct gb_io_request *r, NTSTATUS st, u64 info)
+{
 	if (r->synchronous) {
 		r->status = st;
+		r->info = info;
 		complete(&r->over);
 		return;
 	}
-	iosb.Status = st;
-	(void)access_process_vm(r->task, (unsigned long)r->iosb, &iosb, sizeof(iosb), FOLL_WRITE);
-	if (r->event)
-		gb_ke_signal_object((DISPATCHER_HEADER *)r->event);
-	if (r->port)
-		gb_iocp_post(r->port, r->port_key, r->apc_ctx, st, 0);
-	if (r->apc_routine)
-		gb_ke_queue_user_apc(r->thread, r->apc_routine, r->apc_ctx, r->iosb, 0, false);
-	gb_lock_request_free(r);
+	gb_io_request_tell(r, st, info);
+	gb_io_request_free(r);
 }
 
-struct gb_lock_cancel_arg {
-	const struct gb_lock_request *one; /* or all of a thread, or with a status block */
+static void gb_io_request_done(void *ctx, NTSTATUS st)
+{
+	gb_io_request_ends(ctx, st, 0);
+}
+
+static void gb_io_request_pipe_done(struct gb_pipe_request *p, NTSTATUS st, u64 info)
+{
+	gb_io_request_ends(container_of(p, struct gb_io_request, pipe), st, info);
+}
+
+struct gb_io_cancel_arg {
+	const struct gb_io_request *one; /* or all of a thread, or with a status block */
 	PETHREAD thread;
 	u64 iosb;
 };
 
-static bool gb_lock_request_matches(void *ctx, void *arg)
+static bool gb_io_request_matches(void *ctx, void *arg)
 {
-	const struct gb_lock_request *r = ctx;
-	const struct gb_lock_cancel_arg *c = arg;
+	const struct gb_io_request *r = ctx;
+	const struct gb_io_cancel_arg *c = arg;
 
 	if (c->one)
 		return r == c->one;
@@ -8722,21 +8981,87 @@ static bool gb_lock_request_matches(void *ctx, void *arg)
 
 static unsigned int gb_file_cancel_locks(struct gb_file *f, PETHREAD thread, u64 iosb)
 {
-	struct gb_lock_cancel_arg arg = { .thread = thread, .iosb = iosb };
+	struct gb_io_cancel_arg arg = { .thread = thread, .iosb = iosb };
 
 	if (f->dev_kind == GB_FILE_DEV_NSI)
-		return gb_nsi_cancel(f, gb_lock_request_matches, &arg);
-	return gb_lock_cancel(f, gb_lock_request_matches, &arg);
+		return gb_nsi_cancel(f, gb_io_request_matches, &arg);
+	return gb_lock_cancel(f, gb_io_request_matches, &arg);
+}
+
+/* A thread that ended does not come back for its request. */
+static void gb_parked_requests_sweep(void)
+{
+	struct gb_io_request *r, *next;
+	LIST_HEAD(dead);
+
+	if (list_empty_careful(&gb_parked_requests))
+		return;
+	spin_lock(&gb_parked_lock);
+	list_for_each_entry_safe(r, next, &gb_parked_requests, parked)
+		if (READ_ONCE(r->task->flags) & PF_EXITING)
+			list_move_tail(&r->parked, &dead);
+	spin_unlock(&gb_parked_lock);
+	list_for_each_entry_safe(r, next, &dead, parked) {
+		struct gb_io_cancel_arg arg = { .one = r };
+
+		list_del(&r->parked);
+		r->cancel(r->file, gb_io_request_matches, &arg);
+		wait_for_completion(&r->over);
+		gb_io_request_free(r);
+	}
+}
+
+/*
+ * With a synchronous handle the caller waits here for the end. A Linux signal ends the call, but not the
+ * request: STATUS_KERNEL_APC sends the thread to its signal, and then it makes the same call again, which
+ * gb_io_request_resumed finds.
+ */
+static NTSTATUS gb_io_request_waited(struct gb_io_request *r)
+{
+	NTSTATUS st;
+
+	if (wait_for_completion_interruptible(&r->over)) {
+		gb_parked_requests_sweep();
+		spin_lock(&gb_parked_lock);
+		list_add_tail(&r->parked, &gb_parked_requests);
+		spin_unlock(&gb_parked_lock);
+		return STATUS_KERNEL_APC;
+	}
+	st = r->status;
+	gb_io_request_tell(r, st, r->info);
+	gb_io_request_free(r);
+	return st;
+}
+
+/* (FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, ...) is the call of a thread that a signal took away */
+static struct gb_io_request *gb_io_request_resumed(const u64 *a)
+{
+	struct gb_io_request *r, *found = NULL;
+
+	if (list_empty_careful(&gb_parked_requests))
+		return NULL;
+	spin_lock(&gb_parked_lock);
+	list_for_each_entry(r, &gb_parked_requests, parked) {
+		if (r->task == current && r->handle == a[0] && r->iosb == a[4]) {
+			list_del_init(&r->parked);
+			found = r;
+			break;
+		}
+	}
+	spin_unlock(&gb_parked_lock);
+	return found;
 }
 
 /*
  * A request that may wait: (FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, ...). It takes over
  * the caller's reference to the file, also when it fails.
  */
-static NTSTATUS gb_waiting_request(struct gb_file *f, const u64 *a, struct gb_lock_request **out)
+static NTSTATUS gb_waiting_request(struct gb_file *f, const u64 *a,
+				   unsigned int (*cancel)(PVOID file, gb_lock_match_fn match, void *arg),
+				   struct gb_io_request **out)
 {
 	HANDLE ev_h = (HANDLE)(uintptr_t)(a[1] & ~1ULL);
-	struct gb_lock_request *r = kzalloc(sizeof(*r), GFP_KERNEL);
+	struct gb_io_request *r = kzalloc(sizeof(*r), GFP_KERNEL);
 	NTSTATUS st;
 
 	if (!r) {
@@ -8744,85 +9069,84 @@ static NTSTATUS gb_waiting_request(struct gb_file *f, const u64 *a, struct gb_lo
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
 	r->file = f;
+	r->handle = a[0];
+	r->cancel = cancel;
 	r->synchronous = f->sync_io;
 	init_completion(&r->over);
+	INIT_LIST_HEAD(&r->parked);
 	r->task = get_task_struct(current);
+	r->mm = current->mm;
+	mmgrab(r->mm);
 	r->iosb = a[4];
 	r->apc_routine = a[2];
 	r->apc_ctx = a[3];
 	r->thread = gb_ps_current_thread();
 	if (r->thread && !gb_ps_reference(r->thread))
 		r->thread = NULL;
+	r->pipe.mm = r->mm;
+	r->pipe.waiter = r->synchronous ? r->task : NULL;
+	r->pipe.done = gb_io_request_pipe_done;
 	if (ev_h) {
 		st = gb_ob_reference_by_handle(ev_h, gb_ke_event_type, &r->event, NULL);
 		if (!NT_SUCCESS(st)) {
 			r->event = NULL;
-			gb_lock_request_free(r);
+			gb_io_request_free(r);
 			return st;
 		}
 		gb_ke_reset_event((PKEVENT)r->event);
 	}
-	if (f->iocp_obj && !r->synchronous && a[3] && !(a[1] & 1ULL)) {
-		gb_ob_reference(f->iocp_obj);
-		r->port = f->iocp_obj;
-		r->port_key = f->iocp_key;
-	}
+	gb_ke_reset_event(&f->fo.event);
+	r->to_port = !r->synchronous && a[3] && !(a[1] & 1ULL);
 	*out = r;
 	return STATUS_SUCCESS;
 }
 
-/* @st: how the request began. With a synchronous handle the caller waits here for its end. */
-static NTSTATUS gb_waiting_request_begun(struct gb_lock_request *r, const u64 *a, NTSTATUS st,
-					 unsigned int (*cancel)(PVOID file, gb_lock_match_fn match, void *arg))
+/* @st: how the request began; @sync: whether the handle is synchronous. Without that the request may be over and gone. */
+static NTSTATUS gb_waiting_request_begun(struct gb_io_request *r, const u64 *a, NTSTATUS st, bool sync)
 {
-	if (st == STATUS_PENDING) {
-		if (!r->synchronous)
-			return st; /* the request belongs to its completion now */
-		if (wait_for_completion_killable(&r->over)) {
-			struct gb_lock_cancel_arg arg = { .one = r };
+	struct gb_file *f;
 
-			cancel(r->file, gb_lock_request_matches, &arg);
-			wait_for_completion(&r->over);
-		}
-		st = r->status;
-	}
+	if (st == STATUS_PENDING)
+		return sync ? gb_io_request_waited(r) : st;
+	f = r->file;
 	gb_file_write_iosb_user(a[4], st, 0);
-	gb_file_complete_io(r->file, (HANDLE)(uintptr_t)(a[1] & ~1ULL), a[2], a[3], a[4], st, 0);
+	gb_file_complete_io(f, (HANDLE)(uintptr_t)(a[1] & ~1ULL), a[2], a[3], a[4], st, 0);
 	if (r->event && !NT_SUCCESS(st))
 		gb_ke_signal_object((DISPATCHER_HEADER *)r->event);
-	gb_lock_request_free(r);
+	gb_ke_signal_object(&f->fo.event.Header);
+	gb_io_request_free(r);
 	return st;
 }
 
 /* NtDeviceIoControlFile for the requests of \Device\Nsi that wait for a change of the network, and their end */
 static NTSTATUS gb_file_nsi_wait(struct gb_file *f, const u64 *a)
 {
-	struct gb_lock_request *r;
+	struct gb_io_request *r;
 	NTSTATUS st;
 
 	if (!a[4])
 		return STATUS_ACCESS_VIOLATION;
 	gb_ob_reference(f);
-	st = gb_waiting_request(f, a, &r);
+	st = gb_waiting_request(f, a, gb_nsi_cancel, &r);
 	if (!NT_SUCCESS(st))
 		return st;
-	st = gb_nsi_wait(f, a[6], (u32)a[7], gb_lock_request_done, r);
+	st = gb_nsi_wait(f, a[6], (u32)a[7], gb_io_request_done, r);
 	if (st == STATUS_PENDING || NT_SUCCESS(st))
-		return gb_waiting_request_begun(r, a, st, gb_nsi_cancel);
+		return gb_waiting_request_begun(r, a, st, f->sync_io);
 	/* A refused request leaves the event and the status block alone. */
-	gb_lock_request_free(r);
+	gb_io_request_free(r);
 	return st;
 }
 
 static NTSTATUS gb_file_nsi_cancel(struct gb_file *f, u64 in, u32 in_size)
 {
-	struct gb_lock_cancel_arg arg = {};
+	struct gb_io_cancel_arg arg = {};
 
 	if (in_size != sizeof(arg.iosb))
 		return STATUS_INVALID_PARAMETER;
 	if (copy_from_user(&arg.iosb, u64_to_user_ptr(in), sizeof(arg.iosb)))
 		return STATUS_ACCESS_VIOLATION;
-	return arg.iosb && gb_nsi_cancel(f, gb_lock_request_matches, &arg) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+	return arg.iosb && gb_nsi_cancel(f, gb_io_request_matches, &arg) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
 }
 
 static NTSTATUS gb_file_lock_target(u64 handle, u32 key, struct gb_file **out,
@@ -8867,25 +9191,28 @@ static NTSTATUS gb_file_lock_target(u64 handle, u32 key, struct gb_file **out,
  */
 NTSTATUS gb_svc_NtLockFile(const u64 *a)
 {
-	bool no_wait = (u8)a[8] != 0, exclusive = (u8)a[9] != 0;
+	bool no_wait = (u8)a[8] != 0, exclusive = (u8)a[9] != 0, sync;
+	struct gb_io_request *r = gb_io_request_resumed(a);
 	struct gb_lock_owner owner;
-	struct gb_lock_request *r;
 	struct gb_file *f;
 	u64 offset, length;
 	NTSTATUS st;
 
+	if (r)
+		return gb_io_request_waited(r);
 	if (!a[4] || get_user(offset, (const u64 __user *)(uintptr_t)a[5]) ||
 	    get_user(length, (const u64 __user *)(uintptr_t)a[6]))
 		return STATUS_ACCESS_VIOLATION;
 	st = gb_file_lock_target(a[0], (u32)a[7], &f, &owner);
 	if (!NT_SUCCESS(st))
 		return st;
-	st = gb_waiting_request(f, a, &r);
+	sync = f->sync_io;
+	st = gb_waiting_request(f, a, gb_lock_cancel, &r);
 	if (!NT_SUCCESS(st))
 		return st;
 	st = gb_lock_range(&owner, offset, length, exclusive,
-			   no_wait ? NULL : gb_lock_request_done, r);
-	return gb_waiting_request_begun(r, a, st, gb_lock_cancel);
+			   no_wait ? NULL : gb_io_request_done, r);
+	return gb_waiting_request_begun(r, a, st, sync);
 }
 
 /* NtUnlockFile(FileHandle, IoStatusBlock, ByteOffset, Length, Key) */
@@ -8906,6 +9233,664 @@ NTSTATUS gb_svc_NtUnlockFile(const u64 *a)
 	gb_file_write_iosb_user(a[1], st, 0);
 	gb_ob_dereference(f);
 	return st;
+}
+
+/* ---- Named pipes: the calls. What they answer was measured on Windows 11 (samples/pipe_services) ---- */
+
+#define GB_PIPE_DEVICE            "\\Device\\NamedPipe"
+#define GB_PIPE_OPTION_REJECT     2U /* FILE_PIPE_REJECT_REMOTE_CLIENTS: there are none */
+#define GB_PIPE_MAXIMUM_ALLOWED   0x02000000U
+#define GB_PIPE_CLIENT_ACCESS     0x0012019FU /* reading and writing */
+#define GB_FSCTL_PIPE_DISCONNECT  0x00110004U
+#define GB_FSCTL_PIPE_LISTEN      0x00110008U
+#define GB_FSCTL_PIPE_PEEK        0x0011400CU
+#define GB_FSCTL_PIPE_WAIT        0x00110018U
+#define GB_FSCTL_PIPE_IMPERSONATE 0x0011001CU
+#define GB_FSCTL_PIPE_CLIENT      0x00110024U /* who the client is */
+#define GB_FSCTL_PIPE_GET_ATTR    0x00110028U /* of the pipe */
+#define GB_FSCTL_PIPE_SET_ATTR    0x0011002CU
+#define GB_FSCTL_PIPE_GET_CONN    0x00110030U /* of the connection */
+#define GB_FSCTL_PIPE_SET_CONN    0x00110034U
+#define GB_FSCTL_PIPE_GET_HANDLE  0x00110038U /* of the handle */
+#define GB_FSCTL_PIPE_NO_IMPERSONATION 0x00110044U
+#define GB_FSCTL_PIPE_CLIENT_V2   0x00110054U
+#define GB_FSCTL_PIPE_TRANSCEIVE  0x0011C017U
+#define GB_PIPE_PEEK_MOST         SZ_16M
+#define GB_PIPE_ATTRIBUTE_NAME    64U
+#define GB_PIPE_ATTRIBUTE_VALUE   256U
+
+static ACCESS_MASK gb_pipe_map_access(ACCESS_MASK access)
+{
+	ACCESS_MASK mapped = access & 0x01FFFFFFU;
+
+	if (access & 0x10000000U)
+		mapped |= GB_FILE_ALL_ACCESS;
+	if (access & 0x20000000U)
+		mapped |= 0x001200A0U;
+	if (access & 0x40000000U)
+		mapped |= 0x00120116U;
+	if (access & 0x80000000U)
+		mapped |= 0x00120089U;
+	if (access & GB_PIPE_MAXIMUM_ALLOWED)
+		mapped |= GB_PIPE_CLIENT_ACCESS;
+	return mapped;
+}
+
+/*
+ * What a name is about. @root: the folder or the server's end that it is relative to, referenced, or NULL.
+ * @name: the pipe, empty for none. False: it is no business of the pipes.
+ */
+static bool gb_pipe_file_name(HANDLE root_h, const char *raw, struct gb_file **root, char *name, size_t room)
+{
+	const char *rest = raw, *folder = "";
+	struct gb_file *r = NULL;
+	PVOID obj = NULL;
+
+	*root = NULL;
+	if (root_h) {
+		if (!NT_SUCCESS(gb_ob_reference_by_handle(root_h, gb_io_file_object_type, &obj, NULL)))
+			return false;
+		r = obj;
+		if (r->dev_kind != GB_FILE_DEV_PIPE && r->dev_kind != GB_FILE_DEV_PIPES &&
+		    r->dev_kind != GB_FILE_DEV_NPFS_DIR) {
+			gb_ob_dereference(obj);
+			return false;
+		}
+		if (r->dev_kind == GB_FILE_DEV_NPFS_DIR && r->nt_name)
+			folder = gb_npfs_strip_prefix(r->nt_name) ?: "";
+		*root = r;
+	} else {
+		rest = gb_pipe_strip(gb_file_strip_globalroot(raw));
+		if (!rest)
+			return false;
+	}
+	while (*rest == '\\')
+		rest++;
+	if (*folder && *rest)
+		snprintf(name, room, "%s\\%s", folder, rest);
+	else
+		strscpy(name, *rest ? rest : folder, room);
+	if (*name)
+		gb_pipe_real_name(name, room);
+	return true;
+}
+
+/* The File object and the handle of an end, or of the device with all pipes (@end NULL). Takes over the end. */
+static NTSTATUS gb_pipe_file_new(ULONG oa_attrs, struct gb_pipe_end *end, const char *name, bool folder,
+				 ACCESS_MASK access, ULONG options, HANDLE *out)
+{
+	char *full = kmalloc(PATH_MAX, GFP_KERNEL);
+	struct gb_file *f;
+	NTSTATUS st = STATUS_NO_MEMORY;
+
+	if (full) {
+		snprintf(full, PATH_MAX, "%s%s%s", GB_PIPE_DEVICE, *name || folder ? "\\" : "", name);
+		st = gb_file_new_builtin(oa_attrs, end ? GB_FILE_DEV_PIPE : GB_FILE_DEV_PIPES, full,
+					 full + strlen(GB_PIPE_DEVICE), 0, &f);
+		kfree(full);
+	}
+	if (!NT_SUCCESS(st)) {
+		if (end)
+			gb_pipe_free(end);
+		return st;
+	}
+	f->pipe = end;
+	f->is_dir = folder;
+	f->granted_access = access;
+	f->fo.read_access = !!(access & GB_FILE_READ_DATA);
+	f->fo.write_access = !!(access & GB_FILE_WRITE_DATA);
+	f->mode = options & GB_FILE_MODE_OPTIONS;
+	f->sync_io = (options & (GB_FILE_SYNCHRONOUS_IO_ALERT | GB_FILE_SYNCHRONOUS_IO_NONALT)) != 0;
+	f->fo.flags = f->sync_io ? 2U : 0; /* FO_SYNCHRONOUS_IO */
+	if (!f->sync_io)
+		gb_ke_reset_event(&f->fo.event); /* nothing has ended yet */
+	st = gb_ob_create_handle(f, access, oa_attrs & (GB_OBJ_INHERIT | GB_OBJ_KERNEL_HANDLE), out);
+	gb_ob_dereference(f);
+	return st;
+}
+
+/* NtOpenFile and NtCreateFile: a client's end, the device or its folder. STATUS_NOT_IMPLEMENTED: it is something else. */
+static NTSTATUS gb_pipe_file_open(HANDLE root_h, const char *raw, ULONG oa_attrs, u64 oa_ptr, ACCESS_MASK access,
+				  ULONG options, HANDLE *out)
+{
+	const bool want_dir = options & GB_FILE_DIRECTORY_FILE, want_nondir = options & GB_FILE_NON_DIRECTORY_FILE;
+	const u64 __user *qos_at = u64_to_user_ptr(oa_ptr + offsetof(OBJECT_ATTRIBUTES, SecurityQualityOfService));
+	char *name = kmalloc(3 * GLASSBONE_MAX_WIN_PATH, GFP_KERNEL);
+	char *norm = name + GLASSBONE_MAX_WIN_PATH, *nt = norm + GLASSBONE_MAX_WIN_PATH;
+	struct gb_pipe_end *end = NULL;
+	struct gb_file *root = NULL;
+	NTSTATUS st = STATUS_NOT_IMPLEMENTED;
+	u64 qos = 0;
+
+	if (!name)
+		return STATUS_NO_MEMORY;
+	if (!gb_pipe_file_name(root_h, raw, &root, name, GLASSBONE_MAX_WIN_PATH))
+		goto out;
+	if (get_user(qos, qos_at))
+		qos = 0;
+	access = gb_pipe_map_access(access);
+	if (root && root->pipe) {
+		st = *raw ? STATUS_OBJECT_NAME_INVALID : gb_pipe_connect(NULL, root->pipe, access, qos, &end);
+	} else if (!*name) {
+		const size_t length = strlen(raw);
+
+		st = gb_pipe_file_new(oa_attrs, NULL, "", want_dir || root || (length && raw[length - 1] == '\\'), access,
+				      options, out);
+		goto out;
+	} else if (gb_npfs_normalize_dir_path(root_h, raw, want_dir, want_nondir, norm, GLASSBONE_MAX_WIN_PATH, nt,
+					      GLASSBONE_MAX_WIN_PATH)) {
+		goto out; /* a folder for the pipes of a session or an app container */
+	} else {
+		st = gb_pipe_connect(name, NULL, access, qos, &end);
+	}
+	if (NT_SUCCESS(st))
+		st = gb_pipe_file_new(oa_attrs, end, name, false, access, options, out);
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[pipe]: open '%s' access=%08x: %08x\n", name, access, (u32)st);
+out:
+	if (root)
+		gb_ob_dereference(root);
+	kfree(name);
+	return st;
+}
+
+/*
+ * NtCreateNamedPipeFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock, ShareAccess, CreateDisposition,
+ *                       CreateOptions, NamedPipeType, ReadMode, CompletionMode, MaximumInstances, InboundQuota,
+ *                       OutboundQuota, DefaultTimeout)
+ */
+NTSTATUS gb_svc_NtCreateNamedPipeFile(const u64 *a)
+{
+	struct gb_pipe_shape shape = {
+		.type = (u32)a[7] & ~GB_PIPE_OPTION_REJECT, .read_mode = (u32)a[8], .completion = (u32)a[9],
+		.max = (u32)a[10], .in_quota = (u32)a[11], .out_quota = (u32)a[12], .timeout_given = a[13] != 0,
+	};
+	const ACCESS_MASK access = gb_pipe_map_access((ACCESS_MASK)a[1]);
+	const u64 __user *sd_at = u64_to_user_ptr(a[2] + offsetof(OBJECT_ATTRIBUTES, SecurityDescriptor));
+	char *raw = NULL, *name = kmalloc(GLASSBONE_MAX_WIN_PATH, GFP_KERNEL);
+	struct gb_pipe_end *end = NULL;
+	struct gb_file *root = NULL;
+	HANDLE root_h = NULL, h = NULL;
+	bool created = false;
+	ULONG attrs = 0;
+	u64 sd = 0, value;
+	NTSTATUS st;
+
+	if (!name)
+		return STATUS_NO_MEMORY;
+	st = gb_file_read_oa_user_raw(a[2], &root_h, &raw, &attrs, NULL, NULL);
+	if (!NT_SUCCESS(st))
+		goto out;
+	st = STATUS_ACCESS_VIOLATION;
+	if (get_user(sd, sd_at) || (a[13] && copy_from_user(&shape.timeout, u64_to_user_ptr(a[13]), sizeof(shape.timeout))))
+		goto out;
+	st = STATUS_OBJECT_NAME_INVALID;
+	if (!gb_pipe_file_name(root_h, raw, &root, name, GLASSBONE_MAX_WIN_PATH) || (root && root->pipe) ||
+	    (!root && !*name))
+		goto out;
+	/* CreatePipe: no name in the folder, only the server's handle leads to it. */
+	st = gb_pipe_create(*name ? name : NULL, &shape, access, (u32)a[4], (u32)a[5], sd, &end, &created);
+	if (NT_SUCCESS(st))
+		st = gb_pipe_file_new(attrs, end, name, false, access, (ULONG)a[6], &h);
+	if (unlikely(gb_trace_session))
+		pr_info_ratelimited("glassbone[pipe]: create '%s' access=%08x: %08x\n", name, access, (u32)st);
+	if (!NT_SUCCESS(st))
+		goto out;
+	value = (u64)(uintptr_t)h;
+	if (!gb_file_write_iosb_user(a[3], STATUS_SUCCESS, created ? GB_FILE_CREATED : GB_FILE_OPENED) ||
+	    copy_to_user(u64_to_user_ptr(a[0]), &value, sizeof(value))) {
+		gb_ob_close_handle(h);
+		st = STATUS_ACCESS_VIOLATION;
+	}
+out:
+	if (root)
+		gb_ob_dereference(root);
+	kfree(raw);
+	kfree(name);
+	return st;
+}
+
+struct gb_pipe_match {
+	gb_lock_match_fn match;
+	void *arg;
+};
+
+static bool gb_pipe_request_matches(struct gb_pipe_request *p, void *arg)
+{
+	const struct gb_pipe_match *m = arg;
+
+	return m->match(container_of(p, struct gb_io_request, pipe), m->arg);
+}
+
+static unsigned int gb_pipe_request_cancel(PVOID file, gb_lock_match_fn match, void *arg)
+{
+	struct gb_pipe_match m = { .match = match, .arg = arg };
+	struct gb_file *f = file;
+
+	return gb_pipe_cancel(f->pipe, gb_pipe_request_matches, &m);
+}
+
+static unsigned int gb_pipe_file_cancel(struct gb_file *f, PETHREAD thread, u64 iosb)
+{
+	struct gb_io_cancel_arg arg = { .thread = thread, .iosb = iosb };
+
+	return gb_pipe_request_cancel(f, gb_io_request_matches, &arg);
+}
+
+/*
+ * How a request of a pipe began. One that is refused at once leaves the status block and the event alone.
+ * @later: Windows ends this kind through the status block in any case, and says so with STATUS_PENDING.
+ */
+static NTSTATUS gb_pipe_request_begun(struct gb_io_request *r, NTSTATUS st, u64 info, bool sync, bool later)
+{
+	struct gb_file *f;
+
+	if (st == STATUS_PENDING)
+		return sync ? gb_io_request_waited(r) : st;
+	f = r->file;
+	if (later || (u32)st < GB_FILE_FIRST_ERROR) {
+		if (!later && (f->completion_modes & GB_SKIP_PORT_ON_SUCCESS))
+			r->to_port = false;
+		gb_io_request_tell(r, st, info);
+		if (later && !sync)
+			st = STATUS_PENDING;
+	}
+	gb_io_request_free(r);
+	return st;
+}
+
+/* The bytes a program writes; NULL for none */
+static NTSTATUS gb_pipe_take_bytes(u64 from, u32 length, u8 **out)
+{
+	*out = NULL;
+	if (!length)
+		return STATUS_SUCCESS;
+	if (length > INT_MAX)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	*out = kvmalloc(length, GFP_KERNEL_ACCOUNT);
+	if (!*out)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	if (!copy_from_user(*out, u64_to_user_ptr(from), length))
+		return STATUS_SUCCESS;
+	kvfree(*out);
+	*out = NULL;
+	return STATUS_ACCESS_VIOLATION;
+}
+
+/* These four take over the caller's reference to the file. */
+static NTSTATUS gb_pipe_file_read(struct gb_file *f, ACCESS_MASK granted, const u64 *a)
+{
+	const bool sync = f->sync_io;
+	struct gb_io_request *r;
+	u64 info = 0;
+	NTSTATUS st;
+
+	if (!(granted & GB_FILE_READ_DATA) || !a[4]) {
+		gb_ob_dereference(f);
+		return a[4] ? STATUS_ACCESS_DENIED : STATUS_ACCESS_VIOLATION;
+	}
+	st = gb_waiting_request(f, a, gb_pipe_request_cancel, &r);
+	if (!NT_SUCCESS(st))
+		return st;
+	r->pipe.user = a[5];
+	r->pipe.length = (u32)a[6];
+	st = gb_pipe_read(f->pipe, &r->pipe, &info);
+	return gb_pipe_request_begun(r, st, info, sync, false);
+}
+
+static NTSTATUS gb_pipe_file_write(struct gb_file *f, ACCESS_MASK granted, const u64 *a)
+{
+	const bool sync = f->sync_io;
+	struct gb_io_request *r;
+	u8 *bytes = NULL;
+	u64 info = 0;
+	NTSTATUS st = STATUS_ACCESS_VIOLATION;
+
+	if (a[4])
+		st = granted & GB_FILE_WRITE_DATA ? gb_pipe_take_bytes(a[5], (u32)a[6], &bytes) : STATUS_ACCESS_DENIED;
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(f);
+		return st;
+	}
+	st = gb_waiting_request(f, a, gb_pipe_request_cancel, &r);
+	if (!NT_SUCCESS(st)) {
+		kvfree(bytes);
+		return st;
+	}
+	st = gb_pipe_write(f->pipe, bytes, (u32)a[6], &r->pipe, &info);
+	return gb_pipe_request_begun(r, st, info, sync, false);
+}
+
+static NTSTATUS gb_pipe_file_peek(struct gb_file *f, u64 out, u32 room, u64 *info)
+{
+	u32 written = 0;
+	NTSTATUS st;
+	u8 *buf;
+
+	room = min_t(u32, room, GB_PIPE_PEEK_MOST);
+	buf = kvzalloc(max(room, 1U), GFP_KERNEL);
+	if (!buf)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_pipe_peek(f->pipe, buf, room, &written);
+	if (written && copy_to_user(u64_to_user_ptr(out), buf, written)) {
+		st = STATUS_ACCESS_VIOLATION;
+		written = 0;
+	}
+	kvfree(buf);
+	*info = written;
+	return st;
+}
+
+static NTSTATUS gb_pipe_file_attribute(struct gb_file *f, const u64 *a, u64 *info)
+{
+	char name[GB_PIPE_ATTRIBUTE_NAME] = "";
+	u8 value[GB_PIPE_ATTRIBUTE_VALUE];
+	u32 written = 0;
+	NTSTATUS st;
+
+	if (!a[6] || copy_from_user(name, u64_to_user_ptr(a[6]), min_t(u32, (u32)a[7], sizeof(name) - 1)))
+		return STATUS_ACCESS_VIOLATION;
+	st = gb_pipe_attribute(f->pipe, (u32)a[5] == GB_FSCTL_PIPE_GET_ATTR, (u32)a[5] == GB_FSCTL_PIPE_GET_CONN, name, value,
+			       min_t(u32, (u32)a[9], sizeof(value)), &written);
+	if (written && copy_to_user(u64_to_user_ptr(a[8]), value, written))
+		return STATUS_ACCESS_VIOLATION;
+	*info = written;
+	return st;
+}
+
+/* Two numbers: the session of a client from the network, which there is none, and its process */
+static NTSTATUS gb_pipe_file_client(struct gb_file *f, bool exact, const u64 *a, u64 *info)
+{
+	const u64 v[2] = { 0, gb_pipe_client_process(f->pipe) };
+	const u32 room = (u32)a[9];
+
+	if (exact ? room != sizeof(v) : room < sizeof(v))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_to_user(u64_to_user_ptr(a[8]), v, sizeof(v)))
+		return STATUS_ACCESS_VIOLATION;
+	*info = sizeof(v);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_pipe_file_control(struct gb_file *f, ACCESS_MASK granted, const u64 *a)
+{
+	const u32 code = (u32)a[5];
+	const bool sync = f->sync_io;
+	struct gb_io_request *r;
+	u8 *bytes = NULL;
+	u64 info = 0;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	if (!a[4])
+		st = STATUS_ACCESS_VIOLATION;
+	else if ((code == GB_FSCTL_PIPE_PEEK || code == GB_FSCTL_PIPE_TRANSCEIVE) && !(granted & GB_FILE_READ_DATA))
+		st = STATUS_ACCESS_DENIED;
+	else if (code == GB_FSCTL_PIPE_TRANSCEIVE)
+		st = granted & GB_FILE_WRITE_DATA ? gb_pipe_take_bytes(a[6], (u32)a[7], &bytes) : STATUS_ACCESS_DENIED;
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(f);
+		return st;
+	}
+	st = gb_waiting_request(f, a, gb_pipe_request_cancel, &r);
+	if (!NT_SUCCESS(st)) {
+		kvfree(bytes);
+		return st;
+	}
+	switch (code) {
+	case GB_FSCTL_PIPE_LISTEN:
+		return gb_pipe_request_begun(r, gb_pipe_listen(f->pipe, &r->pipe), 0, sync, false);
+	case GB_FSCTL_PIPE_TRANSCEIVE:
+		r->pipe.user = a[8];
+		r->pipe.length = (u32)a[9];
+		st = gb_pipe_transceive(f->pipe, bytes, (u32)a[7], &r->pipe, &info);
+		break;
+	case GB_FSCTL_PIPE_PEEK:
+		st = gb_pipe_file_peek(f, a[8], (u32)a[9], &info);
+		break;
+	case GB_FSCTL_PIPE_DISCONNECT:
+		st = gb_pipe_disconnect(f->pipe);
+		break;
+	case GB_FSCTL_PIPE_IMPERSONATE:
+		st = gb_pipe_impersonate(f->pipe);
+		break;
+	case GB_FSCTL_PIPE_NO_IMPERSONATION:
+		gb_pipe_no_impersonation(f->pipe);
+		break;
+	case GB_FSCTL_PIPE_CLIENT:
+	case GB_FSCTL_PIPE_CLIENT_V2:
+		st = gb_pipe_file_client(f, code == GB_FSCTL_PIPE_CLIENT_V2, a, &info);
+		break;
+	case GB_FSCTL_PIPE_GET_ATTR:
+	case GB_FSCTL_PIPE_GET_CONN:
+	case GB_FSCTL_PIPE_GET_HANDLE:
+		st = gb_pipe_file_attribute(f, a, &info);
+		break;
+	case GB_FSCTL_PIPE_SET_ATTR: /* for servers in the kernel */
+	case GB_FSCTL_PIPE_SET_CONN:
+		st = STATUS_INVALID_PARAMETER;
+		break;
+	default:
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[pipe]: unhandled control %08x\n", code);
+		st = STATUS_NOT_SUPPORTED;
+	}
+	return gb_pipe_request_begun(r, st, info, sync, true);
+}
+
+struct gb_pipe_wait_for { /* FILE_PIPE_WAIT_FOR_BUFFER, then the name */
+	s64 timeout;
+	u32 length;
+	u8 given, pad;
+} __packed;
+
+/* FSCTL_PIPE_WAIT, on the folder of all pipes or one of its folders */
+static NTSTATUS gb_pipes_folder_control(struct gb_file *f, const u64 *a)
+{
+	const u32 room = (u32)a[7], most = GLASSBONE_MAX_WIN_PATH * sizeof(WCHAR);
+	struct gb_pipe_wait_for w;
+	struct gb_file *root = NULL;
+	char *raw = NULL, *name = NULL;
+	WCHAR *wide = NULL;
+	NTSTATUS st = GB_STATUS_INVALID_DEV_REQ;
+
+	if ((u32)a[5] != GB_FSCTL_PIPE_WAIT) {
+		gb_ob_dereference(f);
+		return st;
+	}
+	st = STATUS_INVALID_PARAMETER;
+	if (room < sizeof(w) || !a[4])
+		goto out;
+	st = STATUS_ACCESS_VIOLATION;
+	if (copy_from_user(&w, u64_to_user_ptr(a[6]), sizeof(w)))
+		goto out;
+	st = STATUS_INVALID_PARAMETER;
+	if (!w.length || w.length > most || w.length > room - sizeof(w))
+		goto out;
+	st = STATUS_NO_MEMORY;
+	wide = kmalloc(w.length, GFP_KERNEL);
+	name = kmalloc(GLASSBONE_MAX_WIN_PATH, GFP_KERNEL);
+	if (!wide || !name)
+		goto out;
+	st = STATUS_ACCESS_VIOLATION;
+	if (copy_from_user(wide, u64_to_user_ptr(a[6] + sizeof(w)), w.length))
+		goto out;
+	st = gb_file_name_alloc(wide, w.length / sizeof(WCHAR), &raw);
+	if (!NT_SUCCESS(st))
+		goto out;
+	st = STATUS_OBJECT_NAME_INVALID;
+	if (gb_pipe_file_name((HANDLE)(uintptr_t)a[0], raw, &root, name, GLASSBONE_MAX_WIN_PATH) && *name)
+		st = gb_pipe_wait(name, w.given ? &w.timeout : NULL);
+	if (st != STATUS_KERNEL_APC) { /* then the same call comes again */
+		gb_file_write_iosb_user(a[4], st, 0);
+		gb_file_complete_io(f, (HANDLE)(uintptr_t)a[1], a[2], a[3], a[4], st, 0);
+		if (!f->sync_io)
+			st = STATUS_PENDING;
+	}
+out:
+	if (root)
+		gb_ob_dereference(root);
+	kfree(raw);
+	kfree(name);
+	kfree(wide);
+	gb_ob_dereference(f);
+	return st;
+}
+
+/* ---- Information ---- */
+
+#define GB_INFO_INTERNAL      6U
+#define GB_INFO_EA            7U
+#define GB_INFO_ACCESS        8U
+#define GB_INFO_NAME          9U
+#define GB_INFO_MODE          16U
+#define GB_INFO_ALIGNMENT     17U
+#define GB_INFO_ALL           18U
+#define GB_INFO_NOTIFICATION  41U
+#define GB_INFO_PRIORITY      43U
+#define GB_PRIORITY_NORMAL    2U
+#define GB_PIPE_INFO_MODES    23U
+
+static NTSTATUS gb_pipe_file_put(const void *data, u32 size, u8 *buf, u32 len, u32 *written)
+{
+	if (len < size)
+		return STATUS_INFO_LENGTH_MISMATCH;
+	memcpy(buf, data, size);
+	*written = size;
+	return STATUS_SUCCESS;
+}
+
+/* FileAllInformation: the others in a row */
+static NTSTATUS gb_pipe_file_query_all(struct gb_file *f, ACCESS_MASK granted, u8 *buf, u32 len, u32 *written)
+{
+	static const u32 parts[] = {
+		4 /* basic */, 5 /* standard */, GB_INFO_INTERNAL, GB_INFO_EA, GB_INFO_ACCESS, 14 /* position */, GB_INFO_MODE,
+		GB_INFO_ALIGNMENT, GB_INFO_NAME,
+	};
+	NTSTATUS st = STATUS_SUCCESS;
+	u32 at = 0, part, i;
+
+	for (i = 0; i < ARRAY_SIZE(parts) && NT_SUCCESS(st); i++) {
+		part = 0;
+		st = gb_pipe_file_query(f, granted, parts[i], buf + at, len - at, &part);
+		at += part;
+	}
+	*written = (u32)st < GB_FILE_FIRST_ERROR ? at : 0;
+	return st;
+}
+
+static NTSTATUS gb_pipe_file_query(struct gb_file *f, ACCESS_MASK granted, u32 info_class, u8 *buf, u32 len, u32 *written)
+{
+	NTSTATUS st = gb_pipe_query(f->pipe, granted, info_class, buf, len, written);
+	const u64 id = (uintptr_t)hash_ptr(f->pipe, 32);
+	u32 value = 0;
+
+	if (st != STATUS_NOT_IMPLEMENTED)
+		return st;
+	switch (info_class) {
+	case GB_INFO_INTERNAL:
+		return gb_pipe_file_put(&id, sizeof(id), buf, len, written);
+	case GB_INFO_ACCESS:
+		value = granted;
+		break;
+	case GB_INFO_NAME:
+		return gb_file_put_name_info(f, buf, len, written);
+	case GB_INFO_MODE:
+		value = f->mode;
+		break;
+	case GB_INFO_ALL:
+		return gb_pipe_file_query_all(f, granted, buf, len, written);
+	case GB_INFO_NOTIFICATION:
+		value = f->completion_modes;
+		break;
+	case GB_INFO_PRIORITY:
+		value = GB_PRIORITY_NORMAL;
+		break;
+	case GB_INFO_EA:
+	case GB_INFO_ALIGNMENT:
+		break;
+	default:
+		return STATUS_INVALID_PARAMETER;
+	}
+	return gb_pipe_file_put(&value, sizeof(value), buf, len, written);
+}
+
+static NTSTATUS gb_pipe_file_set(struct gb_file *f, ACCESS_MASK granted, u32 info_class, const u8 *buf, u32 len)
+{
+	if (info_class != GB_PIPE_INFO_MODES)
+		return gb_file_set_info_buf(f, granted, info_class, buf, len);
+	if (!(granted & GB_FILE_WRITE_ATTRIBUTES))
+		return STATUS_ACCESS_DENIED;
+	return gb_pipe_set(f->pipe, info_class, buf, len);
+}
+
+#define GB_VOLUME_LABEL        1U
+#define GB_VOLUME_SIZE         3U
+#define GB_VOLUME_DEVICE       4U
+#define GB_VOLUME_ATTRIBUTES   5U
+#define GB_VOLUME_FULL_SIZE    7U
+#define GB_PIPE_DEVICE_TYPE    0x11U    /* FILE_DEVICE_NAMED_PIPE */
+#define GB_PIPE_DEVICE_FLAGS   0x20000U /* FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL */
+#define GB_PIPE_FS_FLAGS       2U       /* names keep upper and lower case */
+#define GB_NULL_DEVICE_TYPE    0x15U    /* FILE_DEVICE_NULL */
+#define GB_NULL_DEVICE_FLAGS   0x100U   /* FILE_DEVICE_SECURE_OPEN */
+
+/*
+ * NtQueryVolumeInformationFile(FileHandle, IoStatusBlock, FsInformation, Length, FsInformationClass): of the
+ * pipes and the null device. STATUS_NOT_IMPLEMENTED leaves the volumes to gbexec.
+ */
+NTSTATUS gb_svc_NtQueryVolumeInformationFile(const u64 *a)
+{
+	static const WCHAR label[] = { 'N', 'a', 'm', 'e', 'd', 'P', 'i', 'p', 'e' }, system[] = { 'N', 'P', 'F', 'S' };
+	u32 v[16] = {}, size = 0;
+	bool pipes, null_device;
+	struct gb_file *f;
+	PVOID obj;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_io_file_object_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	f = obj;
+	pipes = f->dev_kind == GB_FILE_DEV_PIPE || f->dev_kind == GB_FILE_DEV_PIPES;
+	null_device = f->dev_kind == GB_FILE_DEV_NULL;
+	gb_ob_dereference(obj);
+	if (!pipes && !null_device)
+		return STATUS_NOT_IMPLEMENTED;
+	if (null_device && (u32)a[4] != GB_VOLUME_DEVICE)
+		return GB_STATUS_INVALID_DEV_REQ;
+	switch ((u32)a[4]) {
+	case GB_VOLUME_LABEL: /* the time it was made, the serial number, then the label */
+		v[3] = sizeof(label);
+		memcpy((u8 *)v + 18, label, sizeof(label));
+		size = 18 + sizeof(label);
+		break;
+	case GB_VOLUME_SIZE: /* no units of one sector of one byte */
+		v[4] = v[5] = 1;
+		size = 24;
+		break;
+	case GB_VOLUME_DEVICE:
+		v[0] = null_device ? GB_NULL_DEVICE_TYPE : GB_PIPE_DEVICE_TYPE;
+		v[1] = null_device ? GB_NULL_DEVICE_FLAGS : GB_PIPE_DEVICE_FLAGS;
+		size = 8;
+		break;
+	case GB_VOLUME_ATTRIBUTES:
+		v[0] = GB_PIPE_FS_FLAGS;
+		v[1] = U32_MAX; /* the longest name */
+		v[2] = sizeof(system);
+		memcpy(v + 3, system, sizeof(system));
+		size = 12 + sizeof(system);
+		break;
+	case GB_VOLUME_FULL_SIZE:
+		size = 32;
+		break;
+	default:
+		return STATUS_NOT_SUPPORTED;
+	}
+	if ((u32)a[3] < size)
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (copy_to_user(u64_to_user_ptr(a[2]), v, size) || !gb_file_write_iosb_user(a[1], STATUS_SUCCESS, size))
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_SUCCESS;
 }
 
 /* The path a file was opened with, with the device in place of the drive letter. */
@@ -9007,11 +9992,15 @@ int gb_file_init(void)
 	gb_lock_init();
 	gb_host_register_builtin_fs_driver("Mup");
 	gb_host_register_builtin_driver("nsiproxy"); /* \Device\Nsi, see nt_nsi.c */
+	if (gb_pipe_init())
+		return -ENOMEM;
 	return gb_afd_init();
 }
 
 void gb_file_exit(void)
 {
+	gb_parked_requests_sweep();
+	gb_pipe_exit();
 	gb_nsi_exit();
 	gb_lock_exit();
 	gb_pagefile_exit();

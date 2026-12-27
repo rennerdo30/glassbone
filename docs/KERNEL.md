@@ -459,7 +459,7 @@ the moment of the question. The layouts and the refusals are measured on Windows
   `NtWriteFile`, `NtCopyFileChunk`, `NtQueryInformationFile`, `NtSetInformationFile` (including `vfs_truncate`
   and K6b `FileCompletionInformation` IOCP posting), `NtFlushBuffersFile[Ex]`,
   `NtQueryDirectoryFile[Ex]`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`, and
-  `NtDeleteFile`, `NtDeviceIoControlFile`, `NtFsControlFile` (not for pipes), `NtLockFile` and
+  `NtDeleteFile`, `NtDeviceIoControlFile`, `NtFsControlFile`, `NtLockFile` and
   `NtUnlockFile` (`nt_lock.c`; reads and writes respect the locks), `NtReadFileScatter` and
   `NtWriteFileGather`, and delegates Ring-0 `ZwCreateFile`/`ZwReadFile`/`ZwWriteFile`/
   `ZwQueryInformationFile` to the same kernel objects. `NtCreatePagingFile` (`nt_pagefile.c`)
@@ -490,10 +490,35 @@ the moment of the question. The layouts and the refusals are measured on Windows
   resolves when opening one is answered with `STATUS_IO_REPARSE_TAG_NOT_HANDLED`. Setting mount
   points and symbolic links is refused, because following them is not implemented; a reparse point
   in the middle of a path is not looked at.
+- **Named pipes (`nt_pipe.c`)** are File objects of the kernel, so a program can hand them to a child or
+  another process, and they work between programs of any session. What every call answers was measured
+  on Windows 11 and is in `samples/pipe_services`; `samples/pipe_waits` has the waits when threads and
+  processes come and go. A pipe is a name with instances; an instance has a server's end, a client's end
+  and two queues. A queue holds data nobody has read or reads that wait. What does not fit the quota
+  belongs to a write that waits, but it can be read like the rest. Things that are easy to get wrong:
+  - A client gets the first instance that is free, whether or not somebody listens. An end that was
+    opened neither for reading nor for writing only keeps the name: `rpcrt4` makes one of these first.
+  - `NtFsControlFile` on an asynchronous handle answers `STATUS_PENDING` even when it is done; the outcome
+    is in the status block. Only `FSCTL_PIPE_LISTEN`, reads and writes answer directly, and what is refused
+    leaves the status block alone.
+  - The completion port is the one the file has when the request *ends*.
+  - A server can act as its client only after it has read something from it.
+  - `LOCAL\` is a folder of its own for an app container and an ordinary name for all others. Names from
+    `Services\Npfs\Aliases` lead to the pipe they stand for.
+  - Not done: `FSCTL_PIPE_ASSIGN_EVENT`, attributes that a server in the kernel sets, and reading or
+    setting the security descriptor of an open pipe.
+
+  A thread that waits on a synchronous handle and gets a Linux signal leaves the kernel with
+  `STATUS_KERNEL_APC`; its request stays, and the same call, made again, waits on (`gb_io_request_resumed`).
+  Locks and `\Device\Nsi` wait in the same way. `/sys/module/glassbone/parameters/pipes` shows the pipes that
+  have a client, what is unread and who waits.
+- A File object has an event that ends of requests set, so programs can wait for the handle itself. Sockets
+  do not tell their ends there yet.
+- The null device is a File object, too (`samples/null_device`).
 - `gbexec` routes regular filesystem file/directory syscalls (`nt_syscalls/kernel_file.rs`)
   and pagefile/file-backed section syscalls (`nt_syscalls/kernel_section.rs`) to
   `glassbone.ko`, keeping virtual devices (`ConDrv`, `KsecDD`, `CNG`, `DeviceApi`,
-  `Null`, Ring-0 driver devices, Named Pipes) and pre-csrss/WoW64 sections (`KnownDlls32`,
+  Ring-0 driver devices) and pre-csrss/WoW64 sections (`KnownDlls32`,
   `SharedSection`) on their specialized handlers. `lsass.exe`, `services.exe`, `sc.exe`, and
   all 7 running Windows 11 services run on it.
 

@@ -1,0 +1,329 @@
+== names and instances
+nothing there: open c0000034 block 5555/5555
+open what is not there: create c0000034 block 5555/5555
+first of two: create 00000000 block 0/2
+create it again: create c0000022 block 5555/5555
+another access: create 00000000 block 0/1
+another share: create c0000022 block 5555/5555
+another type: create 00000000 block 0/1
+another limit: create 00000000 block 0/1
+third of two: create c00000ab block 5555/5555
+limit: information 24 00000000 block 0/28 0 2 2 2 1000 0 1000 1000 2 1
+a place is free again: create 00000000 block 0/1
+all gone: open c0000034 block 5555/5555
+an end that only keeps the name: create 00000000 block 0/2
+its state: information 24 00000000 block 0/28 0 2 ffffffff 1 1000 0 1000 1000 1 1
+no client gets it: open c00000ac block 5555/5555
+a real one: create 00000000 block 0/1
+this one has a client: open 00000000 block 0/1
+the first: information 24 00000000 block 0/28 0 2 ffffffff 2 1000 0 1000 1000 1 1
+the second: information 24 00000000 block 0/28 0 2 ffffffff 2 1000 0 1000 1000 3 1
+the first listens: control 110008 00000103 block 5555/5555 event 0
+now it is free as well: information 24 00000000 block 0/28 0 2 ffffffff 1 1000 0 1000 1000 2 1
+messages from bytes: create c000000d block 5555/5555
+no instance: create c000000d block 5555/5555
+share nothing: create c000000d block 5555/5555
+share delete: create c000000d block 5555/5555
+overwrite: create c000000d block 5555/5555
+no room: create 00000000 block 0/2
+no room: information 24 00000000 block 0/28 0 2 ffffffff 1 0 0 0 0 2 1
+only in: create 00000000 block 0/2
+read from it: open c0000022 block 5555/5555
+write to it: open 00000000 block 0/1
+server of an inbound pipe: information 24 00000000 block 0/28 0 0 ffffffff 1 1000 0 1000 1000 3 1
+client of an inbound pipe: information 24 c0000022 block 5555/5555 0 0 0 0 0 0 0 0 0 0
+the folder of all pipes: open 00000000 block 0/1
+the device: open 00000000 block 0/1
+== connecting
+server: create 00000000 block 0/2
+before anybody comes: read 8 c00000b3 block 5555/5555 event 0
+before anybody comes: write 1 c00000b3 block 5555/5555 event 0
+before anybody comes: peek 56 00000103 block c00000ad/0 state 0 available 0 messages 0 length 0 ''
+listening: information 24 00000000 block 0/28 0 2 ffffffff 1 1000 0 1000 1000 2 1
+a client without a listener: open 00000000 block 0/1
+a second client: open c00000ac block 5555/5555
+listen when connected: control 110008 c00000b2 block 5555/5555 event 0
+connected server: information 24 00000000 block 0/28 0 2 ffffffff 1 1000 0 1000 1000 3 1
+connected client: information 24 00000000 block 0/28 0 2 ffffffff 1 1000 0 1000 1000 3 0
+server modes: information 23 00000000 block 0/8 0 0
+client modes: information 23 00000000 block 0/8 0 0
+a client listens: control 110008 c00000af block 5555/5555 event 0
+a client disconnects: control 110004 00000103 block c00000af/0 event 1
+the client has gone: information 24 00000000 block 0/28 0 2 ffffffff 1 1000 0 1000 1000 4 1
+listen when it has gone: control 110008 c00000b1 block 5555/5555 event 0
+read when it has gone: read 8 c000014b block 5555/5555 event 0
+write when it has gone: write 1 c00000b1 block 5555/5555 event 0
+peek when it has gone: peek 56 00000103 block c000014b/0 state 0 available 0 messages 0 length 0 ''
+no new client before a disconnect: open c00000ac block 5555/5555
+disconnect: control 110004 00000103 block 0/0 event 1
+disconnect twice: control 110004 00000103 block c00000b0/0 event 1
+disconnected: information 24 00000000 block 0/28 0 2 ffffffff 1 1000 0 1000 1000 1 1
+read when disconnected: read 8 c00000b0 block 5555/5555 event 0
+write when disconnected: write 1 c00000b0 block 5555/5555 event 0
+peek when disconnected: peek 56 00000103 block c00000ad/0 state 0 available 0 messages 0 length 0 ''
+no client yet: open c00000ac block 5555/5555
+listen: control 110008 00000103 block 5555/5555 event 0
+listen twice: control 110008 00000103 block 5555/5555 event 0
+a client comes: open 00000000 block 0/1
+the first listener: block 0/0 event 1
+the second listener: block 0/0 event 1
+throw the client out: control 110004 00000103 block 0/0 event 1
+a client that was thrown out: information 24 c00000b0 block 5555/5555 0 0 0 0 0 0 0 0 0 0
+it reads: read 8 c00000b0 block 5555/5555 event 0
+it writes: write 1 c00000b0 block 5555/5555 event 0
+listen once more: control 110008 00000103 block 5555/5555 event 0
+cancel the listener: cancel 00000000 block 0/0
+the cancelled listener: block c0000120/0 event 1
+listen a last time: control 110008 00000103 block 5555/5555 event 0
+the listener of a closed server: block c000014b/0 event 1
+== bytes
+bytes: create 00000000 block 0/2
+bytes: open 00000000 block 0/1
+client: write 5 00000000 block 0/5 event 1
+client: write 6 00000000 block 0/6 event 1
+server with data: information 24 00000000 block 0/28 0 2 ffffffff 1 1000 b 1000 1000 3 1
+client that wrote: information 24 00000000 block 0/28 0 2 ffffffff 1 1000 0 1000 ff5 3 0
+server: peek 56 00000103 block 0/1b state 3 available 11 messages 0 length 0 'hello world'
+server, no room for data: peek 16 00000103 block 80000005/10 state 3 available 11 messages 0 length 0 ''
+server, room for three: peek 19 00000103 block 0/13 state 3 available 11 messages 0 length 0 'hel'
+server, hardly any room: peek 8 00000103 block c000000d/0 state 0 available 0 messages 0 length 0 ''
+server: read 3 00000000 block 0/3 event 1 'hel'
+server: read 64 00000000 block 0/8 event 1 'lo world'
+server waits: read 8 00000103 block 5555/5555 event 0
+server waits as well: read 2 00000103 block 5555/5555 event 0
+server with readers: information 24 00000000 block 0/28 0 2 ffffffff 1 1000 0 1000 1000 3 1
+client writes no bytes: write 0 00000000 block 0/0 event 1
+the first reader: block 5555/5555 event 0
+client writes more than one reader takes: write 13 00000000 block 0/d event 1
+the first reader: block 0/8 event 1 '01234567'
+the second reader: block 0/2 event 1 '89'
+the rest: read 64 00000000 block 0/3 event 1 'abc'
+read no bytes: read 0 00000103 block 5555/5555 event 0
+message mode for bytes: modes 1,0 c000000d block 5555/5555
+do not wait: modes 0,1 c00000ae block 5555/5555
+nothing there: read 8 00000103 block 5555/5555 event 0
+modes: information 23 00000000 block 0/8 0 0
+the client keeps its modes: information 23 00000000 block 0/8 0 0
+wait again: modes 0,0 00000000 block 0/0
+server waits: read 8 00000103 block 5555/5555 event 0
+cancel it: cancel 00000000 block 0/0
+the cancelled reader: block c0000120/0 event 1 ''
+cancel nothing: cancel c0000225 block c0000225/0
+last words: write 3 00000000 block 0/3 event 1
+the client has gone: peek 56 00000103 block 0/13 state 4 available 3 messages 0 length 0 'bye'
+its last words: read 64 00000000 block 0/3 event 1 'bye'
+and then: read 64 c000014b block 5555/5555 event 0
+gone: create 00000000 block 0/2
+gone: open 00000000 block 0/1
+client waits: read 8 00000103 block 5555/5555 event 0
+the reader when the server goes: block c000014b/0 event 1 ''
+client writes to nobody: write 1 c00000b1 block 5555/5555 event 0
+client reads from nobody: read 8 c000014b block 5555/5555 event 0
+a client without a server: information 24 00000000 block 0/28 0 2 ffffffff 0 1000 0 1000 1000 4 0
+== messages
+messages: create 00000000 block 0/2
+messages: open 00000000 block 0/1
+messages: modes 1,0 00000000 block 0/0
+client: write 5 00000000 block 0/5 event 1
+client: write 0 00000000 block 0/0 event 1
+client: write 9 00000000 block 0/9 event 1
+server: peek 56 00000103 block 0/15 state 3 available 14 messages 3 length 5 'first'
+server, room for two: peek 18 00000103 block 80000005/12 state 3 available 14 messages 3 length 5 'fi'
+a part of the first: read 2 80000005 block 80000005/2 event 1 'fi'
+the rest of it: peek 56 00000103 block 0/13 state 3 available 12 messages 3 length 3 'rst'
+the rest of it: read 64 00000000 block 0/3 event 1 'rst'
+the empty one: read 64 00000000 block 0/0 event 1 ''
+the third in bits: read 5 80000005 block 80000005/5 event 1 'third'
+bytes from messages: modes 0,0 00000000 block 0/0
+client: write 6 00000000 block 0/6 event 1
+bytes over the edge of messages: read 64 00000000 block 0/a event 1 ' onefourth'
+messages again: modes 1,0 00000000 block 0/0
+server waits: read 4 00000103 block 5555/5555 event 0
+a message too long for the reader: write 8 00000000 block 0/8 event 1
+the reader: block 80000005/4 event 1 'abcd'
+the rest: read 64 00000000 block 0/4 event 1 'efgh'
+server waits with no room: read 0 00000103 block 5555/5555 event 0
+a message for it: write 2 00000000 block 0/2 event 1
+the reader without room: block 80000005/0 event 1 ''
+the message: read 64 00000000 block 0/2 event 1 'xy'
+question: write 8 00000000 block 0/8 event 1
+server: read 64 00000000 block 0/8 event 1 'question'
+transceive: control 11c017 00000103 block 5555/5555 event 0
+server hears: read 64 00000000 block 0/4 event 1 'ping'
+server answers: write 4 00000000 block 0/4 event 1
+the caller: block 0/4 event 1 'pong'
+something unread: write 3 00000000 block 0/3 event 1
+transceive with unread data: control 11c017 00000103 block c00000ae/0 event 1
+client: read 64 00000000 block 0/3 event 1 'old'
+transceive with little room: control 11c017 00000103 block 5555/5555 event 0
+server hears: read 64 00000000 block 0/4 event 1 'ping'
+server answers: write 4 00000000 block 0/4 event 1
+the caller: block 80000005/2 event 1 'po'
+the rest of the answer: read 64 00000000 block 0/2 event 1 'ng'
+== no room
+room: create 00000000 block 0/2
+room: open 00000000 block 0/1
+fits: write 4 00000000 block 0/4 event 1
+the writer: information 24 00000000 block 0/28 0 2 ffffffff 1 8 0 8 4 3 0
+does not fit: write 11 00000103 block 5555/5555 event 0
+the writer: information 24 00000000 block 0/28 0 2 ffffffff 1 8 0 8 0 3 0
+the reader: information 24 00000000 block 0/28 0 2 ffffffff 1 8 f 8 8 3 1
+server: peek 56 00000103 block 0/1f state 3 available 15 messages 0 length 0 '123456789abcdef'
+server: read 6 00000000 block 0/6 event 1 '123456'
+the writer: block 5555/5555 event 0
+behind the one that waits: write 2 00000103 block 5555/5555 event 0
+server: read 64 00000000 block 0/b event 1 '789abcdefXY'
+the first writer: block 0/b event 1
+the second writer: block 0/2 event 1
+do not wait: modes 0,1 00000000 block 0/0
+too much at once: write 12 00000000 block 0/0 event 1
+what has arrived: read 64 00000103 block 5555/5555 event 0
+wait again: modes 0,0 00000000 block 0/0
+waits: write 12 00000000 block 0/c event 1
+cancel the writer: cancel c0000225 block c0000225/0
+the cancelled writer: block 0/c event 1
+the reader: information 24 00000000 block 0/28 0 2 ffffffff 1 8 0 8 8 3 1
+what is left: read 64 00000103 block 5555/5555 event 0
+stalled: create 00000000 block 0/2
+stalled: open 00000000 block 0/1
+fits: write 4 00000000 block 0/4 event 1
+six more: write 6 00000103 block 5555/5555 event 0
+three of the first: read 3 00000000 block 0/3 event 1 '123'
+the writer with 7 of 8 left: block 0/6 event 1
+the reader: information 24 00000000 block 0/28 0 2 ffffffff 1 8 7 8 8 3 1
+the last of the first: read 1 00000000 block 0/1 event 1 '4'
+the writer with all the room: block 0/6 event 1
+the reader: information 24 00000000 block 0/28 0 2 ffffffff 1 8 6 8 8 3 1
+the writer: information 24 00000000 block 0/28 0 2 ffffffff 1 8 0 8 2 3 0
+the rest: read 64 00000000 block 0/6 event 1 'abcdef'
+fits: write 4 00000000 block 0/4 event 1
+eleven more: write 11 00000103 block 5555/5555 event 0
+seven: read 7 00000000 block 0/7 event 1 '1234abc'
+the writer with eight unread: block 0/b event 1
+the writer: information 24 00000000 block 0/28 0 2 ffffffff 1 8 0 8 0 3 0
+one more: read 1 00000000 block 0/1 event 1 'd'
+the writer with seven unread: block 0/b event 1
+cancel the writer: cancel c0000225 block c0000225/0
+the writer: block 0/b event 1
+what is left: read 64 00000000 block 0/7 event 1 'efghijk'
+eleven: write 11 00000103 block 5555/5555 event 0
+one: write 1 00000103 block 5555/5555 event 0
+cancel the first: cancel 00000000 block 0/0
+the first: block c0000120/0 event 1
+the second: block 0/1 event 1
+only the second: read 64 00000000 block 0/1 event 1 'z'
+more than fits: write 11 00000103 block 5555/5555 event 0
+the writer when it is closed: block 5555/5555 event 0
+what was waiting: read 64 00000000 block 0/b event 1 'abcdefghijk'
+leaving: create 00000000 block 0/2
+leaving: open 00000000 block 0/1
+more than fits: write 11 00000103 block 5555/5555 event 0
+disconnect: control 110004 00000103 block 0/0 event 1
+the writer when it is thrown out: block c00000b0/0 event 1
+roomy: create 00000000 block 0/2
+roomy: open 00000000 block 0/1
+roomy: modes 1,0 00000000 block 0/0
+longer than the room: write 12 00000103 block 5555/5555 event 0
+the writer: block 5555/5555 event 0
+server: peek 56 00000103 block 0/1c state 3 available 12 messages 1 length 12 '0123456789ab'
+server: read 64 00000000 block 0/c event 1 '0123456789ab'
+the writer: block 0/c event 1
+do not wait: modes 1,1 00000000 block 0/0
+a message too long: write 12 00000000 block 0/0 event 1
+server: read 4 00000103 block 5555/5555 event 0
+cancel: cancel 00000000 block 0/0
+flush: create 00000000 block 0/2
+flush: open 00000000 block 0/1
+none for a flush: open c0000034 block 5555/5555
+flush without data: 00000000 block 0/0
+== waiting for an instance
+the folder: open 00000000
+server: create 00000000 block 0/2
+wait 0: c0000034 block c0000034/0
+wait 1: 00000000 block 0/0
+take the only instance: open 00000000 block 0/1
+wait 2: c00000b5 block c00000b5/0
+wait 3: c00000b5 block c00000b5/0
+== facts about the ends
+facts: create 00000000 block 0/2
+facts: open 00000000 block 0/1
+client: write 3 00000000 block 0/3 event 1
+server: information 5 00000000 block 0/18 2000 0 3 0 1 1
+client: information 5 00000000 block 0/18 2000 0 0 0 1 1
+server: information 4 00000000 block 0/28 0 0 0 0 0 0 0 0 80 0
+server mode: information 16 00000000 block 0/4 0
+server access: information 8 00000000 block 0/4 12019f
+server position: information 14 00000000 block 0/8 3 0
+name: 00000000 length right 1 starts with a backslash 1 ends with facts 1
+device: 00000000 type 11 characteristics 20000
+the client's process: 00000103 block 0/4 right 1
+the server's process: 00000103 block 0/4 right 1
+duplicate the server: 00000000
+through the duplicate: read 64 00000000 block 0/3 event 1 'abc'
+through the duplicate: write 10 00000000 block 0/a event 1
+client: read 64 00000000 block 0/a event 1 'still here'
+client, now alone: read 64 c000014b block 5555/5555 event 0
+== without a name, as CreatePipe does it
+the folder: open 00000000
+the end to read: 00000000 block 0/2
+the end to write: 00000000 block 0/1
+in: write 16 00000000 block 0/10 event 1
+out: read 64 00000000 block 0/10 event 1 'through the pipe'
+the wrong end: read 8 c0000022 block 5555/5555 event 0
+the wrong end: write 1 c0000022 block 5555/5555 event 0
+the end to read: information 24 00000000 block 0/28 0 2 1 1 1000 0 1000 1000 3 1
+the end to write: information 24 00000000 block 0/28 0 2 1 1 1000 0 1000 1000 3 0
+the writer has gone: read 8 c000014b block 5555/5555 event 0
+== who the client is, and acting as the client
+server: create 00000000 block 0/2
+before a client: control 11001c with room for 0 00000103 block c000010d/0 process 0
+before a client: control 110030 with room for 8 00000103 block c0000225/0 process 0
+client: open 00000000 block 0/1
+nothing read yet: control 11001c with room for 0 00000103 block c000010d/0 process 0
+the client asks: control 11001c with room for 0 00000103 block c00000af/0 process 0
+client: write 1 00000000 block 0/1 event 1
+server: read 1 00000000 block 0/1 event 1 'a'
+something read: control 11001c with room for 0 00000103 block 0/0 process 0
+no room: control 110024 with room for 8 00000103 block c000000d/0 process 0
+enough room: control 110024 with room for 16 00000103 block 0/10 process 1
+more room: control 110024 with room for 24 00000103 block 0/10 process 1
+no room: control 110054 with room for 8 00000103 block c000000d/0 process 0
+enough room: control 110054 with room for 16 00000103 block 0/10 process 1
+more room: control 110054 with room for 24 00000103 block c000000d/0 process 0
+something unknown: control 110030 with room for 8 00000103 block c0000225/0 process 0
+of the pipe, not the connection: control 110030 with room for 8 00000103 block c0000225/0 process 0
+of the connection, not the pipe: control 110028 with room for 8 00000103 block c0000225/0 process 0
+too little room: control 110030 with room for 2 00000103 block c0000023/0 process 0
+nothing is known of the handle: control 110038 with room for 8 00000103 block c0000225/0 process 0
+an unknown request: control 110010 with room for 0 00000103 block c00000bb/0 process 0
+from now on: control 110044 with room for 0 00000103 block 0/0 process 0
+something read: control 11001c with room for 0 00000103 block c000010d/0 process 0
+client: write 1 00000000 block 0/1 event 1
+server: read 1 00000000 block 0/1 event 1 'a'
+something new read: control 11001c with room for 0 00000103 block c000010d/0 process 0
+the client has gone: control 110054 with room for 16 00000103 block 0/10 process 1
+disconnect: control 110004 00000103 block 0/0 event 1
+disconnected: control 110030 with room for 8 00000103 block c0000225/0 process 0
+== a completion port
+server: create 00000000 block 0/2
+listen: 00000103
+the port comes after the request: 00000000
+client: open 00000000 block 0/1
+the client has come: packet 00000000 key 7 context 100 block 0/0
+read: 00000103
+client: write 3 00000000 block 0/3 event 1
+a read that waited: packet 00000000 key 7 context 101 block 0/3
+client: write 3 00000000 block 0/3 event 1
+read: 00000000
+a read that did not wait: packet 00000000 key 7 context 102 block 0/3
+read without a context: 00000103
+client: write 3 00000000 block 0/3 event 1
+nothing for that: packet 00000102 key 0 context 0 block 5555/5555
+read: 00000103
+the client has gone: packet 00000000 key 7 context 103 block c000014b/0
+read: c000014b
+nothing for a request that was refused: packet 00000102 key 0 context 0 block 5555/5555
+disconnect: 00000103
+disconnected: packet 00000000 key 7 context 105 block 0/0
+disconnect: 00000103
+disconnected twice: packet 00000000 key 7 context 106 block c00000b0/0

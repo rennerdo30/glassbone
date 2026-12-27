@@ -290,6 +290,11 @@ struct gb_ps_vm_target {
 	struct mm_struct *mm;
 };
 NTSTATUS gb_ps_get_vm_target(PEPROCESS process, struct gb_ps_vm_target *target);
+/*
+ * Writes into the memory of a program, for a request that outlives the call and perhaps the thread that
+ * made it. The caller holds the mm (mmgrab). False when the program or the memory has gone.
+ */
+bool gb_ps_write_memory(struct mm_struct *mm, u64 address, const void *from, size_t length);
 int gb_ps_access_vm_target(struct gb_ps_vm_target *target,
 			   unsigned long addr, void *buf, int bytes, bool write);
 void gb_ps_put_vm_target(struct gb_ps_vm_target *target);

@@ -282,6 +282,8 @@ NTSTATUS gb_svc_NtReadFileScatter(const u64 *a);
 NTSTATUS gb_svc_NtWriteFileGather(const u64 *a);
 NTSTATUS gb_svc_NtCreatePagingFile(const u64 *a);
 NTSTATUS gb_svc_NtCopyFileChunk(const u64 *a);
+NTSTATUS gb_svc_NtCreateNamedPipeFile(const u64 *a);
+NTSTATUS gb_svc_NtQueryVolumeInformationFile(const u64 *a);
 NTSTATUS gb_svc_NtQueryInformationFile(const u64 *a);
 NTSTATUS gb_svc_NtSetInformationFile(const u64 *a);
 NTSTATUS gb_svc_NtFlushBuffersFile(const u64 *a);

@@ -298,6 +298,11 @@ fn spawn(
                 }
                 if st.handle_flags.get(&h).copied().unwrap_or(0) & HANDLE_FLAG_INHERIT == 0 {
                     if !allowed.is_empty() && !kernel_sync::is_kernel_handle(h) {
+                        crate::runtime::log_process_event(&format!(
+                            "cannot pass on the {} {h:#x} ({})",
+                            obj.type_name(),
+                            obj.describe()
+                        ));
                         return Err(STATUS_INVALID_HANDLE);
                     }
                     continue;

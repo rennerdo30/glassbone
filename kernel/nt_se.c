@@ -16,6 +16,12 @@
 #include <linux/sched/signal.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+#include <linux/unaligned.h>
+#else
+#include <asm/unaligned.h>
+#endif
 
 #include "../include/glassbone_uapi.h"
 #include "driver_host.h"
@@ -2531,6 +2537,33 @@ static bool gb_se_state_restricted_access(const struct gb_se_captured_sd *sd,
 }
 
 static void gb_se_sid_summary(const struct gb_se_sid *sid, char *out, size_t cap);
+
+#define GB_SID_HEADER 8U /* revision, count, authority */
+
+bool gb_se_app_container_name(PEPROCESS process, char *text, size_t room)
+{
+	struct gb_se_token *tok = process ? gb_se_reference_primary_token(process) : NULL;
+	bool contained = false;
+
+	if (!tok)
+		return false;
+	down_read(&tok->lock);
+	if (tok->is_app_container && tok->app_container_sid.len >= GB_SID_HEADER) {
+		const u8 *sid = tok->app_container_sid.bytes;
+		const u32 parts = min_t(u32, sid[1], (tok->app_container_sid.len - GB_SID_HEADER) / sizeof(u32));
+		size_t at = scnprintf(text, room, "S-%u-%llu", sid[0],
+				      (unsigned long long)get_unaligned_be48(sid + 2));
+		u32 i;
+
+		for (i = 0; i < parts; i++)
+			at += scnprintf(text + at, room - at, "-%u",
+					get_unaligned_le32(sid + GB_SID_HEADER + i * sizeof(u32)));
+		contained = true;
+	}
+	up_read(&tok->lock);
+	gb_se_dereference_token(tok);
+	return contained;
+}
 
 NTSTATUS gb_se_check_state_sd(const struct gb_se_captured_sd *sd, u32 access,
 			      const struct gb_generic_mapping *map)

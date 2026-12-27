@@ -1,0 +1,35 @@
+the device: open 00000000 block 0/0
+a file in it: open 00000000 block 0/0
+create: open 00000000 block 0/0
+overwrite: open 00000000 block 0/0
+as a folder: open 00000000 block 0/0
+by its short name: open 00000000 block 0/0
+to read: open 00000000 block 0/0
+to write: open 00000000 block 0/0
+asynchronous: open 00000000 block 0/0
+both: read 8 c0000011 block c0000011/0
+both: read 0 c0000011 block c0000011/0
+both: write 8 00000000 block 0/8
+both: write 0 00000000 block 0/0
+only write: read 8 c0000022 block 5555/5555
+only read: write 8 c0000022 block 5555/5555
+asynchronous: read 8 c000000d block 5555/5555
+asynchronous: write 8 c000000d block 5555/5555
+wait for the synchronous one: 00000000
+device: VolumeInformationFile 4 00000000 block 0/8 15 100
+attributes: VolumeInformationFile 5 c0000010 block 5555/5555 0 0 0 0 0 0 0 0
+size: VolumeInformationFile 3 c0000010 block 5555/5555 0 0 0 0 0 0
+basic: InformationFile 4 c0000003 block 5555/5555 0 0 0 0 0 0 0 0 0 0
+standard: InformationFile 5 00000000 block 0/18 0 0 0 0 1 0
+access: InformationFile 8 00000000 block 0/4 12019f
+name: InformationFile 9 c0000003 block 5555/5555 0 0 0 0 0 0 0 0 0 0
+position: InformationFile 14 00000000 block 0/8 0 0
+mode: InformationFile 16 00000000 block 0/4 20
+pipe: InformationFile 24 c0000003 block 5555/5555 0 0 0 0 0 0 0 0 0 0
+set the position: 00000000 block 0/0
+set the end: c0000010 block 5555/5555
+flush: c0000010 block 5555/5555
+control: c0000010 block 5555/5555
+control of a pipe: c0000010 block 5555/5555
+duplicate: 00000000
+the duplicate: write 4 00000000 block 0/4
