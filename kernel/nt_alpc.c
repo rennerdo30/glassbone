@@ -7124,7 +7124,7 @@ static int gb_alpc_requests_get(char *buf, const struct kernel_param *kp)
 
 	(void)kp;
 	mutex_lock(&gb_alpc_lock);
-	list_for_each_entry(aw, &gb_alpc_awaiting_list, node) {
+	list_for_each_entry_reverse(aw, &gb_alpc_awaiting_list, node) { /* there is only room for the newest */
 		if (len >= (int)PAGE_SIZE - 1)
 			break;
 		len += scnprintf(buf + len, PAGE_SIZE - len, "%u owes %u.%u request %u%s%s\n",

@@ -46,16 +46,27 @@
 
 #define GB_STATUS_KERNEL_APC      ((NTSTATUS)0x00000100L)
 
-#define GB_WF_INFO_TIMEOUT        0U
-#define GB_WF_INFO_RETRY_TIMEOUT  1U
 #define GB_WF_INFO_IDLE_TIMEOUT   2U
 #define GB_WF_INFO_BINDING_COUNT  3U
 #define GB_WF_INFO_THREAD_MAX     5U
 #define GB_WF_INFO_THREAD_MIN     4U
+#define GB_WF_INFO_PAUSED         6U
 #define GB_WF_INFO_BASIC          7U
+#define GB_WF_INFO_THREAD_GOAL    8U
 #define GB_WF_INFO_CALLBACK_TYPE  9U
+#define GB_WF_INFO_STACK          10U
+#define GB_WF_INFO_PRIORITY       11U
+#define GB_WF_INFO_TIMEOUT_WAITERS 12U
 #define GB_WF_INFO_FLAGS          13U
 #define GB_WF_INFO_THREAD_SOFTMAX 14U
+#define GB_WF_INFO_CPU_SETS       15U
+#define GB_STATUS_CPU_SET_INVALID ((NTSTATUS)0xC00001AFL)
+#define GB_WF_CALLBACK_LONG       1U /* a callback that takes long; every thread may say so */
+#define GB_WF_CALLBACK_TYPES      4U
+/* How long a thread waits for work: 1 second to 10 minutes, at first 67 seconds, in units of 100 ns */
+#define GB_WF_IDLE_SHORTEST       (-10000000LL)
+#define GB_WF_IDLE_LONGEST        (-6000000000LL)
+#define GB_WF_IDLE_DEFAULT        (-670000000LL)
 
 POBJECT_TYPE gb_io_completion_type;
 POBJECT_TYPE gb_wait_pkt_type;
@@ -148,9 +159,8 @@ struct gb_wf_obj {
 	u64 stack_reserve;
 	u64 stack_commit;
 	u64 process_id;
-	s64 timeout;
-	s64 retry_timeout;
 	s64 idle_timeout;
+	s32 priority;  /* added to that of its threads */
 	u32 min_threads;
 	u32 max_threads;
 	u32 waiting_workers;
@@ -272,7 +282,6 @@ static atomic_t gb_joined_workers = ATOMIC_INIT(0);
 struct gb_factory_worker {
 	struct list_head node;
 	struct pid *tid;
-	u32 callback_type;
 	bool starting;
 };
 
@@ -339,6 +348,7 @@ static int gb_wf_finish(u64 ticket, bool join)
 	struct gb_factory_worker *worker = NULL;
 	struct gb_wf_obj *wf;
 	unsigned long flags;
+	s32 priority = 0;
 	int rc = -ENOENT;
 
 	if (join) {
@@ -373,6 +383,7 @@ static int gb_wf_finish(u64 ticket, bool join)
 				wf->starting++;
 				wf->total_workers++;
 				atomic_inc(&gb_joined_workers);
+				priority = wf->priority;
 			}
 		}
 		spin_unlock(&wf->lock);
@@ -380,6 +391,8 @@ static int gb_wf_finish(u64 ticket, bool join)
 	}
 	spin_unlock_irqrestore(&group->lock, flags);
 	kfree(worker);
+	if (priority)
+		gb_ps_set_thread_priority_delta(gb_ps_current_thread(), priority, NULL);
 	if (!join || rc)
 		wake_up_interruptible(&group->wq);
 	return rc;
@@ -1370,6 +1383,7 @@ NTSTATUS gb_svc_NtCreateWorkerFactory(const u64 *a)
 	wf->stack_commit = stack_commit;
 	wf->process_id = (u64)(uintptr_t)gb_ps_process_id(gb_ps_current_process());
 	wf->max_threads = max_threads ? max_threads : 4U;
+	wf->idle_timeout = GB_WF_IDLE_DEFAULT;
 
 	st = gb_ob_create_handle(wf_obj, desired, handle_attrs, &h);
 	if (NT_SUCCESS(st)) {
@@ -1486,8 +1500,6 @@ NTSTATUS gb_svc_NtQueryInformationWorkerFactory(const u64 *a)
 
 	memset(&info, 0, sizeof(info));
 	spin_lock_irqsave(&wf->lock, flags);
-	info.timeout = wf->timeout;
-	info.retry_timeout = wf->retry_timeout;
 	info.idle_timeout = wf->idle_timeout;
 	info.may_create = wf->shutdown ? 0 : 1;
 	info.shutdown = wf->shutdown ? 1 : 0;
@@ -1517,115 +1529,132 @@ NTSTATUS gb_svc_NtQueryInformationWorkerFactory(const u64 *a)
 		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 }
 
+/* How large the data of a setting is; an error for settings that do not exist (any more) */
+static NTSTATUS gb_wf_setting_size(u32 info_class, u32 len)
+{
+	u32 want = sizeof(u32);
+
+	switch (info_class) {
+	case GB_WF_INFO_IDLE_TIMEOUT:
+		want = sizeof(s64);
+		break;
+	case GB_WF_INFO_STACK:
+		want = 2 * sizeof(u64);
+		break;
+	case GB_WF_INFO_CPU_SETS:
+		if (len % sizeof(u64))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		return len > sizeof(u64) ? GB_STATUS_CPU_SET_INVALID : STATUS_SUCCESS; /* one group */
+	case GB_WF_INFO_PAUSED:
+		return STATUS_NOT_IMPLEMENTED; /* on Windows, too */
+	case GB_WF_INFO_BINDING_COUNT:
+	case GB_WF_INFO_THREAD_MIN:
+	case GB_WF_INFO_THREAD_MAX:
+	case GB_WF_INFO_THREAD_GOAL:
+	case GB_WF_INFO_CALLBACK_TYPE:
+	case GB_WF_INFO_PRIORITY:
+	case GB_WF_INFO_TIMEOUT_WAITERS:
+	case GB_WF_INFO_FLAGS:
+	case GB_WF_INFO_THREAD_SOFTMAX:
+		break;
+	default:
+		return STATUS_INVALID_INFO_CLASS;
+	}
+	return len == want ? STATUS_SUCCESS : STATUS_INFO_LENGTH_MISMATCH;
+}
+
+/* What a callback is like is about the thread that says so. The caller holds the factory's lock. */
+static NTSTATUS gb_wf_check_callback_type(const struct gb_wf_obj *wf, u32 type)
+{
+	const struct gb_factory_worker *worker;
+
+	if (type >= GB_WF_CALLBACK_TYPES)
+		return STATUS_INVALID_PARAMETER;
+	if (type == GB_WF_CALLBACK_LONG)
+		return STATUS_SUCCESS;
+	list_for_each_entry(worker, &wf->workers, node)
+		if (worker->tid == task_pid(current))
+			return STATUS_SUCCESS;
+	return STATUS_UNSUCCESSFUL;
+}
+
 /* NtSetInformationWorkerFactory(HANDLE, WORKERFACTORYINFOCLASS, PVOID, ULONG) */
 NTSTATUS gb_svc_NtSetInformationWorkerFactory(const u64 *a)
 {
 	HANDLE wf_h = (HANDLE)(uintptr_t)a[0];
 	u32 info_class = (u32)a[1];
-	u64 info_ptr = a[2];
 	u32 len = (u32)a[3];
+	u64 data[2] = { };
+	u32 v;
 	PVOID obj = NULL;
 	struct gb_wf_obj *wf;
 	unsigned long flags;
 	NTSTATUS st;
 
+	st = gb_wf_setting_size(info_class, len);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (copy_from_user(data, (const void __user *)(uintptr_t)a[2], len))
+		return STATUS_ACCESS_VIOLATION;
+	v = (u32)data[0];
 	st = gb_ob_reference_user_granted(wf_h, gb_wf_type, GB_WF_SET_INFORMATION, &obj);
 	if (!NT_SUCCESS(st))
 		return st;
 	wf = obj;
 
-	if (info_class <= GB_WF_INFO_IDLE_TIMEOUT) {
-		s64 value;
-
-		if (len != sizeof(value))
-			st = STATUS_INFO_LENGTH_MISMATCH;
-		else if (copy_from_user(&value, (const void __user *)(uintptr_t)info_ptr, sizeof(value)))
-			st = STATUS_ACCESS_VIOLATION;
-		else {
-			spin_lock_irqsave(&wf->lock, flags);
-			if (info_class == GB_WF_INFO_TIMEOUT)
-				wf->timeout = value;
-			else if (info_class == GB_WF_INFO_RETRY_TIMEOUT)
-				wf->retry_timeout = value;
-			else
-				wf->idle_timeout = value;
-			spin_unlock_irqrestore(&wf->lock, flags);
-		}
-	} else {
-		u32 v;
-
-		if (len != sizeof(v)) {
-			st = STATUS_INFO_LENGTH_MISMATCH;
-			goto out;
-		}
-		if (copy_from_user(&v, (const void __user *)(uintptr_t)info_ptr, sizeof(v))) {
-			st = STATUS_ACCESS_VIOLATION;
-			goto out;
-		}
-		spin_lock_irqsave(&wf->lock, flags);
-		switch (info_class) {
-		case GB_WF_INFO_BINDING_COUNT: {
-			s64 sum = (s64)wf->bindings + (s32)v;
-
-			if (sum < 0 || sum > U32_MAX)
-				st = STATUS_INVALID_PARAMETER;
-			else
-				wf->bindings = sum;
-			break;
-		}
-		case GB_WF_INFO_THREAD_MIN:
-			if (v > wf->max_threads)
-				st = STATUS_INVALID_PARAMETER;
-			else
-				wf->min_threads = v;
-			break;
-		case GB_WF_INFO_THREAD_MAX:
-			if (!v || v < wf->min_threads)
-				st = STATUS_INVALID_PARAMETER;
-			else
-				wf->max_threads = v;
-			break;
-		case GB_WF_INFO_CALLBACK_TYPE: {
-			struct gb_factory_worker *worker;
-
-			/* Callback classification belongs to the executing worker,
-			 * not to the whole pool or another owner's thread.
-			 */
-			st = STATUS_INVALID_PARAMETER;
-			list_for_each_entry(worker, &wf->workers, node) {
-				if (worker->tid == task_pid(current)) {
-					worker->callback_type = v;
-					st = STATUS_SUCCESS;
-					break;
-				}
-			}
-			break;
-		}
-		case GB_WF_INFO_FLAGS:
-			/* The startup handoff carries the factory metadata. It
-			 * never changes the process token or handle access.
-			 */
-			if (wf->ticket || wf->total_workers)
-				st = STATUS_INVALID_PARAMETER;
-			else
-				wf->creation_flags = v;
-			break;
-		case GB_WF_INFO_THREAD_SOFTMAX:
-			wf->soft_max = v;
-			break;
-		default:
-			st = STATUS_INVALID_INFO_CLASS;
-			break;
-		}
-		spin_unlock_irqrestore(&wf->lock, flags);
-		if (unlikely(gb_trace_session) &&
-		    (info_class == GB_WF_INFO_FLAGS || info_class == GB_WF_INFO_CALLBACK_TYPE))
-			pr_info_ratelimited("glassbone[wf]: class=%u value=%u status=%08x\n",
-					    info_class, v, (u32)st);
-		if (NT_SUCCESS(st))
-			gb_wf_wake_starter(wf);
+	spin_lock_irqsave(&wf->lock, flags);
+	if (wf->shutdown) {
+		st = STATUS_ABANDONED_WAIT_0;
+		goto unlock;
 	}
-out:
+	switch (info_class) {
+	case GB_WF_INFO_IDLE_TIMEOUT:
+		if ((s64)data[0] >= 0)
+			st = STATUS_INVALID_PARAMETER;
+		else
+			wf->idle_timeout = clamp_t(s64, data[0], GB_WF_IDLE_LONGEST, GB_WF_IDLE_SHORTEST);
+		break;
+	case GB_WF_INFO_BINDING_COUNT: /* a difference */
+		wf->bindings += v;
+		break;
+	case GB_WF_INFO_THREAD_MIN:
+		wf->min_threads = v;
+		wf->max_threads = max(wf->max_threads, v);
+		break;
+	case GB_WF_INFO_THREAD_MAX:
+		wf->max_threads = v;
+		wf->min_threads = min(wf->min_threads, v);
+		break;
+	case GB_WF_INFO_CALLBACK_TYPE:
+		st = gb_wf_check_callback_type(wf, v);
+		break;
+	case GB_WF_INFO_STACK: /* taken as it is; a thread that cannot get it does not start */
+		wf->stack_reserve = data[0];
+		wf->stack_commit = data[1];
+		break;
+	case GB_WF_INFO_PRIORITY:
+		wf->priority = (s32)v;
+		break;
+	case GB_WF_INFO_FLAGS:
+		/* The startup handoff carries the factory metadata. It
+		 * never changes the process token or handle access.
+		 */
+		if (wf->ticket || wf->total_workers)
+			st = STATUS_INVALID_PARAMETER;
+		else
+			wf->creation_flags = v;
+		break;
+	case GB_WF_INFO_THREAD_SOFTMAX:
+		wf->soft_max = v;
+		break;
+	default:
+		/* Hints that nothing here depends on: the thread goal, waits without a time, processors */
+		break;
+	}
+unlock:
+	spin_unlock_irqrestore(&wf->lock, flags);
+	if (NT_SUCCESS(st))
+		gb_wf_wake_starter(wf);
 	gb_ob_dereference(obj);
 	return st;
 }

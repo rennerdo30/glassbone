@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -126,6 +127,77 @@ static int32_t svc_call(int32_t id, uint64_t a0, uint64_t a1, uint64_t a2,
 	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &req) < 0)
 		return (int32_t)0xC0000001;
 	return req.nt_status;
+}
+
+static int32_t s_wf_new, s_wf_put, s_wf_ask, s_wf_end;
+
+/* A value for a setting of a worker factory, the answer of Windows and what the factory then says */
+struct wf_setting {
+	uint32_t info_class, size;
+	uint64_t value, value2;
+	uint32_t status;
+	uint32_t min, max, bindings;
+	int64_t idle;
+	uint64_t reserve, commit;
+	const char *name;
+};
+
+#define WF_IDLE (-670000000)
+static const struct wf_setting wf_settings[] = {
+	{ 2, 8, 1, 0, 0xc000000d, 0, 8, 0, WF_IDLE, 0x40000, 0x2000, "idle time that is a date" },
+	{ 2, 8, 0, 0, 0xc000000d, 0, 8, 0, WF_IDLE, 0x40000, 0x2000, "no idle time" },
+	{ 2, 8, (uint64_t)-300000000LL, 0, 0, 0, 8, 0, -300000000, 0x40000, 0x2000, "idle time of 30 s" },
+	{ 2, 8, (uint64_t)-1, 0, 0, 0, 8, 0, -10000000, 0x40000, 0x2000, "idle time of 100 ns" },
+	{ 2, 8, 1ULL << 63, 0, 0, 0, 8, 0, -6000000000LL, 0x40000, 0x2000, "endless idle time" },
+	{ 4, 4, 2, 0, 0, 2, 8, 0, WF_IDLE, 0x40000, 0x2000, "minimum" },
+	{ 4, 4, 100, 0, 0, 100, 100, 0, WF_IDLE, 0x40000, 0x2000, "minimum above the maximum" },
+	{ 5, 4, 0, 0, 0, 0, 0, 0, WF_IDLE, 0x40000, 0x2000, "maximum 0" },
+	{ 5, 4, 0x10000, 0, 0, 0, 0x10000, 0, WF_IDLE, 0x40000, 0x2000, "maximum" },
+	{ 3, 4, 0xffffffff, 0, 0, 0, 8, 0xffffffff, WF_IDLE, 0x40000, 0x2000, "one binding less than none" },
+	{ 3, 4, 2, 0, 0, 0, 8, 2, WF_IDLE, 0x40000, 0x2000, "two bindings" },
+	{ 9, 4, 0, 0, 0xc0000001, 0, 8, 0, WF_IDLE, 0x40000, 0x2000, "callback type 0" },
+	{ 9, 4, 1, 0, 0, 0, 8, 0, WF_IDLE, 0x40000, 0x2000, "callback type 1" },
+	{ 9, 4, 3, 0, 0xc0000001, 0, 8, 0, WF_IDLE, 0x40000, 0x2000, "callback type 3" },
+	{ 9, 4, 4, 0, 0xc000000d, 0, 8, 0, WF_IDLE, 0x40000, 0x2000, "callback type 4" },
+	{ 10, 16, 0x100000, 0x4000, 0, 0, 8, 0, WF_IDLE, 0x100000, 0x4000, "stack" },
+	{ 10, 16, 0, 0x8000, 0, 0, 8, 0, WF_IDLE, 0, 0x8000, "stack without a reserve" },
+	{ 10, 16, 0x12345, 0x1234, 0, 0, 8, 0, WF_IDLE, 0x12345, 0x1234, "stack of odd sizes" },
+	{ 10, 16, ~0ULL, ~0ULL, 0, 0, 8, 0, WF_IDLE, ~0ULL, ~0ULL, "endless stack" },
+	{ 10, 15, 0, 0, 0xc0000004, 0, 8, 0, WF_IDLE, 0x40000, 0x2000, "stack, 15 bytes" },
+	{ 11, 4, 15, 0, 0, 0, 8, 0, WF_IDLE, 0x40000, 0x2000, "priority" },
+	{ 6, 4, 1, 0, 0xc0000002, 0, 8, 0, WF_IDLE, 0x40000, 0x2000, "paused" },
+	{ 8, 4, 100, 0, 0, 0, 8, 0, WF_IDLE, 0x40000, 0x2000, "thread goal" },
+	{ 12, 4, 1, 0, 0, 0, 8, 0, WF_IDLE, 0x40000, 0x2000, "timeout waiters" },
+	{ 14, 4, 3, 0, 0, 0, 8, 0, WF_IDLE, 0x40000, 0x2000, "soft maximum" },
+	{ 15, 0, 0, 0, 0, 0, 8, 0, WF_IDLE, 0x40000, 0x2000, "no processors" },
+	{ 15, 8, 0, 0, 0, 0, 8, 0, WF_IDLE, 0x40000, 0x2000, "processors" },
+	{ 15, 16, 0, 0, 0xc00001af, 0, 8, 0, WF_IDLE, 0x40000, 0x2000, "processors of a second group" },
+};
+
+/* The sizes that each class takes, from 0 to 32 bytes, as one bit each */
+static const struct { uint32_t info_class; uint64_t sizes; uint32_t otherwise; } wf_sizes[] = {
+	{ 0, 0, 0xc0000003 }, { 1, 0, 0xc0000003 }, { 3, 1ULL << 4, 0xc0000004 }, { 4, 1ULL << 4, 0xc0000004 },
+	{ 5, 1ULL << 4, 0xc0000004 }, { 6, 0, 0xc0000002 }, { 7, 0, 0xc0000003 }, { 8, 1ULL << 4, 0xc0000004 },
+	{ 10, 1ULL << 16, 0xc0000004 }, { 11, 1ULL << 4, 0xc0000004 }, { 12, 1ULL << 4, 0xc0000004 },
+	{ 13, 1ULL << 4, 0xc0000004 }, { 14, 1ULL << 4, 0xc0000004 }, { 16, 0, 0xc0000003 }, { 19, 0, 0xc0000003 },
+};
+
+static uint64_t wf_make(uint64_t port)
+{
+	uint64_t h = 0;
+	struct gb_service_call req = { .service = (uint32_t)s_wf_new };
+
+	req.args[0] = (uintptr_t)&h;
+	req.args[1] = 0xf00ff;
+	req.args[3] = port;
+	req.args[4] = ~0ULL;
+	req.args[5] = 0x140001000ULL;
+	req.args[7] = 8;
+	req.args[8] = 0x40000;
+	req.args[9] = 0x2000;
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &req) < 0 || req.nt_status)
+		return 0;
+	return h;
 }
 
 static void close_handle(uint64_t h)
@@ -374,6 +446,53 @@ static void test_wait_packet_states(uint64_t packet, uint64_t port, uint64_t eve
 #undef CANCEL
 }
 
+static void test_wf_settings(uint64_t port)
+{
+	static const uint32_t some_sizes[] = { 0, 1, 2, 4, 8, 12, 16, 24, 32 };
+	uint64_t data[4] = { 0x100000, 0x4000 };
+	char name[96];
+	uint64_t h;
+	int32_t st, left = 0;
+
+	for (size_t i = 0; i < sizeof(wf_settings) / sizeof(*wf_settings); i++) {
+		const struct wf_setting *s = &wf_settings[i];
+		uint64_t value[2] = { s->value, s->value2 };
+		struct wf_basic now = { 0 };
+
+		h = wf_make(port);
+		st = svc_call(s_wf_put, h, s->info_class, (uintptr_t)value, s->size, 0, 0, 0, 0);
+		snprintf(name, sizeof(name), "%s: status (got %#x)", s->name, (uint32_t)st);
+		CHECK((uint32_t)st == s->status, name);
+		st = svc_call(s_wf_ask, h, 7, (uintptr_t)&now, sizeof(now), 0, 0, 0, 0);
+		snprintf(name, sizeof(name), "%s: the factory afterwards", s->name);
+		CHECK(!st && now.thread_min == s->min && now.thread_max == s->max && now.binding_count == s->bindings &&
+		      now.idle_timeout == s->idle && now.stack_reserve == s->reserve && now.stack_commit == s->commit,
+		      name);
+		close_handle(h);
+	}
+	for (size_t i = 0; i < sizeof(wf_sizes) / sizeof(*wf_sizes); i++)
+		for (size_t k = 0; k < sizeof(some_sizes) / sizeof(*some_sizes); k++) {
+			uint64_t zero[4] = { 0 };
+			bool good = wf_sizes[i].sizes >> some_sizes[k] & 1;
+
+			h = wf_make(port);
+			st = svc_call(s_wf_put, h, wf_sizes[i].info_class, (uintptr_t)zero, some_sizes[k], 0, 0, 0, 0);
+			snprintf(name, sizeof(name), "class %u, %u bytes (got %#x)", wf_sizes[i].info_class,
+				 some_sizes[k], (uint32_t)st);
+			CHECK((uint32_t)st == (good ? 0 : wf_sizes[i].otherwise), name);
+			close_handle(h);
+		}
+	h = wf_make(port);
+	CHECK(svc_call(s_wf_put, h, 10, 0, 16, 0, 0, 0, 0) == (int32_t)0xc0000005U, "setting without memory");
+	CHECK(svc_call(s_wf_put, h, 10, 8, 4, 0, 0, 0, 0) == (int32_t)0xc0000004U, "the size counts before the memory");
+	CHECK(svc_call(s_wf_put, 0, 10, 8, 4, 0, 0, 0, 0) == (int32_t)0xc0000004U, "the size counts before the handle");
+	CHECK(svc_call(s_wf_put, port, 10, (uintptr_t)data, 16, 0, 0, 0, 0) == (int32_t)0xc0000024U,
+	      "a setting is for worker factories");
+	svc_call(s_wf_end, h, (uintptr_t)&left, 0, 0, 0, 0, 0, 0);
+	CHECK(svc_call(s_wf_put, h, 10, (uintptr_t)data, 16, 0, 0, 0, 0) == 0x80, "a setting after the end");
+	close_handle(h);
+}
+
 int main(void)
 {
 	int32_t s_iocp_create, s_iocp_set, s_iocp_rm, s_iocp_rm_ex, s_iocp_q;
@@ -564,7 +683,7 @@ int main(void)
 	st = svc_call(s_wf_set, wf_h, 13, (uintptr_t)&wf_flags, sizeof(wf_flags), 0, 0, 0, 0);
 	CHECK(!st, "capture worker factory startup flags");
 	st = svc_call(s_wf_set, wf_h, 9, (uintptr_t)&wf_flags, sizeof(wf_flags), 0, 0, 0, 0);
-	CHECK(st == (int32_t)0xc000000dU, "callback classification requires a worker");
+	CHECK(!st, "every thread may say that its callback takes long");
 	uint32_t binding = 1;
 	st = svc_call(s_wf_set, wf_h, 3, (uintptr_t)&binding, sizeof(binding), 0, 0, 0, 0);
 	CHECK(!st, "attach a binding without lowering the factory maximum");
@@ -657,6 +776,12 @@ int main(void)
 	CHECK(ioctl(g_fd, GLASSBONE_IOC_WORKER_START, &trial) == -1 && errno == EAGAIN,
 	      "shutdown cannot start another worker");
 	close_handle(wf_h);
+
+	s_wf_new = svc_lookup("NtCreateWorkerFactory");
+	s_wf_put = s_wf_set;
+	s_wf_ask = s_wf_q;
+	s_wf_end = s_wf_shut;
+	test_wf_settings(iocp_h);
 
 	/* 4. Waitable IoCompletion & Waitable ALPC Port + WaitCompletionPacket(ALPC Port) */
 	{
