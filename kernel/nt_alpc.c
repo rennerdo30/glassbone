@@ -1272,7 +1272,7 @@ static bool gb_alpc_read_ustr_key(bool from_kernel, u64 ustr_ptr, char *out_key,
 		kfree(wbuf);
 		return false;
 	}
-	/* Strip leading backslashes/slashes and lowercase for case-insensitive matching. */
+	/* Strip leading backslashes/slashes. */
 	i = 0;
 	while (i < nchars && (wbuf[i] == '\\' || wbuf[i] == '/'))
 		i++;
@@ -1282,7 +1282,7 @@ static bool gb_alpc_read_ustr_key(bool from_kernel, u64 ustr_ptr, char *out_key,
 		if (c == '/')
 			c = '\\';
 		if (c < 128)
-			out_key[pos++] = (char)tolower((unsigned char)c);
+			out_key[pos++] = (char)c;
 	}
 	out_key[pos] = '\0';
 	kfree(wbuf);
@@ -1302,7 +1302,7 @@ static bool gb_alpc_append_wstr_norm(const WCHAR *wbuf, size_t nchars,
 		if (c == '/')
 			c = '\\';
 		if (c < 128)
-			out_key[pos++] = (char)tolower((unsigned char)c);
+			out_key[pos++] = (char)c;
 	}
 	while (pos > 0 && out_key[pos - 1] == '\\')
 		pos--;
@@ -1381,30 +1381,41 @@ static bool gb_alpc_read_oa_key(bool from_kernel, u64 oa_ptr, char *out_key, siz
 	return pos > 0;
 }
 
-static struct gb_alpc_port *gb_alpc_find_port_locked(const char *key)
+/* The name in the namespace. The caller frees it. */
+static NTSTATUS gb_alpc_port_path(const char *key, UNICODE_STRING *path)
 {
-	struct gb_alpc_port *p;
-	char alt[256];
-	const char *alt_key = NULL;
+	const size_t chars = strlen(key) + 1;
+	size_t i;
 
-	list_for_each_entry(p, &gb_alpc_ports, reg_node) {
-		if (!strcmp(p->name_key, key))
-			return p;
-	}
-	/* Session 0 \Sessions\0\BaseNamedObjects aliases \BaseNamedObjects */
-	if (!strncmp(key, "basenamedobjects\\", 17)) {
-		snprintf(alt, sizeof(alt), "sessions\\0\\%s", key);
-		alt_key = alt;
-	} else if (!strncmp(key, "sessions\\0\\basenamedobjects\\", 28)) {
-		alt_key = key + 11;
-	}
-	if (alt_key) {
-		list_for_each_entry(p, &gb_alpc_ports, reg_node) {
-			if (!strcmp(p->name_key, alt_key))
-				return p;
-		}
-	}
-	return NULL;
+	path->Buffer = kmalloc_array(chars, sizeof(WCHAR), GFP_KERNEL);
+	if (!path->Buffer)
+		return STATUS_NO_MEMORY;
+	path->Buffer[0] = '\\';
+	for (i = 1; i < chars; i++)
+		path->Buffer[i] = (unsigned char)key[i - 1];
+	path->Length = path->MaximumLength = (USHORT)(chars * sizeof(WCHAR));
+	return STATUS_SUCCESS;
+}
+
+/*
+ * Finds a connection port as an app from a package does, too: its "RPC Control" is a directory of its
+ * own, and what is missing there comes from the directory in its shadow. The caller owns the reference
+ * and drops it without gb_alpc_lock.
+ */
+static NTSTATUS gb_alpc_open_port(const char *key, struct gb_alpc_port **out)
+{
+	UNICODE_STRING path;
+	PVOID port = NULL;
+	NTSTATUS st = gb_alpc_port_path(key, &path);
+
+	*out = NULL;
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ob_reference_by_name(&path, GB_OBJ_CASE_INSENSITIVE, gb_alpc_port_type, &port);
+	kfree(path.Buffer);
+	if (NT_SUCCESS(st))
+		*out = port;
+	return st;
 }
 
 /* ---- Message headers of 32-bit callers ---- */
@@ -1860,7 +1871,7 @@ static bool gb_alpc_disconnect_port_obj(struct gb_alpc_port *port, bool last)
 			list_del_init(&port->reg_node);
 			port->registered = false;
 		}
-		if (!strcmp(port->name_key, "selsacommandport") && gb_alpc_srm_lsa_conn) {
+		if (!strcasecmp(port->name_key, "SeLsaCommandPort") && gb_alpc_srm_lsa_conn) {
 			gb_alpc_conn_put(gb_alpc_srm_lsa_conn);
 			gb_alpc_srm_lsa_conn = NULL;
 		}
@@ -2010,17 +2021,21 @@ static void gb_alpc_srm_connect_fn(struct work_struct *work)
 	u32 msg_id;
 
 	(void)work;
+	gb_alpc_open_port("SeLsaCommandPort", &lsa_port);
 	mutex_lock(&gb_alpc_lock);
 	if (gb_alpc_exiting || gb_alpc_srm_lsa_conn) {
 		mutex_unlock(&gb_alpc_lock);
+		if (lsa_port)
+			gb_ob_dereference(lsa_port);
 		return;
 	}
-	lsa_port = gb_alpc_find_port_locked("selsacommandport");
-	if (lsa_port && lsa_port->inbox) {
+	if (lsa_port && lsa_port->inbox && !lsa_port->closing) {
 		srv_inbox = lsa_port->inbox;
 		gb_alpc_inbox_get(srv_inbox);
 	}
 	mutex_unlock(&gb_alpc_lock);
+	if (lsa_port)
+		gb_ob_dereference(lsa_port);
 
 	if (!srv_inbox) {
 		if (!READ_ONCE(gb_alpc_exiting) && gb_alpc_srm_retries++ < 80)
@@ -2736,6 +2751,7 @@ NTSTATUS gb_alpc_NtAlpcCreatePort(bool from_kernel, const u64 *a)
 	bool has_name;
 	PVOID obj = NULL;
 	PEPROCESS owner_proc = NULL;
+	UNICODE_STRING path = {};
 	struct gb_alpc_port *port;
 	HANDLE h = NULL;
 	u32 max_msg_len = GB_MAX_PORT_MESSAGE_TOTAL;
@@ -2763,7 +2779,16 @@ NTSTATUS gb_alpc_NtAlpcCreatePort(bool from_kernel, const u64 *a)
 	if (!owner_proc || !gb_ps_reference(owner_proc))
 		return STATUS_NO_MEMORY;
 
-	st = gb_ob_create_object(gb_alpc_port_type, NULL, handle_attrs, NULL, sizeof(*port), &obj);
+	if (has_name) {
+		st = gb_alpc_port_path(key, &path);
+		if (!NT_SUCCESS(st)) {
+			gb_ps_dereference(owner_proc);
+			return st;
+		}
+	}
+	st = gb_ob_create_object(gb_alpc_port_type, has_name ? &path : NULL, handle_attrs, NULL,
+				 sizeof(*port), &obj);
+	kfree(path.Buffer);
 	if (!NT_SUCCESS(st)) {
 		gb_ps_dereference(owner_proc);
 		return st;
@@ -2788,26 +2813,21 @@ NTSTATUS gb_alpc_NtAlpcCreatePort(bool from_kernel, const u64 *a)
 		gb_alpc_port_attach_inbox(port, in, false); /* ref transferred */
 	}
 
-	if (has_name) {
+	if (has_name)
 		strscpy(port->name_key, key, sizeof(port->name_key));
-		mutex_lock(&gb_alpc_lock);
-		if (gb_alpc_find_port_locked(port->name_key)) {
+	/* From here on others can find it. */
+	st = gb_ob_insert(obj, GB_ALPC_PORT_ALL_ACCESS, 0, &obj, &h);
+	if (NT_SUCCESS(st)) {
+		if (has_name) {
+			mutex_lock(&gb_alpc_lock);
+			if (!port->closing) {
+				list_add_tail(&port->reg_node, &gb_alpc_ports);
+				port->registered = true;
+			}
 			mutex_unlock(&gb_alpc_lock);
-			gb_ob_dereference(obj);
-			if (unlikely(gb_trace_session))
-				pr_info_ratelimited("glassbone[alpc]: create pid=%d name=%*pE st=%08x\n",
-					task_tgid_vnr(current), (int)strnlen(key, 255), key,
-					(u32)STATUS_OBJECT_NAME_COLLISION);
-			return STATUS_OBJECT_NAME_COLLISION;
 		}
-		list_add_tail(&port->reg_node, &gb_alpc_ports);
-		port->registered = true;
-		mutex_unlock(&gb_alpc_lock);
-	}
-
-	st = gb_ob_create_handle(obj, GB_ALPC_PORT_ALL_ACCESS, handle_attrs, &h);
-	gb_ob_dereference(obj);
-	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(obj);
+	} else {
 		if (unlikely(gb_trace_session))
 			pr_info_ratelimited("glassbone[alpc]: create pid=%d name=%*pE st=%08x\n",
 				task_tgid_vnr(current),
@@ -2841,8 +2861,8 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 	bool sync_connect;
 	s64 to_val = 0;
 	const s64 *timeout = NULL;
-	bool is_srm = !strcmp(key, "sermcommandport");
-	bool is_power = !strcmp(key, "powerport");
+	bool is_srm = !strcasecmp(key, "SeRmCommandPort");
+	bool is_power = !strcasecmp(key, "PowerPort");
 	bool is_pdc = false;
 	bool has_req_sid = false;
 	struct gb_alpc_sid req_sid;
@@ -2917,18 +2937,22 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 			srv_proc = NULL;
 	} else {
 		struct gb_alpc_port *srv;
+		NTSTATUS missing = gb_alpc_open_port(key, &srv);
 
-		mutex_lock(&gb_alpc_lock);
-		srv = gb_alpc_find_port_locked(key);
-		if (srv && srv->inbox && !srv->closing) {
-			srv_inbox = srv->inbox;
-			gb_alpc_inbox_get(srv_inbox);
-			if (srv->owner_proc && gb_ps_reference(srv->owner_proc))
-				srv_proc = srv->owner_proc;
+		if (srv) {
+			missing = STATUS_OBJECT_NAME_NOT_FOUND;
+			mutex_lock(&gb_alpc_lock);
+			if (srv->inbox && !srv->closing) {
+				srv_inbox = srv->inbox;
+				gb_alpc_inbox_get(srv_inbox);
+				if (srv->owner_proc && gb_ps_reference(srv->owner_proc))
+					srv_proc = srv->owner_proc;
+			}
+			mutex_unlock(&gb_alpc_lock);
+			gb_ob_dereference(srv);
 		}
-		mutex_unlock(&gb_alpc_lock);
 		if (!srv_inbox) {
-			if (!strcmp(key, "pdcport")) {
+			if (!strcasecmp(key, "PdcPort")) {
 				/* Yield to pdc.sys whenever it is loaded; otherwise serve
 				 * \PdcPort from the built-in Ring-0 Power Manager. */
 				if (srv_proc)
@@ -2945,7 +2969,7 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 						task_tgid_vnr(current), (int)strnlen(key, 255), key);
 				kfree(req_data);
 				gb_alpc_send_attrs_put(&out_sa);
-				return STATUS_OBJECT_NAME_NOT_FOUND;
+				return missing;
 			}
 		}
 	}
@@ -3563,9 +3587,11 @@ static NTSTATUS gb_alpc_legacy_connect(bool from_kernel, const u64 *a, bool secu
 		(req_len && !conn_info_ptr) || (conn_info_ptr && !conn_len_ptr))
 		return STATUS_INVALID_PARAMETER;
 
+	st = gb_alpc_open_port(key, &srv);
+	if (!srv)
+		return st;
 	mutex_lock(&gb_alpc_lock);
-	srv = gb_alpc_find_port_locked(key);
-	if (srv && srv->inbox && !srv->closing) {
+	if (srv->inbox && !srv->closing) {
 		listener = srv->inbox;
 		gb_alpc_inbox_get(listener);
 		if (srv->owner_proc && gb_ps_reference(srv->owner_proc))
@@ -3574,6 +3600,7 @@ static NTSTATUS gb_alpc_legacy_connect(bool from_kernel, const u64 *a, bool secu
 			max_msg = srv->max_msg_len;
 	}
 	mutex_unlock(&gb_alpc_lock);
+	gb_ob_dereference(srv);
 	if (!listener) {
 		if (srv_proc)
 			gb_ps_dereference(srv_proc);
