@@ -439,7 +439,11 @@ static long gb_ioctl_register_process(struct file *filp, unsigned long arg, bool
 		if (t)
 			gb_ps_dereference(t);
 		if (!NT_SUCCESS(status)) {
-			gb_nt_unregister_process(filp, cookie);
+			/* A program that was ended before it began is cleaned up like all others, when its
+			 * memory goes. Doing it here means to wait for win32k, which waits for this thread.
+			 */
+			if (!fatal_signal_pending(current))
+				gb_nt_unregister_process(filp, cookie);
 			rc = -EINTR;
 		}
 	}
