@@ -2,6 +2,7 @@
 
 mod display;
 mod hives;
+mod network;
 mod presenter;
 mod seamless;
 mod sysimage;
@@ -30,6 +31,7 @@ fn usage(prog: &str) {
          \x20 {prog} unload <driver-or-device-name>\n\
          \x20 {prog} list\n\
          \x20 {prog} boot <Windows-dir> [--import-journal <user_reg.bin>] [--drivers]\n\
+         \x20 {prog} network\n\
          \x20 {prog} ioctl <device-name> <hex-code> [payload]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-sysroot> [--index N] [--full]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-drive-root> --image [--index N]\n\
@@ -173,6 +175,10 @@ fn cmd_boot(windows_dir: &str, options: &[String]) -> Result<(), String> {
          (NTSTATUS=0x{:08x})",
         req.hives_loaded, req.records_replayed, req.records_imported, req.nt_status as u32
     );
+    // Windows starts without a network too, only without names.
+    if let Err(e) = network::enter_name_servers(&file) {
+        eprintln!("warning: Windows does not know the name servers: {e}");
+    }
     if drivers {
         let system32 = Path::new(active).join("System32");
         sysimage::boot_drivers(&system32)
@@ -498,6 +504,7 @@ fn main() -> ExitCode {
         "unload" if args.len() >= 3 => cmd_unload(&args[2]),
         "list" => cmd_list(),
         "boot" if args.len() >= 3 => cmd_boot(&args[2], &args[3..]),
+        "network" => open_gb().and_then(|device| network::enter_name_servers(&device)),
         "ioctl" if args.len() >= 4 => {
             cmd_ioctl(&args[2], &args[3], args.get(4).map(String::as_str))
         }

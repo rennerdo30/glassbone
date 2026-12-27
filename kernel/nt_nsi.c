@@ -21,6 +21,8 @@
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
+#include <net/flow.h>
+#include <net/ipv6.h>
 #include "nt_exports.h"
 #include "nt_lrpc.h"
 #include "nt_netinfo.h"
@@ -67,7 +69,7 @@
 #define PROTOCOL_MANAGEMENT    3U
 #define ROUTE_MANUAL           0U
 #define ROUTE_WELL_KNOWN       1U
-#define ROUTE_DHCP             2U
+#define ROUTE_ROUTER           3U
 
 #define COMPARTMENT            1U  /* there is one network */
 #define SPEED_LOOPBACK         1073741824ULL
@@ -242,6 +244,45 @@ struct route6_dynamic {
 };
 struct route_static {
 	u32 origin, index;
+};
+
+/* ip table 0: the best way to an address. Its answer is a route without some of its fields, and an address. */
+struct way4_key {
+	u32 compartment;
+	u8 to[4];
+	u32 zone;
+	u8 from[4];
+	u32 from_zone, rest;
+	u64 card;
+};
+struct way6_key {
+	u32 compartment;
+	u8 to[16];
+	u32 zone;
+	u8 from[16];
+	u32 from_zone, rest;
+	u64 card;
+};
+#define WAY_RW_SIZE offsetof(struct route_rw, rest)
+struct way4 {
+	struct route4_key route;
+	u8 rw[WAY_RW_SIZE];
+	u32 age;
+	u8 own_address[4];
+	struct route_static fixed;
+	u32 zone;
+	u8 from[4];
+	u32 rest;
+};
+struct way6 {
+	struct route6_key route;
+	u8 rw[WAY_RW_SIZE];
+	u32 age;
+	u8 own_address[16];
+	struct route_static fixed;
+	u32 zone;
+	u8 from[16];
+	u32 rest;
 };
 
 enum part { KEY, RW, DYNAMIC, STATIC, PARTS };
@@ -497,10 +538,20 @@ static void fill_address(const struct table *table, const struct gb_net_info *in
 	*(u64 *)row->part[STATIC] = now - (u64)address->age * TICKS_PER_CENTISECOND;
 }
 
+static bool is_multicast(const struct gb_net_route *route)
+{
+	return route->v6 ? route->destination[0] == 0xff : ipv4_is_multicast(*(const __be32 *)route->destination);
+}
+
 static void fill_route(const struct table *table, const struct gb_net_info *info, u32 entry, struct row *row)
 {
+	static const u8 no_gateway[GB_NET_ADDRESS_MAX];
 	const struct gb_net_route *route = &info->routes[entry];
 	const struct gb_net_card *card = &info->cards[route->card];
+	/* a route of the system to one address: this machine or a broadcast */
+	const bool single = route->on_link && route->prefix == (table->v6 ? 128 : 32);
+	const bool over_gateway = memcmp(route->gateway, no_gateway, sizeof(no_gateway));
+	const u8 *next = single ? route->destination : route->gateway;
 	struct route_rw *rw = (struct route_rw *)row->part[RW];
 	struct route_static *fixed = (struct route_static *)row->part[STATIC];
 
@@ -512,9 +563,8 @@ static void fill_route(const struct table *table, const struct gb_net_info *info
 		key->prefix = route->prefix;
 		key->card = key->card2 = card_luid(card);
 		memcpy(key->gateway, route->gateway, sizeof(key->gateway));
-		if (route->local)
-			memcpy(((struct route6_dynamic *)row->part[DYNAMIC])->own_address, route->destination,
-			       sizeof(key->destination));
+		if (single || over_gateway)
+			memcpy(((struct route6_dynamic *)row->part[DYNAMIC])->own_address, next, sizeof(key->destination));
 	} else {
 		struct route4_key *key = (struct route4_key *)row->part[KEY];
 
@@ -523,20 +573,30 @@ static void fill_route(const struct table *table, const struct gb_net_info *info
 		key->prefix = route->prefix;
 		key->card = key->card2 = card_luid(card);
 		memcpy(key->gateway, route->gateway, sizeof(key->gateway));
-		if (route->local)
-			memcpy(((struct route4_dynamic *)row->part[DYNAMIC])->own_address, route->destination,
-			       sizeof(key->destination));
+		if (single || over_gateway)
+			memcpy(((struct route4_dynamic *)row->part[DYNAMIC])->own_address, next, sizeof(key->destination));
 	}
 	rw->valid = rw->preferred = GB_NET_FOREVER;
 	/* Programs add the metric of the card, so that has to come off the one of Linux. */
 	rw->metric = route->on_link ? METRIC_ON_LINK : route->metric > METRIC_ETHERNET ? route->metric - METRIC_ETHERNET : 0;
 	rw->protocol = route->on_link ? PROTOCOL_LOCAL : PROTOCOL_MANAGEMENT;
-	rw->local = route->local;
+	rw->local = single;
 	rw->automatic_address = 1;
 	rw->immortal = !route->on_link;
-	memset(rw->unknown, 1, sizeof(rw->unknown));
-	fixed->origin = route->on_link ? ROUTE_WELL_KNOWN : route->automatic ? ROUTE_DHCP : ROUTE_MANUAL;
+	rw->unknown[0] = rw->unknown[1] = 1;
+	rw->unknown[2] = route->on_link;
+	fixed->origin = is_multicast(route) ? ROUTE_WELL_KNOWN : table->v6 && route->automatic ? ROUTE_ROUTER : ROUTE_MANUAL;
 	fixed->index = card->index;
+}
+
+/*
+ * The name servers that routers announce with IPv6. In Linux programs listen for them, and put them where all name
+ * servers are (gbctl hands these on), so the kernel never has any.
+ */
+#define ANNOUNCED_SERVERS_SIZE 0x34cU
+static void fill_announced_servers(const struct table *table, const struct gb_net_info *info, u32 entry, struct row *row)
+{
+	*(u64 *)row->part[KEY] = card_luid(&info->cards[entry]);
 }
 
 /* ---- Tables ---- */
@@ -565,6 +625,7 @@ static const struct table tables[] = {
 	{ IPV6, 10, true, ADDRESSES, { sizeof(struct address6_key), sizeof(struct address_rw), sizeof(struct address_dynamic), 8 }, fill_address },
 	{ IPV4, 16, false, ROUTES, { sizeof(struct route4_key), sizeof(struct route_rw), sizeof(struct route4_dynamic), sizeof(struct route_static) }, fill_route },
 	{ IPV6, 16, true, ROUTES, { sizeof(struct route6_key), sizeof(struct route_rw), sizeof(struct route6_dynamic), sizeof(struct route_static) }, fill_route },
+	{ IPV6, 33, true, CARDS, { 8, 0, ANNOUNCED_SERVERS_SIZE, 0 }, fill_announced_servers },
 	/* Always empty: anycast and multicast addresses, neighbours, open connections and ports */
 	{ IPV4, 8, false, NOTHING, { 16, 0, 0, 0 } },
 	{ IPV6, 8, true, NOTHING, { 24, 0, 0, 0 } },
@@ -578,9 +639,18 @@ static const struct table tables[] = {
 	{ TCP, 5, false, NOTHING, { 56, 0, 0, 0 } },
 };
 
-/* Single values: which network a session and this thread belong to */
-#define TABLE_SESSION_NETWORK  7U
+/*
+ * Single values: the identifier of a network, the network of this thread, of a session, and the
+ * number that belongs to an identifier.
+ */
+#define TABLE_NETWORK          7U
 #define TABLE_THREAD_NETWORK   8U
+#define TABLE_SESSION_NETWORK  9U
+#define TABLE_NETWORK_NUMBER   11U
+#define NETWORK_IDENTIFIER_AT  0x654U /* in the changeable part of a network */
+static const GUID network_identifier = {
+	0x67626e69U, 0, 0x4000, { 0x80, 0, 0, 0, 0, 0, 0, COMPARTMENT }
+};
 struct thread_network {
 	u32 compartment, scope;
 };
@@ -647,7 +717,7 @@ static const struct {
 	{ IPV4, 4, 0 }, { IPV4, 7, GB_NET_CARDS }, { IPV4, 10, GB_NET_ADDRESSES }, { IPV4, 11, 0 },
 	{ IPV4, 16, GB_NET_ROUTES }, { IPV4, 23, 0 },
 	{ IPV6, 4, 0 }, { IPV6, 7, GB_NET_CARDS }, { IPV6, 10, GB_NET_ADDRESSES }, { IPV6, 11, 0 }, { IPV6, 13, 0 },
-	{ IPV6, 16, GB_NET_ROUTES }, { IPV6, 17, 0 }, { IPV6, 23, 0 },
+	{ IPV6, 16, GB_NET_ROUTES }, { IPV6, 17, 0 }, { IPV6, 23, 0 }, { IPV6, 33, 0 },
 };
 
 /* A table that the service "nsi" wants to hear about */
@@ -711,7 +781,7 @@ static void row_make(const struct table *table, const struct gb_net_info *info, 
 	table->fill(table, info, entry, row);
 }
 
-static NTSTATUS find_module(u64 from, u8 *module)
+static NTSTATUS read_module_id(u64 from, u8 *module)
 {
 	struct module_id id;
 
@@ -784,7 +854,7 @@ static NTSTATUS answer_list(u64 in, u32 in_size, u64 out, u32 out_size, u64 *use
 		return STATUS_INVALID_PARAMETER;
 	if (copy_from_user(&ask, u64_to_user_ptr(in), sizeof(ask)))
 		return STATUS_ACCESS_VIOLATION;
-	st = find_module(ask.about.module, &module);
+	st = read_module_id(ask.about.module, &module);
 	if (!NT_SUCCESS(st))
 		return st;
 	table = find_table(module, ask.about.table);
@@ -792,6 +862,8 @@ static NTSTATUS answer_list(u64 in, u32 in_size, u64 out, u32 out_size, u64 *use
 		return STATUS_INVALID_PARAMETER;
 	if (table->fill == fill_index)
 		return STATUS_NOT_IMPLEMENTED;
+	if (table->fill == fill_announced_servers)
+		return STATUS_INVALID_PARAMETER;
 	st = check_sizes(table, ask.part, ask.part[RW].size || ask.part[DYNAMIC].size || ask.part[STATIC].size);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -856,7 +928,7 @@ static NTSTATUS find_row(const struct table *table, u64 key, struct row *row)
 {
 	u8 wanted[sizeof(struct route6_key)] __aligned(8);
 	struct gb_net_info info;
-	NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
+	NTSTATUS st = table->fill == fill_announced_servers ? STATUS_NOT_FOUND : STATUS_OBJECT_NAME_NOT_FOUND;
 
 	row->part[KEY] = NULL;
 	if (copy_from_user(wanted, u64_to_user_ptr(key), table->sizes[KEY]))
@@ -869,6 +941,145 @@ static NTSTATUS find_row(const struct table *table, u64 key, struct row *row)
 	if (find_entry(table, &info, wanted, row))
 		st = STATUS_SUCCESS;
 	gb_net_free(&info);
+	return st;
+}
+
+/* ---- The best way to an address ---- */
+
+#define TABLE_WAY 0U
+#define TABLE_ROUTES 16U
+#define LUID_TYPE_SHIFT  48
+#define LUID_INDEX_SHIFT 24
+#define LUID_INDEX_MASK  0xffffffU
+
+union way_answer {
+	struct way4 v4;
+	struct way6 v6;
+};
+
+/* The number that Linux gave the card with this key */
+static u32 card_of_luid(u64 luid)
+{
+	return luid >> LUID_TYPE_SHIFT == TYPE_LOOPBACK ? LOOPBACK_IFINDEX : (u32)(luid >> LUID_INDEX_SHIFT) & LUID_INDEX_MASK;
+}
+
+static NTSTATUS read_target(bool v6, u64 from, struct gb_net_target *target)
+{
+	struct way4_key key4;
+	struct way6_key key6;
+	u32 compartment;
+
+	memset(target, 0, sizeof(*target));
+	target->v6 = v6;
+	if (v6) {
+		if (copy_from_user(&key6, u64_to_user_ptr(from), sizeof(key6)))
+			return STATUS_ACCESS_VIOLATION;
+		compartment = key6.compartment;
+		memcpy(target->to, key6.to, sizeof(key6.to));
+		memcpy(target->from, key6.from, sizeof(key6.from));
+		target->card = key6.card ? card_of_luid(key6.card) :
+			ipv6_addr_type((const struct in6_addr *)key6.to) & IPV6_ADDR_LINKLOCAL ? key6.zone : 0;
+	} else {
+		if (copy_from_user(&key4, u64_to_user_ptr(from), sizeof(key4)))
+			return STATUS_ACCESS_VIOLATION;
+		compartment = key4.compartment;
+		memcpy(target->to, key4.to, sizeof(key4.to));
+		memcpy(target->from, key4.from, sizeof(key4.from));
+		target->card = key4.card ? card_of_luid(key4.card) : 0;
+	}
+	return compartment && compartment != COMPARTMENT ? STATUS_NOT_FOUND : STATUS_SUCCESS;
+}
+
+static NTSTATUS way_status(int error)
+{
+	switch (error) {
+	case 0:
+		return STATUS_SUCCESS;
+	case -ENODEV:
+	case -EADDRNOTAVAIL:
+		return STATUS_NOT_FOUND;
+	case -EINVAL:
+		return STATUS_INVALID_PARAMETER;
+	case -ENOMEM:
+		return STATUS_INSUFFICIENT_RESOURCES;
+	default:
+		return STATUS_NETWORK_UNREACHABLE;
+	}
+}
+
+/* @store: only the network as it is now has ways, not the settings that are kept */
+static NTSTATUS find_way(bool v6, u32 store, u64 key, union way_answer *answer)
+{
+	const struct table *routes = find_table(v6 ? IPV6 : IPV4, TABLE_ROUTES);
+	struct gb_net_target target;
+	struct gb_net_way way;
+	struct row row = {};
+	NTSTATUS st;
+
+	if (!store)
+		return STATUS_NOT_FOUND;
+	st = read_target(v6, key, &target);
+	if (NT_SUCCESS(st))
+		st = way_status(gb_net_find_way(&way, &target));
+	if (!NT_SUCCESS(st))
+		return st;
+	memset(answer, 0, sizeof(*answer));
+	if (!row_init(routes, &row)) {
+		gb_net_free(&way.network);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	if (way.network.route_count)
+		row_make(routes, &way.network, 0, &row); /* without a route all of it stays zero */
+	if (v6) {
+		memcpy(&answer->v6.route, row.part[KEY], sizeof(answer->v6.route));
+		memcpy(answer->v6.rw, row.part[RW], sizeof(answer->v6.rw));
+		memcpy(answer->v6.own_address, ((struct route6_dynamic *)row.part[DYNAMIC])->own_address,
+		       sizeof(answer->v6.own_address));
+		memcpy(&answer->v6.fixed, row.part[STATIC], sizeof(answer->v6.fixed));
+		memcpy(answer->v6.from, way.source, sizeof(answer->v6.from));
+		if (ipv6_addr_type((const struct in6_addr *)way.source) & IPV6_ADDR_LINKLOCAL)
+			answer->v6.zone = way.network.cards[way.card].index;
+	} else {
+		memcpy(&answer->v4.route, row.part[KEY], sizeof(answer->v4.route));
+		memcpy(answer->v4.rw, row.part[RW], sizeof(answer->v4.rw));
+		memcpy(answer->v4.own_address, ((struct route4_dynamic *)row.part[DYNAMIC])->own_address,
+		       sizeof(answer->v4.own_address));
+		memcpy(&answer->v4.fixed, row.part[STATIC], sizeof(answer->v4.fixed));
+		memcpy(answer->v4.from, way.source, sizeof(answer->v4.from));
+	}
+	kfree(row.part[KEY]);
+	gb_net_free(&way.network);
+	return STATUS_SUCCESS;
+}
+
+static bool is_way_table(u8 module, u64 table)
+{
+	return table == TABLE_WAY && (module == IPV4 || module == IPV6);
+}
+
+static u32 way_key_size(bool v6)
+{
+	return v6 ? sizeof(struct way6_key) : sizeof(struct way4_key);
+}
+
+static u32 way_size(bool v6)
+{
+	return v6 ? sizeof(struct way6) : sizeof(struct way4);
+}
+
+static NTSTATUS answer_way(bool v6, const struct row_request *ask)
+{
+	const struct part_request *wanted = &ask->part[DYNAMIC];
+	union way_answer answer;
+	NTSTATUS st;
+
+	if (ask->part[KEY].size != way_key_size(v6) || ask->part[RW].size)
+		return STATUS_INVALID_PARAMETER;
+	if (wanted->size && wanted->size < way_size(v6))
+		return STATUS_BUFFER_TOO_SMALL;
+	st = find_way(v6, ask->about.store, ask->part[KEY].data, &answer);
+	if (NT_SUCCESS(st) && wanted->size && copy_to_user(u64_to_user_ptr(wanted->data), &answer, way_size(v6)))
+		st = STATUS_ACCESS_VIOLATION;
 	return st;
 }
 
@@ -885,9 +1096,15 @@ static NTSTATUS answer_row(u64 in, u32 in_size, u32 out_size, u64 *used)
 		return STATUS_INVALID_PARAMETER;
 	if (copy_from_user(&ask, u64_to_user_ptr(in), sizeof(ask)))
 		return STATUS_ACCESS_VIOLATION;
-	st = find_module(ask.about.module, &module);
+	st = read_module_id(ask.about.module, &module);
 	if (!NT_SUCCESS(st))
 		return st;
+	if (is_way_table(module, ask.about.table)) {
+		st = answer_way(module == IPV6, &ask);
+		if (NT_SUCCESS(st))
+			*used = sizeof(ask);
+		return st;
+	}
 	if (module == NDIS && ask.about.table == TABLE_THREAD_NETWORK) {
 		if (ask.part[KEY].size)
 			return STATUS_INVALID_PARAMETER;
@@ -912,6 +1129,62 @@ static NTSTATUS answer_row(u64 in, u32 in_size, u32 out_size, u64 *used)
 	return st;
 }
 
+/* The caller counts the parts of a value without the key. */
+static enum part value_part(const struct value_request *ask)
+{
+	return RW + (enum part)ask->part;
+}
+
+/* From the number of a network to its identifier */
+static NTSTATUS answer_network(const struct value_request *ask)
+{
+	u32 number;
+
+	if (ask->key.size != sizeof(number) || value_part(ask) != RW ||
+	    ask->offset != NETWORK_IDENTIFIER_AT || ask->size != sizeof(network_identifier))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&number, u64_to_user_ptr(ask->key.data), sizeof(number)))
+		return STATUS_ACCESS_VIOLATION;
+	if (number != COMPARTMENT)
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+	return copy_to_user(u64_to_user_ptr(ask->data), &network_identifier, sizeof(network_identifier)) ?
+		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
+/* And back to the number */
+static NTSTATUS answer_network_number(const struct value_request *ask)
+{
+	const u32 number = COMPARTMENT;
+	GUID identifier;
+
+	if (ask->key.size != sizeof(identifier) || value_part(ask) != STATIC ||
+	    ask->offset || ask->size != sizeof(number))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&identifier, u64_to_user_ptr(ask->key.data), sizeof(identifier)))
+		return STATUS_ACCESS_VIOLATION;
+	if (memcmp(&identifier, &network_identifier, sizeof(identifier)))
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+	return copy_to_user(u64_to_user_ptr(ask->data), &number, sizeof(number)) ?
+		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
+static NTSTATUS answer_way_value(bool v6, const struct value_request *ask)
+{
+	union way_answer answer;
+	NTSTATUS st;
+
+	if (ask->key.size != way_key_size(v6) || ask->part > STATIC - RW)
+		return STATUS_INVALID_PARAMETER;
+	if (value_part(ask) != DYNAMIC)
+		return STATUS_NOT_SUPPORTED;
+	if ((u64)ask->offset + ask->size > way_size(v6))
+		return STATUS_INVALID_PARAMETER;
+	st = find_way(v6, ask->about.store, ask->key.data, &answer);
+	if (NT_SUCCESS(st) && copy_to_user(u64_to_user_ptr(ask->data), (u8 *)&answer + ask->offset, ask->size))
+		st = STATUS_ACCESS_VIOLATION;
+	return st;
+}
+
 /* Some bytes of one part of a row */
 static NTSTATUS answer_value(u64 in, u32 in_size, u64 *used)
 {
@@ -927,11 +1200,23 @@ static NTSTATUS answer_value(u64 in, u32 in_size, u64 *used)
 		return STATUS_INVALID_PARAMETER;
 	if (copy_from_user(&ask, u64_to_user_ptr(in), sizeof(ask)))
 		return STATUS_ACCESS_VIOLATION;
-	st = find_module(ask.about.module, &module);
+	st = read_module_id(ask.about.module, &module);
 	if (!NT_SUCCESS(st))
 		return st;
+	if (is_way_table(module, ask.about.table)) {
+		st = answer_way_value(module == IPV6, &ask);
+		if (NT_SUCCESS(st))
+			*used = sizeof(ask);
+		return st;
+	}
 	if (module == NDIS && ask.about.table == TABLE_SESSION_NETWORK)
 		return STATUS_OBJECT_NAME_NOT_FOUND; /* no session has a network of its own */
+	if (module == NDIS && (ask.about.table == TABLE_NETWORK || ask.about.table == TABLE_NETWORK_NUMBER)) {
+		st = ask.about.table == TABLE_NETWORK ? answer_network(&ask) : answer_network_number(&ask);
+		if (NT_SUCCESS(st))
+			*used = sizeof(ask);
+		return st;
+	}
 	if (module == NDIS && ask.about.table == TABLE_THREAD_NETWORK) {
 		if (ask.part || ask.offset || ask.size != sizeof(compartment))
 			return ask.part ? STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER;
@@ -941,10 +1226,9 @@ static NTSTATUS answer_value(u64 in, u32 in_size, u64 *used)
 		return STATUS_SUCCESS;
 	}
 	table = find_table(module, ask.about.table);
-	/* the caller counts the parts without the key */
 	if (!table || ask.key.size != table->sizes[KEY] || ask.part > STATIC - RW)
 		return STATUS_INVALID_PARAMETER;
-	part = RW + (enum part)ask.part;
+	part = value_part(&ask);
 	if (!ask.size || (u64)ask.offset + ask.size > table->sizes[part] ||
 	    (table->fill == fill_index && ask.size != table->sizes[part]))
 		return STATUS_INVALID_PARAMETER;
@@ -1207,7 +1491,7 @@ static NTSTATUS answer_registration(PVOID file, u64 in, u32 in_size, u64 *used)
 		return STATUS_INVALID_PARAMETER;
 	if (copy_from_user(&ask, u64_to_user_ptr(in), sizeof(ask)))
 		return STATUS_ACCESS_VIOLATION;
-	st = find_module(ask.module, &module);
+	st = read_module_id(ask.module, &module);
 	if (!NT_SUCCESS(st))
 		return st;
 	if (ask.routine || !is_watched(module, (u32)ask.table, &lists))
@@ -1301,7 +1585,7 @@ NTSTATUS gb_nsi_wait(PVOID file, u64 in, u32 in_size, gb_lock_done_fn done, void
 		return STATUS_INVALID_PARAMETER;
 	if (copy_from_user(&ask, u64_to_user_ptr(in), sizeof(ask)))
 		return STATUS_ACCESS_VIOLATION;
-	st = find_module(ask.module, &module);
+	st = read_module_id(ask.module, &module);
 	if (!NT_SUCCESS(st))
 		return st;
 	if (!is_watched(module, (u32)ask.table, &lists))
@@ -1383,6 +1667,8 @@ NTSTATUS gb_nsi_ioctl(PVOID file, u32 code, u64 in, u32 in_size, u64 out, u32 ou
 	BUILD_BUG_ON(sizeof(struct route_rw) != 32 || sizeof(struct route4_dynamic) != 20);
 	BUILD_BUG_ON(sizeof(struct route6_dynamic) != 32 || sizeof(struct route_static) != 8);
 	BUILD_BUG_ON(sizeof(struct list_request) != 0x70 || sizeof(struct row_request) != 0x68);
+	BUILD_BUG_ON(sizeof(struct way4_key) != 0x20 || sizeof(struct way6_key) != 0x38);
+	BUILD_BUG_ON(sizeof(struct way4) != 0x68 || sizeof(struct way6) != 0x98);
 	BUILD_BUG_ON(sizeof(struct value_request) != 0x50 || sizeof(struct wait_request) != 0x28);
 	BUILD_BUG_ON(sizeof(struct registration_request) != 0x48 || sizeof(struct deregistration_request) != 0x28);
 	BUILD_BUG_ON(sizeof(service_sid) != 32);

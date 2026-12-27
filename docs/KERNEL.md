@@ -417,6 +417,11 @@ the moment of the question. The layouts and the refusals are measured on Windows
 
 - The key of a card is made of its type and its Linux number. The loopback card has number 0, as on Windows.
 - Settings that Linux does not have are those of a new installation of Windows.
+- The best way to an address (table 0 of the ip modules, behind `GetBestInterfaceEx` and `GetBestRoute2`)
+  comes from Linux itself: netlink is asked where a packet would go. The DNS client strikes out every name
+  server to which this finds no way.
+- Name servers are no matter of the kernel. `gbctl boot` (and `gbctl network`, when they change) writes those
+  of `/etc/resolv.conf` into the registry, as an administrator would do it for each card with a way out.
 - Linux does not tell the speed of a card here: every Ethernet card has 1 Gbit/s.
 - Programs wait for a change of a table, as on Windows; netlink tells when to wake them.
 - A program that wants to hear about every change registers with the service `nsi`, and only this service
@@ -512,8 +517,24 @@ the moment of the question. The layouts and the refusals are measured on Windows
   `STATUS_KERNEL_APC`; its request stays, and the same call, made again, waits on (`gb_io_request_resumed`).
   Locks and `\Device\Nsi` wait in the same way. `/sys/module/glassbone/parameters/pipes` shows the pipes that
   have a client, what is unread and who waits.
-- A File object has an event that ends of requests set, so programs can wait for the handle itself. Sockets
-  do not tell their ends there yet.
+- **Sockets (`nt_afd.c`)** are File objects of `\Device\Afd` around a socket of Linux, which programs never see
+  as a descriptor. `ws2_32.dll` and `mswsock.dll` are the originals; the module answers their requests.
+  `samples/socket_services` has about 400 of them with the answers of Windows 11, `samples/socket_waits` what
+  threads, ports, cancelling and load add. A request is tried at once; what would block waits at the socket and
+  is finished by a worker, whether or not the thread that asked is still there. Easy to get wrong:
+  - Fields that a request does not use hold rubbish, so they must not be checked.
+  - Polls (`select`, `WSAPoll`, and the event loops of many programs) can run over a file without a socket: any
+    name below `\Device\Afd`, opened without extended attributes. A poll whose time is over ends with
+    `STATUS_TIMEOUT`, one that must not wait with success and no sockets.
+  - A connect over such a file belongs to the socket and to the file: closing or cancelling either ends it.
+  - A port is taken while a program is bound to it, but not by accepted or old connections. `SO_REUSEADDR` of
+    Linux means something else (`afd_bind_linux`).
+  - UDP sockets hear that nobody listens at a port even without a fixed peer. That takes `IP_RECVERR`, and
+    the copies that Linux keeps have to be thrown away.
+  - Windows does not ask for which access a socket's handle was opened.
+  - Not done: changes of routes and addresses are never told (`SIO_ADDRESS_LIST_CHANGE`), raw sockets are not
+    tested, `TransmitFile`, Bluetooth and Hyper-V sockets.
+- A File object has an event that ends of requests set, so programs can wait for the handle itself.
 - The null device is a File object, too (`samples/null_device`).
 - `gbexec` routes regular filesystem file/directory syscalls (`nt_syscalls/kernel_file.rs`)
   and pagefile/file-backed section syscalls (`nt_syscalls/kernel_section.rs`) to

@@ -5,6 +5,8 @@
  */
 #include <linux/if_arp.h>
 #include <linux/if_link.h>
+#include <linux/in.h>
+#include <linux/in6.h>
 #include <linux/netlink.h>
 #include <linux/nsproxy.h>
 #include <linux/rtnetlink.h>
@@ -12,6 +14,7 @@
 #include <linux/slab.h>
 #include <linux/socket.h>
 #include <linux/workqueue.h>
+#include <net/ipv6.h>
 #include <net/netlink.h>
 #include <net/sock.h>
 #include "nt_netinfo.h"
@@ -187,20 +190,14 @@ static int read_route(struct gb_net_info *info, const struct nlmsghdr *message)
 	return 0;
 }
 
-static int ask(struct socket *socket, struct gb_net_info *info, u16 type, void *reply, entry_fn read)
+/* A question for a list has many answers and an end, any other one has one answer. */
+static int ask(struct socket *socket, struct gb_net_info *info, struct nlmsghdr *question, void *reply, entry_fn read)
 {
-	struct {
-		struct nlmsghdr header;
-		struct rtgenmsg about;
-	} question = {
-		.header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct rtgenmsg)), .nlmsg_type = type,
-			    .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP },
-		.about = { .rtgen_family = AF_UNSPEC },
-	};
-	struct kvec part = { .iov_base = &question, .iov_len = sizeof(question) };
+	const bool list = question->nlmsg_flags & NLM_F_DUMP;
+	struct kvec part = { .iov_base = question, .iov_len = question->nlmsg_len };
 	struct msghdr message = {};
 	const struct nlmsghdr *entry;
-	int got = kernel_sendmsg(socket, &message, &part, 1, sizeof(question)), error;
+	int got = kernel_sendmsg(socket, &message, &part, 1, question->nlmsg_len), error;
 
 	while (got >= 0) {
 		memset(&message, 0, sizeof(message));
@@ -213,14 +210,70 @@ static int ask(struct socket *socket, struct gb_net_info *info, u16 type, void *
 			if (entry->nlmsg_type == NLMSG_DONE)
 				return 0;
 			if (entry->nlmsg_type == NLMSG_ERROR)
-				return -EIO;
+				return list ? -EIO : -ENETUNREACH;
 			error = read(info, entry);
-			if (error)
+			if (error || !list)
 				return error;
 		}
 		got = 0;
 	}
 	return got;
+}
+
+static int ask_list(struct socket *socket, struct gb_net_info *info, u16 type, void *reply, entry_fn read)
+{
+	struct {
+		struct nlmsghdr header;
+		struct rtgenmsg about;
+	} question = {
+		.header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct rtgenmsg)), .nlmsg_type = type,
+			    .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP },
+		.about = { .rtgen_family = AF_UNSPEC },
+	};
+
+	return ask(socket, info, &question.header, reply, read);
+}
+
+/* What Linux does with a packet for @target: with RTM_F_FIB_MATCH the entry of its table, else the outcome */
+static int ask_way(struct socket *socket, struct gb_net_info *info, const struct gb_net_target *target, u32 flags,
+		   void *reply, entry_fn read)
+{
+	const int bytes = target->v6 ? 16 : 4;
+	struct {
+		struct nlmsghdr header;
+		struct rtmsg about;
+		u8 attributes[NLA_HDRLEN + GB_NET_ADDRESS_MAX + NLA_HDRLEN + sizeof(u32)] __aligned(NLA_ALIGNTO);
+	} question = {
+		.header = { .nlmsg_type = RTM_GETROUTE, .nlmsg_flags = NLM_F_REQUEST },
+		.about = { .rtm_family = target->v6 ? AF_INET6 : AF_INET, .rtm_dst_len = bytes * BITS_PER_BYTE,
+			   .rtm_flags = flags },
+	};
+	struct nlattr *a = (struct nlattr *)question.attributes;
+
+	a->nla_type = RTA_DST;
+	a->nla_len = nla_attr_size(bytes);
+	memcpy(nla_data(a), target->to, bytes);
+	a = (struct nlattr *)((u8 *)a + nla_total_size(bytes));
+	if (target->card) {
+		a->nla_type = RTA_OIF;
+		a->nla_len = nla_attr_size(sizeof(u32));
+		*(u32 *)nla_data(a) = target->card;
+		a = (struct nlattr *)((u8 *)a + nla_total_size(sizeof(u32)));
+	}
+	question.header.nlmsg_len = (u32)((u8 *)a - (u8 *)&question);
+	return ask(socket, info, &question.header, reply, read);
+}
+
+static struct socket *open_route_socket(void)
+{
+	struct socket *socket;
+	const int error = sock_create_kern(current->nsproxy ? current->nsproxy->net_ns : &init_net, AF_NETLINK, SOCK_RAW,
+					   NETLINK_ROUTE, &socket);
+
+	if (error)
+		return ERR_PTR(error);
+	socket->sk->sk_rcvtimeo = WAIT_JIFFIES;
+	return socket;
 }
 
 void gb_net_free(struct gb_net_info *info)
@@ -241,21 +294,145 @@ int gb_net_read(struct gb_net_info *info, u32 lists)
 	reply = kvmalloc(REPLY_SIZE, GFP_KERNEL);
 	if (!reply)
 		return -ENOMEM;
-	error = sock_create_kern(current->nsproxy ? current->nsproxy->net_ns : &init_net, AF_NETLINK, SOCK_RAW,
-				 NETLINK_ROUTE, &socket);
+	socket = open_route_socket();
+	error = PTR_ERR_OR_ZERO(socket);
 	if (error)
 		goto out;
-	socket->sk->sk_rcvtimeo = WAIT_JIFFIES;
-	error = ask(socket, info, RTM_GETLINK, reply, read_card);
+	error = ask_list(socket, info, RTM_GETLINK, reply, read_card);
 	if (!error && (lists & GB_NET_ADDRESSES))
-		error = ask(socket, info, RTM_GETADDR, reply, read_address);
+		error = ask_list(socket, info, RTM_GETADDR, reply, read_address);
 	if (!error && (lists & GB_NET_ROUTES))
-		error = ask(socket, info, RTM_GETROUTE, reply, read_route);
+		error = ask_list(socket, info, RTM_GETROUTE, reply, read_route);
 	sock_release(socket);
 	if (error)
 		gb_net_free(info);
 out:
 	kvfree(reply);
+	return error;
+}
+
+/* ---- The way to an address ---- */
+
+static const u8 no_address[GB_NET_ADDRESS_MAX];
+
+/* Which address and which card Linux chooses for a packet */
+static int read_outcome(struct gb_net_info *info, const struct nlmsghdr *message)
+{
+	struct gb_net_way *way = container_of(info, struct gb_net_way, network);
+	const struct rtmsg *entry = nlmsg_data(message);
+	const struct nlattr *a;
+	int left;
+
+	if (message->nlmsg_type != RTM_NEWROUTE || nlmsg_len(message) < (int)sizeof(*entry))
+		return -ENETUNREACH;
+	nlmsg_for_each_attr(a, message, sizeof(*entry), left) {
+		if (nla_type(a) == RTA_PREFSRC)
+			memcpy(way->source, nla_data(a), min_t(size_t, nla_len(a), sizeof(way->source)));
+		else if (nla_type(a) == RTA_OIF && find_card(info, nla_get_u32(a), &way->card))
+			return -ENETUNREACH;
+	}
+	return 0;
+}
+
+static bool is_loopback(const struct gb_net_target *target, const u8 *address)
+{
+	return target->v6 ? ipv6_addr_loopback((const struct in6_addr *)address) : address[0] == IN_LOOPBACKNET;
+}
+
+/* An address of this machine leads over its own card only. */
+static int demand_source(const struct gb_net_info *info, struct gb_net_target *target)
+{
+	const size_t bytes = target->v6 ? 16 : 4;
+	const struct gb_net_card *card;
+	u32 i;
+
+	for (i = 0; i < info->address_count; i++)
+		if (info->addresses[i].v6 == target->v6 && !memcmp(info->addresses[i].address, target->from, bytes))
+			break;
+	if (i == info->address_count)
+		return -EADDRNOTAVAIL;
+	card = &info->cards[info->addresses[i].card];
+	if (is_loopback(target, target->to) && !card->loopback)
+		return -EINVAL;
+	if (target->card && target->card != card->index)
+		return -ENETUNREACH;
+	target->card = card->index;
+	return 0;
+}
+
+static int find_way(struct socket *socket, void *reply, struct gb_net_way *way, struct gb_net_target *target)
+{
+	static const u8 far_v4[] = { 1 }, far_v6[] = { 0x20 }; /* 1.0.0.0 and 2000:: */
+	const bool chosen = memcmp(target->from, no_address, sizeof(no_address));
+	struct gb_net_info *info = &way->network;
+	struct gb_net_route *route;
+	bool multicast, broadcast;
+	u32 card;
+	int error;
+
+	error = ask_list(socket, info, RTM_GETLINK, reply, read_card);
+	if (!error && target->card && find_card(info, target->card, &card))
+		error = -ENODEV;
+	if (!error && chosen)
+		error = ask_list(socket, info, RTM_GETADDR, reply, read_address);
+	if (!error && chosen)
+		error = demand_source(info, target);
+	if (error)
+		return error;
+
+	/* For Linux "no address" is this machine, for Windows it is the way to all others. */
+	if (!memcmp(target->to, no_address, sizeof(no_address)))
+		memcpy(target->to, target->v6 ? far_v6 : far_v4, 1);
+	multicast = target->v6 ? target->to[0] == 0xff : ipv4_is_multicast(*(__be32 *)target->to);
+	broadcast = !target->v6 && ipv4_is_lbcast(*(__be32 *)target->to);
+	if (!multicast && !broadcast) {
+		error = ask_way(socket, info, target, RTM_F_FIB_MATCH, reply, read_route);
+		if (error || !info->route_count)
+			return error ? error : -ENETUNREACH;
+		route = &info->routes[0];
+		if (!route->local)
+			target->card = info->cards[route->card].index;
+	}
+	error = ask_way(socket, info, target, 0, reply, read_outcome);
+	if (error)
+		return error;
+	if (chosen)
+		memcpy(way->source, target->from, sizeof(way->source));
+	if (info->route_count) {
+		way->card = info->routes[0].card; /* Linux sends local packets over the loopback card */
+	} else if (broadcast) {
+		route = one_more((void **)&info->routes, 0, sizeof(*route));
+		if (!route)
+			return -ENOMEM;
+		info->route_count = 1;
+		route->card = way->card;
+		route->on_link = true;
+		route->prefix = sizeof(__be32) * BITS_PER_BYTE;
+		memcpy(route->destination, target->to, sizeof(__be32));
+	}
+	return 0;
+}
+
+int gb_net_find_way(struct gb_net_way *way, const struct gb_net_target *wanted)
+{
+	struct gb_net_target target = *wanted;
+	struct socket *socket;
+	void *reply;
+	int error;
+
+	memset(way, 0, sizeof(*way));
+	reply = kvmalloc(REPLY_SIZE, GFP_KERNEL);
+	if (!reply)
+		return -ENOMEM;
+	socket = open_route_socket();
+	error = PTR_ERR_OR_ZERO(socket);
+	if (!error) {
+		error = find_way(socket, reply, way, &target);
+		sock_release(socket);
+	}
+	kvfree(reply);
+	if (error)
+		gb_net_free(&way->network);
 	return error;
 }
 

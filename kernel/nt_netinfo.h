@@ -64,6 +64,25 @@ struct gb_net_info {
 int gb_net_read(struct gb_net_info *info, u32 lists);
 void gb_net_free(struct gb_net_info *info);
 
+/* Where a packet would go, with what the asking program demands */
+struct gb_net_target {
+	bool v6;
+	u8 to[GB_NET_ADDRESS_MAX];
+	u8 from[GB_NET_ADDRESS_MAX]; /* zero: any address of this machine */
+	u32 card;                    /* the number that Linux gave it, 0: any */
+};
+struct gb_net_way {
+	struct gb_net_info network; /* the cards and one route; none for multicast */
+	u32 card;
+	u8 source[GB_NET_ADDRESS_MAX];
+};
+
+/*
+ * Asks Linux. -ENODEV: there is no such card; -EADDRNOTAVAIL: no such address; -EINVAL: loopback from an
+ * address of another card; -ENETUNREACH: no way. Free the network after a success.
+ */
+int gb_net_find_way(struct gb_net_way *way, const struct gb_net_target *target);
+
 /* Calls back, and may sleep there, whenever one of the lists has changed. For one listener. */
 int gb_net_listen(void (*changed)(u32 lists));
 void gb_net_stop_listening(void);
