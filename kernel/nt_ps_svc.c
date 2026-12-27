@@ -23,6 +23,7 @@
 #include <linux/uaccess.h>
 #include <linux/nls.h>
 #include <linux/overflow.h>
+#include <linux/ctype.h>
 #include <linux/timex.h>
 #include <linux/sched/signal.h>
 
@@ -313,6 +314,25 @@ struct gb_ps_long_thread {
 };
 static_assert(sizeof(struct gb_ps_long_thread) == 0x88);
 
+/*
+ * What follows the threads of each entry, in class 5 too (measured on Windows 11). Task Manager shows no programs
+ * without it. Only class 148 names the user and the package.
+ */
+struct gb_ps_extension {
+	u64 disk_read_bytes, disk_written_bytes, disk_reads, disk_writes, disk_flushes;
+	u64 context_switches;
+	u32 flags, user_offset, package_offset, pad0;
+	u64 cycles[8]; /* by quality of service, the second for ordinary programs */
+	u64 energy[26];
+	u32 app_id_offset, pad1;
+	u64 shared_commit;
+	u32 job, pad2;
+	u64 sequence_number;
+};
+static_assert(sizeof(struct gb_ps_extension) == 0x170 && offsetof(struct gb_ps_extension, shared_commit) == 0x158);
+#define GB_PROCESS_IS_SYSTEM   (1U << 1) /* the classification, from bit 1 */
+#define GB_ORDINARY_CYCLES     2U
+
 #define GB_THREAD_RUNNING      2U
 #define GB_THREAD_WAITING      5U
 #define GB_WAIT_EXECUTIVE      0U
@@ -448,6 +468,7 @@ static NTSTATUS gb_ps_append_idle(struct gb_ps_snapshot *s)
 {
 	SYSTEM_PROCESS_INFORMATION pi = { };
 	struct gb_ps_long_thread row = { };
+	struct gb_ps_extension more = { };
 	u32 start = s->used, count, i;
 	NTSTATUS st;
 	u64 *idle;
@@ -465,6 +486,8 @@ static NTSTATUS gb_ps_append_idle(struct gb_ps_snapshot *s)
 		st = gb_ps_append_row(s, &row);
 	}
 	kfree(idle);
+	if (NT_SUCCESS(st))
+		st = gb_ps_append(s, &more, sizeof(more));
 	pi.NumberOfThreads = count;
 	pi.CycleTime = gb_ps_cycles(pi.KernelTime.QuadPart * GB_NS_PER_100NS);
 	pi.CreateTime.QuadPart = READ_ONCE(*(u64 *)gb_ps_field(gb_ps_system_process(),
@@ -477,7 +500,7 @@ static NTSTATUS gb_ps_append_idle(struct gb_ps_snapshot *s)
 	return st;
 }
 
-static void gb_ps_fill_usage(SYSTEM_PROCESS_INFORMATION *pi, PEPROCESS proc)
+static void gb_ps_fill_usage(SYSTEM_PROCESS_INFORMATION *pi, struct gb_ps_extension *more, PEPROCESS proc)
 {
 	struct gb_ps_job_usage used;
 	struct gb_ps_memory mem;
@@ -492,6 +515,11 @@ static void gb_ps_fill_usage(SYSTEM_PROCESS_INFORMATION *pi, PEPROCESS proc)
 	pi->WriteOperationCount.QuadPart = used.writes;
 	pi->ReadTransferCount.QuadPart = used.read_bytes;
 	pi->WriteTransferCount.QuadPart = used.written_bytes;
+	more->disk_read_bytes = used.disk_read_bytes;
+	more->disk_written_bytes = used.disk_written_bytes;
+	more->context_switches = used.context_switches;
+	more->cycles[GB_ORDINARY_CYCLES] = used.cycles;
+	more->cycles[GB_ORDINARY_CYCLES + 1] = used.cycles;
 	pi->NumberOfThreadsHighWatermark = max(gb_ps_most_threads(proc), pi->NumberOfThreads);
 	gb_ps_memory(proc, &mem);
 	pi->WorkingSetPrivateSize.QuadPart = mem.private_working_set;
@@ -502,6 +530,7 @@ static void gb_ps_fill_usage(SYSTEM_PROCESS_INFORMATION *pi, PEPROCESS proc)
 	pi->PagefileUsage = mem.commit;
 	pi->PeakPagefileUsage = mem.peak_commit;
 	pi->PrivatePageCount = mem.commit;
+	more->shared_commit = mem.shared_commit;
 }
 
 static NTSTATUS gb_ps_append_process(struct gb_ps_snapshot *s, PEPROCESS proc,
@@ -509,6 +538,7 @@ static NTSTATUS gb_ps_append_process(struct gb_ps_snapshot *s, PEPROCESS proc,
 {
 	const struct gb_ps_layout *l = &gb_ps_layout;
 	SYSTEM_PROCESS_INFORMATION pi;
+	struct gb_ps_extension more = { };
 	bool system = proc == gb_ps_system_process();
 	u32 start = s->used;
 	PETHREAD thread;
@@ -576,9 +606,13 @@ static NTSTATUS gb_ps_append_process(struct gb_ps_snapshot *s, PEPROCESS proc,
 		s->used = start;
 		return STATUS_SUCCESS;
 	}
-	if (!system)
-		gb_ps_fill_usage(&pi, proc);
-	if (chars) {
+	if (system)
+		more.flags = GB_PROCESS_IS_SYSTEM;
+	else
+		gb_ps_fill_usage(&pi, &more, proc);
+	more.sequence_number = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_sequence_number));
+	st = gb_ps_append(s, &more, sizeof(more));
+	if (NT_SUCCESS(st) && chars) {
 		pi.ImageName.Length = chars * sizeof(WCHAR);
 		pi.ImageName.MaximumLength = pi.ImageName.Length + sizeof(WCHAR);
 		pi.ImageName.Buffer = (WCHAR *)(s->base + s->used);
@@ -1137,89 +1171,115 @@ NTSTATUS gb_svc_NtTerminateThread(u64 *a)
 
 /* ---- NtQueryInformationProcess / NtSetInformationProcess ---- */
 
+#define GB_PS_PATH_CHARS 1024
+
+/* The program file as UTF-16, as a path of the volume or of drive C:. The caller frees it. */
+static WCHAR *gb_ps_image_path(PEPROCESS proc, bool win32_fmt, u32 *chars)
+{
+	static const char dev_prefix[] = "\\Device\\HarddiskVolume1\\";
+	char *raw = kmalloc(GB_PS_PATH_CHARS, GFP_KERNEL), *formatted = kmalloc(GB_PS_PATH_CHARS, GFP_KERNEL);
+	WCHAR *wide = kcalloc(GB_PS_PATH_CHARS + 1, sizeof(WCHAR), GFP_KERNEL);
+	size_t raw_len, i;
+	int n = 0;
+
+	if (!raw || !formatted || !wide)
+		goto out;
+	raw_len = gb_ps_copy_process_image_path(proc, raw, GB_PS_PATH_CHARS);
+	if (win32_fmt && !strncasecmp(raw, dev_prefix, sizeof(dev_prefix) - 1))
+		snprintf(formatted, GB_PS_PATH_CHARS, "C:\\%s", raw + (sizeof(dev_prefix) - 1));
+	else if (!win32_fmt && raw_len >= 3 && isalpha(raw[0]) && raw[1] == ':' && (raw[2] == '\\' || raw[2] == '/'))
+		snprintf(formatted, GB_PS_PATH_CHARS, "%s%s", dev_prefix, raw + 3);
+	else
+		strscpy(formatted, raw, GB_PS_PATH_CHARS);
+	for (i = 0; formatted[i]; i++)
+		if (formatted[i] == '/')
+			formatted[i] = '\\';
+	n = utf8s_to_utf16s(formatted, i, UTF16_LITTLE_ENDIAN, (wchar_t *)wide, GB_PS_PATH_CHARS);
+out:
+	kfree(raw);
+	kfree(formatted);
+	if (n <= 0) {
+		kfree(wide);
+		return NULL;
+	}
+	*chars = n;
+	return wide;
+}
+
 static NTSTATUS gb_ps_query_image_name(PEPROCESS proc, bool win32_fmt,
 				       u64 buf_ptr, u32 buf_len, u64 ret_ptr)
 {
-	static const char dev_prefix[] = "\\Device\\HarddiskVolume1\\";
-	char *raw, *formatted;
-	WCHAR *wbuf = NULL;
-	size_t raw_len, fmt_len, i;
-	u32 str_bytes, needed;
+	u32 chars, bytes, needed;
 	UNICODE_STRING us;
+	WCHAR *name;
 	NTSTATUS st;
 
-	raw = kmalloc(1024, GFP_KERNEL);
-	formatted = kmalloc(1024, GFP_KERNEL);
-	if (!raw || !formatted) {
-		kfree(raw);
-		kfree(formatted);
-		return STATUS_NO_MEMORY;
-	}
-
-	raw_len = gb_ps_copy_process_image_path(proc, raw, 1024);
-	if (raw_len == 0) {
-		kfree(raw);
-		kfree(formatted);
+	name = gb_ps_image_path(proc, win32_fmt, &chars);
+	if (!name)
 		return STATUS_NOT_IMPLEMENTED;
-	}
-
-	if (win32_fmt) {
-		if (!strncasecmp(raw, dev_prefix, sizeof(dev_prefix) - 1))
-			snprintf(formatted, 1024, "C:\\%s", raw + (sizeof(dev_prefix) - 1));
-		else
-			strscpy(formatted, raw, 1024);
-	} else {
-		if (raw_len >= 3 && ((raw[0] >= 'A' && raw[0] <= 'Z') ||
-				     (raw[0] >= 'a' && raw[0] <= 'z')) &&
-		    raw[1] == ':' && (raw[2] == '\\' || raw[2] == '/'))
-			snprintf(formatted, 1024, "%s%s", dev_prefix, raw + 3);
-		else
-			strscpy(formatted, raw, 1024);
-	}
-	for (i = 0; formatted[i]; i++) {
-		if (formatted[i] == '/')
-			formatted[i] = '\\';
-	}
-	fmt_len = strlen(formatted);
-	str_bytes = (u32)(fmt_len * sizeof(WCHAR));
-	needed = (u32)(sizeof(UNICODE_STRING) + str_bytes + sizeof(WCHAR));
-
+	bytes = chars * sizeof(WCHAR);
+	needed = sizeof(us) + bytes + sizeof(WCHAR);
+	us.Length = (USHORT)bytes;
+	us.MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
+	us.Buffer = (WCHAR *)(uintptr_t)(buf_ptr + sizeof(us));
 	st = gb_ps_write_u32_user(ret_ptr, needed);
-	if (!NT_SUCCESS(st))
-		goto out;
-	if (buf_len < needed) {
+	if (NT_SUCCESS(st) && buf_len < needed)
 		st = STATUS_INFO_LENGTH_MISMATCH;
-		goto out;
-	}
-	if (!buf_ptr) {
+	if (NT_SUCCESS(st) &&
+	    (!buf_ptr || copy_to_user(u64_to_user_ptr(buf_ptr), &us, sizeof(us)) ||
+	     copy_to_user(u64_to_user_ptr(buf_ptr + sizeof(us)), name, bytes + sizeof(WCHAR))))
 		st = STATUS_ACCESS_VIOLATION;
-		goto out;
+	kfree(name);
+	return st;
+}
+
+/*
+ * SystemProcessIdInformation: the program file of a process by its number, without the right to open it. Task
+ * Manager asks this way. The answers to wrong questions are those of Windows 11.
+ */
+NTSTATUS gb_ps_query_name_by_id(const u64 *a)
+{
+	struct {
+		u64 process;
+		UNICODE_STRING name;
+	} ask;
+	PEPROCESS proc;
+	WCHAR *name = NULL;
+	u32 chars = 0, bytes;
+	NTSTATUS st;
+
+	if ((u32)a[2] != sizeof(ask)) {
+		st = gb_ps_write_u32_user(a[3], sizeof(ask));
+		return NT_SUCCESS(st) ? STATUS_INFO_LENGTH_MISMATCH : st;
 	}
-
-	wbuf = kcalloc(fmt_len + 1, sizeof(WCHAR), GFP_KERNEL);
-	if (!wbuf) {
-		st = STATUS_NO_MEMORY;
-		goto out;
+	if (copy_from_user(&ask, u64_to_user_ptr(a[1]), sizeof(ask)))
+		return STATUS_ACCESS_VIOLATION;
+	if (ask.name.Length || ask.name.MaximumLength % sizeof(WCHAR))
+		return STATUS_INVALID_PARAMETER;
+	proc = gb_ps_lookup_process((HANDLE)(uintptr_t)(ask.process & ~3ULL));
+	if (!proc)
+		return STATUS_INVALID_CID;
+	if (proc != gb_ps_system_process()) {
+		if (READ_ONCE(*(u64 *)gb_ps_field(proc, gb_ps_layout.eprocess_peb)))
+			name = gb_ps_image_path(proc, false, &chars);
+		if (!name) { /* a program of Linux */
+			gb_ps_dereference(proc);
+			return STATUS_INVALID_CID;
+		}
 	}
-	for (i = 0; i < fmt_len; i++)
-		wbuf[i] = (u8)formatted[i];
-	wbuf[fmt_len] = 0;
+	gb_ps_dereference(proc);
 
-	us.Length = (USHORT)str_bytes;
-	us.MaximumLength = (USHORT)(str_bytes + sizeof(WCHAR));
-	us.Buffer = (WCHAR *)(uintptr_t)(buf_ptr + sizeof(UNICODE_STRING));
-
-	if (copy_to_user((void __user *)(uintptr_t)buf_ptr, &us, sizeof(us)) ||
-	    copy_to_user((void __user *)(uintptr_t)(buf_ptr + sizeof(UNICODE_STRING)),
-			 wbuf, str_bytes + sizeof(WCHAR)))
-		st = STATUS_ACCESS_VIOLATION;
+	bytes = chars * sizeof(WCHAR);
+	st = STATUS_SUCCESS;
+	if (name && ask.name.MaximumLength < bytes + sizeof(WCHAR))
+		st = STATUS_INFO_LENGTH_MISMATCH;
 	else
-		st = STATUS_SUCCESS;
-
-out:
-	kfree(wbuf);
-	kfree(raw);
-	kfree(formatted);
+		ask.name.Length = (USHORT)bytes;
+	ask.name.MaximumLength = (USHORT)(name ? bytes + sizeof(WCHAR) : 0);
+	if (copy_to_user(u64_to_user_ptr(a[1]), &ask, sizeof(ask)) || !NT_SUCCESS(gb_ps_write_u32_user(a[3], sizeof(ask))) ||
+	    (NT_SUCCESS(st) && name && copy_to_user((void __user *)ask.name.Buffer, name, bytes + sizeof(WCHAR))))
+		st = STATUS_ACCESS_VIOLATION;
+	kfree(name);
 	return st;
 }
 

@@ -340,7 +340,7 @@ static void gb_ps_list_remove(LIST_ENTRY *entry)
 	entry->Blink = entry;
 }
 
-static u64 gb_ps_nt_time_now(void)
+u64 gb_ps_nt_time_now(void)
 {
 	return ktime_get_real_ns() / GB_PS_NS_PER_100NS + GB_PS_NT_EPOCH_BIAS_100NS;
 }

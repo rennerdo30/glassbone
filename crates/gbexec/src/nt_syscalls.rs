@@ -1795,7 +1795,8 @@ fn drive_c_dir() -> PathBuf {
 }
 
 /// Win32 name of a host file as Windows code sees it: the sysroot is `C:\Windows`, the
-/// writable drive_c is `C:\`, and the rest of the Linux tree is `Z:\`.
+/// writable drive_c and the system image around the sysroot are `C:\`, and the rest of the
+/// Linux tree is `Z:\`.
 fn host_path_to_win32(host: &str, windows_root: Option<&Path>, drive_c: &Path) -> String {
     let strip = |root: &Path| -> Option<String> {
         let r = root.to_string_lossy();
@@ -1807,7 +1808,14 @@ fn host_path_to_win32(host: &str, windows_root: Option<&Path>, drive_c: &Path) -
     if let Some(rest) = windows_root.and_then(strip) {
         return format!("C:\\Windows{rest}");
     }
-    if let Some(rest) = strip(drive_c) {
+    let image = windows_root
+        .filter(|root| {
+            root.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Windows"))
+        })
+        .and_then(Path::parent)
+        .filter(|image| image.parent().is_some());
+    if let Some(rest) = strip(drive_c).or_else(|| image.and_then(strip)) {
         return format!("C:{}", if rest.is_empty() { "\\" } else { &rest });
     }
     format!("Z:{}", host.replace('/', "\\"))
@@ -10717,7 +10725,16 @@ mod nt_core_tests {
         );
         assert_eq!(
             host_path_to_win32("/srv/sysroot/WindowsApps/x.exe", Some(root), drive_c),
-            "Z:\\srv\\sysroot\\WindowsApps\\x.exe"
+            "C:\\WindowsApps\\x.exe"
+        );
+        // A sysroot of another name, or at the top of the tree, has no image around it.
+        assert_eq!(
+            host_path_to_win32("/srv/x.exe", Some(Path::new("/srv/sysroot")), drive_c),
+            "Z:\\srv\\x.exe"
+        );
+        assert_eq!(
+            host_path_to_win32("/usr/x.exe", Some(Path::new("/Windows")), drive_c),
+            "Z:\\usr\\x.exe"
         );
         assert_eq!(
             host_path_to_win32("/opt/steam/steam.exe", None, drive_c),

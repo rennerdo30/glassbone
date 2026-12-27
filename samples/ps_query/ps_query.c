@@ -18,6 +18,7 @@
 
 #include "glassbone_uapi.h"
 
+#define EXTENSION 0x170 /* behind the threads of each entry */
 #define MISMATCH ((int32_t)0xc0000004)
 #define FAULT ((int32_t)0xc0000005)
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
@@ -138,7 +139,7 @@ static void snapshot(int registered, uint64_t child, uint64_t worker_tid, uint32
 		name_cap = u32_at(p + 0x38) >> 16;
 		name = u64_at(p + 0x40);
 		if (!pid) { /* a thread for each processor, and no name */
-			CHECK(!offset && !ppid && !name && !name_len);
+			CHECK(!offset && !ppid && !name && !name_len && bytes == 0x100 + 0x50 * count + EXTENSION);
 			CHECK(count == (uint32_t)sysconf(_SC_NPROCESSORS_ONLN));
 			for (uint32_t i = 0; i < count; i++)
 				CHECK(!u64_at(p + 0x100 + 0x50 * i + 0x28));
@@ -146,8 +147,9 @@ static void snapshot(int registered, uint64_t child, uint64_t worker_tid, uint32
 			offset += bytes;
 			continue;
 		}
-		CHECK(name == (uintptr_t)(p + 0x100 + 0x50 * count));
-		CHECK(name_cap == name_len + 2 && name_cap <= bytes - 0x100 - 0x50 * count);
+		CHECK(name == (uintptr_t)(p + 0x100 + 0x50 * count + EXTENSION));
+		CHECK(u64_at(p + 0x100 + 0x50 * count + 0x168)); /* the number of the program since the start */
+		CHECK(name_cap == name_len + 2 && name_cap <= bytes - 0x100 - 0x50 * count - EXTENSION);
 		CHECK(!memcmp((void *)(uintptr_t)(name + name_len), "\0", 2));
 		for (uint32_t i = 0; i < count; i++) {
 			const uint8_t *t = p + 0x100 + 0x50 * i;

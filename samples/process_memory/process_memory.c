@@ -326,6 +326,13 @@ static void process_list(void)
 	check(field32(e, 0x14) >= 2 && field32(e, 0x04) == 1, "with its threads and the most at one time");
 	check(field(e, 0x18) && field(e, 0x28) && field32(e, 0x80), "with cycles, time and page faults");
 	check(!field(e, 0x68), "the short list has no key");
+	{
+		const uint8_t *more = e + 0x100 + 0x50 * field32(e, 0x04);
+
+		check(field(e, 0x40) == (uintptr_t)more + 0x170, "a block for the disk and other things comes before the name");
+		check(field(more, 0x28) && field(more, 0x50) && !field(more, 0x30), "context switches and cycles are in it");
+		check(field(more, 0x158) == field(c, 0x68) && field(more, 0x168), "and shared memory and the number of the program");
+	}
 
 	e = entry_of(5, 0);
 	threads = e ? field32(e, 4) : 0;
@@ -349,6 +356,46 @@ static void process_list(void)
 	check(e && field(e, 0x100 + 0x30) == (uint64_t)getpid() * 4, "and there is the thread");
 	check(!entry_of(148, 4) && call("NtQuerySystemInformation", 148, (uintptr_t)list, sizeof(list), 0, 0, 0, 0, 0, 0, 0) ==
 		      ACCESS_DENIED, "the list with tokens is for administrators");
+}
+
+struct name_question {
+	uint64_t process;
+	uint16_t length, room;
+	uint32_t pad;
+	uint64_t text;
+};
+
+static uint32_t name_of(uint64_t pid, uint16_t length, uint16_t room, uint16_t *text, struct name_question *q, uint32_t size)
+{
+	uint32_t got = 0;
+
+	*q = (struct name_question){ .process = pid, .length = length, .room = room, .text = (uintptr_t)text };
+	return call("NtQuerySystemInformation", 0x58, (uintptr_t)q, size, (uintptr_t)&got, 0, 0, 0, 0, 0, 0);
+}
+
+static void names(void)
+{
+	static const char expected[] = "\\Device\\HarddiskVolume1\\test\\process_memory.exe";
+	const uint16_t bytes = 2 * (sizeof(expected) - 1);
+	const uint64_t own = (uint64_t)getpid() * 4;
+	struct name_question q;
+	uint16_t text[300];
+	uint32_t i;
+
+	check(!name_of(own, 0, 598, text, &q, 24) && q.length == bytes && q.room == bytes + 2, "the program file by the number");
+	for (i = 0; i < sizeof(expected) && text[i] == (uint8_t)expected[i]; i++)
+		;
+	check(i == sizeof(expected), "is the one of this program");
+	check(!name_of(own + 1, 0, 598, text, &q, 24) && q.length == bytes, "the lowest bits do not matter");
+	check(name_of(own, 0, 20, text, &q, 24) == LENGTH_MISMATCH && !q.length && q.room == bytes + 2, "too little room says how much it takes");
+	check(name_of(own, 4, 598, text, &q, 24) == 0xc000000dU && name_of(own, 0, 599, text, &q, 24) == 0xc000000dU,
+	      "the text has to be empty and even");
+	check(name_of(own, 0, 598, NULL, &q, 24) == 0xc0000005U, "without a buffer it fails");
+	check(name_of(own, 0, 598, text, &q, 16) == LENGTH_MISMATCH && name_of(own, 0, 598, text, &q, 32) == LENGTH_MISMATCH,
+	      "the question has one size");
+	check(name_of(0, 0, 598, text, &q, 24) == 0xc000000bU && name_of(0x7ffffffc, 0, 598, text, &q, 24) == 0xc000000bU,
+	      "nobody has these numbers");
+	check(!name_of(4, 0, 598, text, &q, 24) && !q.length && !q.room, "the kernel has no program file");
 }
 
 static void ended_program(void)
@@ -420,6 +467,7 @@ int main(void)
 	sections();
 	times();
 	process_list();
+	names();
 	ended_program();
 	printf("process_memory: %d passed, %d failed\n", passed, failed);
 	return failed != 0;

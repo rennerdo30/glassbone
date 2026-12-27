@@ -575,6 +575,8 @@ NTSTATUS gb_svc_NtQuerySystemInformation(const u64 *a)
 			need = 2 * sizeof(u64);
 		}
 		break;
+	case 0x58: /* SystemProcessIdInformation */
+		return gb_ps_query_name_by_id(a);
 	case 0x5a: /* SystemBootEnvironmentInformation */
 		data = &gb_boot_env;
 		need = sizeof(gb_boot_env);

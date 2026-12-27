@@ -618,6 +618,9 @@ the moment of the question. The layouts and the refusals are measured on Windows
   time, faults and I/O of all threads, those that have ended too, and at the end of a program what it had used and
   the most memory that it had (`samples/process_memory`). The first entry of the list is the idle time of each
   processor, and the threads of `System` are those of the Linux kernel.
+- Behind the threads of each program the list has a block with its disk use, context switches, processor cycles and
+  shared memory (classes 5 and 57). Task Manager's list of apps is empty without it. Class 88 tells the file of a
+  program by its number (`samples/ps_query`).
 - The commit limit is what is committed plus what there is to back more, because Linux promises more memory than it
   has. Task Manager warns of little memory near the limit, and that is then so.
 
