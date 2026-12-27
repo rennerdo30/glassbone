@@ -279,6 +279,7 @@ const REG_RSP: usize = 15;
 const REG_RIP: usize = 16;
 const REG_EFL: usize = 17;
 const REG_ERR: usize = 19;
+const REG_TRAPNO: usize = 20;
 const REG_CR2: usize = 22;
 
 #[repr(C)]
@@ -862,6 +863,54 @@ unsafe fn is_privileged_x86_instruction(rip: u64, is_64: bool) -> bool {
     false
 }
 
+/// SIGBUS comes for two reasons: a misaligned access, if a program has asked for the check, and a
+/// page of a mapped file that cannot be read, for example behind the end of the file. For the second
+/// one Windows tells the kind of access, the address and the status of the read. SQLite, for one,
+/// handles it and goes on.
+fn bus_error_exception(uc: &UContext, address: u64, kind: u64) -> (u32, u32, u64, u64) {
+    const TRAP_ALIGNMENT_CHECK: i64 = 17;
+    const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
+    if uc.uc_mcontext.gregs[REG_TRAPNO] == TRAP_ALIGNMENT_CHECK {
+        (STATUS_DATATYPE_MISALIGNMENT, 0, 0, 0)
+    } else {
+        (STATUS_IN_PAGE_ERROR, 3, kind, address)
+    }
+}
+const STATUS_IN_PAGE_ERROR: u32 = 0xC000_0006;
+const STATUS_END_OF_FILE: u32 = 0xC000_0011;
+
+/// Tells which file it was: such an error should not happen, because Windows does not let anybody
+/// shorten a mapped file.
+fn report_in_page_error(address: u64, rip: u64) {
+    const MAX_REPORTS: u32 = 8;
+    static REPORTS: AtomicU32 = AtomicU32::new(0);
+    if REPORTS.fetch_add(1, Ordering::Relaxed) >= MAX_REPORTS {
+        return;
+    }
+    let maps = fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let mapping = maps.lines().find(|line| {
+        line.split_once(' ')
+            .and_then(|(range, _)| range.split_once('-'))
+            .and_then(|(from, to)| {
+                let from = u64::from_str_radix(from, 16).ok()?;
+                Some((from..u64::from_str_radix(to, 16).ok()?).contains(&address))
+            })
+            .unwrap_or(false)
+    });
+    let place = nt_syscalls::find_image_for_addr(rip)
+        .map(|(name, base, _)| {
+            let short = name.rsplit(['/', '\\']).next().unwrap_or(&name);
+            format!("{short}+{:#x}", rip - base)
+        })
+        .unwrap_or_else(|| format!("{rip:#x}"));
+    let _ = writeln!(
+        std::io::stderr(),
+        "[gbexec-proc] {}: no page at {address:#x} for {place}, in {}",
+        std::process::id(),
+        mapping.unwrap_or("no mapping")
+    );
+}
+
 unsafe extern "C" fn gb_crash_handler(
     sig: i32,
     _info: *mut c_void,
@@ -946,7 +995,11 @@ unsafe extern "C" fn gb_crash_handler(
                 }
                 SIGILL => (0xC000_001Du32, rip as u32, 0u32, 0u32, 0u32),
                 SIGFPE => (0xC000_0094u32, rip as u32, 0u32, 0u32, 0u32),
-                SIGBUS => (0x8000_0002u32, rip as u32, 0u32, 0u32, 0u32),
+                SIGBUS => {
+                    let (code, parameters, kind, address) =
+                        bus_error_exception(uc, cr2, (err >> 1) & 1);
+                    (code, rip as u32, parameters, kind as u32, address as u32)
+                }
                 5 => {
                     let is_int3 = rip > 0x1000 && unsafe { *((rip - 1) as *const u8) == 0xCC };
                     if is_int3 {
@@ -995,6 +1048,9 @@ unsafe extern "C" fn gb_crash_handler(
                     w32(er, 0x10, num_params);
                     w32(er, 0x14, p0);
                     w32(er, 0x18, p1);
+                    if exc_code == STATUS_IN_PAGE_ERROR {
+                        w32(er, 0x1C, STATUS_END_OF_FILE);
+                    }
 
                     // WOW64_CONTEXT (0x2CC bytes)
                     let c32 = ctx32_va as usize as *mut u8;
@@ -1249,7 +1305,14 @@ unsafe extern "C" fn gb_crash_handler(
                 }
                 SIGILL => (0xC000_001Du32, 0u32, rip, 0u32, 0u64, 0u64),
                 SIGFPE => (0xC000_0094u32, 0u32, rip, 0u32, 0u64, 0u64),
-                SIGBUS => (0x8000_0002u32, 0u32, rip, 0u32, 0u64, 0u64),
+                SIGBUS => {
+                    let (code, parameters, kind, address) =
+                        bus_error_exception(uc, cr2, (err >> 1) & 1);
+                    if code == STATUS_IN_PAGE_ERROR {
+                        report_in_page_error(address, rip);
+                    }
+                    (code, 0u32, rip, parameters, kind, address)
+                }
                 5 => {
                     let is_int3 = rip > 0x1000 && unsafe { *((rip - 1) as *const u8) == 0xCC };
                     if is_int3 {
@@ -1336,6 +1399,9 @@ unsafe extern "C" fn gb_crash_handler(
                 w32(er, 0x18, num_params);
                 w64(er, 0x20, p0);
                 w64(er, 0x28, p1);
+                if exc_code == STATUS_IN_PAGE_ERROR {
+                    w64(er, 0x30, u64::from(STATUS_END_OF_FILE));
+                }
                 // x64 MACHINE_FRAME at [sp + 0x590] for RtlUnwindEx -> KiUserExceptionDispatcher
                 w64(mf, 0x00, exc_addr);
                 w64(mf, 0x08, 0x0033);
