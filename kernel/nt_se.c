@@ -49,6 +49,7 @@
 
 /* Well-known privilege LUIDs */
 #define GB_SE_ASSIGN_PRIMARY_PRIVILEGE 3ULL
+#define GB_SE_CREATE_TOKEN_PRIVILEGE   2ULL
 #define GB_SE_TCB_PRIVILEGE            7ULL
 #define GB_SE_SECURITY_PRIVILEGE       8ULL
 #define GB_SE_TAKE_OWNERSHIP_PRIVILEGE 9ULL
@@ -236,6 +237,8 @@ static const u8 gb_sid_creator_owner[12] = {
 };
 
 #define GB_ANONYMOUS_LOGON_LUID 0x3E6ULL
+#define GB_SYSTEM_LOGON_LUID 0x3E7ULL
+#define GB_DEFAULT_USER_LOGON_LUID 0x10000ULL /* of programs that run without a sign-in */
 #define GB_SE_MAX_LOWBOX_HANDLES 64U
 
 #define GB_GROUP_ON (GB_SE_GROUP_MANDATORY | GB_SE_GROUP_ENABLED_BY_DEFAULT | GB_SE_GROUP_ENABLED)
@@ -333,6 +336,7 @@ struct gb_se_token {
 	struct rw_semaphore lock;
 	u64 token_id;
 	u64 auth_id;
+	struct gb_se_logon *logon; /* of this id */
 	u64 modified_id;
 	/* Kernel-issued ParentTokenId (NT _TOKEN.ParentTokenId) tracks filtered
 	 * and LowBox children across privilege/DACL adjustments and duplication.
@@ -343,7 +347,6 @@ struct gb_se_token {
 	u32 token_type;
 	u32 impersonation_level;
 	u32 session_id;
-	u32 elevation_type;
 	u32 elevated;
 	u32 mandatory_policy;
 	u32 is_restricted;
@@ -374,7 +377,6 @@ struct gb_se_token {
 	u32 privilege_count;
 	PVOID *lowbox_objects;
 	u32 lowbox_object_count;
-	PVOID linked_token;
 	WCHAR *bno_isolation_prefix;
 	u16 bno_isolation_prefix_bytes;
 	u8 *default_dacl;
@@ -570,6 +572,121 @@ static NTSTATUS gb_se_build_default_dacl(const struct gb_se_sid *user, u8 **out_
 	return STATUS_SUCCESS;
 }
 
+/* ---- Logon sessions ---- */
+
+/*
+ * The tokens that one sign-in leads to. An administrator signs in twice, with all rights and without
+ * them, and each of the two sessions knows the other one. That is why every copy of a token has another
+ * half, and why the pair lasts as long as anybody uses a token of either session.
+ */
+struct gb_se_logon {
+	struct list_head node;
+	u64 luid;
+	u32 tokens;                /* that belong to it, including the next one */
+	struct gb_se_token *token; /* stands for this half of a pair: a copy that nobody else has */
+	struct gb_se_logon *half;  /* the other one, or NULL */
+};
+
+static LIST_HEAD(gb_se_logons);
+static DEFINE_SPINLOCK(gb_se_logon_lock);
+
+static NTSTATUS gb_se_join_logon(struct gb_se_token *tok, u64 luid)
+{
+	struct gb_se_logon *fresh = kzalloc(sizeof(*fresh), GFP_KERNEL), *s;
+	unsigned long flags;
+
+	if (!fresh)
+		return STATUS_NO_MEMORY;
+	fresh->luid = luid;
+	spin_lock_irqsave(&gb_se_logon_lock, flags);
+	list_for_each_entry(s, &gb_se_logons, node)
+		if (s->luid == luid)
+			break;
+	if (list_entry_is_head(s, &gb_se_logons, node)) {
+		s = fresh;
+		fresh = NULL;
+		list_add_tail(&s->node, &gb_se_logons);
+	}
+	s->tokens++;
+	spin_unlock_irqrestore(&gb_se_logon_lock, flags);
+	kfree(fresh);
+	tok->logon = s;
+	tok->auth_id = luid;
+	return STATUS_SUCCESS;
+}
+
+/* The caller holds the lock and gives up the two references afterwards. */
+static void gb_se_part_logons(struct gb_se_logon *s, struct gb_se_token *gone[2])
+{
+	struct gb_se_logon *half = s->half;
+
+	gone[0] = s->token;
+	gone[1] = half->token;
+	s->token = half->token = NULL;
+	s->half = half->half = NULL;
+}
+
+static void gb_se_put_tokens(struct gb_se_token **tokens, u32 count)
+{
+	while (count--)
+		if (tokens[count])
+			gb_ob_dereference(tokens[count]);
+}
+
+static void gb_se_leave_logon(struct gb_se_token *tok)
+{
+	struct gb_se_logon *s = tok->logon;
+	struct gb_se_token *gone[2] = { };
+	unsigned long flags;
+
+	if (!s)
+		return;
+	spin_lock_irqsave(&gb_se_logon_lock, flags);
+	s->tokens--;
+	/* Only the two that stand for the halves are left. */
+	if (s->half && s->tokens == 1 && s->half->tokens == 1)
+		gb_se_part_logons(s, gone);
+	if (s->tokens)
+		s = NULL;
+	else
+		list_del(&s->node);
+	spin_unlock_irqrestore(&gb_se_logon_lock, flags);
+	kfree(s);
+	gb_se_put_tokens(gone, ARRAY_SIZE(gone));
+}
+
+/* The token that stands for the other half, referenced, or NULL */
+static struct gb_se_token *gb_se_other_half(const struct gb_se_token *tok)
+{
+	struct gb_se_token *other = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_se_logon_lock, flags);
+	if (tok->logon && tok->logon->half) {
+		other = tok->logon->half->token;
+		gb_ob_reference(other);
+	}
+	spin_unlock_irqrestore(&gb_se_logon_lock, flags);
+	return other;
+}
+
+/* TOKEN_ELEVATION_TYPE */
+#define GB_ELEVATION_DEFAULT 1U /* no other half */
+#define GB_ELEVATION_FULL    2U
+#define GB_ELEVATION_LIMITED 3U
+
+static u32 gb_se_elevation_type(const struct gb_se_token *tok)
+{
+	u32 type = GB_ELEVATION_DEFAULT;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_se_logon_lock, flags);
+	if (tok->logon && tok->logon->half)
+		type = READ_ONCE(tok->logon->token->elevated) ? GB_ELEVATION_FULL : GB_ELEVATION_LIMITED;
+	spin_unlock_irqrestore(&gb_se_logon_lock, flags);
+	return type;
+}
+
 /* ---- Token object lifecycle ---- */
 
 static void gb_se_token_delete(PVOID object)
@@ -581,8 +698,7 @@ static void gb_se_token_delete(PVOID object)
 		if (tok->lowbox_objects && tok->lowbox_objects[i])
 			gb_ob_unpin_object_handle(tok->lowbox_objects[i]);
 	kfree(tok->lowbox_objects);
-	if (tok->linked_token)
-		gb_ob_dereference(tok->linked_token);
+	gb_se_leave_logon(tok);
 	kfree(tok->bno_isolation_prefix);
 	kfree(tok->groups);
 	kfree(tok->capabilities);
@@ -612,7 +728,6 @@ static NTSTATUS gb_se_alloc_token(struct gb_se_token **out)
 	tok->expiration_time = S64_MAX;
 	tok->token_type = GB_TOKEN_PRIMARY;
 	tok->impersonation_level = GB_SEC_ANONYMOUS;
-	tok->elevation_type = 2; /* TokenElevationTypeFull */
 	tok->elevated = 1;
 	tok->mandatory_policy = 1; /* TOKEN_MANDATORY_POLICY_NO_WRITE_UP */
 	memcpy(tok->source_name, "*SYSTEM*", 8);
@@ -620,11 +735,6 @@ static NTSTATUS gb_se_alloc_token(struct gb_se_token **out)
 	*out = tok;
 	return STATUS_SUCCESS;
 }
-
-/* TOKEN_ELEVATION_TYPE */
-#define GB_ELEVATION_DEFAULT 1U /* no linked token */
-#define GB_ELEVATION_FULL    2U
-#define GB_ELEVATION_LIMITED 3U
 
 /*
  * Whether a new token is elevated: it is LocalSystem's, or it has one of the groups or
@@ -697,15 +807,18 @@ static NTSTATUS gb_se_create_builtin_token(bool system, struct gb_se_token **out
 	st = gb_se_alloc_token(&tok);
 	if (!NT_SUCCESS(st))
 		return st;
+	st = gb_se_join_logon(tok, system ? GB_SYSTEM_LOGON_LUID : GB_DEFAULT_USER_LOGON_LUID);
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(tok);
+		return st;
+	}
 
 	if (system) {
 		gb_se_sid_set(&tok->user, gb_sid_local_system, sizeof(gb_sid_local_system));
 		gb_se_sid_set(&tok->owner, gb_sid_administrators, sizeof(gb_sid_administrators));
 		gb_se_sid_set(&tok->primary_group, gb_sid_local_system,
 			      sizeof(gb_sid_local_system));
-		tok->auth_id = 0x3E7ULL; /* SYSTEM_LUID */
 		tok->session_id = GB_PS_SYSTEM_SESSION;
-		tok->elevation_type = 1; /* TokenElevationTypeDefault (non-split SYSTEM token) */
 		pinits = gb_local_system_privs;
 		pcount = ARRAY_SIZE(gb_local_system_privs);
 	} else {
@@ -713,7 +826,6 @@ static NTSTATUS gb_se_create_builtin_token(bool system, struct gb_se_token **out
 		gb_se_sid_set(&tok->owner, gb_sid_default_user, sizeof(gb_sid_default_user));
 		gb_se_sid_set(&tok->primary_group, gb_sid_default_user,
 			      sizeof(gb_sid_default_user));
-		tok->auth_id = 0x00010000ULL;
 		tok->session_id = GB_PS_INTERACTIVE_SESSION;
 		pinits = gb_admin_privs;
 		pcount = ARRAY_SIZE(gb_admin_privs);
@@ -818,15 +930,19 @@ static NTSTATUS gb_se_duplicate_token_obj(struct gb_se_token *src, u32 new_type,
 	if (!NT_SUCCESS(st))
 		return st;
 
+	st = gb_se_join_logon(dst, src->auth_id);
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(dst);
+		return st;
+	}
+
 	down_read(&src->lock);
 	dst->parent_token_id = restricting ? src->token_id : src->parent_token_id;
-	dst->auth_id = src->auth_id;
 	dst->origin_luid = src->origin_luid;
 	dst->expiration_time = src->expiration_time;
 	dst->token_type = new_type;
 	dst->impersonation_level = (new_type == GB_TOKEN_IMPERSONATION) ? new_level : 0;
 	dst->session_id = src->session_id;
-	dst->elevation_type = src->elevation_type;
 	dst->elevated = src->elevated;
 	dst->mandatory_policy = src->mandatory_policy;
 	dst->is_restricted = src->is_restricted;
@@ -850,10 +966,6 @@ static NTSTATUS gb_se_duplicate_token_obj(struct gb_se_token *src, u32 new_type,
 	memcpy(dst->source_name, src->source_name, sizeof(dst->source_name));
 	dst->source_id = src->source_id;
 	dst->attrs = gb_se_attrs_get(src->attrs);
-	if (src->linked_token) {
-		gb_ob_reference(src->linked_token);
-		dst->linked_token = src->linked_token;
-	}
 	if (src->bno_isolation_prefix && src->bno_isolation_prefix_bytes > 0) {
 		dst->bno_isolation_prefix = kmemdup(src->bno_isolation_prefix,
 						    src->bno_isolation_prefix_bytes + sizeof(WCHAR),
@@ -3016,7 +3128,7 @@ NTSTATUS gb_se_query_information_kernel(PVOID token, u32 info_class,
 		*(u32 *)out_info = tok->sandbox_inert;
 		break;
 	case GB_TOKEN_INFO_ELEVATION_TYPE:
-		*(u32 *)out_info = tok->elevation_type;
+		*(u32 *)out_info = gb_se_elevation_type(tok);
 		break;
 	case GB_TOKEN_INFO_ELEVATION:
 		*(u32 *)out_info = tok->elevated;
@@ -3888,6 +4000,7 @@ static NTSTATUS gb_se_create_token_common(const u64 *a, bool is_ex)
 	bool has_sqos = false;
 	struct gb_sqos_u sqos;
 	HANDLE h = NULL;
+	u64 auth_id;
 	NTSTATUS st;
 
 	if (!out_ptr || !auth_id_ptr || !user_ptr)
@@ -3908,11 +4021,13 @@ static NTSTATUS gb_se_create_token_common(const u64 *a, bool is_ex)
 		(has_sqos ? sqos.impersonation_level : GB_SEC_IMPERSONATION) : 0;
 	tok->session_id = GB_PS_SYSTEM_SESSION;
 
-	if (copy_from_user(&tok->auth_id, (const void __user *)(uintptr_t)auth_id_ptr,
-			   sizeof(tok->auth_id))) {
+	if (copy_from_user(&auth_id, (const void __user *)(uintptr_t)auth_id_ptr, sizeof(auth_id))) {
 		st = STATUS_ACCESS_VIOLATION;
 		goto err;
 	}
+	st = gb_se_join_logon(tok, auth_id);
+	if (!NT_SUCCESS(st))
+		goto err;
 	if (exp_ptr && copy_from_user(&tok->expiration_time,
 				      (const void __user *)(uintptr_t)exp_ptr,
 				      sizeof(tok->expiration_time))) {
@@ -4014,9 +4129,7 @@ static NTSTATUS gb_se_create_token_common(const u64 *a, bool is_ex)
 	}
 
 	gb_se_derive_integrity(tok);
-	/* winlogon asks a split token for its other half, and fails the sign-in without one. */
 	tok->elevated = gb_se_grants_elevation(tok);
-	tok->elevation_type = GB_ELEVATION_DEFAULT;
 
 	st = gb_ob_create_handle(tok, access ? access : GB_TOKEN_ALL_ACCESS,
 				 handle_attrs & GB_OBJ_INHERIT, &h);
@@ -4083,10 +4196,8 @@ NTSTATUS gb_svc_NtFilterToken(const u64 *a)
 
 	if (flags & GB_FILTER_SANDBOX_INERT)
 		dst->sandbox_inert = 1;
-	if (flags & GB_FILTER_LUA_TOKEN) {
+	if (flags & GB_FILTER_LUA_TOKEN)
 		dst->elevated = 0;
-		dst->elevation_type = 3; /* TokenElevationTypeLimited */
-	}
 	if (restr_cnt > 0 || disable_cnt > 0 || (flags & GB_FILTER_WRITE_RESTRICTED))
 		dst->is_restricted = 1;
 	if (flags & GB_FILTER_WRITE_RESTRICTED) {
@@ -4275,7 +4386,6 @@ NTSTATUS gb_svc_NtCreateLowBoxToken(const u64 *a)
 	dst->app_container_sid = pkg_sid;
 	dst->app_container_number = (u32)atomic_inc_return(&gb_se_ac_num_seq);
 	dst->elevated = 0;
-	dst->elevation_type = 3; /* TokenElevationTypeLimited */
 
 	/* Drop integrity level to Low (S-1-16-4096) */
 	gb_se_sid_set(&dst->integrity, gb_sid_label_low, sizeof(gb_sid_label_low));
@@ -4576,6 +4686,71 @@ static NTSTATUS gb_se_out_groups_and_privs(bool is_kernel, u64 out_ptr, u32 len,
 	return st;
 }
 
+static NTSTATUS gb_se_pair_logons(struct gb_se_token *a, struct gb_se_token *b)
+{
+	struct gb_se_token *own[2] = { }, *gone[4] = { };
+	unsigned long flags;
+	NTSTATUS st;
+
+	if (!a->logon || !b->logon || a->logon == b->logon)
+		return STATUS_INVALID_PARAMETER;
+	st = gb_se_duplicate_token_obj(a, GB_TOKEN_PRIMARY, 0, false, false, &own[0]);
+	if (NT_SUCCESS(st))
+		st = gb_se_duplicate_token_obj(b, GB_TOKEN_PRIMARY, 0, false, false, &own[1]);
+	if (!NT_SUCCESS(st)) {
+		gb_se_put_tokens(own, ARRAY_SIZE(own));
+		return st;
+	}
+	spin_lock_irqsave(&gb_se_logon_lock, flags);
+	if (a->logon->half)
+		gb_se_part_logons(a->logon, gone);
+	if (b->logon->half)
+		gb_se_part_logons(b->logon, gone + 2);
+	a->logon->token = own[0];
+	b->logon->token = own[1];
+	a->logon->half = b->logon;
+	b->logon->half = a->logon;
+	spin_unlock_irqrestore(&gb_se_logon_lock, flags);
+	gb_se_put_tokens(gone, ARRAY_SIZE(gone));
+	return STATUS_SUCCESS;
+}
+
+/*
+ * A new token each time: a primary one for the operating system, and for everybody else one that only
+ * tells who it is.
+ */
+static NTSTATUS gb_se_out_other_half(bool is_kernel, u64 out_ptr, u32 len, u64 ret_ptr, struct gb_se_token *tok)
+{
+	const bool primary = is_kernel || gb_se_caller_has_priv(GB_SE_TCB_PRIVILEGE);
+	struct gb_se_token *other, *copy;
+	HANDLE h = NULL;
+	NTSTATUS st;
+	u64 value;
+
+	st = gb_se_write_ret_len(is_kernel, ret_ptr, sizeof(value));
+	if (!NT_SUCCESS(st))
+		return st;
+	if (len != sizeof(value))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	other = gb_se_other_half(tok);
+	if (!other)
+		return STATUS_NO_SUCH_LOGON_SESSION;
+	st = gb_se_duplicate_token_obj(other, primary ? GB_TOKEN_PRIMARY : GB_TOKEN_IMPERSONATION,
+				       primary ? 0 : GB_SEC_IDENTIFICATION, false, false, &copy);
+	gb_ob_dereference(other);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ob_create_handle(copy, GB_TOKEN_ALL_ACCESS, is_kernel ? GB_OBJ_KERNEL_HANDLE : 0, &h);
+	gb_ob_dereference(copy);
+	if (!NT_SUCCESS(st))
+		return st;
+	value = (u64)(uintptr_t)h;
+	st = gb_se_copy_out(is_kernel, out_ptr, &value, sizeof(value));
+	if (!NT_SUCCESS(st))
+		gb_ob_close_handle(h);
+	return st;
+}
+
 static NTSTATUS gb_se_query_token_common(HANDLE tok_h, u32 info_class, u64 out_ptr,
 					 u32 len, u64 ret_ptr, bool is_kernel)
 {
@@ -4588,6 +4763,11 @@ static NTSTATUS gb_se_query_token_common(HANDLE tok_h, u32 info_class, u64 out_p
 	st = gb_se_ref_token_handle(tok_h, &tok, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
+	if (info_class == GB_TOKEN_INFO_LINKED_TOKEN) { /* looks at the caller's token, which may be this one */
+		st = gb_se_out_other_half(is_kernel, out_ptr, len, ret_ptr, tok);
+		gb_se_dereference_token(tok);
+		return st;
+	}
 
 	down_read(&tok->lock);
 	switch (info_class) {
@@ -4708,31 +4888,7 @@ static NTSTATUS gb_se_query_token_common(HANDLE tok_h, u32 info_class, u64 out_p
 				   tok->origin_luid ? tok->origin_luid : tok->auth_id);
 		break;
 	case GB_TOKEN_INFO_ELEVATION_TYPE:
-		st = gb_se_out_u32(is_kernel, out_ptr, len, ret_ptr, tok->elevation_type);
-		break;
-	case GB_TOKEN_INFO_LINKED_TOKEN:
-		if (!tok->linked_token) {
-			st = STATUS_NO_SUCH_LOGON_SESSION;
-		} else {
-			HANDLE lh = NULL;
-
-			st = gb_se_write_ret_len(is_kernel, ret_ptr, sizeof(u64));
-			if (!NT_SUCCESS(st))
-				break;
-			if (!out_ptr || len < sizeof(u64)) {
-				st = STATUS_BUFFER_TOO_SMALL;
-				break;
-			}
-			st = gb_ob_create_handle(tok->linked_token, GB_TOKEN_ALL_ACCESS,
-						 is_kernel ? GB_OBJ_KERNEL_HANDLE : 0, &lh);
-			if (NT_SUCCESS(st)) {
-				u64 hv = (u64)(uintptr_t)lh;
-
-				st = gb_se_copy_out(is_kernel, out_ptr, &hv, sizeof(hv));
-				if (!NT_SUCCESS(st))
-					gb_ob_close_handle(lh);
-			}
-		}
+		st = gb_se_out_u32(is_kernel, out_ptr, len, ret_ptr, gb_se_elevation_type(tok));
 		break;
 	case GB_TOKEN_INFO_ELEVATION: {
 		u32 val = tok->elevated ? 1U : 0U;
@@ -5440,9 +5596,9 @@ NTSTATUS gb_svc_NtSetInformationToken(const u64 *a)
 	}
 	case GB_TOKEN_INFO_LINKED_TOKEN: {
 		u64 lh_val = 0;
-		struct gb_se_token *lt = NULL;
+		struct gb_se_token *other;
 
-		if (!info_ptr || len < sizeof(lh_val)) {
+		if (len != sizeof(lh_val)) {
 			st = STATUS_INFO_LENGTH_MISMATCH;
 			break;
 		}
@@ -5451,23 +5607,15 @@ NTSTATUS gb_svc_NtSetInformationToken(const u64 *a)
 			st = STATUS_ACCESS_VIOLATION;
 			break;
 		}
-		if (lh_val) {
-			st = gb_se_ref_token_handle((HANDLE)(uintptr_t)lh_val, &lt, NULL);
-			if (!NT_SUCCESS(st))
-				break;
+		if (!gb_se_caller_has_priv(GB_SE_CREATE_TOKEN_PRIVILEGE)) {
+			st = STATUS_PRIVILEGE_NOT_HELD;
+			break;
 		}
-		down_write(&tok->lock);
-		if (tok->linked_token)
-			gb_ob_dereference(tok->linked_token);
-		tok->linked_token = lt;
-		tok->elevation_type = !lt ? GB_ELEVATION_DEFAULT :
-				      tok->elevated ? GB_ELEVATION_FULL : GB_ELEVATION_LIMITED;
-		if (lt)
-			WRITE_ONCE(lt->elevation_type, READ_ONCE(lt->elevated) ? GB_ELEVATION_FULL :
-								  GB_ELEVATION_LIMITED);
-		tok->modified_id = gb_se_alloc_luid();
-		up_write(&tok->lock);
-		st = STATUS_SUCCESS;
+		st = gb_se_ref_token_handle((HANDLE)(uintptr_t)lh_val, &other, NULL);
+		if (!NT_SUCCESS(st))
+			break;
+		st = gb_se_pair_logons(tok, other);
+		gb_ob_dereference(other);
 		break;
 	}
 	case GB_TOKEN_INFO_PROCESS_TRUST_LEVEL: {
@@ -6689,8 +6837,11 @@ NTSTATUS gb_se_impersonate_anonymous_kernel(PETHREAD thread, u32 level)
 
 	tok->token_type = GB_TOKEN_IMPERSONATION;
 	tok->impersonation_level = level;
-	tok->auth_id = GB_ANONYMOUS_LOGON_LUID;
-	tok->elevation_type = 1; /* TokenElevationTypeDefault */
+	st = gb_se_join_logon(tok, GB_ANONYMOUS_LOGON_LUID);
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(tok);
+		return st;
+	}
 	tok->elevated = 0;
 	cur_prim = gb_se_reference_primary_token(gb_ps_current_process());
 	if (cur_prim) {

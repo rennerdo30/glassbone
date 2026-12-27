@@ -319,6 +319,105 @@ static uint32_t token_u32(uint64_t tok, uint32_t info_class)
 	return svc_call("NtQueryInformationToken", a, 5) == STATUS_SUCCESS ? val : 0xFFFFFFFFU;
 }
 
+static int32_t other_half(uint64_t tok, uint64_t *half, uint32_t size, uint32_t *needs)
+{
+	uint64_t a[5] = { tok, 19, (uint64_t)(uintptr_t)half, size, (uint64_t)(uintptr_t)needs };
+
+	return svc_call("NtQueryInformationToken", a, 5);
+}
+
+struct token_facts {
+	uint64_t id, logon;
+	uint32_t type, elevation, elevated;
+};
+
+static struct token_facts token_facts(uint64_t tok)
+{
+	struct token_facts f = { 0 };
+	uint8_t stats[56] = { 0 };
+	uint32_t ret = 0;
+	uint64_t a[5] = { tok, 10, (uint64_t)(uintptr_t)stats, sizeof(stats), (uint64_t)(uintptr_t)&ret };
+
+	svc_call("NtQueryInformationToken", a, 5);
+	memcpy(&f.id, stats, 8);
+	memcpy(&f.logon, stats + 8, 8);
+	f.type = token_u32(tok, 8);
+	f.elevation = token_u32(tok, 18);
+	f.elevated = token_u32(tok, 20);
+	return f;
+}
+
+/* The two halves of an administrator's sign-in, as measured on Windows 11 */
+static void test_halves(uint64_t admin, uint64_t user)
+{
+	uint64_t half = 0, again = 0, back = 0, copy = 0, a[6];
+	struct token_facts f, g;
+	struct oattr oa = { .length = sizeof(oa) };
+	uint32_t needs = 77;
+	int32_t st;
+
+	st = other_half(user, &half, 8, &needs);
+	f = token_facts(half);
+	CHECK(!st && needs == 8 && f.logon == 0x5151 && f.elevation == 2 && f.elevated == 1,
+	      "other half of the user's token: 0x%x, session %#llx, type %u, elevated %u", st,
+	      (unsigned long long)f.logon, f.elevation, f.elevated);
+	other_half(user, &again, 8, &needs);
+	g = token_facts(again);
+	CHECK(f.id != g.id, "every question gets a new token");
+	st = other_half(half, &back, 8, &needs);
+	g = token_facts(back);
+	CHECK(!st && g.logon == 0x5150 && g.elevation == 3 && !g.elevated,
+	      "other half of the other half: 0x%x, session %#llx, type %u", st, (unsigned long long)g.logon, g.elevation);
+	close_handle(back);
+	close_handle(again);
+
+	a[0] = user;
+	a[1] = 0x000F01FF;
+	a[2] = (uint64_t)(uintptr_t)&oa;
+	a[3] = 0;
+	a[4] = TOKEN_PRIMARY;
+	a[5] = (uint64_t)(uintptr_t)&copy;
+	st = svc_call("NtDuplicateToken", a, 6);
+	CHECK(!st && token_u32(copy, 18) == 3, "a copy belongs to the pair: 0x%x, type %u", st, token_u32(copy, 18));
+	close_handle(copy);
+	copy = 0;
+	a[0] = half;
+	a[1] = 4; /* LUA_TOKEN */
+	a[2] = a[3] = a[4] = 0;
+	a[5] = (uint64_t)(uintptr_t)&copy;
+	st = svc_call("NtFilterToken", a, 6);
+	CHECK(!st && token_u32(copy, 18) == 2 && !token_u32(copy, 20),
+	      "the sign-in counts, not the rights of the copy: 0x%x, type %u", st, token_u32(copy, 18));
+	close_handle(copy);
+
+	for (uint32_t size = 0; size <= 16; size += 4) {
+		uint64_t room[2] = { 0 };
+
+		needs = 77;
+		st = other_half(user, room, size, &needs);
+		CHECK((uint32_t)st == (size == 8 ? 0 : 0xC0000004U) && needs == 8,
+		      "other half with %u bytes: 0x%x, needs %u", size, st, needs);
+		if (!st)
+			close_handle(room[0]);
+	}
+	a[0] = admin;
+	a[1] = 19;
+	a[2] = (uint64_t)(uintptr_t)&admin;
+	a[3] = 8;
+	CHECK(svc_call("NtSetInformationToken", a, 4) < 0, "a sign-in is not its own other half");
+
+	/* As long as anybody uses one of the tokens, both stay */
+	close_handle(admin);
+	close_handle(half);
+	st = other_half(user, &half, 8, &needs);
+	CHECK(!st, "the other half without a handle: 0x%x", st);
+	close_handle(half);
+	close_handle(user);
+	user = make_custom_token(TOKEN_PRIMARY, 0x5150, 0);
+	CHECK(token_u32(user, 18) == 1, "the pair ends with its last token: type %u", token_u32(user, 18));
+	close_handle(user);
+}
+
 /* A standard user's token is neither elevated nor split; winlogon relies on it. */
 static void test_elevation(void)
 {
@@ -344,10 +443,37 @@ static void test_elevation(void)
 	a[0] = admin;
 	a[2] = (uint64_t)(uintptr_t)&user;
 	st = svc_call("NtSetInformationToken", a, 4);
-	CHECK(st == STATUS_SUCCESS && token_u32(admin, 18) == 2 && token_u32(user, 18) == 3,
-	      "linked pair: 0x%x, types %u and %u", st, token_u32(admin, 18), token_u32(user, 18));
+	CHECK(st == STATUS_PRIVILEGE_NOT_HELD, "an administrator may not link sign-ins: 0x%x", st);
 	close_handle(user);
 	close_handle(admin);
+}
+
+/* Runs as a system process */
+static void test_linked_sign_ins(void)
+{
+	struct __attribute__((packed)) {
+		uint32_t count;
+		struct luid_and_attrs p;
+	} create_token = { 1, { 2 /* SeCreateTokenPrivilege */, SE_PRIV_ENABLED } };
+	uint64_t user = make_custom_token(TOKEN_PRIMARY, 0x5150, 0);
+	uint64_t admin = make_custom_token(TOKEN_PRIMARY, 0x5151, 1);
+	uint64_t own = 0;
+	uint64_t open[3] = { CURRENT_PROCESS, 0x000F01FF, (uint64_t)(uintptr_t)&own };
+	uint64_t adjust[6] = { 0, 0, (uint64_t)(uintptr_t)&create_token };
+	uint64_t a[4] = { admin, 19, (uint64_t)(uintptr_t)&user, sizeof(user) };
+	int32_t st;
+
+	st = svc_call("NtSetInformationToken", a, 4);
+	CHECK(st == STATUS_PRIVILEGE_NOT_HELD, "the system has to switch its privilege on: 0x%x", st);
+	svc_call("NtOpenProcessToken", open, 3);
+	adjust[0] = own;
+	st = svc_call("NtAdjustPrivilegesToken", adjust, 6);
+	CHECK(st == STATUS_SUCCESS, "SeCreateTokenPrivilege: 0x%x", st);
+	close_handle(own);
+	st = svc_call("NtSetInformationToken", a, 4);
+	CHECK(st == STATUS_SUCCESS && token_u32(admin, 18) == 2 && token_u32(user, 18) == 3,
+	      "linked pair: 0x%x, types %u and %u", st, token_u32(admin, 18), token_u32(user, 18));
+	test_halves(admin, user); /* closes both */
 }
 
 static void test_impersonation_and_duplicate(void)
@@ -2458,7 +2584,8 @@ int main(void)
 	test_creator_security_descriptor();
 	test_teb_is_impersonating();
 	test_system_privileges();
-	test_security_attributes(); /* the last one: it makes this a system process */
+	test_security_attributes(); /* makes this a system process, what follows as well */
+	test_linked_sign_ins();
 
 	close(g_fd);
 	printf("se_services: %d passed, %d failed\n", g_pass, g_fail);
