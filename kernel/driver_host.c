@@ -35,6 +35,7 @@
 #include "driver_host.h"
 #include "gs_fixup.h"
 #include "pe_loader.h"
+#include "nt_devfile.h"
 #include "nt_devnode.h"
 #include "nt_exports.h"
 #include "nt_file.h"
@@ -4346,10 +4347,9 @@ void gb_host_release_files(struct gb_nt_process *opener)
  * may decline; then the request becomes an IRP. Some requests exist only here: lsass hands
  * memory to protected processes through ksecdd's.
  */
-static bool gb_host_fast_ioctl(struct gb_loaded_driver *drv, PDEVICE_OBJECT device, PVOID file,
-			       const struct gb_device_ioctl *req, PIO_STATUS_BLOCK iosb)
+bool gb_host_fast_control(PDEVICE_OBJECT device, PVOID file, const struct gb_device_question *q, PIO_STATUS_BLOCK iosb)
 {
-	const GB_FAST_IO_DISPATCH *table = drv->drv_obj->FastIoDispatch;
+	const GB_FAST_IO_DISPATCH *table = device->DriverObject ? device->DriverObject->FastIoDispatch : NULL;
 	struct gb_driver_scope scope;
 	bool done;
 
@@ -4360,8 +4360,8 @@ static bool gb_host_fast_ioctl(struct gb_loaded_driver *drv, PDEVICE_OBJECT devi
 	iosb->Information = 0;
 	{
 		const u64 args[] = {
-			(uintptr_t)file, 1 /* may wait */, req->in_ptr, req->in_len, req->out_ptr,
-			req->out_len, req->ioctl_code, (uintptr_t)iosb, (uintptr_t)device,
+			(uintptr_t)file, 1 /* may wait */, q->in, q->in_len, q->out,
+			q->out_len, q->code, (uintptr_t)iosb, (uintptr_t)device,
 		};
 
 		if (!gb_driver_callback_enter(&scope, (PVOID)table->FastIoDeviceControl))
@@ -4449,10 +4449,14 @@ int gb_host_device_ioctl(struct gb_nt_process *opener, struct gb_device_ioctl *r
 	}
 
 	if (irp_op == GB_IRP_OP_IOCTL) {
+		const struct gb_device_question q = {
+			.code = req->ioctl_code, .in = req->in_ptr, .in_len = req->in_len, .out = req->out_ptr,
+			.out_len = req->out_len,
+		};
 		IO_STATUS_BLOCK iosb;
 
 		mutex_unlock(&gb_host_lock);
-		*direct = gb_host_fast_ioctl(drv, ndev->dev_obj, fobj->fo, req, &iosb);
+		*direct = gb_host_fast_control(ndev->dev_obj, fobj->fo, &q, &iosb);
 		mutex_lock(&gb_host_lock);
 		if (*direct) {
 			if (gb_trace_nt)

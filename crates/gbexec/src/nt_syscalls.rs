@@ -15,15 +15,12 @@ use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use glassbone_uapi::{
-    GB_IRP_OP_CLOSE, GB_IRP_OP_CREATE, GB_IRP_OP_IOCTL, GB_IRP_OP_READ, GB_IRP_OP_WRITE,
     GB_SCMD_MAGIC, GB_SCMD_OP_DEVICE_IOCTL, GB_SCMD_OP_LOAD_DRIVER, GB_SCMD_OP_UNLOAD_DRIVER,
     GB_SCMD_VERSION, GB_STD_ERROR_HANDLE, GB_STD_INPUT_HANDLE, GB_STD_OUTPUT_HANDLE,
-    GLASSBONE_IOC_DEVICE_IOCTL, GLASSBONE_IOC_LIST_DRIVERS, GLASSBONE_IOC_LOAD_DRIVER,
-    GLASSBONE_IOC_UNLOAD_DRIVER, GLASSBONE_MAX_IOCTL_BUF, GLASSBONE_MAX_NAME,
-    GLASSBONE_SCMD_SOCK_PATH, GbDeviceIoctl, GbDriverInfo, GbListDrivers, GbLoadDriver,
-    GbScmdReqHeader, GbScmdRespHeader, GbUnloadDriver, NT_SSN_DELAY_EXECUTION,
-    NT_SSN_QUERY_PERFORMANCE_COUNTER, STATUS_INSUFFICIENT_RESOURCES, copy_str_to_fixed,
-    fixed_bytes_to_str, gb_irp_pack_flags,
+    GLASSBONE_IOC_LOAD_DRIVER, GLASSBONE_IOC_UNLOAD_DRIVER, GLASSBONE_MAX_IOCTL_BUF,
+    GLASSBONE_MAX_NAME, GLASSBONE_SCMD_SOCK_PATH, GbLoadDriver, GbScmdReqHeader, GbScmdRespHeader,
+    GbUnloadDriver, NT_SSN_DELAY_EXECUTION, NT_SSN_QUERY_PERFORMANCE_COUNTER,
+    STATUS_INSUFFICIENT_RESOURCES, copy_str_to_fixed, fixed_bytes_to_str,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -911,11 +908,6 @@ enum NtObject {
     Directory,
     NamedDirectory(String),
     SymLink(String),
-    DriverDevice {
-        device_name: String,
-        file_id: Arc<u32>,
-        overlapped: bool,
-    },
     Thread {
         tid: u32,
         done: Arc<(Mutex<Option<u32>>, Condvar)>,
@@ -930,7 +922,7 @@ impl NtObject {
     /// The Windows object type name (`ObjectTypeInformation.TypeName`).
     fn type_name(&self) -> &'static str {
         match self {
-            Self::File { .. } | Self::DriverDevice { .. } => "File",
+            Self::File { .. } => "File",
             Self::Section { .. } | Self::ImageSection { .. } => "Section",
             Self::Event { .. } => "Event",
             Self::Mutant { .. } => "Mutant",
@@ -953,7 +945,6 @@ impl NtObject {
             Self::Section { size, readonly, .. } => {
                 format!("{size:#x} bytes, read only {readonly}")
             }
-            Self::DriverDevice { device_name, .. } => device_name.clone(),
             _ => String::new(),
         }
     }
@@ -1029,15 +1020,6 @@ impl NtObject {
             Self::Directory => Self::Directory,
             Self::NamedDirectory(s) => Self::NamedDirectory(s.clone()),
             Self::SymLink(s) => Self::SymLink(s.clone()),
-            Self::DriverDevice {
-                device_name,
-                file_id,
-                overlapped,
-            } => Self::DriverDevice {
-                device_name: device_name.clone(),
-                file_id: Arc::clone(file_id),
-                overlapped: *overlapped,
-            },
             Self::Thread { tid, done, gate } => Self::Thread {
                 tid: *tid,
                 done: Arc::clone(done),
@@ -2039,42 +2021,6 @@ fn nt_create_or_open_file(args: &[u64; 11], is_create: bool) -> i32 {
         let _ = writeln!(std::io::stderr(), "[gbexec-dev] open('{raw_name}')");
     }
 
-    // Kernel driver device open (\??\<DriverDevice> or \Device\<DriverDevice>) registered
-    // in `glassbone.ko` via `IoCreateDevice` / `NtLoadDriver`.
-    if let Some(drv_dev) = find_glassbone_driver_device(&raw_name) {
-        let (st_v, file_id) = invoke_glassbone_driver_irp(
-            &drv_dev,
-            GB_IRP_OP_CREATE,
-            0,
-            0,
-            ptr::null(),
-            0,
-            ptr::null_mut(),
-            0,
-        );
-        if st_v < 0 {
-            write_iosb(iosb, st_v, 0);
-            return st_v;
-        }
-        let overlapped = (create_opts & 0x30) == 0;
-        if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
-            eprintln!(
-                "[gbexec-drv] CREATE '{}' fid={} ovl={} opts={:#x} -> st={:#x}",
-                drv_dev, file_id, overlapped, create_opts, st_v as u32
-            );
-        }
-        let h = alloc_handle(NtObject::DriverDevice {
-            device_name: drv_dev,
-            file_id: Arc::new(file_id as u32),
-            overlapped,
-        });
-        if !out_handle.is_null() {
-            unsafe { *out_handle = h };
-        }
-        write_iosb(iosb, st_v, 1);
-        return st_v;
-    }
-
     // A missing security device must not fall through to a host file path.
     if extract_nt_device_leaf(&raw_name)
         .is_some_and(|leaf| leaf.eq_ignore_ascii_case("KsecDD") || leaf.eq_ignore_ascii_case("CNG"))
@@ -2265,7 +2211,6 @@ fn signal_nt_event_handle(ev_h: u64) {
 }
 
 fn nt_read_file(args: &[u64; 11]) -> i32 {
-    const STATUS_PENDING: i32 = 0x0000_0103;
     let h = args[0];
     ensure_remote_handle_imported(h);
     let ev_h = args[1];
@@ -2286,93 +2231,6 @@ fn nt_read_file(args: &[u64; 11]) -> i32 {
     }
     let iocp_opt = with_nt(|st| st.file_iocps.get(&h).cloned());
     let iocp_modes = with_nt(|st| st.file_iocp_modes.get(&h).copied().unwrap_or(0));
-    let drv_dev_opt = with_nt(|st| match st.handles.get(&h) {
-        Some(NtObject::DriverDevice {
-            device_name,
-            file_id,
-            overlapped,
-        }) => Some((device_name.clone(), **file_id, *overlapped)),
-        _ => None,
-    });
-    if let Some((dev_name, file_id, overlapped)) = drv_dev_opt {
-        if overlapped && (ev_h != 0 || iocp_opt.is_some()) {
-            if ev_h != 0 {
-                reset_event(ev_h);
-            }
-            write_iosb(iosb, STATUS_PENDING, 0);
-            let iosb_addr = iosb as usize;
-            let buf_addr = buf as usize;
-            if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
-                eprintln!(
-                    "[gbexec-drv] ASYNC READ '{}' fid={} len={} ev={:#x} iocp={}",
-                    dev_name,
-                    file_id,
-                    len,
-                    ev_h,
-                    iocp_opt.is_some()
-                );
-            }
-            let _ = std::thread::Builder::new()
-                .name("gb-drv-read".into())
-                .spawn(move || {
-                    let (st_v, n) = invoke_glassbone_driver_irp(
-                        &dev_name,
-                        GB_IRP_OP_READ,
-                        file_id,
-                        0,
-                        buf_addr as *const u8,
-                        len,
-                        buf_addr as *mut u8,
-                        len,
-                    );
-                    if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
-                        eprintln!(
-                            "[gbexec-drv] ASYNC READ DONE '{}' fid={} len={} -> st={:#x} n={}",
-                            dev_name, file_id, len, st_v as u32, n
-                        );
-                    }
-                    write_iosb(iosb_addr as *mut IoStatusBlock, st_v, n);
-                    signal_nt_event_handle(ev_h);
-                    if st_v >= 0
-                        && let Some((iocp, key)) = iocp_opt
-                        && apc_ctx != 0
-                    {
-                        post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
-                    }
-                });
-            return STATUS_PENDING;
-        }
-        let (st_v, n) = invoke_glassbone_driver_irp(
-            &dev_name,
-            GB_IRP_OP_READ,
-            file_id,
-            0,
-            buf as *const u8,
-            len,
-            buf,
-            len,
-        );
-        if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
-            eprintln!(
-                "[gbexec-drv] READ '{}' fid={} len={} ovl={} ev={:#x} -> st={:#x} n={}",
-                dev_name, file_id, len, overlapped, ev_h, st_v as u32, n
-            );
-        }
-        write_iosb(iosb, st_v, n);
-        signal_nt_event_handle(ev_h);
-        if st_v >= 0 {
-            if let Some((iocp, key)) = iocp_opt
-                && apc_ctx != 0
-                && (iocp_modes & 1) == 0
-            {
-                post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
-            } else if apc_routine != 0 {
-                let cur_tid = crate::runtime::current_win_tid();
-                crate::runtime::complete_io_apc(cur_tid, apc_routine, apc_ctx, iosb as u64);
-            }
-        }
-        return st_v;
-    }
     let dup_fd = with_nt(|st| match st.handles.get(&h) {
         Some(NtObject::File { file: Some(f), .. }) => unsafe {
             syscall(SYS_DUP, f.as_raw_fd()) as i32
@@ -2442,47 +2300,6 @@ fn nt_write_file(args: &[u64; 11]) -> i32 {
         return STATUS_SUCCESS;
     }
     let iocp_opt = with_nt(|st| st.file_iocps.get(&h).cloned());
-    let drv_dev_opt = with_nt(|st| match st.handles.get(&h) {
-        Some(NtObject::DriverDevice {
-            device_name,
-            file_id,
-            overlapped,
-        }) => Some((device_name.clone(), **file_id, *overlapped)),
-        _ => None,
-    });
-    if let Some((dev_name, file_id, overlapped)) = drv_dev_opt {
-        let (st_v, n) = invoke_glassbone_driver_irp(
-            &dev_name,
-            GB_IRP_OP_WRITE,
-            file_id,
-            0,
-            buf,
-            len,
-            ptr::null_mut(),
-            0,
-        );
-        if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
-            eprintln!(
-                "[gbexec-drv] WRITE '{}' fid={} len={} ovl={} ev={:#x} -> st={:#x} n={}",
-                dev_name, file_id, len, overlapped, ev_h, st_v as u32, n
-            );
-        }
-        let iocp_modes = with_nt(|st| st.file_iocp_modes.get(&h).copied().unwrap_or(0));
-        write_iosb(iosb, st_v, n);
-        signal_nt_event_handle(ev_h);
-        if st_v >= 0 {
-            if let Some((iocp, key)) = iocp_opt
-                && apc_ctx != 0
-                && (iocp_modes & 1) == 0
-            {
-                post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, n));
-            } else if apc_routine != 0 {
-                let cur_tid = crate::runtime::current_win_tid();
-                crate::runtime::complete_io_apc(cur_tid, apc_routine, apc_ctx, iosb as u64);
-            }
-        }
-        return st_v;
-    }
     let dup_fd = with_nt(|st| match st.handles.get(&h) {
         Some(NtObject::File { file: Some(f), .. }) => unsafe {
             syscall(SYS_DUP, f.as_raw_fd()) as i32
@@ -6952,10 +6769,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             ensure_remote_handle_imported(h);
             let iosb = args[4] as *mut IoStatusBlock;
             let ioctl_code = args[5] as u32;
-            let in_buf = args[6] as *const u8;
-            let in_len = (args[7] as u32) as usize;
-            let out_buf = args[8] as *mut u8;
-            let out_len = (args[9] as u32) as usize;
+            let (in_len, out_len) = (args[7] as u32, args[9] as u32);
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -6968,101 +6782,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             {
                 write_iosb(iosb, STATUS_SUCCESS, 0);
                 return STATUS_SUCCESS;
-            }
-            let drv_dev_opt = with_nt(|st| match st.handles.get(&h) {
-                Some(NtObject::DriverDevice {
-                    device_name,
-                    file_id,
-                    overlapped,
-                }) => Some((device_name.clone(), **file_id, *overlapped)),
-                _ => None,
-            });
-            if let Some((dev_name, file_id, overlapped)) = drv_dev_opt {
-                let ev_h = args[1];
-                let apc_ctx = args[3];
-                let iocp_opt = with_nt(|st| st.file_iocps.get(&h).cloned());
-                if overlapped && (ev_h != 0 || iocp_opt.is_some()) {
-                    const STATUS_PENDING: i32 = 0x0000_0103;
-                    if ev_h != 0 {
-                        reset_event(ev_h);
-                    }
-                    write_iosb(iosb, STATUS_PENDING, 0);
-                    let in_copy = if !in_buf.is_null() && in_len > 0 {
-                        unsafe { core::slice::from_raw_parts(in_buf, in_len) }.to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    let iosb_addr = iosb as usize;
-                    let out_addr = out_buf as usize;
-                    if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
-                        eprintln!(
-                            "[gbexec-drv] ASYNC IOCTL '{}' fid={} code={:#x} in={} out={} ev={:#x}",
-                            dev_name, file_id, ioctl_code, in_len, out_len, ev_h
-                        );
-                    }
-                    let _ = std::thread::Builder::new()
-                        .name("gb-drv-ioctl".into())
-                        .spawn(move || {
-                            let (st_v, bytes_ret) = invoke_glassbone_driver_irp(
-                                &dev_name,
-                                GB_IRP_OP_IOCTL,
-                                file_id,
-                                ioctl_code,
-                                if in_copy.is_empty() {
-                                    ptr::null()
-                                } else {
-                                    in_copy.as_ptr()
-                                },
-                                in_copy.len(),
-                                out_addr as *mut u8,
-                                out_len,
-                            );
-                            if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
-                                eprintln!(
-                                    "[gbexec-drv] ASYNC IOCTL DONE '{}' fid={} code={:#x} -> st={:#x} n={}",
-                                    dev_name, file_id, ioctl_code, st_v as u32, bytes_ret
-                                );
-                            }
-                            write_iosb(iosb_addr as *mut IoStatusBlock, st_v, bytes_ret);
-                            signal_nt_event_handle(ev_h);
-                            if st_v >= 0
-                                && let Some((iocp, key)) = iocp_opt
-                                && apc_ctx != 0
-                            {
-                                post_iocp_and_wake(&iocp, (key, apc_ctx, st_v, bytes_ret));
-                            }
-                        });
-                    return STATUS_PENDING;
-                }
-                let (st_v, bytes_ret) = invoke_glassbone_driver_irp(
-                    &dev_name,
-                    GB_IRP_OP_IOCTL,
-                    file_id,
-                    ioctl_code,
-                    in_buf,
-                    in_len,
-                    out_buf,
-                    out_len,
-                );
-                if std::env::var_os("GLASSBONE_TRACE_DRV").is_some() {
-                    eprintln!(
-                        "[gbexec-drv] IOCTL '{}' fid={} code={:#x} in={} out={} ovl={} ev={:#x} -> st={:#x} n={}",
-                        dev_name,
-                        file_id,
-                        ioctl_code,
-                        in_len,
-                        out_len,
-                        overlapped,
-                        ev_h,
-                        st_v as u32,
-                        bytes_ret
-                    );
-                }
-                write_iosb(iosb, st_v, bytes_ret);
-                if ev_h != 0 {
-                    signal_nt_event_handle(ev_h);
-                }
-                return st_v;
             }
             if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 eprintln!(
@@ -7272,37 +6991,13 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 }
                 let removed = st.handles.remove(&h);
                 let existed = removed.is_some();
-                let mut closed_drv: Option<(String, u32)> = None;
-                match removed {
-                    Some(NtObject::Section { fd: Some(fd), .. }) => {
-                        unsafe { syscall(SYS_CLOSE, fd) };
-                    }
-                    Some(NtObject::DriverDevice {
-                        device_name,
-                        file_id,
-                        ..
-                    }) if Arc::strong_count(&file_id) == 1 => {
-                        closed_drv = Some((device_name, *file_id));
-                    }
-                    _ => {}
+                if let Some(NtObject::Section { fd: Some(fd), .. }) = removed {
+                    unsafe { syscall(SYS_CLOSE, fd) };
                 }
-                (existed, closed_drv)
+                existed
             });
-            let (existed, closed_drv) = existed;
             // The handle's entry in the kernel's table goes with it
             let existed = closed_in_kernel || existed;
-            if let Some((dev_name, file_id)) = closed_drv {
-                let _ = invoke_glassbone_driver_irp(
-                    &dev_name,
-                    GB_IRP_OP_CLOSE,
-                    file_id,
-                    0,
-                    ptr::null(),
-                    0,
-                    ptr::null_mut(),
-                    0,
-                );
-            }
             // Authentic NT ObCloseHandle: unknown/invalid handles (e.g. 0xdeadc0de) return
             // STATUS_INVALID_HANDLE rather than STATUS_SUCCESS.
             let is_std = matches_std_handle(h, NT_STDIN_HANDLE)
@@ -9909,30 +9604,6 @@ pub fn set_event(h: u64) -> bool {
     found
 }
 
-pub fn reset_event(h: u64) -> bool {
-    if h == 0 {
-        return false;
-    }
-    if kernel_sync::is_kernel_handle(h) {
-        return kernel_sync::reset_event(h);
-    }
-    ensure_remote_handle_imported(h);
-    with_nt(|st| {
-        if let Some(NtObject::Event { state, shm_ptr, .. }) = st.handles.get(&h) {
-            if *shm_ptr != 0 {
-                shm_event_reset(*shm_ptr);
-            }
-            let (lock, _) = &**state;
-            if let Ok(mut g) = lock.lock() {
-                *g = false;
-            }
-            true
-        } else {
-            false
-        }
-    })
-}
-
 /* ---------------- Kernel Driver Bridge (NtLoadDriver / /dev/glassbone) ---------------- */
 
 fn decode_utf16le_bytes(data: &[u8]) -> String {
@@ -10300,140 +9971,6 @@ fn extract_nt_device_leaf(raw_name: &str) -> Option<&str> {
         }
     }
     None
-}
-
-fn find_glassbone_driver_device(raw_name: &str) -> Option<String> {
-    let leaf = extract_nt_device_leaf(raw_name)?;
-    let fd = GB_FD.load(Ordering::Acquire);
-    if fd < 0 {
-        return None;
-    }
-    let empty_info = GbDriverInfo {
-        driver_id: 0,
-        image_size: 0,
-        image_base: 0,
-        entry_point: 0,
-        alloc_count: 0,
-        flags: 0,
-        name: [0u8; GLASSBONE_MAX_NAME],
-        device_name: [0u8; GLASSBONE_MAX_NAME],
-    };
-    let mut list = GbListDrivers {
-        count: glassbone_uapi::GLASSBONE_MAX_DRIVERS as u32,
-        reserved: 0,
-        drivers: [empty_info; glassbone_uapi::GLASSBONE_MAX_DRIVERS],
-    };
-    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_LIST_DRIVERS, &mut list) };
-    if rc != 0 {
-        return None;
-    }
-    let n = (list.count as usize).min(glassbone_uapi::GLASSBONE_MAX_DRIVERS);
-    let wanted_full = format!("\\Device\\{leaf}");
-    for drv in &list.drivers[..n] {
-        let dev = fixed_bytes_to_str(&drv.device_name);
-        if dev.is_empty() {
-            continue;
-        }
-        let dev_leaf = dev.rsplit('\\').next().unwrap_or(dev);
-        if dev.eq_ignore_ascii_case(&wanted_full)
-            || dev.eq_ignore_ascii_case(raw_name)
-            || dev_leaf.eq_ignore_ascii_case(leaf)
-        {
-            return Some(dev.to_string());
-        }
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
-fn invoke_glassbone_driver_irp(
-    device_name: &str,
-    irp_op: u32,
-    file_id: u32,
-    ioctl_code: u32,
-    in_buf: *const u8,
-    in_len: usize,
-    out_buf: *mut u8,
-    out_len: usize,
-) -> (i32, usize) {
-    const STATUS_DEVICE_DOES_NOT_EXIST: i32 = 0xC000_00C0u32 as i32;
-    let fd = GB_FD.load(Ordering::Acquire);
-    let clamped_in = in_len.min(GLASSBONE_MAX_IOCTL_BUF);
-    let clamped_out = out_len.min(GLASSBONE_MAX_IOCTL_BUF);
-    let packed_flags = gb_irp_pack_flags(irp_op, file_id);
-    let direct_errno = if fd >= 0 {
-        let mut req = GbDeviceIoctl {
-            device_name: [0u8; GLASSBONE_MAX_NAME],
-            ioctl_code,
-            in_len: clamped_in as u32,
-            in_ptr: if clamped_in > 0 && !in_buf.is_null() {
-                in_buf as u64
-            } else {
-                0
-            },
-            out_len: clamped_out as u32,
-            bytes_returned: 0,
-            out_ptr: if clamped_out > 0 && !out_buf.is_null() {
-                out_buf as u64
-            } else {
-                0
-            },
-            nt_status: 0,
-            reserved: packed_flags,
-        };
-        copy_str_to_fixed(&mut req.device_name, device_name);
-        let rc = unsafe { ioctl(fd, GLASSBONE_IOC_DEVICE_IOCTL, &mut req) };
-        if rc == 0 {
-            return (req.nt_status, req.bytes_returned as usize);
-        }
-        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-    } else {
-        1 /* EPERM */
-    };
-
-    if matches!(direct_errno, 1 | 13) {
-        let in_slice = if clamped_in > 0 && !in_buf.is_null() {
-            unsafe { core::slice::from_raw_parts(in_buf, clamped_in) }
-        } else {
-            &[]
-        };
-        if let Some((resp, _, out_bytes)) = scmd_rpc_flags(
-            GB_SCMD_OP_DEVICE_IOCTL,
-            packed_flags,
-            device_name,
-            in_slice,
-            ioctl_code,
-            clamped_out as u32,
-        ) {
-            if resp.errno == 0 {
-                let n = out_bytes.len().min(clamped_out);
-                if n > 0 && !out_buf.is_null() {
-                    unsafe { ptr::copy_nonoverlapping(out_bytes.as_ptr(), out_buf, n) };
-                }
-                let info = if resp.driver_id != 0 {
-                    resp.driver_id as usize
-                } else {
-                    n
-                };
-                return (resp.nt_status, info);
-            }
-            let st = match resp.errno {
-                2 /* ENOENT */ => STATUS_DEVICE_DOES_NOT_EXIST,
-                1 | 13 => STATUS_ACCESS_DENIED,
-                95 /* EOPNOTSUPP */ => STATUS_NOT_SUPPORTED,
-                _ => STATUS_UNSUCCESSFUL,
-            };
-            return (st, 0);
-        }
-    }
-
-    let st = match direct_errno {
-        2 /* ENOENT */ => STATUS_DEVICE_DOES_NOT_EXIST,
-        1 | 13 => STATUS_ACCESS_DENIED,
-        95 /* EOPNOTSUPP */ => STATUS_NOT_SUPPORTED,
-        _ => STATUS_UNSUCCESSFUL,
-    };
-    (st, 0)
 }
 
 fn diag_net_on() -> bool {
@@ -10999,7 +10536,7 @@ mod nt_core_tests {
         let (r2, _, out) = scmd_rpc_at(
             &sock_s,
             GB_SCMD_OP_DEVICE_IOCTL,
-            gb_irp_pack_flags(GB_IRP_OP_IOCTL, 3),
+            glassbone_uapi::gb_irp_pack_flags(glassbone_uapi::GB_IRP_OP_IOCTL, 3),
             "MockDrv",
             b"HELLO",
             0x22_2004,

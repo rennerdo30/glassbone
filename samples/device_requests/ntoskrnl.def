@@ -1,0 +1,14 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    RtlInitUnicodeString
+    KeInitializeSpinLock
+    KeAcquireSpinLockRaiseToDpc
+    KeReleaseSpinLock
+    IoCreateDevice
+    IoDeleteDevice
+    IoCompleteRequest
+    IoGetRequestorProcessId
+    MmMapLockedPagesSpecifyCache
+    IoCsqInitialize
+    IoCsqInsertIrp
+    IoCsqRemoveNextIrp

@@ -20,6 +20,8 @@ samples/hello_drv/*.sys
 samples/hello_drv/*.o
 samples/hello_drv/*.obj
 samples/hello_drv/*.a
+samples/device_requests/*.sys
+samples/device_requests/*.a
 samples/hello_app/*.exe
 samples/hello_app/*.a
 samples/hello_app/*.o

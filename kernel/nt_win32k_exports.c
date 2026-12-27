@@ -23,6 +23,8 @@
 #include <linux/uaccess.h>
 #include <crypto/hash.h>
 
+#include "nt_csq.h"
+#include "nt_pcw.h"
 #include "nt_win32k_exports.h"
 #include "nt_ob.h"
 #include "nt_alpc.h"
@@ -771,8 +773,10 @@ static NTSTATUS NTAPI w32_IoSetIoCompletionEx(PVOID iocp_obj, PVOID key_ctx, PVO
 	if (!iocp_obj)
 		return STATUS_INVALID_PARAMETER;
 	if (gb_ob_is_object(iocp_obj) && gb_ob_type_of(iocp_obj) == gb_io_completion_type)
-		return gb_iocp_post(iocp_obj, (u64)(uintptr_t)key_ctx,
-				    (u64)(uintptr_t)apc_ctx, io_status, (u64)io_info);
+		return reserve_pkt ? gb_iocp_post_driver_packet(iocp_obj, (u64)(uintptr_t)key_ctx, (u64)(uintptr_t)apc_ctx,
+								io_status, (u64)io_info, reserve_pkt) :
+				     gb_iocp_post(iocp_obj, (u64)(uintptr_t)key_ctx,
+						  (u64)(uintptr_t)apc_ctx, io_status, (u64)io_info);
 	return STATUS_SUCCESS;
 }
 
@@ -1861,120 +1865,8 @@ static NTSTATUS NTAPI w32_SeSetAuditParameter(PVOID audit_params, ULONG type, UL
 }
 
 /* =========================================================================
- * 6. Real Cancel-Safe IRP Queues (IoCsq*) & I/O / PnP / WMI Exports
+ * 6. I/O / PnP / WMI Exports
  * ========================================================================= */
-
-typedef NTSTATUS (NTAPI *gb_csq_insert_irp_fn)(PVOID csq, PVOID irp);
-typedef NTSTATUS (NTAPI *gb_csq_insert_irp_ex_fn)(PVOID csq, PVOID irp, PVOID insert_ctx);
-typedef void     (NTAPI *gb_csq_remove_irp_fn)(PVOID csq, PVOID irp);
-typedef PVOID    (NTAPI *gb_csq_peek_next_irp_fn)(PVOID csq, PVOID irp, PVOID peek_ctx);
-typedef void     (NTAPI *gb_csq_acquire_lock_fn)(PVOID csq, KIRQL *irql);
-typedef void     (NTAPI *gb_csq_release_lock_fn)(PVOID csq, KIRQL irql);
-typedef void     (NTAPI *gb_csq_complete_canceled_fn)(PVOID csq, PVOID irp);
-
-/* Windows x64 IO_CSQ (0x40 bytes) */
-struct gb_io_csq {
-	ULONG Type;
-	ULONG _pad;
-	PVOID CsqInsertIrp;
-	PVOID CsqRemoveIrp;
-	PVOID CsqPeekNextIrp;
-	PVOID CsqAcquireLock;
-	PVOID CsqReleaseLock;
-	PVOID CsqCompleteCanceledIrp;
-	PVOID ReservePointer;
-};
-
-/* Windows x64 IO_CSQ_IRP_CONTEXT (0x18 bytes) */
-struct gb_io_csq_irp_ctx {
-	ULONG Type;
-	ULONG _pad;
-	PVOID Irp;
-	struct gb_io_csq *Csq;
-};
-
-#define GB_IO_TYPE_CSQ             1
-#define GB_IO_TYPE_CSQ_IRP_CONTEXT 2
-#define GB_IO_TYPE_CSQ_EX          3
-
-static NTSTATUS NTAPI w32_IoCsqInitialize(struct gb_io_csq *csq, PVOID insert_irp,
-					  PVOID remove_irp, PVOID peek_next,
-					  PVOID acquire_lock, PVOID release_lock,
-					  PVOID complete_canceled)
-{
-	if (!csq)
-		return STATUS_INVALID_PARAMETER;
-	csq->Type = GB_IO_TYPE_CSQ;
-	csq->CsqInsertIrp = insert_irp;
-	csq->CsqRemoveIrp = remove_irp;
-	csq->CsqPeekNextIrp = peek_next;
-	csq->CsqAcquireLock = acquire_lock;
-	csq->CsqReleaseLock = release_lock;
-	csq->CsqCompleteCanceledIrp = complete_canceled;
-	csq->ReservePointer = NULL;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI w32_IoCsqInitializeEx(struct gb_io_csq *csq, PVOID insert_irp_ex,
-					    PVOID remove_irp, PVOID peek_next,
-					    PVOID acquire_lock, PVOID release_lock,
-					    PVOID complete_canceled)
-{
-	NTSTATUS st = w32_IoCsqInitialize(csq, insert_irp_ex, remove_irp, peek_next,
-					  acquire_lock, release_lock, complete_canceled);
-	if (st == STATUS_SUCCESS)
-		csq->Type = GB_IO_TYPE_CSQ_EX;
-	return st;
-}
-
-static NTSTATUS NTAPI w32_IoCsqInsertIrpEx(struct gb_io_csq *csq, PVOID irp,
-					   struct gb_io_csq_irp_ctx *ctx, PVOID insert_ctx)
-{
-	KIRQL irql = 0;
-	NTSTATUS st = STATUS_SUCCESS;
-
-	if (!csq || !irp)
-		return STATUS_INVALID_PARAMETER;
-	if (csq->CsqAcquireLock)
-		((gb_csq_acquire_lock_fn)csq->CsqAcquireLock)(csq, &irql);
-	if (ctx) {
-		ctx->Type = GB_IO_TYPE_CSQ_IRP_CONTEXT;
-		ctx->Irp = irp;
-		ctx->Csq = csq;
-	}
-	if (csq->CsqInsertIrp) {
-		if (csq->Type == GB_IO_TYPE_CSQ_EX)
-			st = ((gb_csq_insert_irp_ex_fn)csq->CsqInsertIrp)(csq, irp, insert_ctx);
-		else
-			((gb_csq_insert_irp_fn)csq->CsqInsertIrp)(csq, irp);
-	}
-	if (csq->CsqReleaseLock)
-		((gb_csq_release_lock_fn)csq->CsqReleaseLock)(csq, irql);
-	return st;
-}
-
-static void NTAPI w32_IoCsqInsertIrp(struct gb_io_csq *csq, PVOID irp,
-				     struct gb_io_csq_irp_ctx *ctx)
-{
-	w32_IoCsqInsertIrpEx(csq, irp, ctx, NULL);
-}
-
-static PVOID NTAPI w32_IoCsqRemoveNextIrp(struct gb_io_csq *csq, PVOID peek_ctx)
-{
-	KIRQL irql = 0;
-	PVOID irp = NULL;
-
-	if (!csq || !csq->CsqPeekNextIrp)
-		return NULL;
-	if (csq->CsqAcquireLock)
-		((gb_csq_acquire_lock_fn)csq->CsqAcquireLock)(csq, &irql);
-	irp = ((gb_csq_peek_next_irp_fn)csq->CsqPeekNextIrp)(csq, NULL, peek_ctx);
-	if (irp && csq->CsqRemoveIrp)
-		((gb_csq_remove_irp_fn)csq->CsqRemoveIrp)(csq, irp);
-	if (csq->CsqReleaseLock)
-		((gb_csq_release_lock_fn)csq->CsqReleaseLock)(csq, irql);
-	return irp;
-}
 
 static NTSTATUS NTAPI w32_IoAddBugcheckTriageThread(PVOID thread)
 {
@@ -2174,41 +2066,6 @@ static NTSTATUS NTAPI w32_TtmNotifyDeviceArrival(ULONG type, HANDLE dev_h, BOOLE
 
 static void NTAPI w32_TtmNotifyDeviceDeparture(ULONG type, PVOID ttm_handle) {}
 static void NTAPI w32_TtmNotifyDeviceInput(ULONG type, PVOID ttm_handle) {}
-
-static NTSTATUS NTAPI w32_PcwRegister(PVOID *reg_out, PVOID info)
-{
-	if (reg_out)
-		*reg_out = (PVOID)(uintptr_t)0x1;
-	return STATUS_SUCCESS;
-}
-
-static void NTAPI w32_PcwUnregister(PVOID reg)
-{
-	(void)reg;
-}
-
-static NTSTATUS NTAPI w32_PcwCreateInstance(PVOID *inst_out, PVOID reg, PUNICODE_STRING name,
-					    ULONG count, PVOID data)
-{
-	(void)reg;
-	(void)name;
-	(void)count;
-	(void)data;
-	if (inst_out)
-		*inst_out = (PVOID)(uintptr_t)0x2;
-	return STATUS_SUCCESS;
-}
-
-static void NTAPI w32_PcwCloseInstance(PVOID inst)
-{
-	(void)inst;
-}
-
-static NTSTATUS NTAPI w32_PcwAddInstance(PVOID buf, PUNICODE_STRING name, ULONG id,
-					 ULONG count, PVOID data)
-{
-	return STATUS_SUCCESS;
-}
 
 static void NTAPI w32_EtwpDisableStackWalkApc(void) {}
 static void NTAPI w32_EtwpReenableStackWalkApc(void) {}
@@ -3447,6 +3304,8 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 
 	/* IOCP / WaitCompletionPacket / WNF */
 	{ "IoSetIoCompletionEx",                 (void *)w32_IoSetIoCompletionEx },
+	{ "IoAllocateMiniCompletionPacket",      (void *)gb_IoAllocateMiniCompletionPacket },
+	{ "IoFreeMiniCompletionPacket",          (void *)gb_IoFreeMiniCompletionPacket },
 	{ "ZwCreateIoCompletion",                (void *)w32_ZwCreateIoCompletion },
 	{ "ZwSetIoCompletionEx",                 (void *)w32_ZwSetIoCompletionEx },
 	{ "ZwRemoveIoCompletionEx",              (void *)w32_ZwRemoveIoCompletionEx },
@@ -3490,11 +3349,12 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 
 	/* Io / CSQ / PnP / WMI */
 	{ "IoAddBugcheckTriageThread",           (void *)w32_IoAddBugcheckTriageThread },
-	{ "IoCsqInitialize",                     (void *)w32_IoCsqInitialize },
-	{ "IoCsqInitializeEx",                   (void *)w32_IoCsqInitializeEx },
-	{ "IoCsqInsertIrp",                      (void *)w32_IoCsqInsertIrp },
-	{ "IoCsqInsertIrpEx",                    (void *)w32_IoCsqInsertIrpEx },
-	{ "IoCsqRemoveNextIrp",                  (void *)w32_IoCsqRemoveNextIrp },
+	{ "IoCsqInitialize",                     (void *)gb_IoCsqInitialize },
+	{ "IoCsqInitializeEx",                   (void *)gb_IoCsqInitializeEx },
+	{ "IoCsqInsertIrp",                      (void *)gb_IoCsqInsertIrp },
+	{ "IoCsqInsertIrpEx",                    (void *)gb_IoCsqInsertIrpEx },
+	{ "IoCsqRemoveNextIrp",                  (void *)gb_IoCsqRemoveNextIrp },
+	{ "IoCsqRemoveIrp",                      (void *)gb_IoCsqRemoveIrp },
 	{ "IoConnectInterruptEx",                (void *)w32_IoConnectInterruptEx },
 	{ "IoDisconnectInterruptEx",             (void *)w32_IoDisconnectInterruptEx },
 	{ "IoGetDeviceInterfacePropertyData",    (void *)w32_IoGetDeviceInterfacePropertyData },
@@ -3537,11 +3397,11 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "TtmNotifyDeviceArrival",              (void *)w32_TtmNotifyDeviceArrival },
 	{ "TtmNotifyDeviceDeparture",            (void *)w32_TtmNotifyDeviceDeparture },
 	{ "TtmNotifyDeviceInput",                (void *)w32_TtmNotifyDeviceInput },
-	{ "PcwRegister",                         (void *)w32_PcwRegister },
-	{ "PcwUnregister",                       (void *)w32_PcwUnregister },
-	{ "PcwCreateInstance",                   (void *)w32_PcwCreateInstance },
-	{ "PcwCloseInstance",                    (void *)w32_PcwCloseInstance },
-	{ "PcwAddInstance",                      (void *)w32_PcwAddInstance },
+	{ "PcwRegister",                         (void *)gb_PcwRegister },
+	{ "PcwUnregister",                       (void *)gb_PcwUnregister },
+	{ "PcwCreateInstance",                   (void *)gb_PcwCreateInstance },
+	{ "PcwCloseInstance",                    (void *)gb_PcwCloseInstance },
+	{ "PcwAddInstance",                      (void *)gb_PcwAddInstance },
 	{ "EtwpDisableStackWalkApc",             (void *)w32_EtwpDisableStackWalkApc },
 	{ "EtwpReenableStackWalkApc",            (void *)w32_EtwpReenableStackWalkApc },
 	{ "EtwTelemetryCoverageReport",          (void *)w32_EtwTelemetryCoverageReport },

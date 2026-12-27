@@ -2975,8 +2975,8 @@ static NTSTATUS NTAPI rt_KeAddTriageDumpDataBlock(PVOID arr, PVOID addr, SIZE_T 
 struct gb_ext_reg_win {
 	u16 ext_id;
 	u16 ext_version;
+	u16 unknown;
 	u16 func_count;
-	u16 flags;
 	PVOID ext_table;
 	PVOID host_table;
 	PVOID callback_fn;
@@ -3025,6 +3025,20 @@ static NTSTATUS NTAPI rt_ExRegisterExtension(PVOID *out_ext, ULONG flags, PVOID 
 			task_tgid_vnr(current));
 	*out_ext = eh;
 	return STATUS_SUCCESS;
+}
+
+/* The functions that a loaded driver offers under a number, at least @count of them. Drivers stay loaded. */
+PVOID *gb_ext_table(u16 id, u16 version, u16 count)
+{
+	struct gb_ext_host *eh;
+	PVOID *table = NULL;
+
+	mutex_lock(&gb_w32rt_lock);
+	list_for_each_entry(eh, &gb_ext_hosts, node)
+		if (eh->ext_id == id && eh->ext_version == version && eh->func_count >= count)
+			table = eh->ext_table;
+	mutex_unlock(&gb_w32rt_lock);
+	return table;
 }
 
 static void NTAPI rt_ExUnregisterExtension(PVOID ext)
@@ -3700,6 +3714,12 @@ static NTSTATUS NTAPI rt_PsCreateSiloContext(PVOID silo, ULONG size, ULONG pool_
 	c->cleanup_cb = cleanup_cb;
 	*out_ctx = c->body;
 	return STATUS_SUCCESS;
+}
+
+static void NTAPI rt_PsReferenceSiloContext(PVOID ctx_body)
+{
+	if (ctx_body)
+		refcount_inc(&container_of(ctx_body, struct gb_silo_ctx, body[0])->refs);
 }
 
 static void NTAPI rt_PsDereferenceSiloContext(PVOID ctx_body)
@@ -5234,6 +5254,7 @@ static const struct nt_export_entry gb_win32k_rt_exports[] = {
 	{ "PsDereferenceSiloContext",                  (void *)rt_PsDereferenceSiloContext },
 	{ "PsInsertPermanentSiloContext",              (void *)rt_PsInsertPermanentSiloContext },
 	{ "PsGetPermanentSiloContext",                 (void *)rt_PsGetPermanentSiloContext },
+	{ "PsReferenceSiloContext",                    (void *)rt_PsReferenceSiloContext },
 	{ "PsRegisterSiloMonitor",                     (void *)rt_PsRegisterSiloMonitor },
 	{ "PsStartSiloMonitor",                        (void *)rt_PsStartSiloMonitor },
 	{ "PsUnregisterSiloMonitor",                   (void *)rt_PsUnregisterSiloMonitor },

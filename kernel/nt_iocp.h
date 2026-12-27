@@ -30,6 +30,14 @@ void gb_iocp_exit(void);
 NTSTATUS gb_iocp_post(PVOID iocp_obj, u64 key_ctx, u64 apc_ctx,
 		      NTSTATUS status, u64 info);
 
+/*
+ * A packet that a driver owns and uses again and again. Its routine is called with the packet and the context
+ * once the packet has left the port.
+ */
+PVOID NTAPI gb_IoAllocateMiniCompletionPacket(PVOID routine, PVOID context);
+void NTAPI gb_IoFreeMiniCompletionPacket(PVOID packet);
+NTSTATUS gb_iocp_post_driver_packet(PVOID iocp_obj, u64 key_ctx, u64 apc_ctx, NTSTATUS status, u64 info, PVOID packet);
+
 /* Kernel-mode entrypoints for Zw*IoCompletion / Zw*WaitCompletionPacket exports. */
 NTSTATUS gb_iocp_create_kernel(PHANDLE out_h, ACCESS_MASK desired,
 			       ULONG attrs, ULONG concurrency);

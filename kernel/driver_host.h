@@ -146,9 +146,12 @@ struct gb_driver_request {
 	struct completion done;
 	struct work_struct release_work;
 	PIRP abandoned_create;
+	bool release_sleeps; /* then @release gets a worker: a driver may complete the request anywhere */
 	void (*release)(struct gb_driver_request *);
 };
 void gb_driver_request_put(struct gb_driver_request *request);
+/* Gives the request to the driver. After STATUS_PENDING the last reference goes when it is over, not before. */
+NTSTATUS gb_driver_request_send(struct gb_driver_request *request, PDEVICE_OBJECT device, PIRP irp);
 NTSTATUS gb_driver_request_wait(struct gb_driver_request *request, PDEVICE_OBJECT device,
 				PIRP irp, bool *host_completed);
 bool gb_host_lookup_object_name(PVOID object, char *out, size_t out_sz);

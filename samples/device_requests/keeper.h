@@ -1,0 +1,20 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* What keeper.sys and device_requests.c agree on */
+#ifndef KEEPER_H
+#define KEEPER_H
+
+#include <stdint.h>
+
+#define KEEPER_KEEP        0x00222000U /* the driver keeps the request */
+#define KEEPER_ANSWER      0x00222004U /* ends the oldest one it keeps; returns the number of the program that made it */
+#define KEEPER_INVERT      0x0022200AU /* METHOD_OUT_DIRECT: inverts the bits of the output buffer in place */
+#define KEEPER_COUNT       0x0022200CU /* how many it keeps */
+#define KEEPER_PENDING_NOW 0x00222010U /* STATUS_PENDING for a request that is over already */
+
+#define KEEPER_NOW_VALUE   0x600D600DU
+
+struct keeper_answer {
+	uint32_t status, value;
+};
+
+#endif

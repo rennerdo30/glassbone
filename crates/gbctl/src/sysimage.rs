@@ -210,6 +210,8 @@ fn collect(
 // Each group has one DriverEntry. The extra images are mapped for the
 // driver to load at run time. A mapping is never proof of initialization.
 const BOOT_DRIVERS: &[(&str, &[&str])] = &[
+    // Performance counters; drivers register theirs when they start
+    ("pcw.sys", &[]),
     ("cng.sys", &[]),
     ("ksecdd.sys", &[]),
     (

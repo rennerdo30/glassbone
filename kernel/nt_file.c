@@ -38,6 +38,7 @@
 #include <linux/xattr.h>
 #include <linux/uio.h>
 
+#include "nt_devfile.h"
 #include "nt_file.h"
 #include "nt_lock.h"
 #include "nt_nls.h"
@@ -146,6 +147,12 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_FILE_DEV_PIPE              11U /* an end of a named pipe */
 #define GB_FILE_DEV_PIPES             12U /* the device of all pipes or its folder */
 #define GB_FILE_DEV_NULL              13U
+#define GB_FILE_DEV_DRIVER            14U /* of a loaded driver, see nt_devfile.c */
+/* FileIoCompletionNotificationInformation and its modes. The third, no event after fast I/O, is only kept. */
+#define GB_INFO_NOTIFICATION          41U
+#define GB_SKIP_PORT_ON_SUCCESS       1U /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS */
+#define GB_SKIP_EVENT_ON_HANDLE       2U /* FILE_SKIP_SET_EVENT_ON_HANDLE */
+#define GB_COMPLETION_MODES           7U
 #define GB_AFD_PATH "\\Device\\Afd"
 #define GB_MOUNTMGR_PATH "\\Device\\MountPointManager"
 #define GB_NSI_PATH "\\Device\\Nsi"
@@ -301,6 +308,10 @@ struct gb_file {
 	struct gb_pipe_end *pipe;
 	PVOID iocp_obj;                   /* referenced kernel IoCompletion, or NULL */
 	u64 iocp_key;
+	struct {
+		PVOID port;
+		u64 key, uses;
+	} completion;                     /* the same for drivers, IO_COMPLETION_CONTEXT */
 	struct gb_dir_ent *dir_entries;
 	size_t dir_count;
 	size_t dir_cursor;
@@ -2630,6 +2641,8 @@ static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 			gb_unlock_all(f, NULL);
 		if (f->dev_kind == GB_FILE_DEV_NSI)
 			gb_nsi_close(f);
+		if (f->dev_kind == GB_FILE_DEV_DRIVER)
+			gb_nt_device_file_cleanup(f);
 		gb_afd_close(f->afd);
 		gb_cmnotify_close(f->cmnotify);
 		if (f->dev_kind == GB_FILE_DEV_DEVQUERY)
@@ -3711,6 +3724,7 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 	struct gb_file *f;
 	HANDLE h = NULL;
 	NTSTATUS st, share_st = STATUS_SUCCESS;
+	u64 driver_info = 0;
 	const bool replace = create_disp == GB_FILE_SUPERSEDE || create_disp == GB_FILE_OVERWRITE ||
 			     create_disp == GB_FILE_OVERWRITE_IF;
 	u32 had_attrs = 0;
@@ -3935,6 +3949,27 @@ device_fail:
 			if (out_info)
 				*out_info = dev_info;
 			st = STATUS_SUCCESS;
+			goto out_free;
+		}
+	}
+
+	if (nt_raw && !root_h && !(oa_attrs & GB_OBJ_KERNEL_HANDLE)) {
+		st = gb_devfile_open(nt_raw, desired_access, share_mode, create_opts, create_disp, file_attrs, &obj, &driver_info);
+		if (st != STATUS_OBJECT_NAME_NOT_FOUND) {
+			if (!NT_SUCCESS(st))
+				goto out_free;
+			f = obj;
+			f->dev_kind = GB_FILE_DEV_DRIVER;
+			f->mode = create_opts & GB_FILE_MODE_OPTIONS;
+			st = gb_ob_create_handle(obj, f->granted_access, oa_attrs & GB_OBJ_INHERIT, &h);
+			if (!NT_SUCCESS(st))
+				gb_nt_device_file_cleanup(f);
+			gb_ob_dereference(obj);
+			if (!NT_SUCCESS(st))
+				goto out_free;
+			*out_handle = h;
+			if (out_info)
+				*out_info = driver_info ?: GB_FILE_OPENED;
 			goto out_free;
 		}
 	}
@@ -4453,6 +4488,15 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 		*out_written = 4;
 		return STATUS_SUCCESS;
 	}
+	case GB_INFO_NOTIFICATION: {
+		const u32 modes = f->completion_modes;
+
+		if (len < sizeof(modes))
+			return STATUS_INFO_LENGTH_MISMATCH;
+		memcpy(buf, &modes, sizeof(modes));
+		*out_written = sizeof(modes);
+		return STATUS_SUCCESS;
+	}
 	case 17: { /* FileAlignmentInformation (4B) */
 		u32 align = 0;
 
@@ -4870,6 +4914,20 @@ out:
 	return st;
 }
 
+/* Windows only ever adds modes, and does not mind bits without a meaning. The caller holds io_lock. */
+static NTSTATUS gb_file_add_modes(struct gb_file *f, const u8 *buf, u32 len)
+{
+	u32 modes;
+
+	if (len < sizeof(modes))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (f->sync_io)
+		return STATUS_INVALID_PARAMETER;
+	memcpy(&modes, buf, sizeof(modes));
+	f->completion_modes |= modes & GB_COMPLETION_MODES;
+	return STATUS_SUCCESS;
+}
+
 static NTSTATUS gb_file_set_info_buf(struct gb_file *f, ACCESS_MASK granted, u32 info_class,
 				     const u8 *buf, u32 len)
 {
@@ -5002,6 +5060,9 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, ACCESS_MASK granted, u32
 		old = f->iocp_obj;
 		f->iocp_obj = iocp_obj;
 		f->iocp_key = key;
+		f->completion.port = iocp_obj;
+		f->completion.key = key;
+		smp_store_release(&f->fo.completion_context, iocp_obj ? &f->completion : NULL);
 		spin_unlock(&gb_file_port_lock);
 		if (old)
 			gb_ob_dereference(old);
@@ -5021,17 +5082,8 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, ACCESS_MASK granted, u32
 		if (len < 4)
 			return STATUS_INFO_LENGTH_MISMATCH;
 		return STATUS_SUCCESS;
-	case 41: { /* FileIoCompletionNotificationInformation */
-		u32 flags_in;
-
-		if (len < 4)
-			return STATUS_INFO_LENGTH_MISMATCH;
-		memcpy(&flags_in, buf, 4);
-		if (flags_in & ~3U)
-			return STATUS_INVALID_PARAMETER;
-		f->completion_modes = (u8)(flags_in & 3U);
-		return STATUS_SUCCESS;
-	}
+	case GB_INFO_NOTIFICATION:
+		return gb_file_add_modes(f, buf, len);
 	case 43: { /* FileIoPriorityHintInformation */
 		u32 prio;
 
@@ -5703,6 +5755,8 @@ struct gb_io_request;
 static NTSTATUS gb_condrv_file_control(struct gb_file *f, const u64 *a);
 static NTSTATUS gb_condrv_file_transfer(struct gb_file *f, ACCESS_MASK granted, const u64 *a, bool write);
 static NTSTATUS gb_condrv_file_flush(HANDLE file_h, u64 iosb, bool *mine);
+static NTSTATUS gb_driver_file_control(struct gb_file *f, ACCESS_MASK granted, const u64 *a);
+static NTSTATUS gb_driver_file_transfer(struct gb_file *f, ACCESS_MASK granted, const u64 *a, bool write);
 static struct gb_io_request *gb_io_request_resumed(const u64 *a);
 static NTSTATUS gb_io_request_waited(struct gb_io_request *r);
 static NTSTATUS gb_pipe_file_read(struct gb_file *f, ACCESS_MASK granted, const u64 *a);
@@ -5726,7 +5780,7 @@ static void gb_file_complete_io(struct gb_file *f, HANDLE ev_h, u64 apc_routine,
 		}
 	}
 	if ((u32)st < GB_FILE_FIRST_ERROR && st != STATUS_PENDING && f->iocp_obj && !f->sync_io &&
-	    apc_ctx != 0 && !skip_iocp && !(f->completion_modes & 1U))
+	    apc_ctx != 0 && !skip_iocp && !(f->completion_modes & GB_SKIP_PORT_ON_SUCCESS))
 		gb_iocp_post(f->iocp_obj, f->iocp_key, apc_ctx, st, info);
 	if (apc_routine && st != STATUS_PENDING && (u32)st < GB_FILE_FIRST_ERROR)
 		gb_ke_queue_user_apc(gb_ps_current_thread(), apc_routine, apc_ctx, gb_iosb_address(iosb_ptr), 0,
@@ -5840,6 +5894,8 @@ NTSTATUS gb_svc_NtReadFile(const u64 *a)
 		return gb_null_move(f, granted, a, false);
 	if (f->condrv)
 		return gb_condrv_file_transfer(f, granted, a, false);
+	if (f->dev_kind == GB_FILE_DEV_DRIVER)
+		return gb_driver_file_transfer(f, granted, a, false);
 	if (!f->filp) {
 		gb_file_write_iosb_user(iosb_ptr, GB_STATUS_INVALID_DEV_REQ, 0);
 		gb_ob_dereference(obj);
@@ -5924,6 +5980,8 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 		return gb_null_move(f, granted, a, true);
 	if (f->condrv)
 		return gb_condrv_file_transfer(f, granted, a, true);
+	if (f->dev_kind == GB_FILE_DEV_DRIVER)
+		return gb_driver_file_transfer(f, granted, a, true);
 	if (!f->filp) {
 		gb_file_write_iosb_user(iosb_ptr, GB_STATUS_INVALID_DEV_REQ, 0);
 		gb_ob_dereference(obj);
@@ -6302,6 +6360,10 @@ static NTSTATUS gb_null_query(const struct gb_file *f, ACCESS_MASK granted, u32 
 		v[0] = f->mode;
 		size = sizeof(u32);
 		break;
+	case GB_INFO_NOTIFICATION:
+		v[0] = f->completion_modes;
+		size = sizeof(u32);
+		break;
 	default:
 		return STATUS_INVALID_INFO_CLASS;
 	}
@@ -6402,7 +6464,9 @@ NTSTATUS gb_svc_NtSetInformationFile(const u64 *a)
 	if (f->pipe)
 		st = gb_pipe_file_set(f, granted, info_class, kbuf, len);
 	else if (f->dev_kind == GB_FILE_DEV_NULL)
-		st = info_class == GB_POSITION_INFO ? STATUS_SUCCESS : GB_STATUS_INVALID_DEV_REQ;
+		st = info_class == GB_INFO_NOTIFICATION ? gb_file_add_modes(f, kbuf, len) :
+		     info_class == GB_POSITION_INFO     ? STATUS_SUCCESS :
+							  GB_STATUS_INVALID_DEV_REQ;
 	else
 		st = gb_file_set_info_buf(f, granted, info_class, kbuf, len);
 	untouched = (f->pipe || f->dev_kind == GB_FILE_DEV_NULL) && (u32)st >= GB_FILE_FIRST_ERROR;
@@ -6850,6 +6914,7 @@ static unsigned int gb_file_cancel_locks(struct gb_file *f, PETHREAD thread, u64
 static unsigned int gb_pipe_file_cancel(struct gb_file *f, PETHREAD thread, u64 iosb);
 static unsigned int gb_afd_file_cancel(struct gb_file *f, PETHREAD thread, u64 iosb);
 static unsigned int gb_condrv_file_cancel(struct gb_file *f, PETHREAD thread, u64 iosb);
+static unsigned int gb_driver_file_cancel(struct gb_file *f, PETHREAD thread, u64 iosb);
 
 static NTSTATUS gb_cancel_file_io(const u64 *a, bool extended)
 {
@@ -6879,6 +6944,11 @@ static NTSTATUS gb_cancel_file_io(const u64 *a, bool extended)
 		st = count || !extended ? STATUS_SUCCESS : STATUS_NOT_FOUND;
 	} else if (f->condrv) {
 		unsigned int count = gb_condrv_file_cancel(f, extended ? NULL : gb_ps_current_thread(),
+							   extended ? a[1] : 0);
+
+		st = count || !extended ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+	} else if (f->dev_kind == GB_FILE_DEV_DRIVER) {
+		unsigned int count = gb_driver_file_cancel(f, extended ? NULL : gb_ps_current_thread(),
 							   extended ? a[1] : 0);
 
 		st = count || !extended ? STATUS_SUCCESS : STATUS_NOT_FOUND;
@@ -8812,7 +8882,8 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 			gb_swdevice_ioctl(f, ioctl_code, in_ptr, in_len,
 					  out_ptr, out_len, ev_h, apc_ctx, iosb_ptr);
 		if (NT_SUCCESS(st) && st != STATUS_PENDING && f->iocp_obj && !f->sync_io &&
-		    apc_ctx != 0 && !((uintptr_t)ev_h & 1U) && !(f->completion_modes & 1U)) {
+		    apc_ctx != 0 && !((uintptr_t)ev_h & 1U) &&
+		    !(f->completion_modes & GB_SKIP_PORT_ON_SUCCESS)) {
 			const bool narrow = iosb_ptr & GB_IOSB_NARROW;
 			u64 dq_info = 0;
 
@@ -8839,6 +8910,8 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 		gb_ob_dereference(obj);
 		return st;
 	}
+	if (f->dev_kind == GB_FILE_DEV_DRIVER)
+		return gb_driver_file_control(f, grant, a);
 	if (f->audio) {
 		st = gb_audio_ioctl(f->audio, grant, a, &info);
 	} else if (f->dev_kind == GB_FILE_DEV_CMAPI) {
@@ -9041,12 +9114,10 @@ struct gb_io_request {
 		struct gb_pipe_request pipe;
 		struct gb_afd_request afd;
 		struct gb_condrv_request console;
+		struct gb_device_request device;
 	};
 	bool socket;
 };
-
-#define GB_SKIP_PORT_ON_SUCCESS  1U /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS */
-#define GB_SKIP_EVENT_ON_HANDLE  2U /* FILE_SKIP_SET_EVENT_ON_HANDLE */
 
 /* Requests whose thread left its wait for a Linux signal */
 static LIST_HEAD(gb_parked_requests);
@@ -9129,6 +9200,11 @@ static void gb_io_request_afd_done(struct gb_afd_request *p, NTSTATUS st, u64 in
 static void gb_io_request_condrv_done(struct gb_condrv_request *p, NTSTATUS st, u64 info)
 {
 	gb_io_request_ends(container_of(p, struct gb_io_request, console), st, info);
+}
+
+static void gb_io_request_device_done(struct gb_device_request *p, NTSTATUS st, u64 info)
+{
+	gb_io_request_ends(container_of(p, struct gb_io_request, device), st, info);
 }
 
 struct gb_io_cancel_arg {
@@ -9854,6 +9930,95 @@ static NTSTATUS gb_condrv_file_transfer(struct gb_file *f, ACCESS_MASK granted, 
 	return gb_pipe_request_begun(r, st, 0, sync, false);
 }
 
+/* ---- The devices of loaded drivers ---- */
+
+static bool gb_device_request_matches(struct gb_device_request *p, void *arg)
+{
+	const struct gb_pipe_match *m = arg;
+
+	return m->match(container_of(p, struct gb_io_request, device), m->arg);
+}
+
+static unsigned int gb_device_request_cancel(PVOID file, gb_lock_match_fn match, void *arg)
+{
+	struct gb_pipe_match m = { .match = match, .arg = arg };
+
+	return gb_devfile_cancel(file, gb_device_request_matches, &m);
+}
+
+static unsigned int gb_driver_file_cancel(struct gb_file *f, PETHREAD thread, u64 iosb)
+{
+	struct gb_io_cancel_arg arg = { .thread = thread, .iosb = iosb };
+
+	return gb_device_request_cancel(f, gb_io_request_matches, &arg);
+}
+
+static NTSTATUS gb_driver_file_request(struct gb_file *f, const u64 *a, struct gb_io_request **out)
+{
+	struct gb_io_request *r;
+	NTSTATUS st = gb_waiting_request(f, a, gb_device_request_cancel, &r);
+
+	if (!NT_SUCCESS(st))
+		return st;
+	memset(&r->pipe, 0, sizeof(r->pipe)); /* gb_waiting_request filled in the part for pipes */
+	r->device.mm = r->mm;
+	r->device.done = gb_io_request_device_done;
+	*out = r;
+	return STATUS_SUCCESS;
+}
+
+/* These two take over the reference to the file. */
+static NTSTATUS gb_driver_file_control(struct gb_file *f, ACCESS_MASK granted, const u64 *a)
+{
+	const struct gb_device_question q = {
+		.code = (u32)a[5], .in = a[6], .in_len = (u32)a[7], .out = a[8], .out_len = (u32)a[9],
+	};
+	const bool sync = f->sync_io;
+	struct gb_io_request *r;
+	NTSTATUS st;
+	u64 info;
+
+	if (!a[4]) {
+		gb_ob_dereference(f);
+		return STATUS_ACCESS_VIOLATION;
+	}
+	st = gb_driver_file_request(f, a, &r);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_devfile_control(f, granted, &q, &r->device, &info);
+	return gb_pipe_request_begun(r, st, info, sync, false);
+}
+
+static NTSTATUS gb_driver_file_transfer(struct gb_file *f, ACCESS_MASK granted, const u64 *a, bool write)
+{
+	struct gb_device_question q = { .position = f->fo.current_byte_offset };
+	const bool sync = f->sync_io;
+	struct gb_io_request *r;
+	NTSTATUS st = STATUS_SUCCESS;
+	u64 info;
+
+	if (write) {
+		q.in = a[5];
+		q.in_len = (u32)a[6];
+	} else {
+		q.out = a[5];
+		q.out_len = (u32)a[6];
+	}
+	if (!a[4] || (a[7] && copy_from_user(&q.position, u64_to_user_ptr(a[7]), sizeof(q.position))))
+		st = STATUS_ACCESS_VIOLATION;
+	else if (!sync && !a[7]) /* every file for overlapped requests wants a position */
+		st = STATUS_INVALID_PARAMETER;
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(f);
+		return st;
+	}
+	st = gb_driver_file_request(f, a, &r);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_devfile_transfer(f, granted, write, &q, &r->device, &info);
+	return gb_pipe_request_begun(r, st, info, sync, false);
+}
+
 /* NtFlushBuffersFile and its Ex: they wait, whatever the handle is. */
 static NTSTATUS gb_condrv_file_flush(HANDLE file_h, u64 iosb, bool *mine)
 {
@@ -10114,7 +10279,6 @@ out:
 #define GB_INFO_MODE          16U
 #define GB_INFO_ALIGNMENT     17U
 #define GB_INFO_ALL           18U
-#define GB_INFO_NOTIFICATION  41U
 #define GB_INFO_PRIORITY      43U
 #define GB_PRIORITY_NORMAL    2U
 #define GB_PIPE_INFO_MODES    23U
@@ -10213,6 +10377,7 @@ NTSTATUS gb_svc_NtQueryVolumeInformationFile(const u64 *a)
 	static const WCHAR label[] = { 'N', 'a', 'm', 'e', 'd', 'P', 'i', 'p', 'e' }, system[] = { 'N', 'P', 'F', 'S' };
 	u32 v[16] = {}, size = 0;
 	bool pipes, null_device, console;
+	PDEVICE_OBJECT device;
 	struct gb_file *f;
 	PVOID obj;
 	NTSTATUS st;
@@ -10224,8 +10389,13 @@ NTSTATUS gb_svc_NtQueryVolumeInformationFile(const u64 *a)
 	pipes = f->dev_kind == GB_FILE_DEV_PIPE || f->dev_kind == GB_FILE_DEV_PIPES;
 	null_device = f->dev_kind == GB_FILE_DEV_NULL;
 	console = f->condrv;
+	device = gb_file_open_device(f);
+	if (device) {
+		v[4] = device->DeviceType;
+		v[5] = device->Characteristics;
+	}
 	gb_ob_dereference(obj);
-	if (!pipes && !null_device && !console)
+	if (!pipes && !null_device && !console && !device)
 		return STATUS_NOT_IMPLEMENTED;
 	if (console && (u32)a[4] == GB_VOLUME_SET_LABEL)
 		return STATUS_INVALID_INFO_CLASS;
@@ -10242,8 +10412,8 @@ NTSTATUS gb_svc_NtQueryVolumeInformationFile(const u64 *a)
 		size = 24;
 		break;
 	case GB_VOLUME_DEVICE:
-		v[0] = console ? GB_CONDRV_DEVICE_TYPE : null_device ? GB_NULL_DEVICE_TYPE : GB_PIPE_DEVICE_TYPE;
-		v[1] = console ? GB_CONDRV_DEVICE_FLAGS : null_device ? GB_NULL_DEVICE_FLAGS : GB_PIPE_DEVICE_FLAGS;
+		v[0] = device ? v[4] : console ? GB_CONDRV_DEVICE_TYPE : null_device ? GB_NULL_DEVICE_TYPE : GB_PIPE_DEVICE_TYPE;
+		v[1] = device ? v[5] : console ? GB_CONDRV_DEVICE_FLAGS : null_device ? GB_NULL_DEVICE_FLAGS : GB_PIPE_DEVICE_FLAGS;
 		size = 8;
 		break;
 	case GB_VOLUME_ATTRIBUTES:

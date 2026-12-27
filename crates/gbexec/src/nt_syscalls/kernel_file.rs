@@ -10,7 +10,7 @@
 
 use super::{
     IoStatusBlock, ObjectAttributes, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS, console,
-    find_glassbone_driver_device, kernel_security, kernel_sync, read_obj_attr_path,
+    kernel_security, kernel_sync, read_obj_attr_path,
 };
 use crate::runtime::{TRACE_SYSCALLS, kernel_service, kernel_service_call};
 use core::sync::atomic::Ordering;
@@ -128,16 +128,9 @@ fn should_skip_kernel_open(oa_ptr: u64) -> bool {
     if oa.is_null() {
         return true;
     }
-    let (root_h, raw_name) = read_obj_attr_path(oa);
     // Relative opens against a handle of gbexec stay there.
-    if root_h != 0 && !kernel_sync::is_kernel_handle(root_h) {
-        return true;
-    }
-    // Ring-0 driver devices registered via IoCreateDevice stay on the IRP driver-device path.
-    if !raw_name.is_empty() && find_glassbone_driver_device(&raw_name).is_some() {
-        return true;
-    }
-    false
+    let root = unsafe { (*oa).root_directory };
+    root != 0 && !kernel_sync::is_kernel_handle(root)
 }
 
 /// Dispatches Stage K7b File system calls to `glassbone.ko`.

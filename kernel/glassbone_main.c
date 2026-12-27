@@ -16,6 +16,7 @@
 
 #include "../include/glassbone_uapi.h"
 #include "driver_host.h"
+#include "nt_pcw.h"
 #include "nt_exports.h"
 #include "nt_syscall.h"
 #include "win_fpu.h"
@@ -148,6 +149,7 @@ static long gb_ioctl_load_image_set(unsigned long arg)
 	}
 
 	rc = gb_host_load_image_set(&req, entries, aliases, report);
+	gb_pcw_start();
 
 	/* The images are mapped now; drop the raw copies (user pointers are not echoed). */
 	for (i = 0; i < req.entry_count; i++) {

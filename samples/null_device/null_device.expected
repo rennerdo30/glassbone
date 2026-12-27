@@ -33,3 +33,19 @@ control: c0000010 block 5555/5555
 control of a pipe: c0000010 block 5555/5555
 duplicate: 00000000
 the duplicate: write 4 00000000 block 0/4
+asynchronous: modes 0 00000000, now 00000000 0
+asynchronous: modes 2 00000000, now 00000000 2
+asynchronous: modes 0 00000000, now 00000000 2
+asynchronous: modes 4 00000000, now 00000000 6
+asynchronous: modes 1 00000000, now 00000000 7
+asynchronous: modes 8 00000000, now 00000000 7
+asynchronous: modes ffffffff 00000000, now 00000000 7
+asynchronous: half of the modes c0000004
+synchronous: modes 0 c000000d, now 00000000 0
+synchronous: modes 2 c000000d, now 00000000 0
+synchronous: modes 0 c000000d, now 00000000 0
+synchronous: modes 4 c000000d, now 00000000 0
+synchronous: modes 1 c000000d, now 00000000 0
+synchronous: modes 8 c000000d, now 00000000 0
+synchronous: modes ffffffff c000000d, now 00000000 0
+synchronous: half of the modes c0000004

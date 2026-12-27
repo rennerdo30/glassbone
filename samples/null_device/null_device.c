@@ -170,6 +170,25 @@ static void info(const char *what, const char *call_name, uint64_t h, uint32_t c
 	say("%s: %s %u %08x block %x/%x%s", what, call_name + 7, class, st, (uint32_t)io.status, (uint32_t)io.info, text);
 }
 
+/* How a file announces the end of a request (SetFileCompletionNotificationModes): lsass does not start without */
+static void modes(const char *what, uint64_t h)
+{
+	static const uint32_t asked[] = { 0, 2, 0, 4, 1, 8, 0xFFFFFFFF };
+	struct iosb io = { UNTOUCHED, UNTOUCHED };
+	uint32_t i, st, now;
+
+	for (i = 0; i < sizeof(asked) / sizeof(asked[0]); i++) {
+		uint32_t v[2] = { asked[i], 0 };
+
+		st = CALL("NtSetInformationFile", h, PTR(&io), PTR(v), 4, 41);
+		v[0] = UNTOUCHED;
+		now = CALL("NtQueryInformationFile", h, PTR(&io), PTR(v), 4, 41);
+		say("%s: modes %x %08x, now %08x %x", what, asked[i], st, now, v[0]);
+	}
+	st = CALL("NtSetInformationFile", h, PTR(&io), PTR(asked), 2, 41);
+	say("%s: half of the modes %08x", what, st);
+}
+
 int main(int argc, char **argv)
 {
 	uint64_t h, r, w, a;
@@ -235,6 +254,8 @@ int main(int argc, char **argv)
 	st = CALL("NtDuplicateObject", ~0ULL, h, ~0ULL, PTR(&dup), 0, 2, 2);
 	say("duplicate: %08x", st);
 	wr("the duplicate", dup, 4);
+	modes("asynchronous", a);
+	modes("synchronous", h);
 	CALL("NtClose", dup);
 	CALL("NtClose", a);
 	CALL("NtClose", w);

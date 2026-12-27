@@ -23,6 +23,7 @@
 
 #include <linux/sched/mm.h>
 #include "../include/glassbone_uapi.h"
+#include "driver_host.h"
 #include "nt_exports.h"
 #include "nt_iocp.h"
 #include "nt_alpc.h"
@@ -118,8 +119,26 @@ struct gb_iocp_packet {
 	u64 apc_ctx;
 	s32 status;
 	u64 info;
-	bool is_inline; /* embedded inside gb_wait_pkt_obj; do not kfree */
+	bool is_inline; /* embedded inside gb_wait_pkt_obj or gb_driver_packet; do not kfree */
 	struct gb_wait_pkt_obj *owner_wait_pkt;
+	bool of_driver; /* in a gb_driver_packet */
+};
+
+/* The packet as drivers know it. pcw.sys fills in the context here itself, after it has the packet. */
+struct gb_mini_packet {
+	LIST_ENTRY entry;
+	ULONG type;
+	PVOID key, apc;
+	NTSTATUS status;
+	ULONG_PTR info;
+	PVOID routine, context;
+	BOOLEAN allocated;
+};
+static_assert(offsetof(struct gb_mini_packet, context) == 0x40);
+
+struct gb_driver_packet {
+	struct gb_mini_packet seen;
+	struct gb_iocp_packet packet;
 };
 
 struct gb_iocp_obj {
@@ -192,11 +211,24 @@ static inline bool gb_iocp_kthread_stopping(void)
 
 /* ---- Object Manager Delete Procedures ---- */
 
+/* Without locks: tells drivers that these packets have left the port. They may use them again at once. */
+static void gb_iocp_give_back(struct list_head *packets)
+{
+	while (!list_empty(packets)) {
+		struct gb_driver_packet *p = list_first_entry(packets, struct gb_driver_packet, packet.node);
+
+		list_del_init(&p->packet.node);
+		if (p->seen.routine)
+			gb_win64_call2(p->seen.routine, (u64)(uintptr_t)p, (u64)(uintptr_t)p->seen.context);
+	}
+}
+
 static void gb_iocp_delete(PVOID obj)
 {
 	struct gb_iocp_obj *iocp = obj;
 	struct gb_iocp_packet *pkt, *tmp;
 	unsigned long flags;
+	LIST_HEAD(drivers);
 
 	spin_lock_irqsave(&gb_iocp_all_lock, flags);
 	list_del_init(&iocp->all_node);
@@ -207,11 +239,14 @@ static void gb_iocp_delete(PVOID obj)
 		list_del_init(&pkt->node);
 		if (pkt->is_inline && pkt->owner_wait_pkt)
 			pkt->owner_wait_pkt->in_iocp_queue = false;
+		else if (pkt->of_driver)
+			list_add_tail(&pkt->node, &drivers);
 		else if (!pkt->is_inline)
 			kfree(pkt);
 	}
 	iocp->depth = 0;
 	spin_unlock_irqrestore(&iocp->lock, flags);
+	gb_iocp_give_back(&drivers);
 }
 
 /*
@@ -587,7 +622,7 @@ NTSTATUS gb_iocp_post(PVOID iocp_obj, u64 key_ctx, u64 apc_ctx,
 	if (!iocp)
 		return STATUS_INVALID_HANDLE;
 
-	pkt = kmalloc(sizeof(*pkt), in_atomic() || irqs_disabled() ? GFP_ATOMIC : GFP_KERNEL);
+	pkt = kzalloc(sizeof(*pkt), in_atomic() || irqs_disabled() ? GFP_ATOMIC : GFP_KERNEL);
 	if (!pkt)
 		return STATUS_NO_MEMORY;
 	INIT_LIST_HEAD(&pkt->node);
@@ -604,10 +639,47 @@ NTSTATUS gb_iocp_post(PVOID iocp_obj, u64 key_ctx, u64 apc_ctx,
 	return STATUS_SUCCESS;
 }
 
+PVOID NTAPI gb_IoAllocateMiniCompletionPacket(PVOID routine, PVOID context)
+{
+	struct gb_driver_packet *p = kzalloc(sizeof(*p), GFP_KERNEL);
+
+	if (p) {
+		INIT_LIST_HEAD(&p->packet.node);
+		p->packet.is_inline = true;
+		p->packet.of_driver = true;
+		p->seen.routine = routine;
+		p->seen.context = context;
+		p->seen.allocated = true;
+	}
+	return p;
+}
+
+void NTAPI gb_IoFreeMiniCompletionPacket(PVOID packet)
+{
+	kfree(packet);
+}
+
+NTSTATUS gb_iocp_post_driver_packet(PVOID iocp_obj, u64 key_ctx, u64 apc_ctx, NTSTATUS status, u64 info, PVOID packet)
+{
+	struct gb_iocp_obj *iocp = iocp_obj;
+	struct gb_driver_packet *p = packet;
+	unsigned long flags;
+
+	spin_lock_irqsave(&iocp->lock, flags);
+	p->packet.key_ctx = key_ctx;
+	p->packet.apc_ctx = apc_ctx;
+	p->packet.status = status;
+	p->packet.info = info;
+	gb_iocp_enqueue_locked(iocp, &p->packet);
+	spin_unlock_irqrestore(&iocp->lock, flags);
+	return STATUS_SUCCESS;
+}
+
 static u32 gb_iocp_pop_batch(struct gb_iocp_obj *iocp, struct gb_iocp_entry_u *out, u32 max_cnt)
 {
 	u32 n = 0;
 	unsigned long flags;
+	LIST_HEAD(drivers);
 
 	spin_lock_irqsave(&iocp->lock, flags);
 	while (n < max_cnt && !list_empty(&iocp->packets)) {
@@ -624,12 +696,15 @@ static u32 gb_iocp_pop_batch(struct gb_iocp_obj *iocp, struct gb_iocp_entry_u *o
 		out[n].io_info = pkt->info;
 		if (pkt->is_inline && pkt->owner_wait_pkt)
 			pkt->owner_wait_pkt->in_iocp_queue = false;
+		else if (pkt->of_driver)
+			list_add_tail(&pkt->node, &drivers);
 		else if (!pkt->is_inline)
 			kfree(pkt);
 		n++;
 	}
 	gb_ke_update_signal_state(&iocp->header, (LONG)iocp->depth);
 	spin_unlock_irqrestore(&iocp->lock, flags);
+	gb_iocp_give_back(&drivers);
 	return n;
 }
 

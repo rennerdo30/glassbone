@@ -71,4 +71,7 @@ extern const struct gb_export_table gb_win32k_export_table;
 extern void gb_win_sqrt(void);
 extern void gb_win_sqrtf(void);
 
+/* The functions that a driver offers with ExRegisterExtension, or NULL */
+PVOID *gb_ext_table(u16 id, u16 version, u16 count);
+
 #endif /* _GLASSBONE_NT_WIN32K_EXPORTS_H */

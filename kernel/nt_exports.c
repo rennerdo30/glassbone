@@ -6,6 +6,7 @@
  * Every exported function uses NTAPI (__attribute__((ms_abi))) so PE64
  * drivers call directly into Linux Ring 0 without trampoline overhead.
  */
+#include <crypto/sha2.h>
 #include <linux/kernel.h>
 #include <linux/hashtable.h>
 #include <linux/slab.h>
@@ -52,6 +53,7 @@
 #include <linux/nls.h>
 #include <linux/sizes.h>
 
+#include "nt_devfile.h"
 #include "nt_abi.h"
 #include "nt_syscall.h"
 #include "nt_exports.h"
@@ -3255,6 +3257,29 @@ static PVOID NTAPI nt_MmMapLockedPagesSpecifyCache(PMDL mdl,
 PVOID gb_nt_mdl_map_kernel(PMDL mdl)
 {
 	return nt_MmMapLockedPagesSpecifyCache(mdl, KernelMode, 1, NULL, 0, 16);
+}
+
+/* NULL when the program itself may not use the memory that way */
+PMDL gb_nt_lock_program_buffer(u64 buffer, u32 bytes, bool driver_writes)
+{
+	const ULONG io_read_access = 0, io_modify_access = 2;
+	PMDL mdl;
+
+	if (!access_ok(u64_to_user_ptr(buffer), bytes))
+		return NULL;
+	mdl = nt_IoAllocateMdl((PVOID)(uintptr_t)buffer, bytes, 0, 0, NULL);
+	if (!mdl)
+		return NULL;
+	nt_MmProbeAndLockPages(mdl, UserMode, driver_writes ? io_modify_access : io_read_access);
+	if (mdl->MdlFlags & MDL_PAGES_LOCKED)
+		return mdl;
+	nt_IoFreeMdl(mdl);
+	return NULL;
+}
+
+void gb_nt_free_mdl(PMDL mdl)
+{
+	nt_IoFreeMdl(mdl);
 }
 
 /* ---------------- System Threads (PsCreateSystemThread / PsTerminateSystemThread) ---------------- */
@@ -7134,6 +7159,11 @@ void gb_driver_request_put(struct gb_driver_request *request)
 {
 	if (!refcount_dec_and_test(&request->refs))
 		return;
+	if (request->release_sleeps && gb_work_wq) {
+		INIT_WORK(&request->release_work, gb_request_release_work);
+		queue_work(gb_work_wq, &request->release_work);
+		return;
+	}
 	if (request->abandoned_create) {
 		NTSTATUS st = request->abandoned_create->IoStatus.Status;
 
@@ -7178,14 +7208,11 @@ static NTSTATUS NTAPI gb_request_complete(PDEVICE_OBJECT device, PIRP irp, PVOID
 	return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-NTSTATUS gb_driver_request_wait(struct gb_driver_request *request, PDEVICE_OBJECT device,
-				PIRP irp, bool *host_completed)
+NTSTATUS gb_driver_request_send(struct gb_driver_request *request, PDEVICE_OBJECT device, PIRP irp)
 {
 	PIO_STACK_LOCATION sl = irp->Tail.CurrentStackLocation - 1;
-	bool create = sl->MajorFunction == IRP_MJ_CREATE;
 	unsigned long flags;
 	NTSTATUS st;
-	long waited;
 
 	init_completion(&request->done);
 	irp->IoStatus.Status = STATUS_PENDING;
@@ -7199,6 +7226,16 @@ NTSTATUS gb_driver_request_wait(struct gb_driver_request *request, PDEVICE_OBJEC
 	st = gb_nt_call_driver(device, irp);
 	if (st != STATUS_PENDING)
 		gb_request_finish(request);
+	return st;
+}
+
+NTSTATUS gb_driver_request_wait(struct gb_driver_request *request, PDEVICE_OBJECT device,
+				PIRP irp, bool *host_completed)
+{
+	bool create = irp->Tail.CurrentStackLocation[-1].MajorFunction == IRP_MJ_CREATE;
+	NTSTATUS st = gb_driver_request_send(request, device, irp);
+	long waited;
+
 	if (host_completed) {
 		waited = wait_for_completion_interruptible_timeout(&request->done,
 								 msecs_to_jiffies(15000));
@@ -7376,6 +7413,12 @@ static NTSTATUS gb_zw_file_end(PVOID file, u8 major)
 	if (!NT_SUCCESS(st) && unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: driver file major=0x%x status=0x%08x\n", major, (u32)st);
 	return st;
+}
+
+void gb_nt_device_file_cleanup(PVOID file)
+{
+	if (gb_file_begin_cleanup(file))
+		gb_zw_file_end(file, IRP_MJ_CLEANUP);
 }
 
 void gb_nt_last_device_file_reference(PVOID file)
@@ -10293,10 +10336,12 @@ static ULONG NTAPI nt_IoIsWdmVersionAvailable(UCHAR major_ver, UCHAR minor_ver)
 	return 0;
 }
 
+/* A driver may ask later, on another thread than the one that made the request. */
 static PEPROCESS NTAPI nt_IoGetRequestorProcess(PIRP irp)
 {
-	(void)irp;
-	return gb_ps_current_process();
+	PVOID thread = irp ? irp->Tail.Thread : NULL;
+
+	return thread && gb_ps_is_thread(thread) ? gb_ps_thread_process(thread) : gb_ps_current_process();
 }
 
 /* Whether the pointers in a request are those of a 32-bit program. Without one it is about the caller. */
@@ -10309,9 +10354,8 @@ static ULONG NTAPI nt_IoIs32bitProcess(PIRP irp)
 
 static ULONG NTAPI nt_IoGetRequestorProcessId(PIRP irp)
 {
-	PEPROCESS proc = gb_ps_current_process();
+	PEPROCESS proc = nt_IoGetRequestorProcess(irp);
 
-	(void)irp;
 	return (ULONG)(uintptr_t)(proc ? gb_ps_process_id(proc) :
 					 gb_ps_encode_cid(task_tgid_vnr(current)));
 }
@@ -11390,12 +11434,34 @@ static void NTAPI nt_IoReuseIrp(PIRP irp, NTSTATUS status)
 	irp->IoStatus.Status = status;
 }
 
+/* Whoever takes the cancel routine out of the IRP ends the request: this, or the driver when it completes it. */
 static ULONG NTAPI nt_IoCancelIrp(PIRP irp)
 {
+	PVOID routine;
+	KIRQL irql;
+
 	if (!irp)
 		return 0;
-	irp->Cancel = 1;
+	nt_IoAcquireCancelSpinLock(&irql);
+	WRITE_ONCE(irp->Cancel, 1);
+	routine = xchg(&irp->CancelRoutine, NULL);
+	if (!routine) {
+		nt_IoReleaseCancelSpinLock(irql);
+		return 0;
+	}
+	irp->CancelIrql = irql; /* the routine gives the lock back with it */
+	gb_win64_call2(routine, (uintptr_t)irp->Tail.CurrentStackLocation->DeviceObject, (uintptr_t)irp);
 	return 1;
+}
+
+void gb_nt_cancel_irp(PIRP irp)
+{
+	nt_IoCancelIrp(irp);
+}
+
+void gb_nt_release_cancel_lock(KIRQL irql)
+{
+	nt_IoReleaseCancelSpinLock(irql);
 }
 
 /*
@@ -13943,10 +14009,11 @@ static NTSTATUS NTAPI nt_IoVolumeDeviceToDosName(PVOID vol_dev, PUNICODE_STRING 
 
 static NTSTATUS NTAPI nt_IoGetRequestorSessionId(PIRP irp, PULONG session_id)
 {
-	(void)irp;
+	PEPROCESS process = nt_IoGetRequestorProcess(irp);
+
 	if (!session_id)
 		return STATUS_INVALID_PARAMETER;
-	*session_id = 1;
+	*session_id = process ? gb_ps_process_session_id(process) : 0;
 	return STATUS_SUCCESS;
 }
 
@@ -20250,6 +20317,84 @@ static ULONG NTAPI nt_RtlValidSecurityDescriptor(PVOID sd)
 	const u8 *s = (const u8 *)sd;
 
 	return (s && s[0] == 1) ? 1 : 0;
+}
+
+static bool gb_valid_sid_within(const u8 *sid, u32 room)
+{
+	return room >= 8U && sid[0] == 1 && sid[1] <= 15 && room >= 8U + sid[1] * 4U;
+}
+
+static bool gb_valid_acl_within(const u8 *acl, u32 room)
+{
+	return room >= 8U && acl[0] >= 2 && acl[0] <= 4 && *(const u16 *)(acl + 2) >= 8U && *(const u16 *)(acl + 2) <= room;
+}
+
+/* A descriptor in one piece of @length bytes, with the parts that @required (SECURITY_INFORMATION) names */
+static BOOLEAN NTAPI nt_RtlValidRelativeSecurityDescriptor(PVOID sd, ULONG length, ULONG required)
+{
+	const u8 *s = sd;
+	const u32 *at = sd;
+	u16 control;
+
+	if (!s || length < 20U || s[0] != 1)
+		return false;
+	control = *(const u16 *)(s + 2);
+	if (!(control & 0x8000U)) /* SE_SELF_RELATIVE */
+		return false;
+	if (at[1] ? at[1] >= length || !gb_valid_sid_within(s + at[1], length - at[1]) : required & 1U)
+		return false;
+	if (at[2] ? at[2] >= length || !gb_valid_sid_within(s + at[2], length - at[2]) : required & 2U)
+		return false;
+	/* A list that is said to be there and is not lets everybody in. */
+	if ((control & 0x0010U) && at[3] && (at[3] >= length || !gb_valid_acl_within(s + at[3], length - at[3])))
+		return false;
+	return !((control & 0x0004U) && at[4] && (at[4] >= length || !gb_valid_acl_within(s + at[4], length - at[4])));
+}
+
+/*
+ * The two SIDs of a capability: those for groups, S-1-5-32-..., and for app packages, S-1-15-3-1024-..., with the
+ * SHA-256 of the name in capitals. The oldest capabilities have a number of their own in the second.
+ */
+static NTSTATUS NTAPI nt_RtlDeriveCapabilitySidsFromName(PUNICODE_STRING name, PVOID group, PVOID capability)
+{
+	static const char *const numbered[] = {
+		"INTERNETCLIENT", "INTERNETCLIENTSERVER", "PRIVATENETWORKCLIENTSERVER", "PICTURESLIBRARY", "VIDEOSLIBRARY",
+		"MUSICLIBRARY", "DOCUMENTSLIBRARY", "ENTERPRISEAUTHENTICATION", "SHAREDUSERCERTIFICATES", "REMOVABLESTORAGE",
+		"APPOINTMENTS", "CONTACTS",
+	};
+	const u32 chars = name ? name->Length / sizeof(WCHAR) : 0;
+	u8 hash[SHA256_DIGEST_SIZE], *sid;
+	WCHAR *upper;
+	u32 i, j;
+
+	if (!chars || !name->Buffer || !group || !capability)
+		return STATUS_INVALID_PARAMETER;
+	upper = kmalloc_array(chars, sizeof(*upper), GFP_KERNEL);
+	if (!upper)
+		return STATUS_NO_MEMORY;
+	for (i = 0; i < chars; i++)
+		upper[i] = nt_RtlUpcaseUnicodeChar(name->Buffer[i]);
+	sha256((const u8 *)upper, chars * sizeof(*upper), hash);
+
+	sid = group;
+	memcpy(sid, "\x01\x09\0\0\0\0\0\x05", 8);
+	*(u32 *)(sid + 8) = 32U; /* SECURITY_BUILTIN_DOMAIN_RID */
+	memcpy(sid + 12, hash, sizeof(hash));
+	sid = capability;
+	memcpy(sid, "\x01\x0a\0\0\0\0\0\x0f", 8);
+	*(u32 *)(sid + 8) = 3U; /* SECURITY_CAPABILITY_BASE_RID */
+	*(u32 *)(sid + 12) = 1024U; /* SECURITY_CAPABILITY_APP_RID */
+	memcpy(sid + 16, hash, sizeof(hash));
+	for (i = 0; i < ARRAY_SIZE(numbered); i++) {
+		for (j = 0; j < chars && numbered[i][j] && upper[j] == (u8)numbered[i][j]; j++)
+			;
+		if (j == chars && !numbered[i][j]) {
+			sid[1] = 2;
+			*(u32 *)(sid + 12) = i + 1;
+		}
+	}
+	kfree(upper);
+	return STATUS_SUCCESS;
 }
 
 static ULONG NTAPI nt_RtlValidAcl(PVOID acl)
@@ -26727,6 +26872,8 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "RtlInitUnicodeStringEx",             (void *)nt_RtlInitUnicodeStringEx },
 	{ "RtlValidSid",                        (void *)nt_RtlValidSid },
 	{ "RtlValidSecurityDescriptor",         (void *)nt_RtlValidSecurityDescriptor },
+	{ "RtlValidRelativeSecurityDescriptor", (void *)nt_RtlValidRelativeSecurityDescriptor },
+	{ "RtlDeriveCapabilitySidsFromName",    (void *)nt_RtlDeriveCapabilitySidsFromName },
 	{ "RtlValidAcl",                        (void *)nt_RtlValidAcl },
 	{ "RtlCopySid",                         (void *)nt_RtlCopySid },
 	{ "RtlSubAuthorityCountSid",            (void *)nt_RtlSubAuthorityCountSid },

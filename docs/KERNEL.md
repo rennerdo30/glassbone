@@ -113,6 +113,34 @@ When the driver has none or declines, the request becomes an IRP. Some requests 
 fast path: lsass gives memory to protected processes through ksecdd's. `samples/driver_io` tests
 both ways.
 
+A program's file on the device of a driver is a File object of the kernel like any other (`nt_devfile.c`).
+Drivers count on that: `pcw.sys` takes such a file by its handle, looks up the completion port that the program
+bound to it (`CompletionContext`) and sends its messages there. The driver hears of the last handle's end.
+
+- A driver may keep a request for as long as it likes. lsass leaves one with `ksecdd` until the kernel wants something
+  from it. The program hears of the end as with a pipe: status block, event or file, completion port, APC. With a
+  synchronous file its call lasts that long.
+- `IoCancelIrp` calls the driver's cancel routine, and `IoCsq*` (`nt_csq.c`) are the queues that make use of it, so
+  `NtCancelIoFileEx` works for requests that a driver keeps.
+- Direct I/O gives the driver the program's own pages. `ksecdd` encrypts in place: with a copy that began empty no
+  password was right. `METHOD_NEITHER` carries the program's own pointers.
+- How a file announces the end of a request (`FileIoCompletionNotificationInformation`) is for every kind of file. As
+  on Windows 11 modes are only ever added, and a synchronous file refuses them (`samples/null_device`).
+- `samples/device_requests` tests all this with a driver that keeps requests.
+- Not done: security descriptors of devices, and names behind the name of a device. A thread that ends leaves its
+  requests behind; Windows cancels them.
+
+A driver can bring its own packet for a completion port (`IoAllocateMiniCompletionPacket`), so that sending cannot
+fail for lack of memory. When a thread has taken the packet, the driver's routine is called and may use it again.
+The layout of the packet is fixed: `pcw.sys` writes the context for its routine into it.
+
+### Performance counters
+
+The original `pcw.sys` runs in the driver host and does the work: queries, instances, and the counters that
+programs offer themselves. It gives the kernel five functions through a kernel extension. `nt_pcw.c` offers what
+ntoskrnl itself offers on Windows: "Processor Information", "Process V2" and "FileSystem Disk Activity". Task Manager
+and Edge need them. Not done: the kernel's sets for event tracing, synchronization and thermal zones.
+
 ### Devices that a driver reports
 
 dxgkrnl reports each monitor as a child of the graphics card. `driver_host.c` asks for the children,
@@ -585,8 +613,7 @@ the moment of the question. The layouts and the refusals are measured on Windows
   until its creator has a handle to it. csrss needs this for Ctrl+C, debuggers to break in.
 - `gbexec` routes regular filesystem file/directory syscalls (`nt_syscalls/kernel_file.rs`)
   and pagefile/file-backed section syscalls (`nt_syscalls/kernel_section.rs`) to
-  `glassbone.ko`, keeping virtual devices (`KsecDD`, `CNG`, `DeviceApi`,
-  Ring-0 driver devices) and pre-csrss/WoW64 sections (`KnownDlls32`,
+  `glassbone.ko`, keeping a few virtual devices and pre-csrss/WoW64 sections (`KnownDlls32`,
   `SharedSection`) on their specialized handlers. `lsass.exe`, `services.exe`, `sc.exe`, and
   all 7 running Windows 11 services run on it.
 
