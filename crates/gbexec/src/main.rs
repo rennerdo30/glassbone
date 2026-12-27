@@ -1887,7 +1887,7 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
             let er_src = args[0] as *const u8;
             let ctx_src = args[1] as *const u8;
             let exc_addr = unsafe { *(er_src.add(16) as *const u64) };
-            if runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+            if runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || debug_output_requested() {
                 unsafe { trace_debug_output(er_src) };
             }
             // In WoW64 mode, dispatch 32-bit first-chance SEH directly to ntdll32!KiUserExceptionDispatcher
@@ -2372,6 +2372,12 @@ fn teb_last_error() -> u32 {
     error
 }
 
+/// `GLASSBONE_DEBUG_OUTPUT=1` shows what programs say to a debugger, without a trace.
+fn debug_output_requested() -> bool {
+    static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REQUESTED.get_or_init(|| env::var_os("GLASSBONE_DEBUG_OUTPUT").is_some_and(|v| v == "1"))
+}
+
 /// OutputDebugString raises an exception with the text for a debugger. Traces show it.
 unsafe fn trace_debug_output(record: *const u8) {
     const DBG_PRINTEXCEPTION_C: u32 = 0x4001_0006;
@@ -2398,7 +2404,8 @@ unsafe fn trace_debug_output(record: *const u8) {
         _ => return,
     };
     eprintln!(
-        "[gbexec-dbg] {}",
+        "[gbexec-dbg] {}: {}",
+        std::process::id(),
         shown.trim_end_matches(['\0', '\r', '\n'])
     );
 }
