@@ -359,6 +359,23 @@ apps from a package get a `CoreWindow` in the window bands of the shell.
   sent, before the receiver can see the message and before a synchronous call waits.
   `rpcrt4` sleeps until they are there before it cancels a call: without them a canceled
   COM call never returns.
+  Named ports are objects of the namespace. An app from a package needs that: `CreateProcess`
+  gives it an `RPC Control` directory of its own with the system's directory in its shadow, and
+  `rpcrt4` looks for every service there (`samples/alpc_names`). Not done: a port does not check
+  who may connect to it.
+
+### The network
+
+`\Device\Nsi` tells programs about cards, addresses and routes: `iphlpapi` and the services that watch
+the network ask it. `nt_nsi.c` makes its tables from what Linux tells over netlink (`nt_netinfo.c`), at
+the moment of the question. The layouts and the refusals are measured on Windows 11;
+`samples/network_info` compares the tables with Linux.
+
+- The key of a card is made of its type and its Linux number. The loopback card has number 0, as on Windows.
+- Settings that Linux does not have are those of a new installation of Windows.
+- Linux does not tell the speed of a card here: every Ethernet card has 1 Gbit/s.
+- Programs wait for a change of a table, as on Windows; netlink tells when to wake them.
+- Not done: changes to the network, multicast addresses, neighbours, open connections, and 32-bit programs.
 
 ### K7: sections, mapped views, and files
 

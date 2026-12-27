@@ -61,6 +61,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #include "nt_ps.h"
 #include "nt_iocp.h"
 #include "nt_exports.h"
+#include "nt_nsi.h"
 #include "nt_services.h"
 
 /* ---- NT File ABI constants ---- */
@@ -140,10 +141,6 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_AFD_CONNECT_HELPER "\\Device\\Afd\\AsyncConnectHlp"
 #define GB_MOUNTMGR_PATH "\\Device\\MountPointManager"
 #define GB_NSI_PATH "\\Device\\Nsi"
-#define GB_IOCTL_NSI_GETPARAM         0x00120007U
-#define GB_IOCTL_NSI_SETPARAM         0x0012000BU
-#define GB_IOCTL_NSI_GETALLPARAM      0x0012001BU
-#define GB_IOCTL_NSI_REG_CHANGE       0x0012001FU
 
 #define GB_CMNOTIFY_PATH "\\Device\\DeviceApi\\CMNotify"
 #define GB_IOCTL_DEVAPI_GET_DEV_ID_LIST       0x00470803U
@@ -2629,6 +2626,8 @@ static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 	if (handle_count <= 1) {
 		if (f->filp)
 			gb_unlock_all(f, NULL);
+		if (f->dev_kind == GB_FILE_DEV_NSI)
+			gb_nsi_cancel(f, NULL, NULL);
 		gb_afd_close(f->afd);
 		gb_cmnotify_close(f->cmnotify);
 		if (f->dev_kind == GB_FILE_DEV_DEVQUERY)
@@ -8524,72 +8523,6 @@ static NTSTATUS gb_file_volume_ioctl(struct gb_file *f, u32 ioctl_code,
 }
 
 /*
- * Basic Ring-0 \Device\Nsi (nsiproxy) IOCTL handler for lsass/iphlpapi/dnsapi.
- */
-static NTSTATUS gb_file_nsi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len,
-				  u64 out_ptr, u32 out_len, u64 *out_info)
-{
-	*out_info = 0;
-	switch (ioctl_code) {
-	case GB_IOCTL_NSI_GETALLPARAM: {
-		struct {
-			u64 unknown[2];
-			u64 module;
-			u64 table;
-			u32 first_arg;
-			u32 second_arg;
-			u64 key_data;
-			u32 key_size;
-			u32 pad0;
-			u64 rw_data;
-			u32 rw_size;
-			u32 pad1;
-			u64 dynamic_data;
-			u32 dynamic_size;
-			u32 pad2;
-			u64 static_data;
-			u32 static_size;
-			u32 pad3;
-			u64 count;
-		} req;
-
-		BUILD_BUG_ON(sizeof(req) != 112);
-		BUILD_BUG_ON(offsetof(typeof(req), count) != 0x68);
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < sizeof(req))
-			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(&req, u64_to_user_ptr(in_ptr), sizeof(req)))
-			return STATUS_ACCESS_VIOLATION;
-		if (unlikely(gb_trace_session))
-			pr_info_ratelimited("glassbone[nsi]: GETALLPARAM table=%llu arg1=%u arg2=%u\n",
-					    req.table, req.first_arg, req.second_arg);
-		req.count = 0ULL;
-		if (copy_to_user(u64_to_user_ptr(out_ptr), &req, sizeof(req)))
-			return STATUS_ACCESS_VIOLATION;
-		*out_info = sizeof(req);
-		return STATUS_SUCCESS;
-	}
-	case GB_IOCTL_NSI_GETPARAM:
-		if (!in_ptr || in_len < 16U)
-			return STATUS_INVALID_PARAMETER;
-		if (unlikely(gb_trace_session))
-			pr_info_ratelimited("glassbone[nsi]: GETPARAM in=%u out=%u -> NOT_FOUND\n",
-					    in_len, out_len);
-		return GB_STATUS_NOT_FOUND;
-	case GB_IOCTL_NSI_SETPARAM:
-	case GB_IOCTL_NSI_REG_CHANGE:
-		if (unlikely(gb_trace_session))
-			pr_info_ratelimited("glassbone[nsi]: ioctl=0x%08x in=%u out=%u -> ACCESS_DENIED\n",
-					    ioctl_code, in_len, out_len);
-		return STATUS_ACCESS_DENIED;
-	default:
-		if (unlikely(gb_trace_session))
-			pr_info_ratelimited("glassbone[nsi]: unhandled ioctl=0x%08x in=%u out=%u\n",
-					    ioctl_code, in_len, out_len);
-		return GB_STATUS_INVALID_DEV_REQ;
-	}
-}
-
-/*
  * NtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
  *                       IoControlCode, InputBuffer, InputBufferLength,
  *                       OutputBuffer, OutputBufferLength)
@@ -8597,6 +8530,9 @@ static NTSTATUS gb_file_nsi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len,
  * Serve the kernel AFD transport, volume device storage queries, and Ring-0 PnP
  * device-interface registry.
  */
+static NTSTATUS gb_file_nsi_wait(struct gb_file *f, const u64 *a);
+static NTSTATUS gb_file_nsi_cancel(struct gb_file *f, u64 in, u32 in_size);
+
 NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 {
 	HANDLE file_h = (HANDLE)(uintptr_t)a[0];
@@ -8646,6 +8582,11 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 		gb_ob_dereference(obj);
 		return st;
 	}
+	if (f->dev_kind == GB_FILE_DEV_NSI && gb_nsi_waits(ioctl_code)) {
+		st = gb_file_nsi_wait(f, a);
+		gb_ob_dereference(obj);
+		return st;
+	}
 	if (f->condrv) {
 		st = gb_condrv_ioctl(f->condrv, grant, ioctl_code,
 				     in_ptr, in_len, out_ptr, out_len, &info);
@@ -8656,7 +8597,8 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 	} else if (f->dev_kind == GB_FILE_DEV_MOUNTMGR) {
 		st = gb_file_mountmgr_ioctl(ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
 	} else if (f->dev_kind == GB_FILE_DEV_NSI) {
-		st = gb_file_nsi_ioctl(ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
+		st = gb_nsi_cancels(ioctl_code) ? gb_file_nsi_cancel(f, in_ptr, in_len) :
+		     gb_nsi_ioctl(ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
 	} else if (f->is_volume) {
 		st = gb_file_volume_ioctl(f, ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
 	} else if (f->filp && f->dev_kind == GB_FILE_DEV_NONE) {
@@ -8785,7 +8727,105 @@ static unsigned int gb_file_cancel_locks(struct gb_file *f, PETHREAD thread, u64
 {
 	struct gb_lock_cancel_arg arg = { .thread = thread, .iosb = iosb };
 
+	if (f->dev_kind == GB_FILE_DEV_NSI)
+		return gb_nsi_cancel(f, gb_lock_request_matches, &arg);
 	return gb_lock_cancel(f, gb_lock_request_matches, &arg);
+}
+
+/*
+ * A request that may wait: (FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, ...). It takes over
+ * the caller's reference to the file, also when it fails.
+ */
+static NTSTATUS gb_waiting_request(struct gb_file *f, const u64 *a, struct gb_lock_request **out)
+{
+	HANDLE ev_h = (HANDLE)(uintptr_t)(a[1] & ~1ULL);
+	struct gb_lock_request *r = kzalloc(sizeof(*r), GFP_KERNEL);
+	NTSTATUS st;
+
+	if (!r) {
+		gb_ob_dereference(f);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	r->file = f;
+	r->synchronous = f->sync_io;
+	init_completion(&r->over);
+	r->task = get_task_struct(current);
+	r->iosb = a[4];
+	r->apc_routine = a[2];
+	r->apc_ctx = a[3];
+	r->thread = gb_ps_current_thread();
+	if (r->thread && !gb_ps_reference(r->thread))
+		r->thread = NULL;
+	if (ev_h) {
+		st = gb_ob_reference_by_handle(ev_h, gb_ke_event_type, &r->event, NULL);
+		if (!NT_SUCCESS(st)) {
+			r->event = NULL;
+			gb_lock_request_free(r);
+			return st;
+		}
+		gb_ke_reset_event((PKEVENT)r->event);
+	}
+	if (f->iocp_obj && !r->synchronous && a[3] && !(a[1] & 1ULL)) {
+		gb_ob_reference(f->iocp_obj);
+		r->port = f->iocp_obj;
+		r->port_key = f->iocp_key;
+	}
+	*out = r;
+	return STATUS_SUCCESS;
+}
+
+/* @st: how the request began. With a synchronous handle the caller waits here for its end. */
+static NTSTATUS gb_waiting_request_begun(struct gb_lock_request *r, const u64 *a, NTSTATUS st,
+					 unsigned int (*cancel)(PVOID file, gb_lock_match_fn match, void *arg))
+{
+	if (st == STATUS_PENDING) {
+		if (!r->synchronous)
+			return st; /* the request belongs to its completion now */
+		if (wait_for_completion_killable(&r->over)) {
+			struct gb_lock_cancel_arg arg = { .one = r };
+
+			cancel(r->file, gb_lock_request_matches, &arg);
+			wait_for_completion(&r->over);
+		}
+		st = r->status;
+	}
+	gb_file_write_iosb_user(a[4], st, 0);
+	gb_file_complete_io(r->file, (HANDLE)(uintptr_t)(a[1] & ~1ULL), a[2], a[3], a[4], st, 0);
+	if (r->event && !NT_SUCCESS(st))
+		gb_ke_signal_object((DISPATCHER_HEADER *)r->event);
+	gb_lock_request_free(r);
+	return st;
+}
+
+/* NtDeviceIoControlFile for the requests of \Device\Nsi that wait for a change of the network, and their end */
+static NTSTATUS gb_file_nsi_wait(struct gb_file *f, const u64 *a)
+{
+	struct gb_lock_request *r;
+	NTSTATUS st;
+
+	if (!a[4])
+		return STATUS_ACCESS_VIOLATION;
+	gb_ob_reference(f);
+	st = gb_waiting_request(f, a, &r);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_nsi_wait(f, a[6], (u32)a[7], gb_lock_request_done, r);
+	if (st == STATUS_PENDING || NT_SUCCESS(st))
+		return gb_waiting_request_begun(r, a, st, gb_nsi_cancel);
+	/* A refused request leaves the event and the status block alone. */
+	gb_lock_request_free(r);
+	return st;
+}
+
+static NTSTATUS gb_file_nsi_cancel(struct gb_file *f, u64 in, u32 in_size)
+{
+	struct gb_lock_cancel_arg arg = {};
+
+	if (in_size != sizeof(arg.iosb))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&arg.iosb, u64_to_user_ptr(in), sizeof(arg.iosb)))
+		return STATUS_ACCESS_VIOLATION;
+	return arg.iosb && gb_nsi_cancel(f, gb_lock_request_matches, &arg) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
 }
 
 static NTSTATUS gb_file_lock_target(u64 handle, u32 key, struct gb_file **out,
@@ -8830,8 +8870,7 @@ static NTSTATUS gb_file_lock_target(u64 handle, u32 key, struct gb_file **out,
  */
 NTSTATUS gb_svc_NtLockFile(const u64 *a)
 {
-	HANDLE ev_h = (HANDLE)(uintptr_t)(a[1] & ~1ULL);
-	bool no_wait = (u8)a[8] != 0, exclusive = (u8)a[9] != 0, synchronous;
+	bool no_wait = (u8)a[8] != 0, exclusive = (u8)a[9] != 0;
 	struct gb_lock_owner owner;
 	struct gb_lock_request *r;
 	struct gb_file *f;
@@ -8844,56 +8883,12 @@ NTSTATUS gb_svc_NtLockFile(const u64 *a)
 	st = gb_file_lock_target(a[0], (u32)a[7], &f, &owner);
 	if (!NT_SUCCESS(st))
 		return st;
-	r = kzalloc(sizeof(*r), GFP_KERNEL);
-	if (!r) {
-		gb_ob_dereference(f);
-		return STATUS_INSUFFICIENT_RESOURCES;
-	}
-	r->file = f;
-	synchronous = f->sync_io;
-	r->synchronous = synchronous;
-	init_completion(&r->over);
-	r->task = get_task_struct(current);
-	r->iosb = a[4];
-	r->apc_routine = a[2];
-	r->apc_ctx = a[3];
-	r->thread = gb_ps_current_thread();
-	if (r->thread && !gb_ps_reference(r->thread))
-		r->thread = NULL;
-	if (ev_h) {
-		st = gb_ob_reference_by_handle(ev_h, gb_ke_event_type, &r->event, NULL);
-		if (!NT_SUCCESS(st)) {
-			r->event = NULL;
-			goto out;
-		}
-		gb_ke_reset_event((PKEVENT)r->event);
-	}
-	if (f->iocp_obj && !synchronous && a[3] && !(a[1] & 1ULL)) {
-		gb_ob_reference(f->iocp_obj);
-		r->port = f->iocp_obj;
-		r->port_key = f->iocp_key;
-	}
-
+	st = gb_waiting_request(f, a, &r);
+	if (!NT_SUCCESS(st))
+		return st;
 	st = gb_lock_range(&owner, offset, length, exclusive,
 			   no_wait ? NULL : gb_lock_request_done, r);
-	if (st == STATUS_PENDING) {
-		if (!synchronous)
-			return st; /* the request belongs to its completion now */
-		if (wait_for_completion_killable(&r->over)) {
-			struct gb_lock_cancel_arg arg = { .one = r };
-
-			gb_lock_cancel(f, gb_lock_request_matches, &arg);
-			wait_for_completion(&r->over);
-		}
-		st = r->status;
-	}
-	gb_file_write_iosb_user(a[4], st, 0);
-	gb_file_complete_io(f, ev_h, a[2], a[3], a[4], st, 0);
-	if (r->event && !NT_SUCCESS(st))
-		gb_ke_signal_object((DISPATCHER_HEADER *)r->event);
-out:
-	gb_lock_request_free(r);
-	return st;
+	return gb_waiting_request_begun(r, a, st, gb_lock_cancel);
 }
 
 /* NtUnlockFile(FileHandle, IoStatusBlock, ByteOffset, Length, Key) */
@@ -9014,12 +9009,13 @@ int gb_file_init(void)
 		return -ENOMEM;
 	gb_lock_init();
 	gb_host_register_builtin_fs_driver("Mup");
-	gb_host_register_builtin_driver("nsiproxy"); /* \Device\Nsi, see gb_file_nsi_ioctl */
+	gb_host_register_builtin_driver("nsiproxy"); /* \Device\Nsi, see nt_nsi.c */
 	return gb_afd_init();
 }
 
 void gb_file_exit(void)
 {
+	gb_nsi_exit();
 	gb_lock_exit();
 	gb_pagefile_exit();
 	gb_umd_files_exit();

@@ -3727,7 +3727,7 @@ int main(void)
 		check(st == STATUS_OBJECT_NAME_NOT_FOUND && h == 0,
 		      "\\??\\GLOBALROOT\\Device\\HarddiskVolume1\\... resolves cleanly (not 0xc0000002)");
 
-		/* 14d. \??\Nsi opens as Ring-0 NSI device and serves IOCTL_NSI_GETALLPARAM (0x12001B) */
+		/* 14d. \??\Nsi opens the network's device; samples/network_info tests its answers */
 		make_ustr(&p_us, p_w, "\\??\\Nsi");
 		memset(&io, 0, sizeof(io));
 		h = 0;
@@ -3743,15 +3743,14 @@ int main(void)
 			memset(args, 0, sizeof(args));
 			args[0] = h;
 			args[4] = (uintptr_t)&io;
-			args[5] = 0x0012001BU; /* IOCTL_NSI_GETALLPARAM */
+			args[5] = 0x0012001BU; /* a list */
 			args[6] = (uintptr_t)nsi_buf;
 			args[7] = sizeof(nsi_buf);
 			args[8] = (uintptr_t)nsi_buf;
 			args[9] = sizeof(nsi_buf);
 			st = svc_call(s_ioctl, args);
-			check(st == STATUS_SUCCESS && io.info == 112U &&
-			      *(uint64_t *)(nsi_buf + 0x68) == 0ULL,
-			      "NSI IOCTL_NSI_GETALLPARAM returns 0 entries cleanly");
+			check((st >> 30) == 3U && !io.info && *(uint64_t *)(nsi_buf + 0x68) == 99ULL,
+			      "a question that names no table is refused");
 		}
 		if (h) {
 			close_handle(h);
