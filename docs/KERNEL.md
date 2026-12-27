@@ -101,6 +101,20 @@ When the driver has none or declines, the request becomes an IRP. Some requests 
 fast path: lsass gives memory to protected processes through ksecdd's. `samples/driver_io` tests
 both ways.
 
+### Devices that a driver reports
+
+dxgkrnl reports each monitor as a child of the graphics card. `driver_host.c` asks for the children,
+reads their ids, names them (`nt_devnode.c`) and starts the driver that fits, for a monitor the
+original `monitor.sys`. The name is the instance path, `DISPLAY\GBN1050\1&a4c23889&0&UID256`. The paths
+of the device's interfaces and its registry key come from it.
+
+- The request for the children passes every driver of the graphics card, then its bus device in
+  `nt_wddm.c`. A bus device leaves the status of a request that it does not know alone. Otherwise the
+  answers of the drivers above it are lost.
+- The shell places app windows by the path of their monitor. Without one the Start menu stays hidden.
+  `samples/monitor_names` tests the names inside a session.
+- Not done: programs cannot open such a device by its path yet (error 2).
+
 ### K5: the configuration manager
 
 - Hives are loaded the way the kernel loads them at boot: SYSTEM, SOFTWARE, SAM, SECURITY
@@ -255,6 +269,17 @@ package starts without that table.
 - Drivers find a file's volume in its File object (`nt_volume.c`) and its full name through
   `IoQueryFileDosDeviceName`. Notifications about loaded images carry the File object as well.
 - Not done: the question for a hardware id (class 9) is refused.
+
+#### Package identity for drivers
+
+Whoever starts an app writes its package into the security attributes of the app's token. Drivers read it
+from there through `RtlQueryPackageIdentity`, `RtlQueryPackageClaims`, `PsQueryProcessAttributesByToken`
+and `SeSecurityAttributePresent` (`nt_package.c`). win32k asks before it creates an app's window: only
+apps from a package get a `CoreWindow` in the window bands of the shell.
+
+- `WIN://SYSAPPID` holds the package's full name, the app's id and the id of a dynamic start.
+- `WIN://PKG` is one number: flags, and where the package comes from.
+- A token without `WIN://SYSAPPID` belongs to no package (`STATUS_NOT_FOUND`).
 
 ### K4: security and tokens
 

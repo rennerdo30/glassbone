@@ -35,6 +35,7 @@
 #include "driver_host.h"
 #include "gs_fixup.h"
 #include "pe_loader.h"
+#include "nt_devnode.h"
 #include "nt_exports.h"
 #include "nt_file.h"
 #include "nt_cm.h"
@@ -3402,43 +3403,77 @@ static bool gb_ascii_contains_ci(const char *hay, const char *needle)
 	return false;
 }
 
+/* BUS_QUERY_ID_TYPE */
+#define GB_ID_DEVICE    0U
+#define GB_ID_HARDWARE  1U /* a list */
+#define GB_ID_INSTANCE  3U
+
+/* One of a child's ids; a list becomes words. Returns its length, 0 when the bus driver has none. */
+static size_t gb_pnp_query_child_id(PDEVICE_OBJECT child, ULONG id_type, char *out, size_t out_sz)
+{
+	const bool multi = id_type == GB_ID_HARDWARE;
+	IO_STATUS_BLOCK iosb = {};
+	const WCHAR *w;
+	size_t pos = 0;
+	NTSTATUS st;
+
+	out[0] = '\0';
+	st = gb_pnp_send_sync_irp(child, IRP_MN_QUERY_ID, (PVOID)(uintptr_t)id_type, &iosb);
+	if (!NT_SUCCESS(st) || !iosb.Information)
+		return 0;
+	w = (const WCHAR *)(uintptr_t)iosb.Information;
+	while (pos + 1 < out_sz) {
+		WCHAR c = *w++;
+
+		if (c == 0) {
+			if (!multi || *w == 0)
+				break;
+			out[pos++] = ' ';
+			continue;
+		}
+		out[pos++] = (c < 0x80) ? (char)c : '?';
+	}
+	out[pos] = '\0';
+	gb_nt_pool_free((void *)(uintptr_t)iosb.Information);
+	return pos;
+}
+
 static void gb_pnp_query_child_ids(PDEVICE_OBJECT child, char *out, size_t out_sz)
 {
-	IO_STATUS_BLOCK iosb;
-	NTSTATUS st;
-	size_t pos = 0;
-	ULONG id_type;
+	size_t pos = gb_pnp_query_child_id(child, GB_ID_DEVICE, out, out_sz);
 
-	if (!out || out_sz == 0)
-		return;
-	out[0] = '\0';
-
-	for (id_type = 0; id_type <= 1; id_type++) {
-		const WCHAR *w;
-		bool multi = (id_type == 1);
-
-		memset(&iosb, 0, sizeof(iosb));
-		st = gb_pnp_send_sync_irp(child, 0x13 /* IRP_MN_QUERY_ID */,
-					  (PVOID)(uintptr_t)id_type, &iosb);
-		if (!NT_SUCCESS(st) || !iosb.Information)
-			continue;
-		w = (const WCHAR *)(uintptr_t)iosb.Information;
-		if (pos > 0 && pos + 1 < out_sz)
-			out[pos++] = ' ';
-		while (pos + 1 < out_sz) {
-			WCHAR c = *w++;
-
-			if (c == 0) {
-				if (!multi || *w == 0)
-					break;
-				out[pos++] = ' ';
-				continue;
-			}
-			out[pos++] = (c < 0x80) ? (char)c : '?';
-		}
+	if (pos > 0 && pos + 2 < out_sz) {
+		out[pos++] = ' ';
 		out[pos] = '\0';
-		gb_nt_pool_free((void *)(uintptr_t)iosb.Information);
 	}
+	gb_pnp_query_child_id(child, GB_ID_HARDWARE, out + pos, out_sz - pos);
+}
+
+/* DEVICE_CAPABILITIES */
+#define GB_CAPS_SIZE         0x40U
+#define GB_CAPS_VERSION      1U
+#define GB_CAPS_UNIQUE_ID    BIT(6)
+
+/* The name that the whole system knows the child by */
+static void gb_pnp_name_child(PDEVICE_OBJECT parent, PDEVICE_OBJECT child)
+{
+	struct {
+		u16 size;
+		u16 version;
+		u32 flags;
+		u32 address;
+		u32 ui_number;
+		u8  rest[GB_CAPS_SIZE - 16];
+	} caps = { .size = GB_CAPS_SIZE, .version = GB_CAPS_VERSION, .address = ~0U, .ui_number = ~0U };
+	char id[96], number[64];
+	NTSTATUS st;
+
+	BUILD_BUG_ON(sizeof(caps) != GB_CAPS_SIZE);
+	if (!gb_pnp_query_child_id(child, GB_ID_DEVICE, id, sizeof(id)) ||
+	    !gb_pnp_query_child_id(child, GB_ID_INSTANCE, number, sizeof(number)))
+		return;
+	st = gb_pnp_send_sync_irp(child, IRP_MN_QUERY_CAPABILITIES, &caps, NULL);
+	gb_devnode_name_child(child, parent, id, number, NT_SUCCESS(st) && (caps.flags & GB_CAPS_UNIQUE_ID));
 }
 
 bool gb_host_child_pdo_hwids(PDEVICE_OBJECT pdo, char *out, size_t out_sz)
@@ -3505,9 +3540,8 @@ static bool gb_pnp_attach_and_start_child(PDEVICE_OBJECT child, struct gb_loaded
 	st = (NTSTATUS)gb_win64_call2_catch((void *)add_dev,
 					    (u64)(uintptr_t)drv->drv_obj,
 					    (u64)(uintptr_t)child);
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone: PnP child AddDevice('%s', pdo=%px) -> 0x%08x (attached=%px)\n",
-			drv->name, child, (u32)st, child->AttachedDevice);
+	pr_info("glassbone: PnP child AddDevice('%s', pdo=%px) -> 0x%08x (attached=%px)\n",
+		drv->name, child, (u32)st, child->AttachedDevice);
 	if (!NT_SUCCESS(st) || !child->AttachedDevice)
 		return false;
 
@@ -3516,9 +3550,8 @@ static bool gb_pnp_attach_and_start_child(PDEVICE_OBJECT child, struct gb_loaded
 		ctop = ctop->AttachedDevice;
 	memset(&ciosb, 0, sizeof(ciosb));
 	st = gb_pnp_send_sync_irp(ctop, IRP_MN_START_DEVICE, NULL, &ciosb);
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone: PnP child START_DEVICE('%s', pdo=%px top=%px) -> 0x%08x\n",
-			drv->name, child, ctop, (u32)st);
+	pr_info("glassbone: PnP child START_DEVICE('%s', pdo=%px top=%px) -> 0x%08x\n",
+		drv->name, child, ctop, (u32)st);
 	return true;
 }
 
@@ -3608,6 +3641,7 @@ static void gb_pnp_enumerate_bus_relations(PDEVICE_OBJECT pdo)
 				continue;
 
 			gb_pnp_query_child_ids(child, ids, sizeof(ids));
+			gb_pnp_name_child(pdo, child);
 
 			/*
 			 * Authentic NT PnP sequence: notify bus driver via

@@ -59,6 +59,8 @@ jobs:
           x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding \
             -fno-stack-protector -nostdlib -Wl,--entry,mainCRTStartup -Wl,--subsystem,console \
             samples/scm_status/scm_status.c -o "$RUNNER_TEMP/scm_status.exe" -ladvapi32 -lkernel32
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -municode \
+            samples/monitor_names/monitor_names.c -o "$RUNNER_TEMP/monitor_names.exe" -luser32 -lcfgmgr32
           x86_64-w64-mingw32-objdump -p samples/hello_drv/hello_drv.sys | head -n 40
           x86_64-w64-mingw32-objdump -p samples/hello_app/hello_nt.exe | head -n 35
           x86_64-w64-mingw32-objdump -p samples/hello_app/hello_win32.exe | head -n 40

@@ -6,6 +6,7 @@ glassbone-y += nt_nls.o
 glassbone-y += nt_job.o
 glassbone-y += nt_ahc.o
 glassbone-y += nt_volume.o
+glassbone-y += nt_devnode.o
 glassbone-y += nt_package.o
 glassbone-y += nt_se_attr.o
 glassbone-y += nt_cmnotify.o

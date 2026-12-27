@@ -62,6 +62,7 @@
 #include "seh.h"
 #include "nt_ob.h"
 #include "nt_se.h"
+#include "nt_devnode.h"
 #include "nt_volume.h"
 #include "nt_wnf.h"
 #include "nt_power.h"
@@ -11702,7 +11703,7 @@ static NTSTATUS NTAPI nt_IoRegisterDeviceInterface(PDEVICE_OBJECT pdo,
 						   PUNICODE_STRING ref_str,
 						   PUNICODE_STRING symbolic_link_name)
 {
-	struct gb_dev_iface_entry *ent;
+	struct gb_dev_iface_entry *ent, *known;
 	char svc[64];
 	char ref_a[48];
 	size_t nchars;
@@ -11728,16 +11729,7 @@ static NTSTATUS NTAPI nt_IoRegisterDeviceInterface(PDEVICE_OBJECT pdo,
 	if (ref_str && ref_str->Buffer && ref_str->Length > 0)
 		gb_utf16_to_ascii(ref_str, ref_a, sizeof(ref_a));
 
-	if (gb_wddm_is_gpu_pdo(pdo)) {
-		snprintf(ent->link, sizeof(ent->link),
-			 "\\??\\PCI#VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01#0000#{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}%s%s",
-			 iface_class_guid->Data1, iface_class_guid->Data2, iface_class_guid->Data3,
-			 iface_class_guid->Data4[0], iface_class_guid->Data4[1],
-			 iface_class_guid->Data4[2], iface_class_guid->Data4[3],
-			 iface_class_guid->Data4[4], iface_class_guid->Data4[5],
-			 iface_class_guid->Data4[6], iface_class_guid->Data4[7],
-			 ref_a[0] ? "\\" : "", ref_a);
-	} else {
+	if (!gb_devnode_interface(pdo, iface_class_guid, ref_a, ent->link, sizeof(ent->link))) {
 		snprintf(ent->link, sizeof(ent->link),
 			 "\\??\\ROOT#%s#%04u#{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}%s%s",
 			 svc, seq,
@@ -11760,7 +11752,15 @@ static NTSTATUS NTAPI nt_IoRegisterDeviceInterface(PDEVICE_OBJECT pdo,
 	symbolic_link_name->Length = (USHORT)(nchars * sizeof(WCHAR));
 	symbolic_link_name->MaximumLength = (USHORT)((nchars + 1) * sizeof(WCHAR));
 
+	/* Whoever registers an interface again gets the path of the first time */
 	spin_lock_irqsave(&gb_dev_iface_lock, flags);
+	list_for_each_entry(known, &gb_dev_ifaces, list) {
+		if (gb_pnp_iface_link_eq(known->link, ent->link)) {
+			spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+			kfree(ent);
+			return STATUS_SUCCESS;
+		}
+	}
 	list_add_tail(&ent->list, &gb_dev_ifaces);
 	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
 
@@ -17597,9 +17597,13 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 		} else if (gb_host_pdo_service_name(dev, svc, sizeof(svc))) {
 			snprintf(ascii, sizeof(ascii), "ROOT\\%s", svc);
 		} else if (gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii))) {
-			char *sp = strchr(ascii, ' ');
-			if (sp)
-				*sp = '\0';
+			/* The device id, then the hardware ids: "DISPLAY\\X MONITOR\\X" */
+			char *words = ascii;
+			const char *id = strsep(&words, " ");
+
+			if (words && words[0])
+				id = strsep(&words, " ");
+			memmove(ascii, id, strlen(id) + 1);
 		} else {
 			strscpy(ascii, "ROOT\\UNKNOWN", sizeof(ascii));
 		}
@@ -18089,6 +18093,10 @@ static void gb_pnp_build_dev_reg_path(PDEVICE_OBJECT dev, const char *instance_i
 	} else if (dev && gb_host_child_pdo_hwids(dev, hwids, sizeof(hwids))) {
 		if (key_type & 2)
 			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000", cap);
+		else if (gb_devnode_instance(dev, hwids, sizeof(hwids)))
+			snprintf(out, cap,
+				 "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\%s\\Device Parameters",
+				 hwids);
 		else
 			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\DISPLAY\\Default_Monitor\\0000\\Device Parameters", cap);
 	} else if (instance_id && instance_id[0] && !(key_type & 2)) {

@@ -529,7 +529,11 @@ static ULONG NTAPI gb_wddm_pci_set_bus_data(PVOID ctx, ULONG data_type,
 static NTSTATUS NTAPI gb_wddm_pdo_dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp)
 {
 	PIO_STACK_LOCATION sl = irp->Tail.CurrentStackLocation;
-	NTSTATUS st = STATUS_NOT_SUPPORTED;
+	/*
+	 * A request that a bus device does not know keeps its status: the drivers above may have answered
+	 * it already. dxgkrnl reports its monitors that way (IRP_MN_QUERY_DEVICE_RELATIONS).
+	 */
+	NTSTATUS st = irp->IoStatus.Status;
 
 	(void)dev;
 	if (!sl) {
