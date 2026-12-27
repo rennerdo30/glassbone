@@ -8398,6 +8398,12 @@ unsafe fn ddi_flush_impl(guard: SudGuard, hdev: *mut c_void) {
             }
         });
     }
+    drop(unsafe { hand_over_shared(guard, hdev, None) });
+}
+
+/// Writes what this device has drawn or copied into shared resources to their allocations, where other
+/// programs read it: all of them, or only some. Returns with a new guard, as this calls the runtime.
+unsafe fn hand_over_shared(guard: SudGuard, hdev: *const c_void, only: Option<&[u64]>) -> SudGuard {
     let dev_id = unsafe { read_drv_id(hdev) };
     let push_jobs = with_umd11(|st| {
         if let Some(gl) = ensure_gl(st) {
@@ -8414,7 +8420,7 @@ unsafe fn ddi_flush_impl(guard: SudGuard, hdev: *mut c_void) {
         let cb = dev.callbacks;
         let mut jobs: Vec<(u64, u32, u32, u32, u32, Vec<u8>)> = Vec::new();
         for (&res_id, res) in &mut dev.resources {
-            if !res.is_shared {
+            if !res.is_shared || only.is_some_and(|ids| !ids.contains(&res_id)) {
                 continue;
             }
             let dirty_gpu =
@@ -8453,25 +8459,27 @@ unsafe fn ddi_flush_impl(guard: SudGuard, hdev: *mut c_void) {
             Some((cb, jobs))
         }
     });
-    if let Some((cb, mut jobs)) = push_jobs {
-        drop(guard);
-        for job in &mut jobs {
-            let _ = unsafe { km_lock_copy_out(cb, &mut job.1, &job.5, job.2, job.3, job.4) };
-        }
-        let _guard = SudGuard::enter();
-        with_umd11(|st| {
-            if let Some(dev) = st.devices.get_mut(&dev_id) {
-                for &(res_id, h_alloc, ..) in &jobs {
-                    if let Some(res) = dev.resources.get_mut(&res_id)
-                        && let Some(sr) = res.subresources.first_mut()
-                    {
-                        sr.km_alloc = h_alloc;
-                    }
+    let Some((cb, mut jobs)) = push_jobs else {
+        return guard;
+    };
+    drop(guard);
+    for job in &mut jobs {
+        let _ = unsafe { km_lock_copy_out(cb, &mut job.1, &job.5, job.2, job.3, job.4) };
+    }
+    let guard = SudGuard::enter();
+    with_umd11(|st| {
+        if let Some(dev) = st.devices.get_mut(&dev_id) {
+            for &(res_id, h_alloc, ..) in &jobs {
+                if let Some(res) = dev.resources.get_mut(&res_id)
+                    && let Some(sr) = res.subresources.first_mut()
+                {
+                    sr.km_alloc = h_alloc;
                 }
             }
-        });
-        drop(jobs);
-    }
+        }
+    });
+    drop(jobs);
+    guard
 }
 
 unsafe extern "win64" fn ddi_flush(hdev: *mut c_void) {
@@ -9400,7 +9408,7 @@ unsafe extern "win64" fn dxgi_ddi_present(p_args: *const DxgiPresentArgs) -> i32
 }
 
 unsafe extern "win64" fn dxgi_ddi_present1(p_args: *const DxgiPresent1Args) -> i32 {
-    let guard = SudGuard::enter();
+    let mut guard = SudGuard::enter();
     let Some(args) = (unsafe { p_args.as_ref() }) else {
         if crate::runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
             eprintln!("[glassbone-d3d11] dxgi_ddi_present1(null) -> E_INVALIDARG");
@@ -9418,17 +9426,28 @@ unsafe extern "win64" fn dxgi_ddi_present1(p_args: *const DxgiPresent1Args) -> i
             args.flags,
             args.interval
         );
-        if args.surfaces_to_present > 1 || (args.flags & 0x2) != 0 {
+        if (args.flags & 0x2) != 0 {
             eprintln!(
-                "[glassbone-d3d11] WARNING dxgi_ddi_present1 multi-surface or Flip flag not yet fully handled (surfs={}, flags=0x{:x})",
-                args.surfaces_to_present, args.flags
+                "[glassbone-d3d11] WARNING dxgi_ddi_present1 Flip flag not yet fully handled (flags=0x{:x})",
+                args.flags
             );
         }
     }
     if args.surfaces_to_present == 0 || args.ph_surfaces.is_null() {
         return E_INVALIDARG;
     }
-    let surf = unsafe { &*args.ph_surfaces };
+    let surfaces =
+        unsafe { core::slice::from_raw_parts(args.ph_surfaces, args.surfaces_to_present as usize) };
+    let surf = &surfaces[0];
+    // DirectComposition names every surface that a frame has changed. The kernel presents the first
+    // one; the others have to be complete in memory by then.
+    if surfaces.len() > 1 {
+        let others: Vec<u64> = surfaces[1..]
+            .iter()
+            .map(|s| unsafe { read_drv_id(s.h_surface) })
+            .collect();
+        guard = unsafe { hand_over_shared(guard, args.device, Some(&others)) };
+    }
     let legacy = DxgiPresentArgs {
         device: args.device,
         src: surf.h_surface,
@@ -10950,6 +10969,19 @@ mod presentation_tests {
         };
         assert_eq!(unsafe { dxgi_ddi_resolve_shared_resource(&resolve) }, S_OK);
         assert_eq!(&t.borrow().data[1..25], &updated);
+
+        // A present hands over the surfaces that it names and leaves the others alone.
+        let latest = [0x77u8; 24];
+        with_umd11(|st| {
+            let resources = &mut st.devices.get_mut(&dev_id).unwrap().resources;
+            let sr = &mut resources.get_mut(&created_handle).unwrap().subresources[0];
+            sr.data.copy_from_slice(&latest);
+            sr.dirty_km = true;
+        });
+        for (only, expected) in [(opened_handle, updated), (created_handle, latest)] {
+            drop(unsafe { hand_over_shared(SudGuard::enter(), dev_ptr, Some(&[only])) });
+            assert_eq!(&t.borrow().data[1..25], &expected);
+        }
 
         // Destroy both shared handles and confirm DeallocateCb receives hResource.
         unsafe {
