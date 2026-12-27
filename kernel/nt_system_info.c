@@ -140,6 +140,9 @@ static atomic_t gb_sysinfo_priority_separation = ATOMIC_INIT(2);
 static atomic_t gb_sysinfo_crash_dump_state = ATOMIC_INIT(0);
 static atomic_t gb_sysinfo_console_state = ATOMIC_INIT(0);
 
+#define GB_STATUS_SECUREBOOT_NOT_ENABLED ((NTSTATUS)0x80430006L)
+#define GB_SECURE_BOOT_POLICY_SIZE       0x18U /* publisher, version, options */
+
 /* Additional clean-room SYSTEM_INFORMATION_CLASS numbers (Windows 10/11) */
 #define GB_SYSINFO_CRASH_DUMP_STATE      0x22U
 #define GB_SYSINFO_REGISTRY_QUOTA        0x25U
@@ -155,6 +158,7 @@ static atomic_t gb_sysinfo_console_state = ATOMIC_INIT(0);
 #define GB_SYSINFO_PLATFORM_BINARY       0x85U
 #define GB_SYSINFO_POLICY                0x86U
 #define GB_SYSINFO_MEMORY_TOPOLOGY       0x8AU
+#define GB_SYSINFO_SECURE_BOOT_POLICY    0x8FU
 #define GB_SYSINFO_SECURE_BOOT           0x91U
 #define GB_SYSINFO_ENERGY_ESTIMATION     0x9EU
 #define GB_SYSINFO_ISOLATED_USER_MODE    0xA5U
@@ -458,6 +462,7 @@ bool gb_sysinfo_handles_class(u32 info_class)
 	case GB_SYSINFO_PLATFORM_BINARY:
 	case GB_SYSINFO_POLICY:
 	case GB_SYSINFO_MEMORY_TOPOLOGY:
+	case GB_SYSINFO_SECURE_BOOT_POLICY:
 	case GB_SYSINFO_SECURE_BOOT:
 	case GB_SYSINFO_ENERGY_ESTIMATION:
 	case GB_SYSINFO_ISOLATED_USER_MODE:
@@ -835,6 +840,15 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 		if (len < sizeof(timeouts))
 			return gb_sysinfo_complete_mismatch(dst, sizeof(timeouts));
 		return gb_sysinfo_complete_copy(dst, timeouts, sizeof(timeouts));
+	}
+	case GB_SYSINFO_SECURE_BOOT_POLICY: {
+		/* A machine without Secure Boot has no policy. */
+		NTSTATUS st;
+
+		if (len < GB_SECURE_BOOT_POLICY_SIZE)
+			return gb_sysinfo_complete_mismatch(dst, GB_SECURE_BOOT_POLICY_SIZE);
+		st = gb_sysinfo_write_ret(dst, GB_SECURE_BOOT_POLICY_SIZE);
+		return NT_SUCCESS(st) ? GB_STATUS_SECUREBOOT_NOT_ENABLED : st;
 	}
 	case GB_SYSINFO_SECURE_BOOT: {
 		/* SystemSecureBootInformation (0x91 / 145): { Enabled, Capable }. */

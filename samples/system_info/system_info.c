@@ -881,6 +881,11 @@ static void test_round10_sysinfo_classes(void)
 	CHECK(qsi(0x91U, buf, 2, &ret_len) == STATUS_SUCCESS && ret_len == 2U &&
 	      buf[0] == 0 && buf[1] == 0,
 	      "SecureBoot(0x91): returns {0, 0}");
+	memset(buf, 0xee, sizeof(buf));
+	CHECK(qsi(0x8FU, buf, 0x17, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 0x18U,
+	      "SecureBootPolicy(0x8f): needs 24 bytes");
+	CHECK(qsi(0x8FU, buf, 0x18, &ret_len) == (int32_t)0x80430006 && buf[0] == 0xee && buf[0x17] == 0xee,
+	      "SecureBootPolicy(0x8f): there is none without Secure Boot");
 	CHECK(qsi(0xA5U, buf, 32, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 16U &&
 	      qsi(0xA5U, buf, 16, &ret_len) == STATUS_SUCCESS && ret_len == 16U,
 	      "IsolatedUserMode(0xa5): enforces exact 16-byte length and succeeds");
