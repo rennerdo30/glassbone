@@ -1198,6 +1198,8 @@ static void wishes(void)
 	wish("SIO_TCP_SET_ACK_FREQUENCY", 0x98000017U);
 	wish("SIO_SET_PRIORITY_HINT", 0x98000018U);
 	wish("SIO_CPU_AFFINITY", 0x98000015U);
+	/* This is a system account. Other programs get c0000022 for a stream. */
+	wish("the network connection broker's socket", 0x98000012U);
 	wish("nothing that exists", 0x98000022U);
 	for (i = 1; i < 256; i += i < 253 ? 63 : 1) {
 		retries[2] = (uint8_t)i;

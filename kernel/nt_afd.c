@@ -46,6 +46,7 @@
 #include "nt_netinfo.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
+#include "nt_se.h"
 #include "nt_wow64.h"
 
 #define AFD_BIND                0x12003U
@@ -2086,6 +2087,7 @@ static const struct {
 	{ 0x98000016U, 4, SOCK_STREAM }, /* SIO_TCP_SET_ICW */
 	{ 0x98000017U, 1, SOCK_STREAM }, /* SIO_TCP_SET_ACK_FREQUENCY */
 	{ 0x98000018U, 4, SOCK_STREAM }, /* SIO_SET_PRIORITY_HINT */
+	{ 0x98000012U, 0, SOCK_STREAM }, /* AFD_BROKER_SOCKET */
 	{ 0x98000015U, 2, SOCK_DGRAM },	 /* SIO_CPU_AFFINITY */
 	/* Windows has these, too: */
 	{ 0x98000013U, 0, 0 },		 /* SIO_APPLY_TRANSPORT_SETTING */
@@ -2093,10 +2095,36 @@ static const struct {
 	{ 0xd8000027U, 0, 0 },		 /* SIO_TCP_INFO */
 };
 #define AFD_INITIAL_RTO     0x98000011U
+#define AFD_BROKER_SOCKET   0x98000012U
 #define AFD_SYN_DEFAULT     0U    /* TCP_INITIAL_RTO_DEFAULT_MAX_SYN_RETRANSMISSIONS */
 #define AFD_SYN_UNSPECIFIED 0xffU
 #define AFD_SYN_NONE        0xfeU
 #define AFD_SYN_MOST        127   /* MAX_TCP_SYNCNT of Linux */
+
+/* O:- D:(A;;0xf003f;;;LS)(A;;0xf003f;;;NS)(A;;0xf003f;;;SY)(A;;0xf003f;;;BA), as Windows' TCP has it */
+static const u8 afd_system_only[] = {
+	1, 0, 0x04, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0,
+	2, 0, 92, 0, 4, 0, 0, 0,
+	0, 0, 20, 0, 0x3f, 0, 0x0f, 0, 1, 1, 0, 0, 0, 0, 0, 5, 19, 0, 0, 0,
+	0, 0, 20, 0, 0x3f, 0, 0x0f, 0, 1, 1, 0, 0, 0, 0, 0, 5, 20, 0, 0, 0,
+	0, 0, 20, 0, 0x3f, 0, 0x0f, 0, 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0,
+	0, 0, 24, 0, 0x3f, 0, 0x0f, 0, 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0,
+};
+#define AFD_WRITE_DATA 2U
+static struct gb_se_captured_sd *afd_system_sd;
+
+/*
+ * The network connection broker names itself with this request. It would hear of connections that wake the PC
+ * from its sleep with a live network. Linux has no such state, so there is nothing to tell. When it was
+ * refused, the service ended, and was started again three times each second.
+ */
+static NTSTATUS afd_broker_socket(void)
+{
+	static const struct gb_generic_mapping map = { 0x120089, 0x120116, 0x1200a0, 0x1f01ff };
+
+	return NT_SUCCESS(gb_se_check_state_sd(afd_system_sd, AFD_WRITE_DATA, &map)) ? STATUS_SUCCESS :
+										       STATUS_ACCESS_DENIED;
+}
 
 static NTSTATUS afd_wish(struct gb_afd *ep, u32 code, const u8 *data, u64 bytes)
 {
@@ -2111,6 +2139,8 @@ static NTSTATUS afd_wish(struct gb_afd *ep, u32 code, const u8 *data, u64 bytes)
 		return STATUS_NOT_SUPPORTED;
 	if (bytes < afd_wishes[i].bytes)
 		return STATUS_BUFFER_TOO_SMALL;
+	if (code == AFD_BROKER_SOCKET)
+		return afd_broker_socket();
 	if (code != AFD_INITIAL_RTO)
 		return STATUS_SUCCESS;
 	/* TCP_INITIAL_RTO_PARAMETERS: milliseconds, which Linux does not let us choose, and how often to try again */
@@ -2866,6 +2896,10 @@ int gb_afd_init(void)
 	afd_workers = alloc_workqueue("glassbone_afd", WQ_UNBOUND, 0);
 	if (!afd_workers)
 		return -ENOMEM;
+	if (!NT_SUCCESS(gb_se_capture_state_sd_blob(afd_system_only, sizeof(afd_system_only), &afd_system_sd))) {
+		destroy_workqueue(afd_workers);
+		return -ENOMEM;
+	}
 	gb_host_register_builtin_driver("AFD");
 	gb_host_register_builtin_driver("Tcpip");
 	return 0;
@@ -2877,4 +2911,6 @@ void gb_afd_exit(void)
 	gb_host_unregister_builtin_driver("AFD");
 	destroy_workqueue(afd_workers);
 	afd_workers = NULL;
+	gb_se_release_state_sd(afd_system_sd);
+	afd_system_sd = NULL;
 }
