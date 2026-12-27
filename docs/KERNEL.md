@@ -593,6 +593,18 @@ the moment of the question. The layouts and the refusals are measured on Windows
   that. Requests always have 32-bit pointers, replies those of the program. `samples/device_query`
   has the exchange as measured on Windows 11.
 
+- The stacks of threads (`crates/gbexec/src/stacks.rs`) are reserved memory with a committed top and guard pages
+  below, with the sizes from the program's header or from the creator. The first touch of a guard page moves the
+  guard down; above the lowest page the thread gets `STATUS_STACK_OVERFLOW`. .NET commits parts of its stacks
+  itself and does not start without that. Measured on Windows 11 for 64 and 32 bit.
+  - System calls and signals run on a stack of the loader. They ran on the program's, which may be nearly full.
+  - A thread that ends goes back to where it began and gives up its stacks. Its TEB is kept by the kernel until
+    win32k has cleaned up and then given to a new thread (`GB_HANDLE_OP_TAKE_TEB`).
+- The pages of an image view have the protection that the image's section table says. What a program asks for only
+  decides which rights the section's handle needs (`samples/section_image`). .NET asks for "no access".
+- `MEM_WRITE_WATCH` (`crates/gbexec/src/write_watch.rs`): Linux keeps the record of written pages, with
+  `userfaultfd` and `PAGEMAP_SCAN`. The garbage collector of .NET needs it.
+
 - Program images are laid out once for all programs (`nt_image.c`): a sealed memory file per image
   file, with the sections where the section table wants them. A DLL that allows it is relocated in
   the layout, to an address from an area that is reserved for this in every program, and its header

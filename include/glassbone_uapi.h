@@ -183,6 +183,7 @@ struct gb_worker_start {
 	__u64 ticket;
 	__u64 start_routine;
 	__u64 start_parameter;
+	__u64 stack_commit, stack_reserve; /* 0: as the program's header says */
 };
 
 /* Private host mappings in the caller's own mm. These records describe
@@ -295,6 +296,11 @@ struct gb_load_image_set {
  */
 #define GB_HANDLE_OP_REGISTER_THREAD 13
 #define GB_HANDLE_OP_WAIT_RUNDOWN 14
+/* Returns in handle the TEB of an ended thread of the caller's process, for a
+ * new one, or 0. The kernel gives it out once and when nobody uses it any more:
+ * win32k still looks at it after the end of the thread.
+ */
+#define GB_HANDLE_OP_TAKE_TEB 15
 struct gb_child_inheritance {
 	__u64 token;
 	__u64 handles;
@@ -508,7 +514,7 @@ struct gb_image_layout {
 	__s32 status;      /* out: NTSTATUS, nothing else is valid unless it is a success */
 	__u64 name;        /* in: where the NT path of a section's image goes, or 0 */
 	__u32 name_room;   /* in: bytes there */
-	__u32 reserved;
+	__u32 protect;     /* in: with a section: the protection its view is asked for, checked against the handle */
 };
 
 #define GLASSBONE_IOC_LOAD_DRIVER         _IOWR(GLASSBONE_IOC_MAGIC, 1, struct gb_load_driver)

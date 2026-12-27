@@ -194,6 +194,7 @@ struct gb_ps_object {
 	struct mm_struct    *user_mm; /* identity only, valid with the same group and exec_id */
 	u32                  registered_threads; /* Windows tasks, until actual exit */
 	struct mutex         user_tls_lock; /* processes: serialize loader TLS exchanges */
+	struct list_head     retired_tebs;  /* processes: struct gb_ps_teb, for new threads */
 	bool                 user_thread;
 	bool                 rundown_owner;
 	bool                 thread_exit_pending;
@@ -392,10 +393,19 @@ static void gb_ps_free_term_ports(struct gb_ps_term_port *head)
 	}
 }
 
+struct gb_ps_teb {
+	struct list_head node;
+	u64 address;
+};
+
 static void gb_ps_free_rcu(struct rcu_head *head)
 {
 	struct gb_ps_object *obj = container_of(head, struct gb_ps_object, rcu);
+	struct gb_ps_teb *teb, *next;
 
+	if (obj->is_process)
+		list_for_each_entry_safe(teb, next, &obj->retired_tebs, node)
+			kfree(teb);
 	if (obj->child_session)
 		gb_child_session_put(obj->child_session);
 	if (obj->exception_port)
@@ -448,6 +458,7 @@ static struct gb_ps_object *gb_ps_alloc(bool process)
 	if (process) {
 		init_waitqueue_head(&obj->rundown_wait);
 		mutex_init(&obj->user_tls_lock);
+		INIT_LIST_HEAD(&obj->retired_tebs);
 		INIT_LIST_HEAD(&obj->job_links);
 		obj->cookie = get_random_u32() | 1U;
 		obj->attrs.debug_flags = 1;
@@ -1555,6 +1566,52 @@ NTSTATUS gb_ps_register_user_thread(u64 teb)
 out:
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 	return st;
+}
+
+/* The first thread's TEB lies among other memory of the loader and is not given out. */
+void gb_ps_retire_teb(PETHREAD body)
+{
+	struct gb_ps_teb *teb = kzalloc(sizeof(*teb), GFP_ATOMIC);
+	struct gb_ps_object *thread;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	thread = gb_ps_from_body(body);
+	if (teb && thread && thread->user_thread && thread->pid != thread->process->pid) {
+		u64 *field = gb_ps_at(thread, L.kthread_teb);
+
+		teb->address = READ_ONCE(*field);
+		WRITE_ONCE(*field, 0);
+		if (teb->address) {
+			list_add_tail(&teb->node, &thread->process->retired_tebs);
+			teb = NULL;
+		}
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	kfree(teb);
+}
+
+u64 gb_ps_take_teb(void)
+{
+	struct gb_ps_object *thread;
+	struct gb_ps_teb *teb = NULL;
+	unsigned long flags;
+	u64 address = 0;
+
+	if (!gb_ps_current_thread())
+		return 0;
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	thread = gb_ps_find_pid(false, task_pid(current));
+	if (thread && thread->process->user_mm == current->mm) {
+		teb = list_first_entry_or_null(&thread->process->retired_tebs, struct gb_ps_teb, node);
+		if (teb) {
+			list_del(&teb->node);
+			address = teb->address;
+		}
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	kfree(teb);
+	return address;
 }
 
 /* No task number is resolved from the caller's ThreadData array. The held
@@ -3266,10 +3323,11 @@ static void gb_ps_exit_probe(void *data, struct task_struct *p)
 	/* A helper forked by a program can be a thread of that program's process. When its own thread
 	 * group ends, the process does not: only the process object of this group says so.
 	 */
-	if (thread || proc)
-		gb_w32_thread_exit(thread ? (PETHREAD)thread->body : NULL,
-				   (PEPROCESS)(proc ? proc->body : thread->process->body),
-				   p->mm, proc != NULL);
+	if ((thread || proc) &&
+	    !gb_w32_thread_exit(thread ? (PETHREAD)thread->body : NULL,
+				(PEPROCESS)(proc ? proc->body : thread->process->body), p->mm, proc != NULL) &&
+	    thread && !proc)
+		gb_ps_retire_teb((PETHREAD)thread->body);
 	while (victims) {
 		obj = victims;
 		victims = obj->reap_next;

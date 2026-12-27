@@ -248,6 +248,11 @@ struct pid *gb_ps_linux_pid(PVOID object);
 /* Whether a thread or process object is signaled, i.e. has terminated. */
 bool gb_ps_signaled(PVOID object);
 
+/* The memory of an ended thread's TEB, for a new thread of its process; 0 if there is none */
+u64 gb_ps_take_teb(void);
+/* Nobody needs the TEB of this ended thread any more. */
+void gb_ps_retire_teb(PETHREAD thread);
+
 /* Marks a thread as terminated: signals waiters and records the exit status. */
 void gb_ps_thread_terminated(PETHREAD thread, NTSTATUS status);
 

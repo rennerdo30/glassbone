@@ -22,7 +22,7 @@
 struct gb_thread_start {
 	struct list_head node;
 	PEPROCESS process;
-	u64 routine, argument;
+	const struct gb_thread_entry *entry;
 	u64 ticket;      /* once the process has taken it */
 	PETHREAD thread; /* referenced, once it has reported */
 	NTSTATUS status;
@@ -32,10 +32,9 @@ struct gb_thread_start {
 static DEFINE_SPINLOCK(gb_thread_lock);
 static LIST_HEAD(gb_thread_starts);
 
-NTSTATUS gb_thread_start(PEPROCESS process, u64 routine, u64 argument, PETHREAD *thread)
+NTSTATUS gb_thread_start(PEPROCESS process, const struct gb_thread_entry *entry, PETHREAD *thread)
 {
-	struct gb_thread_start start = { .process = process, .routine = routine, .argument = argument,
-					 .status = STATUS_PROCESS_IS_TERMINATING };
+	struct gb_thread_start start = { .process = process, .entry = entry, .status = STATUS_PROCESS_IS_TERMINATING };
 	unsigned long flags;
 	bool ended = false;
 
@@ -78,8 +77,10 @@ bool gb_thread_start_take(struct gb_worker_start *req, u64 ticket)
 			continue;
 		start->ticket = ticket;
 		req->ticket = ticket;
-		req->start_routine = start->routine;
-		req->start_parameter = start->argument;
+		req->start_routine = start->entry->routine;
+		req->start_parameter = start->entry->argument;
+		req->stack_commit = start->entry->stack_commit;
+		req->stack_reserve = start->entry->stack_reserve;
 		found = true;
 		break;
 	}
@@ -110,7 +111,7 @@ int gb_thread_start_finish(u64 ticket, bool join)
 		if (!join) {
 			start->status = STATUS_INSUFFICIENT_RESOURCES;
 		} else if (NT_SUCCESS(gb_ps_hold_start(thread))) {
-			WRITE_ONCE(*(u64 *)gb_ps_field(thread, gb_ps_layout.ethread_win32_start_address), start->routine);
+			WRITE_ONCE(*(u64 *)gb_ps_field(thread, gb_ps_layout.ethread_win32_start_address), start->entry->routine);
 			start->thread = thread;
 			thread = NULL;
 		} else {

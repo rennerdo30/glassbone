@@ -866,6 +866,7 @@ static NTSTATUS gb_ps_answer_thread_attributes(u64 list, PETHREAD thread)
  */
 NTSTATUS gb_svc_NtCreateThreadEx(const u64 *a)
 {
+	const struct gb_thread_entry entry = { .routine = a[4], .argument = a[5], .stack_commit = a[8], .stack_reserve = a[9] };
 	const u32 desired = gb_ps_map_thread_access((u32)a[1]), create = (u32)a[6];
 	ULONG attributes = 0;
 	PEPROCESS process;
@@ -895,7 +896,7 @@ NTSTATUS gb_svc_NtCreateThreadEx(const u64 *a)
 	else if (process == gb_ps_current_process())
 		st = STATUS_NOT_IMPLEMENTED;
 	else
-		st = gb_thread_start(process, a[4], a[5], &thread);
+		st = gb_thread_start(process, &entry, &thread);
 	if (!NT_SUCCESS(st))
 		goto out;
 	st = gb_ob_create_handle(thread, desired, attributes, &h);

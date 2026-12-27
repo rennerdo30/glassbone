@@ -20,7 +20,7 @@ struct file *gb_sec_shmem_setup(const char *name, loff_t size);
  * out->file. STATUS_SECTION_NOT_IMAGE for all other sections.
  */
 struct gb_image;
-NTSTATUS gb_section_loader_image(HANDLE h, struct gb_image *out, char *path, size_t room);
+NTSTATUS gb_section_loader_image(HANDLE h, u32 protect, struct gb_image *out, char *path, size_t room);
 int gb_section_init(void);
 void gb_section_exit(void);
 

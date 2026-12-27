@@ -158,6 +158,7 @@ pub const GB_HANDLE_OP_PREPARE_INHERIT: u32 = 12;
 pub const GB_HANDLE_OP_REGISTER_THREAD: u32 = 13;
 /// Wait for the first NULL NtTerminateProcess request to drain peer threads.
 pub const GB_HANDLE_OP_WAIT_RUNDOWN: u32 = 14;
+pub const GB_HANDLE_OP_TAKE_TEB: u32 = 15;
 
 /// Only termination calls return a disposition and the full NT exit status.
 pub const GB_TERMINATE_ACTION_INDEX: usize = 2;
@@ -450,7 +451,7 @@ pub struct GbImageLayout {
     pub status: i32,
     pub name: u64,
     pub name_room: u32,
-    pub reserved: u32,
+    pub protect: u32,
 }
 
 pub const GLASSBONE_IOC_IMAGE_LAYOUT: u64 = ioc(
@@ -482,6 +483,8 @@ pub struct GbWorkerStart {
     pub ticket: u64,
     pub start_routine: u64,
     pub start_parameter: u64,
+    pub stack_commit: u64,
+    pub stack_reserve: u64,
 }
 
 pub const GB_PRIVATE_RESERVE: u32 = 1;
@@ -874,8 +877,8 @@ mod tests {
         assert_eq!(GLASSBONE_IOC_PRIVATE_VM, 0x40184713);
         assert_eq!(core::mem::size_of::<GbImageLayout>(), 56);
         assert_eq!(GLASSBONE_IOC_IMAGE_LAYOUT, 0xc0384717);
-        assert_eq!(core::mem::size_of::<GbWorkerStart>(), 32);
-        assert_eq!(GLASSBONE_IOC_WORKER_START, 0xc0204714);
+        assert_eq!(core::mem::size_of::<GbWorkerStart>(), 48);
+        assert_eq!(GLASSBONE_IOC_WORKER_START, 0xc0304714);
         assert_eq!(core::mem::size_of::<GbRegisterStart>(), 1072);
         assert_eq!(GLASSBONE_IOC_REGISTER_START, 0x44304715);
         assert_eq!(core::mem::size_of::<GbImageSetEntry>(), 152);

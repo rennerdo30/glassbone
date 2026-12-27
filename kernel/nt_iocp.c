@@ -349,6 +349,8 @@ static bool gb_wf_take(struct gb_worker_start *req)
 			req->flags = wf->creation_flags;
 			req->start_routine = wf->start_routine;
 			req->start_parameter = wf->start_param;
+			req->stack_commit = wf->stack_commit;
+			req->stack_reserve = wf->stack_reserve;
 			spin_unlock(&wf->lock);
 			break;
 		}
@@ -422,7 +424,7 @@ int gb_iocp_worker_start(unsigned long arg)
 
 	if (copy_from_user(&req, p, sizeof(req)))
 		return -EFAULT;
-	if (req.flags || req.start_routine || req.start_parameter)
+	if (req.flags || req.start_routine || req.start_parameter || req.stack_commit || req.stack_reserve)
 		return -EINVAL;
 	switch (req.op) {
 	case GB_WORKER_WAIT:

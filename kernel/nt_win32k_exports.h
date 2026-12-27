@@ -48,7 +48,8 @@ void gb_w32_report_current_call(void);
 /* Logs every in-flight W32 frame (gb_trace_session diagnostics) */
 void gb_w32_trace_active_frames(const char *why, u32 session_id);
 void gb_w32_teardown_current_process(void);
-void gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm,
+/* True if win32k has to clean up: it still needs the thread's TEB and retires it afterwards. */
+bool gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm,
 			bool process_dead);
 void gb_w32_wait_process_exit(PEPROCESS process);
 void gb_w32_callback_undelivered(u64 token);

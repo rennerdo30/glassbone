@@ -178,6 +178,21 @@ static void valid_image(int pe32)
 	CHECK(create(file, 1, IMAGE, &limited) == 0 && limited);
 	CHECK(map(limited, &base, &size, READONLY) == DENIED);
 	drop(limited);
+	/* What is asked for has to go with the rights of the handle, and changes nothing else. */
+	CHECK(create(file, 5, IMAGE, &limited) == 0 && limited);
+	CHECK(map(limited, &base, &size, 0) == 0xc0000045U);
+	CHECK(map(limited, &base, &size, 4) == DENIED && map(limited, &base, &size, 0x10) == DENIED);
+	CHECK(map(limited, &base, &size, 0x20) == DENIED && map(limited, &base, &size, 0x80) == DENIED);
+	for (uint32_t protect = 1; protect <= 8; protect <<= 1) {
+		if (protect == 4)
+			continue;
+		base = size = 0;
+		status = map(limited, &base, &size, protect);
+		CHECK((status == 0 || status == RELOCATED) && size == IMAGE_SIZE);
+		unmap(base);
+	}
+	base = size = 0;
+	drop(limited);
 	CHECK(create(file, 4, IMAGE, &limited) == 0);
 	CHECK(CALL("NtQuerySection", limited, 1, PTR(info), 64, 0) == DENIED);
 	drop(limited);
@@ -199,8 +214,6 @@ static void valid_image(int pe32)
 	CHECK(get16(info + 48) == (pe32 ? 0x14c : 0x8664) && info[50] == 1);
 	CHECK(get32(info + 56) == RAW_SIZE && get32(info + 60) == 0xc0ffee);
 	CHECK(CALL("NtExtendSection", image, PTR(&extra)) == 0xc000004eU);
-	CHECK(map(image, &base, &size, 4) == 0xc000004eU);
-	CHECK(map(image, &base, &size, 0x20) == 0xc000004eU);
 	CHECK(CALL("NtMapViewOfSection", image, UINT64_MAX, PTR(&base), 0, 0, PTR(&extra), PTR(&size),
 		   2, 0, READONLY) == 0xc000001fU);
 	CHECK(CALL("NtMapViewOfSectionEx", image, UINT64_MAX, PTR(&base), 0, PTR(&size),

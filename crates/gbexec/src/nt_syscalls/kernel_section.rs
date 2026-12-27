@@ -165,8 +165,17 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                 return None;
             }
             // An image is mapped by the loader in gbexec, whoever made the section.
-            if self_handle(args[1]) && ImageLayout::of_section(args[0]).is_some() {
-                return None;
+            let extended = name == "NtMapViewOfSectionEx";
+            if self_handle(args[1]) {
+                let protect = args[if extended { 6 } else { 9 }] as u32;
+                match ImageLayout::of_section(args[0], protect) {
+                    Err(status) => return Some(status),
+                    Ok(Some(image)) if extended => {
+                        return Some(super::map_view(&super::plain_view(args), Some(image)));
+                    }
+                    Ok(Some(image)) => return Some(super::map_view(args, Some(image))),
+                    Ok(None) => {}
+                }
             }
             if !self_handle(args[1]) || args[2] == 0 {
                 return call_kernel(name, args);
@@ -186,7 +195,7 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                 );
             }
             if st == STATUS_SUCCESS && requested != 0 {
-                let size = args[if name == "NtMapViewOfSectionEx" { 4 } else { 6 }];
+                let size = args[if extended { 4 } else { 6 }];
                 match (capture(args[2]), capture(size)) {
                     (Ok(mapped), Ok(len))
                         if mapped == requested && mapped.checked_add(len).is_some() =>

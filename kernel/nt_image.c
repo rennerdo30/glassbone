@@ -364,7 +364,7 @@ static NTSTATUS gb_image_move(struct gb_image *out, const u8 *headers, u32 nt)
 	return STATUS_SUCCESS;
 }
 
-NTSTATUS gb_image_build(struct file *source, bool movable, struct gb_image *out)
+static NTSTATUS gb_image_build(struct file *source, bool movable, struct gb_image *out)
 {
 	const struct pe_section_header *table;
 	struct pe_dos_header dos;
@@ -571,7 +571,7 @@ long gb_image_layout_ioctl(unsigned long arg)
 	req.fd = -1;
 	if (req.flags & GB_IMAGE_LAYOUT_SECTION) {
 		name = kzalloc(GLASSBONE_MAX_WIN_PATH, GFP_KERNEL);
-		req.status = name ? gb_section_loader_image((HANDLE)(uintptr_t)req.file_handle, &image, name,
+		req.status = name ? gb_section_loader_image((HANDLE)(uintptr_t)req.file_handle, req.protect, &image, name,
 							   GLASSBONE_MAX_WIN_PATH) : STATUS_NO_MEMORY;
 		if (NT_SUCCESS(req.status) && req.name && req.name_room &&
 		    copy_to_user(u64_to_user_ptr(req.name), name, min_t(size_t, strlen(name) + 1, req.name_room))) {

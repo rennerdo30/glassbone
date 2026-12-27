@@ -508,6 +508,10 @@ static long gb_ioctl_handle(struct file *filp, unsigned long arg)
 		else
 			op.nt_status = gb_ps_wait_for_rundown();
 		rc = 0;
+	} else if (op.op == GB_HANDLE_OP_TAKE_TEB) {
+		op.handle = gb_ps_take_teb();
+		op.nt_status = STATUS_SUCCESS;
+		rc = 0;
 	} else if (op.op == GB_HANDLE_OP_SYSTEM_PROCESS) {
 		op.nt_status = op.options > 1 ? STATUS_INVALID_PARAMETER :
 			gb_se_bootstrap_system_process(op.kind, op.options != 0);

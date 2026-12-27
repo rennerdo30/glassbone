@@ -7,11 +7,16 @@
 #include "nt_abi.h"
 #include "../include/glassbone_uapi.h"
 
+struct gb_thread_entry {
+	u64 routine, argument;
+	u64 stack_commit, stack_reserve;
+};
+
 /*
  * Starts a thread in @process, which is not that of the caller. Returns it referenced and held in its start: the
  * caller lets it go with gb_ps_adjust_suspend_count() or gives it up with gb_ps_cancel_start().
  */
-NTSTATUS gb_thread_start(PEPROCESS process, u64 routine, u64 argument, PETHREAD *thread);
+NTSTATUS gb_thread_start(PEPROCESS process, const struct gb_thread_entry *entry, PETHREAD *thread);
 
 /* For gb_iocp_worker_start(): a start in the caller's process, and what became of it. -ENOENT: not one of these. */
 bool gb_thread_start_take(struct gb_worker_start *req, u64 ticket);

@@ -26,6 +26,8 @@ use glassbone_uapi::{
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
+use crate::{stacks, write_watch};
+
 pub const PROT_READ: i32 = 1;
 pub const PROT_WRITE: i32 = 2;
 pub const PROT_EXEC: i32 = 4;
@@ -99,10 +101,14 @@ pub static MAIN_EXE_PATH: Mutex<String> = Mutex::new(String::new());
 // The kernel owns the NT allocation, commit and query records.
 type VmRanges = BTreeMap<usize, (usize, u32)>;
 static VM_RESERVATIONS: Mutex<VmRanges> = Mutex::new(BTreeMap::new());
-static GUARD_PAGES: Mutex<VmRanges> = Mutex::new(BTreeMap::new());
 const PAGE_GUARD: u32 = 0x100;
 
-fn cut_ranges(map: &mut VmRanges, base: usize, end: usize, mut removed: impl FnMut(usize, usize)) {
+pub(crate) fn cut_ranges(
+    map: &mut VmRanges,
+    base: usize,
+    end: usize,
+    mut removed: impl FnMut(usize, usize),
+) {
     while let Some((&start, &(limit, value))) = map.range(..end).next_back() {
         if limit <= base || base >= end {
             break;
@@ -118,7 +124,7 @@ fn cut_ranges(map: &mut VmRanges, base: usize, end: usize, mut removed: impl FnM
     }
 }
 
-fn host_protection(protect: u32) -> i32 {
+pub(crate) fn host_protection(protect: u32) -> i32 {
     if protect & 0x100 != 0 {
         return 0;
     }
@@ -132,85 +138,54 @@ fn host_protection(protect: u32) -> i32 {
     }
 }
 
-fn set_guards(base: usize, len: usize, protect: u32) {
-    if let Ok(mut guards) = GUARD_PAGES.lock() {
-        let end = base.saturating_add(len);
-        cut_ranges(&mut guards, base, end, |_, _| {});
-        if protect & 0x100 != 0 {
-            guards.insert(base, (end, protect & 0xff));
-        }
-    }
+/// Tells the kernel about memory of a stack that the program did not ask for itself.
+pub(crate) fn report_commit(base: usize, len: usize, protect: u32) {
+    let _ = report_private(GB_PRIVATE_COMMIT, base, len, protect);
 }
 
-fn advance_stack_guard(page: usize) {
-    if unsafe { mprotect(page as *mut c_void, 4096, 0) } == 0 {
-        set_guards(page, 4096, 0x104);
-        let _ = report_private(GB_PRIVATE_COMMIT, page, 4096, 0x104);
-    }
+pub(crate) fn report_protection(base: usize, len: usize, protect: u32) {
+    let _ = report_private(GB_PRIVATE_PROTECT, base, len, protect);
 }
 
-/// Handle a `PAGE_GUARD` fault (Windows `MmGrowUserStack` semantics): unprotect the faulting
-/// page to its underlying rights, lower `TEB32.StackLimit` / `TEB64.StackLimit`, and advance the guard page down
-/// by one page if inside the thread/fiber's stack reservation. Returns `true` if handled.
-pub fn try_handle_guard_page_fault(cr2: u64, is_compat32: bool) -> bool {
-    let page = (cr2 as usize) & !4095;
-    if page < 0x10000 {
-        return false;
-    }
-    let rights = {
-        let Ok(mut guards) = GUARD_PAGES.try_lock() else {
-            return false;
-        };
-        let Some((_, &(end, rights))) = guards.range(..=page).next_back() else {
-            return false;
-        };
-        if page >= end
-            || unsafe { mprotect(page as *mut c_void, 4096, host_protection(rights)) } != 0
-        {
-            return false;
-        }
-        cut_ranges(&mut guards, page, page + 4096, |_, _| {});
-        rights
-    };
-    let _ = report_private(GB_PRIVATE_PROTECT, page, 4096, rights);
-    // Advance TEB StackLimit and slide the guard page down by 4KB just like ntoskrnl!MmGrowUserStack
-    if is_compat32 {
-        let teb32 = read_gs_u64(0x00) as usize;
-        if teb32 > 0x10000 {
-            let sbase = unsafe { *((teb32 + 4) as *const u32) } as usize;
-            let slim = unsafe { *((teb32 + 8) as *const u32) } as usize;
-            let dealloc = unsafe { *((teb32 + 0xE0C) as *const u32) } as usize;
-            if page < slim && page < sbase && (dealloc == 0 || page >= dealloc) {
-                unsafe {
-                    *((teb32 + 8) as *mut u32) = page as u32;
-                }
-                let next_guard = page.saturating_sub(4096);
-                if dealloc != 0 && next_guard >= dealloc.saturating_add(0x2000) {
-                    advance_stack_guard(next_guard);
-                }
-            }
-        }
-    } else {
-        let teb64 = read_gs_u64(0x30) as usize;
-        if teb64 > 0x10000 {
-            let sbase = unsafe { *((teb64 + 0x08) as *const u64) } as usize;
-            let slim = unsafe { *((teb64 + 0x10) as *const u64) } as usize;
-            let dealloc = unsafe { *((teb64 + 0x1478) as *const u64) } as usize;
-            if page < slim && page < sbase && (dealloc == 0 || page >= dealloc) {
-                unsafe {
-                    *((teb64 + 0x10) as *mut u64) = page as u64;
-                }
-                let next_guard = page.saturating_sub(4096);
-                if dealloc != 0 && next_guard >= dealloc.saturating_add(0x2000) {
-                    advance_stack_guard(next_guard);
-                }
-            }
-        }
-    }
-    true
+/// Records reserved memory for a stack.
+pub(crate) fn track_stack(base: usize, len: usize, protect: u32) -> bool {
+    let _mapping = mapping_guard();
+    track_private(base, len, protect, GB_PRIVATE_RESERVE).is_ok()
 }
 
-type ThreadSpawnFn = fn(u64, u64, bool, Option<u64>) -> Option<u32>;
+/// Gives back the stack of an ended thread, unless the program has done that itself.
+pub(crate) fn release_stack(base: usize, len: usize) {
+    let _mapping = mapping_guard();
+    if local_reservation(base) != Some((base, len)) {
+        return;
+    }
+    untrack_vm_range(base, len);
+    unsafe { munmap(base as *mut c_void, len) };
+    stacks::released(base);
+}
+
+/// The calling thread's TEB, or 0
+#[inline]
+pub(crate) fn current_teb() -> u64 {
+    let base: u64;
+    unsafe {
+        core::arch::asm!("rdgsbase {}", out(reg) base, options(nostack, preserves_flags));
+    }
+    base
+}
+
+/// What a new Windows thread begins with
+#[derive(Clone, Copy, Default)]
+pub struct ThreadStart {
+    pub routine: u64,
+    pub argument: u64,
+    pub suspended: bool,
+    /// From the kernel, if it asked for the thread
+    pub ticket: Option<u64>,
+    pub stack: stacks::Size,
+}
+
+type ThreadSpawnFn = fn(ThreadStart) -> Option<u32>;
 
 static THREAD_SPAWN_FN: Mutex<Option<ThreadSpawnFn>> = Mutex::new(None);
 
@@ -253,14 +228,9 @@ pub fn register_thread_spawner(spawn_fn: ThreadSpawnFn) {
     }
 }
 
-pub fn spawn_win32_thread(start_addr: u64, param: u64, suspended: bool) -> Option<u32> {
+pub fn spawn_thread(start: ThreadStart) -> Option<u32> {
     let f = (*THREAD_SPAWN_FN.lock().ok()?)?;
-    f(start_addr, param, suspended, None)
-}
-
-pub fn spawn_factory_thread(start_addr: u64, param: u64, ticket: u64) -> Option<u32> {
-    let f = (*THREAD_SPAWN_FN.lock().ok()?)?;
-    f(start_addr, param, false, Some(ticket))
+    f(start)
 }
 
 unsafe extern "C" {
@@ -397,6 +367,17 @@ pub fn alloc_low32_pages(size: usize, prefer: usize, prot: i32) -> Option<*mut u
 }
 
 /// Allocate a 32-bit LDT data segment pointing to `teb32_addr` and return its `FS` selector.
+/// Descriptors of ended threads
+static FREE_LDT_ENTRIES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The calling thread does not use the selector any more.
+pub fn free_teb32_ldt(selector: u16) {
+    FREE_LDT_ENTRIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(u32::from(selector) >> 3);
+}
+
 pub fn alloc_teb32_ldt(teb32_addr: u32) -> Option<u16> {
     #[repr(C)]
     struct UserDesc {
@@ -405,7 +386,11 @@ pub fn alloc_teb32_ldt(teb32_addr: u32) -> Option<u16> {
         limit: u32,
         flags: u32,
     }
-    let slot = NEXT_LDT_ENTRY.fetch_add(1, Ordering::Relaxed);
+    let freed = FREE_LDT_ENTRIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop();
+    let slot = freed.unwrap_or_else(|| NEXT_LDT_ENTRY.fetch_add(1, Ordering::Relaxed));
     if slot >= 8190 {
         return None;
     }
@@ -862,6 +847,18 @@ pub fn kernel_register_thread(teb: u64) -> Result<(), i32> {
     }
 }
 
+/// The TEB of an ended thread, for a new one. It still has the old contents.
+pub fn kernel_take_teb() -> Option<*mut u8> {
+    let mut op = GbHandleOp {
+        op: glassbone_uapi::GB_HANDLE_OP_TAKE_TEB,
+        nt_status: STATUS_UNSUCCESSFUL,
+        ..Default::default()
+    };
+    let fd = GB_FD.load(Ordering::Acquire);
+    let done = fd >= 0 && unsafe { ioctl(fd, GLASSBONE_IOC_HANDLE, &mut op) } == 0;
+    (done && op.nt_status == STATUS_SUCCESS && op.handle != 0).then_some(op.handle as *mut u8)
+}
+
 pub fn kernel_wait_rundown() -> i32 {
     thread_operation(glassbone_uapi::GB_HANDLE_OP_WAIT_RUNDOWN, 0)
 }
@@ -931,13 +928,24 @@ fn report_private(op: u32, base: usize, len: usize, protect: u32) -> Result<(), 
     }
 }
 
+/// The pages that were written since: `NtGetWriteWatch` and `NtResetWriteWatch`
+pub unsafe fn handle_nt_write_watch(name: &str, args: &[u64; 11]) -> i32 {
+    let own = is_current_process_handle(args[0]);
+    if name == "NtGetWriteWatch" {
+        unsafe { write_watch::get(args, own) }
+    } else {
+        write_watch::reset(args, own)
+    }
+}
+
 pub fn untrack_vm_range(base: usize, len: usize) {
+    write_watch::end(base, len);
     if let Ok(mut map) = VM_RESERVATIONS.lock() {
         cut_ranges(&mut map, base, base.saturating_add(len), |lo, hi| {
             let _ = report_private(GB_PRIVATE_RELEASE, lo, hi - lo, 0);
         });
     }
-    set_guards(base, len, 0);
+    stacks::set_guards(base, len, 0);
 }
 
 // Serialize launcher-side replacement and release with the guarded image
@@ -973,7 +981,7 @@ fn track_private(base: usize, len: usize, protect: u32, op: u32) -> Result<(), i
     } else {
         0
     };
-    set_guards(base, len, guard);
+    stacks::set_guards(base, len, guard);
     Ok(())
 }
 
@@ -989,7 +997,7 @@ pub fn track_vm_reservation(base: usize, len: usize) {
 }
 
 fn update_private(op: u32, base: usize, len: usize, protect: u32) -> i32 {
-    set_guards(base, len, protect);
+    stacks::set_guards(base, len, protect);
     report_private(op, base, len, protect).map_or_else(|st| st, |_| STATUS_SUCCESS)
 }
 
@@ -1109,6 +1117,34 @@ pub unsafe fn handle_nt_alloc_vm_ex(
     range_lo: usize,
     range_hi: usize,
 ) -> i32 {
+    const MEM_RESERVE: u64 = 0x2000;
+    const MEM_WRITE_WATCH: u64 = 0x20_0000;
+    let watched = args[4] & MEM_WRITE_WATCH != 0 && current_pseudo_handle(args[0]);
+    let mut request = *args;
+    if watched && args[4] & MEM_RESERVE == 0 {
+        // Windows takes this from 32-bit programs only.
+        if WOW64_MODE.load(Ordering::Relaxed) == 0 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        request[4] |= MEM_RESERVE;
+    }
+    let status = unsafe { allocate_vm(&request, req_align, range_lo, range_hi) };
+    if !watched || status != STATUS_SUCCESS {
+        return status;
+    }
+    let (base, size) = unsafe { (*(args[1] as *const u64), *(args[3] as *const u64)) };
+    if write_watch::begin(base as usize, size as usize) {
+        return STATUS_SUCCESS;
+    }
+    const MEM_RELEASE: u64 = 0x8000;
+    let mut whole = 0u64;
+    let mut release = [0u64; 11];
+    release[..4].copy_from_slice(&[u64::MAX, args[1], &raw mut whole as u64, MEM_RELEASE]);
+    unsafe { handle_nt_free_vm(&release) };
+    crate::nt_syscalls::STATUS_NOT_SUPPORTED
+}
+
+unsafe fn allocate_vm(args: &[u64; 11], req_align: usize, range_lo: usize, range_hi: usize) -> i32 {
     if !current_pseudo_handle(args[0]) {
         if req_align > 0x10000 || range_lo != 0 || range_hi != 0 {
             return crate::nt_syscalls::STATUS_NOT_IMPLEMENTED;
@@ -1149,6 +1185,9 @@ pub unsafe fn handle_nt_alloc_vm_ex(
         let page_base = (hint_u64 as usize) & !4095;
         let page_end = ((hint_u64 as usize) + req_size + 4095) & !4095;
         let len = page_end.saturating_sub(page_base).max(4096);
+        if alloc_type & MEM_RESET != 0 {
+            write_watch::forget(page_base, len);
+        }
         unsafe {
             *base_ptr = page_base as u64;
             *size_ptr = len as u64;
@@ -1350,46 +1389,6 @@ pub unsafe fn handle_nt_alloc_vm_ex(
     STATUS_SUCCESS
 }
 
-/// Reserve a 64KB-aligned user thread/fiber stack for `NtSetInformationProcess(ProcessThreadStackAllocation)`.
-/// Maps the full reservation RW (Linux demand-zero anonymous pages) so both Windows `__chkstk` and
-/// bridged Linux libraries (e.g. Vulkan/Mesa ICDs) can safely grow the stack without guard-page traps.
-pub fn reserve_user_stack(reserve_size: usize) -> Option<u64> {
-    let aligned = ((reserve_size.max(0x10000)) + 0xFFFF) & !0xFFFF;
-    if WOW64_MODE.load(Ordering::Relaxed) != 0 {
-        let low = alloc_low32_pages(aligned, 0, PROT_READ | PROT_WRITE)?;
-        new_private(low as usize, aligned, 0x04, GB_PRIVATE_ALLOCATE).ok()?;
-        return Some(low as u64);
-    }
-    let align = 0x10000usize;
-    let total = aligned.checked_add(align)?;
-    let raw = unsafe {
-        mmap(
-            core::ptr::null_mut(),
-            total,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0,
-        )
-    };
-    if raw == MAP_FAILED {
-        return None;
-    }
-    let raw_addr = raw as usize;
-    let aligned_addr = (raw_addr + (align - 1)) & !(align - 1);
-    let lead = aligned_addr - raw_addr;
-    if lead > 0 {
-        unsafe { munmap(raw, lead) };
-    }
-    let tail_start = aligned_addr + aligned;
-    let tail_len = (raw_addr + total).saturating_sub(tail_start);
-    if tail_len > 0 {
-        unsafe { munmap(tail_start as *mut c_void, tail_len) };
-    }
-    new_private(aligned_addr, aligned, 0x04, GB_PRIVATE_ALLOCATE).ok()?;
-    Some(aligned_addr as u64)
-}
-
 pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
     let base_ptr = args[1] as *mut u64;
     if !current_pseudo_handle(args[0]) {
@@ -1495,6 +1494,7 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
             if munmap(page_base as *mut c_void, len) != 0 {
                 return STATUS_UNSUCCESSFUL;
             }
+            stacks::released(page_base);
             *base_ptr = page_base as u64;
             if !size_ptr.is_null() {
                 *size_ptr = len as u64;
@@ -1517,19 +1517,12 @@ pub unsafe fn handle_nt_protect_vm(args: &[u64; 11]) -> i32 {
         });
     if own && st == STATUS_SUCCESS {
         let (base, len) = unsafe { (*(args[1] as *const u64), *(args[2] as *const u64)) };
-        if let Some(rights) = guard_rights(base as usize) {
+        if let Some(rights) = stacks::guard_rights(base as usize) {
             unsafe { *(args[4] as *mut u32) = rights | PAGE_GUARD };
         }
-        set_guards(base as usize, len as usize, args[3] as u32);
+        stacks::set_guards(base as usize, len as usize, args[3] as u32);
     }
     st
-}
-
-/// The rights behind the guard page at `page`, if there is one.
-fn guard_rights(page: usize) -> Option<u32> {
-    let guards = GUARD_PAGES.lock().ok()?;
-    let (_, &(end, rights)) = guards.range(..=page).next_back()?;
-    (page < end).then_some(rights)
 }
 
 pub(crate) fn query_linux_page_win_prot(addr: usize) -> u32 {

@@ -34,20 +34,32 @@ impl ImageLayout {
             file_handle: file,
             ..Default::default()
         })
+        .ok()
     }
 
-    /// The layout behind an image section and the NT path of its file. `None` for all other sections.
-    pub fn of_section(section: u64) -> Option<(Self, String)> {
+    /// The layout behind an image section and the NT path of its file. `None` for all other sections; an error if
+    /// the handle does not allow a view with this protection.
+    pub fn of_section(section: u64, protect: u32) -> Result<Option<(Self, String)>, i32> {
+        const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
+        const STATUS_INVALID_PAGE_PROTECTION: i32 = 0xC000_0045u32 as i32;
         let mut name = [0u8; glassbone_uapi::GLASSBONE_MAX_WIN_PATH];
-        let layout = Self::request(glassbone_uapi::GbImageLayout {
+        let layout = match Self::request(glassbone_uapi::GbImageLayout {
             file_handle: section,
             flags: glassbone_uapi::GB_IMAGE_LAYOUT_SECTION,
             name: name.as_mut_ptr() as u64,
             name_room: name.len() as u32,
+            protect,
             ..Default::default()
-        })?;
+        }) {
+            Ok(layout) => layout,
+            Err(st @ (STATUS_ACCESS_DENIED | STATUS_INVALID_PAGE_PROTECTION)) => return Err(st),
+            Err(_) => return Ok(None),
+        };
         let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        Some((layout, String::from_utf8_lossy(&name[..end]).into_owned()))
+        Ok(Some((
+            layout,
+            String::from_utf8_lossy(&name[..end]).into_owned(),
+        )))
     }
 
     /// The layout of a file at the address the file asks for.
@@ -57,10 +69,11 @@ impl ImageLayout {
             flags: glassbone_uapi::GB_IMAGE_LAYOUT_PREFERRED,
             ..Default::default()
         })
+        .ok()
     }
 
-    /// `None` when the kernel has no layout for the file. The caller then lays out a copy.
-    fn request(mut layout: glassbone_uapi::GbImageLayout) -> Option<Self> {
+    /// An error when the kernel has no layout for the file. The caller then lays out a copy.
+    fn request(mut layout: glassbone_uapi::GbImageLayout) -> Result<Self, i32> {
         let device = GB_FD.load(Ordering::Acquire);
         if device < 0
             || unsafe {
@@ -73,9 +86,9 @@ impl ImageLayout {
             || layout.status < 0
             || layout.fd < 0
         {
-            return None;
+            return Err(layout.status);
         }
-        Some(Self {
+        Ok(Self {
             fd: unsafe { OwnedFd::from_raw_fd(layout.fd) },
             base: layout.base as usize,
             size: (layout.size as usize).next_multiple_of(PAGE),

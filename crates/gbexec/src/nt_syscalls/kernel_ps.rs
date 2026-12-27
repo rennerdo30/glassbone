@@ -115,6 +115,7 @@ fn finish_thread(code: u32) -> ! {
         done.1.notify_all();
     }
     super::unregister_thread_teb(tid);
+    crate::stacks::leave();
     unsafe {
         runtime::prctl(59, 0, 0, 0, 0);
         runtime::syscall(60, code as i64); // SYS_exit leaves peers running

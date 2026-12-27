@@ -1946,6 +1946,8 @@ static void gb_w32_exit_fn(struct work_struct *work)
 			gb_ps_set_win32_thread(x->thread, NULL, READ_ONCE(*gb_w32_thread_slot(x->thread)));
 		}
 		gb_w32_release_parked(x->thread);
+		if (!x->process_dead)
+			gb_ps_retire_teb(x->thread);
 	}
 	if (gb_w32_exit_is_last(x, process, &finished)) {
 		PETHREAD thread = NULL;
@@ -1984,7 +1986,7 @@ static bool gb_w32_exit_is_listed(PEPROCESS process)
  * Called for every NT thread that ends, and for the last task of a process, from do_exit() before
  * the task gives up its memory (Linux 6.16 and later). Must not sleep.
  */
-void gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm, bool process_dead)
+bool gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm, bool process_dead)
 {
 	struct gb_w32_exit *x;
 	unsigned long flags;
@@ -1999,18 +2001,18 @@ void gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm
 			thread && READ_ONCE(*gb_w32_thread_slot(thread)), found,
 			process_dead ? "gone" : "lives");
 	if (!process)
-		return;
+		return false;
 	/*
 	 * A program that ended during its first window call has a thread to clean up and no process
 	 * data. The other threads and the process report their end all the same: an entry waits for it.
 	 */
 	if (!found && !READ_ONCE(*gb_w32_process_slot(process)) && !gb_w32_exit_is_listed(process))
-		return;
+		return false;
 	x = kzalloc(sizeof(*x), GFP_ATOMIC);
 	if (!x || !gb_ps_reference(process)) {
 		pr_warn_once("glassbone: win32k cannot clean up an ended thread\n");
 		kfree(x);
-		return;
+		return false;
 	}
 	x->process = process;
 	x->process_dead = process_dead;
@@ -2031,6 +2033,7 @@ void gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm
 	if (gb_w32_exit_queue)
 		queue_work(gb_w32_exit_queue, &x->work);
 	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
+	return thread != NULL;
 }
 
 /*

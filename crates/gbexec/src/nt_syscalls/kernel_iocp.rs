@@ -63,11 +63,16 @@ fn serve_starts() {
                 break;
             }
         };
-        let tid = crate::runtime::spawn_factory_thread(
-            req.start_routine,
-            req.start_parameter,
-            req.ticket,
-        );
+        let tid = crate::runtime::spawn_thread(crate::runtime::ThreadStart {
+            routine: req.start_routine,
+            argument: req.start_parameter,
+            suspended: false,
+            ticket: Some(req.ticket),
+            stack: crate::stacks::Size {
+                commit: req.stack_commit as usize,
+                reserve: req.stack_reserve as usize,
+            },
+        });
         if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
             let _ = writeln!(
                 std::io::stderr(),

@@ -54,12 +54,7 @@ const EFL_TRAP_AND_DIRECTION: i64 = 0x500;
 
 const FXSAVE_SIZE: usize = 512;
 const FXSAVE_MXCSR: usize = 0x18;
-/// The part of the signal frame's register image that must survive: FXSAVE, header, AVX.
-const LIVE_XSAVE_SIZE: u64 = 0x340;
 const RED_ZONE: u64 = 128;
-/// Stack the signal handler may still use before it returns.
-const HANDLER_RESERVE: u64 = 0x4000;
-const PAGE: u64 = 0x1000;
 
 static DISPATCHER: AtomicU64 = AtomicU64::new(0);
 
@@ -153,28 +148,9 @@ fn build_frame(
     frame
 }
 
-/// Where the frame goes: below the red zone of the interrupted code. System calls are served
-/// on the same stack, so when the live signal frame reaches that far up (CPUs with a small
-/// register image) the frame goes below everything the handler still uses instead.
+/// Where the frame goes: below the red zone of the interrupted code
 fn frame_address(uc: &UContext) -> u64 {
-    let size = FRAME_SIZE as u64;
-    let context = ptr::from_ref(uc) as u64 + size_of::<UContext>() as u64;
-    let registers = uc.uc_mcontext.fpregs as u64 + LIVE_XSAVE_SIZE;
-    let rsp = uc.uc_mcontext.gregs[REG_RSP] as u64;
-    let near = (rsp - RED_ZONE - size) & !0xF;
-    if near >= context.max(registers) {
-        return near;
-    }
-    let here = 0u8;
-    let handler = ptr::from_ref(&here) as u64;
-    let far = (handler - HANDLER_RESERVE - size) & !0xF;
-    // The stack grows one guard page at a time.
-    let mut page = handler & !(PAGE - 1);
-    while page > far {
-        page -= PAGE;
-        unsafe { ptr::read_volatile(page as *const u8) };
-    }
-    far
+    (uc.uc_mcontext.gregs[REG_RSP] as u64 - RED_ZONE - FRAME_SIZE as u64) & !0xF
 }
 
 #[cfg(test)]

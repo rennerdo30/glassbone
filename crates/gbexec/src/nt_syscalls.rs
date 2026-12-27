@@ -3673,7 +3673,21 @@ fn record_view(st: &mut NtState, base: usize, size: usize) {
     st.mapped_views.insert(base, size);
 }
 
-fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
+/// The arguments of `NtMapViewOfSectionEx` as those of `NtMapViewOfSection`
+fn plain_view(args: &[u64; 11]) -> [u64; 11] {
+    let mut plain = [0u64; 11];
+    plain[0] = args[0]; // SectionHandle
+    plain[1] = args[1]; // ProcessHandle
+    plain[2] = args[2]; // BaseAddress
+    plain[5] = args[3]; // SectionOffset
+    plain[6] = args[4]; // ViewSize
+    plain[8] = args[5]; // AllocationType
+    plain[9] = args[6]; // Win32Protect
+    plain
+}
+
+/// `image`: the layout behind the section and the path of its file, if the kernel has one
+fn map_view(args: &[u64; 11], image: Option<(ImageLayout, String)>) -> i32 {
     // Only the loader's own address space can accept an in-process PE view.
     if !matches!(args[1], u64::MAX | 0xffff_ffff) {
         return if args[1] == 0 {
@@ -3713,7 +3727,7 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
         }
     })
     .or_else(|| {
-        let (layout, win_path) = ImageLayout::of_section(sec_h)?;
+        let (layout, win_path) = image?;
         let meta = layout.inspect(|image| glassbone_pe::validate_any(image).ok())??;
         Some((Arc::default(), Some(Arc::new(layout)), meta, win_path))
     });
@@ -5991,9 +6005,11 @@ fn nt_set_information_process(args: &[u64; 11]) -> i32 {
         let mut sz_bytes = [0u8; 8];
         unsafe { ptr::copy_nonoverlapping(info.add(alloc_off), sz_bytes.as_mut_ptr(), 8) };
         let reserve_size = u64::from_le_bytes(sz_bytes) as usize;
-        let Some(base) = crate::runtime::reserve_user_stack(reserve_size) else {
+        // ntdll commits the top and sets the guard pages itself.
+        let Some(base) = crate::stacks::reserve(reserve_size) else {
             return 0xC000_009Au32 as i32; // STATUS_INSUFFICIENT_RESOURCES
         };
+        let base = base as u64;
         unsafe {
             ptr::copy_nonoverlapping(base.to_le_bytes().as_ptr(), info.add(alloc_off + 16), 8);
         }
@@ -6382,6 +6398,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
     match name {
         // ---- Virtual Memory ----
         "NtAllocateVirtualMemory" => unsafe { handle_nt_alloc_vm(args) },
+        "NtGetWriteWatch" | "NtResetWriteWatch" => unsafe {
+            crate::runtime::handle_nt_write_watch(name, args)
+        },
         "NtAllocateVirtualMemoryEx" => {
             let mut mapped_args = [0u64; 11];
             mapped_args[0] = args[0]; // ProcessHandle
@@ -6578,18 +6597,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
             STATUS_OBJECT_NAME_NOT_FOUND
         }
-        "NtMapViewOfSection" => nt_map_view_of_section(args),
-        "NtMapViewOfSectionEx" => {
-            let mut mapped = [0u64; 11];
-            mapped[0] = args[0]; // SectionHandle
-            mapped[1] = args[1]; // ProcessHandle
-            mapped[2] = args[2]; // BaseAddress
-            mapped[5] = args[3]; // SectionOffset
-            mapped[6] = args[4]; // ViewSize
-            mapped[8] = args[5]; // AllocationType
-            mapped[9] = args[6]; // Win32Protect
-            nt_map_view_of_section(&mapped)
-        }
+        "NtMapViewOfSection" => map_view(args, None),
+        "NtMapViewOfSectionEx" => map_view(&plain_view(args), None),
         "NtUnmapViewOfSection" => nt_unmap_view_of_section(args, false),
         "NtUnmapViewOfSectionEx" => nt_unmap_view_of_section(args, true),
         "NtQuerySection" => {
@@ -9253,7 +9262,17 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             // Pause briefly on the start gate when opening a real kernel Thread
             // handle so the child's _ETHREAD is guaranteed live during NtOpenThread.
             let spawn_suspended = caller_suspended || open_id.is_some();
-            if let Some(tid) = crate::runtime::spawn_win32_thread(start, param, spawn_suspended) {
+            let thread = crate::runtime::ThreadStart {
+                routine: start,
+                argument: param,
+                suspended: spawn_suspended,
+                ticket: None,
+                stack: crate::stacks::Size {
+                    commit: args[8] as usize,
+                    reserve: args[9] as usize,
+                },
+            };
+            if let Some(tid) = crate::runtime::spawn_thread(thread) {
                 let (done, gate) = with_nt(|st| {
                     st.thread_sync.get(&tid).cloned().unwrap_or_else(|| {
                         (

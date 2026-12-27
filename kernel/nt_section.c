@@ -90,6 +90,7 @@ struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 #define GB_SECTION_MAP_READ          0x04U
 #define GB_SECTION_MAP_EXECUTE       0x08U
 #define GB_FILE_READ_DATA            0x01U
+#define GB_FILE_WRITE_DATA           0x02U
 #define GB_FILE_EXECUTE              0x0020U
 #define GB_OBJ_INHERIT               0x00000002U
 #define GB_OBJ_OPENIF                0x00000080U
@@ -161,7 +162,6 @@ struct gb_section {
 	u32 alloc_attrs;
 	bool readonly;
 	bool is_file_backed;
-	bool by_loader; /* an image that gbexec maps: file is the layout all programs share */
 	u64 shared_base; /* where that is at home */
 };
 
@@ -651,15 +651,46 @@ NTSTATUS gb_section_ref_port_file(HANDLE h, bool kernel, struct file **out, u64 
 }
 
 /*
- * What a program runs is an image section with the right to execute, or one that asks for no code
- * (SEC_IMAGE_NO_EXECUTE). A plain read-only one is for looking at an image, with the addresses of the file.
+ * The pages of an image get the protection that its section table says, whatever is asked for (measured on Windows 11
+ * with samples/section_image). What is asked for only decides which rights the handle needs.
  */
-static bool gb_sec_is_for_loader(u32 page_prot, u32 alloc_attrs)
+struct gb_sec_rights {
+	ACCESS_MASK read, write, execute;
+};
+
+static const struct gb_sec_rights gb_sec_section_rights = { GB_SECTION_MAP_READ, GB_SECTION_MAP_WRITE, GB_SECTION_MAP_EXECUTE };
+static const struct gb_sec_rights gb_sec_file_rights = { GB_FILE_READ_DATA, GB_FILE_WRITE_DATA, GB_FILE_EXECUTE };
+
+static NTSTATUS gb_sec_check_image_rights(u32 protect, ACCESS_MASK granted, const struct gb_sec_rights *r)
 {
-	return (alloc_attrs & GB_SEC_NOCACHE) || (page_prot & 0xFFU) != GB_PAGE_READONLY;
+	ACCESS_MASK need;
+
+	switch (protect & 0xFFU) {
+	case GB_PAGE_NOACCESS:
+	case GB_PAGE_READONLY:
+	case GB_PAGE_WRITECOPY:
+		need = r->read;
+		break;
+	case GB_PAGE_READWRITE:
+		need = r->write;
+		break;
+	case GB_PAGE_EXECUTE:
+		need = r->execute;
+		break;
+	case GB_PAGE_EXECUTE_READ:
+	case GB_PAGE_EXECUTE_WRITECOPY:
+		need = r->execute | r->read;
+		break;
+	case GB_PAGE_EXECUTE_READWRITE:
+		need = r->execute | r->write;
+		break;
+	default:
+		return GB_STATUS_INVALID_PAGE_PROT;
+	}
+	return (granted & need) == need ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
 }
 
-NTSTATUS gb_section_loader_image(HANDLE h, struct gb_image *out, char *path, size_t room)
+NTSTATUS gb_section_loader_image(HANDLE h, u32 protect, struct gb_image *out, char *path, size_t room)
 {
 	struct gb_section *sec;
 	ACCESS_MASK granted;
@@ -669,11 +700,9 @@ NTSTATUS gb_section_loader_image(HANDLE h, struct gb_image *out, char *path, siz
 	if (!NT_SUCCESS(st))
 		return st;
 	sec = obj;
-	if (!sec->by_loader) {
-		st = GB_STATUS_SECTION_NOT_IMAGE;
-	} else if (!(granted & (GB_SECTION_MAP_READ | GB_SECTION_MAP_EXECUTE))) {
-		st = STATUS_ACCESS_DENIED;
-	} else {
+	st = sec->image_source ? gb_sec_check_image_rights(protect, granted, &gb_sec_section_rights) :
+				  GB_STATUS_SECTION_NOT_IMAGE;
+	if (NT_SUCCESS(st)) {
 		out->file = get_file(sec->file);
 		out->base = sec->shared_base;
 		out->preferred = sec->preferred_base;
@@ -688,10 +717,7 @@ NTSTATUS gb_section_loader_image(HANDLE h, struct gb_image *out, char *path, siz
 static NTSTATUS gb_sec_build_image(struct gb_section *sec, struct file *source)
 {
 	struct gb_image image = { };
-	NTSTATUS st;
-
-	sec->by_loader = gb_sec_is_for_loader(sec->page_prot, sec->alloc_attrs);
-	st = sec->by_loader ? gb_image_shared(source, true, &image) : gb_image_build(source, false, &image);
+	NTSTATUS st = gb_image_shared(source, true, &image);
 
 	if (!NT_SUCCESS(st))
 		return st;
@@ -837,10 +863,10 @@ static NTSTATUS gb_sec_create_user_image(u64 out_ptr, ACCESS_MASK desired, u64 o
 	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &file_obj, &granted);
 	if (!NT_SUCCESS(st))
 		return st;
-	/* An inspection view exposes the bytes even for executable sections. */
-	if (!(granted & (gb_sec_is_for_loader(prot, attrs) ? GB_FILE_READ_DATA | GB_FILE_EXECUTE : GB_FILE_READ_DATA))) {
+	st = gb_sec_check_image_rights(prot, granted, &gb_sec_file_rights);
+	if (!NT_SUCCESS(st)) {
 		gb_ob_dereference(file_obj);
-		return STATUS_ACCESS_DENIED;
+		return st;
 	}
 	source = gb_file_ref_object_filp(file_obj, NULL);
 	st = gb_section_create_kernel(&obj, req_sz, prot, attrs, source);
@@ -1609,7 +1635,7 @@ static NTSTATUS gb_sec_image_view(struct gb_section *sec, u64 base, u64 zero_bit
 
 	if (!current->mm)
 		return STATUS_NOT_SUPPORTED;
-	if (prot != GB_PAGE_READONLY || (current->personality & READ_IMPLIES_EXEC))
+	if (current->personality & READ_IMPLIES_EXEC)
 		return GB_STATUS_SECTION_PROTECTION;
 	if (off || (len && len != size))
 		return GB_STATUS_INVALID_VIEW_SIZE;
@@ -2741,6 +2767,8 @@ NTSTATUS gb_svc_NtCreateSection(const u64 *a)
 		req_sz = (u64)raw_sz;
 	}
 
+	if (alloc_attrs & GB_SEC_IMAGE && (page_prot & 0xFFU) <= GB_PAGE_NOACCESS)
+		return GB_STATUS_INVALID_PAGE_PROT;
 	if (alloc_attrs & GB_SEC_IMAGE)
 		return gb_sec_create_user_image(out_ptr, desired, oa_ptr, req_sz,
 						page_prot, alloc_attrs, file_h);
@@ -2931,10 +2959,10 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 	}
 	sec = sec_obj;
 	if (sec->image_source) {
-		if (!(granted & GB_SECTION_MAP_READ))
-			st = STATUS_ACCESS_DENIED;
-		else if (target_mm != current->mm || target_tgid != (u32)task_tgid_vnr(current) ||
-			 extra_options)
+		st = gb_sec_check_image_rights(win_prot, granted, &gb_sec_section_rights);
+		if (!NT_SUCCESS(st))
+			;
+		else if (target_mm != current->mm || target_tgid != (u32)task_tgid_vnr(current) || extra_options)
 			st = STATUS_NOT_SUPPORTED;
 		else
 			st = gb_sec_image_view(sec, req_base, zero_bits, req_off, req_len,
