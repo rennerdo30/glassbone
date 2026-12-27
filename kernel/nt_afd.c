@@ -2052,6 +2052,56 @@ static NTSTATUS afd_get_option(struct gb_afd *ep, u32 level, u32 code, u32 *valu
 }
 
 /* TRANSPORT_IOCTL: https://ntdoc.m417z.com/afd_tl_io_control_info */
+/*
+ * Wishes of a program about its connection, with the least size of what comes with them. Linux decides for
+ * itself about all but one of them: how fast it begins, when it acknowledges, on which processor it works.
+ */
+static const struct {
+	u32 code, bytes;
+	int type;
+} afd_wishes[] = {
+	{ 0x98000010U, 1, SOCK_STREAM }, /* SIO_LOOPBACK_FAST_PATH */
+	{ 0x98000011U, 4, SOCK_STREAM }, /* SIO_TCP_INITIAL_RTO */
+	{ 0x98000016U, 4, SOCK_STREAM }, /* SIO_TCP_SET_ICW */
+	{ 0x98000017U, 1, SOCK_STREAM }, /* SIO_TCP_SET_ACK_FREQUENCY */
+	{ 0x98000018U, 4, SOCK_STREAM }, /* SIO_SET_PRIORITY_HINT */
+	{ 0x98000015U, 2, SOCK_DGRAM },	 /* SIO_CPU_AFFINITY */
+	/* Windows has these, too: */
+	{ 0x98000013U, 0, 0 },		 /* SIO_APPLY_TRANSPORT_SETTING */
+	{ 0x98000014U, 0, 0 },		 /* SIO_QUERY_TRANSPORT_SETTING */
+	{ 0xd8000027U, 0, 0 },		 /* SIO_TCP_INFO */
+};
+#define AFD_INITIAL_RTO     0x98000011U
+#define AFD_SYN_DEFAULT     0U    /* TCP_INITIAL_RTO_DEFAULT_MAX_SYN_RETRANSMISSIONS */
+#define AFD_SYN_UNSPECIFIED 0xffU
+#define AFD_SYN_NONE        0xfeU
+#define AFD_SYN_MOST        127   /* MAX_TCP_SYNCNT of Linux */
+
+static NTSTATUS afd_wish(struct gb_afd *ep, u32 code, const u8 *data, u64 bytes)
+{
+	size_t i;
+	int n;
+
+	for (i = 0; i < ARRAY_SIZE(afd_wishes) && afd_wishes[i].code != code; i++)
+		;
+	if (i == ARRAY_SIZE(afd_wishes))
+		return STATUS_INVALID_PARAMETER;
+	if (afd_wishes[i].type != ep->type)
+		return STATUS_NOT_SUPPORTED;
+	if (bytes < afd_wishes[i].bytes)
+		return STATUS_BUFFER_TOO_SMALL;
+	if (code != AFD_INITIAL_RTO)
+		return STATUS_SUCCESS;
+	/* TCP_INITIAL_RTO_PARAMETERS: milliseconds, which Linux does not let us choose, and how often to try again */
+	if (ep->connected || ep->connecting)
+		return AFD_WRONG_STATE;
+	n = data[2];
+	if (n == AFD_SYN_DEFAULT || n == AFD_SYN_UNSPECIFIED)
+		return STATUS_SUCCESS;
+	n = n == AFD_SYN_NONE ? 1 : min(n, AFD_SYN_MOST); /* Linux tries at least once more */
+	return afd_error(afd_set_linux(ep, IPPROTO_TCP, TCP_SYNCNT, &n, sizeof(n)));
+}
+
 static NTSTATUS afd_transport(struct gb_afd *ep, const void __user *in, u32 len, void __user *out, u32 size, bool narrow,
 			      u64 *info)
 {
@@ -2101,7 +2151,7 @@ static NTSTATUS afd_transport(struct gb_afd *ep, const void __user *in, u32 len,
 		if (NT_SUCCESS(st) && v[0])
 			st = afd_error(afd_set_linux(ep, IPPROTO_TCP, TCP_KEEPINTVL, &n, sizeof(n)));
 	} else {
-		st = STATUS_NOT_SUPPORTED;
+		st = q.type == 3 ? afd_wish(ep, q.code, data, q.bytes) : STATUS_NOT_SUPPORTED;
 	}
 	mutex_unlock(&ep->lock);
 	return st;

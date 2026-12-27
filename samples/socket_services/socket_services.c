@@ -1163,6 +1163,54 @@ static void sorting(void)
 	shut(four);
 }
 
+/* ---- Wishes about a connection ---- */
+
+static void wish(const char *what, uint32_t code)
+{
+	static const uint32_t sizes[] = { 0, 1, 2, 3, 4, 8 };
+	uint8_t zero[8] = { 0 };
+	char line[2][100] = { "", "" };
+	uint32_t type, i;
+
+	for (type = 0; type < 2; type++)
+		for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+			const uint64_t h = sock(V4, type ? DATAGRAM : STREAM);
+
+			snprintf(line[type] + strlen(line[type]), sizeof(line[type]) - strlen(line[type]), " %08x",
+				 transport(h, 3, 0, code, zero, sizes[i], 0, 0));
+			shut(h);
+		}
+	say("%s", what);
+	say("  stream%s", line[0]);
+	say("  datagram%s", line[1]);
+}
+
+static void wishes(void)
+{
+	uint64_t h = sock(V4, STREAM), a, b;
+	uint8_t retries[4] = { 0xff, 0xff, 1, 0 };
+	uint32_t i;
+
+	say("== wishes");
+	wish("SIO_LOOPBACK_FAST_PATH", 0x98000010U);
+	wish("SIO_TCP_INITIAL_RTO", 0x98000011U);
+	wish("SIO_TCP_SET_ICW", 0x98000016U);
+	wish("SIO_TCP_SET_ACK_FREQUENCY", 0x98000017U);
+	wish("SIO_SET_PRIORITY_HINT", 0x98000018U);
+	wish("SIO_CPU_AFFINITY", 0x98000015U);
+	wish("nothing that exists", 0x98000022U);
+	for (i = 1; i < 256; i += i < 253 ? 63 : 1) {
+		retries[2] = (uint8_t)i;
+		say("try %u times: %08x", i, transport(h, 3, 0, 0x98000011U, retries, 4, 0, 0));
+	}
+	pair(&a, &b, NULL);
+	say("of a connection: %08x %08x", transport(a, 3, 0, 0x98000011U, retries, 4, 0, 0),
+	    transport(b, 3, 0, 0x98000011U, retries, 4, 0, 0));
+	shut(a);
+	shut(b);
+	shut(h);
+}
+
 /* ---- Handles with less than all rights ---- */
 
 static void rights(void)
@@ -1960,6 +2008,7 @@ int main(int argc, char **argv)
 	messages();
 	super();
 	sorting();
+	wishes();
 	if (!g_expected)
 		return 0;
 	printf("socket_services: %u lines as on Windows, %u different\n", g_same, g_different);
