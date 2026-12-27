@@ -27,6 +27,8 @@
 #define STATUS_PENDING             0x00000103U
 #define STATUS_MESSAGE_RETRIEVED   0x4000002EU
 #define STATUS_UNSUCCESSFUL        0xC0000001U
+#define STATUS_NOT_IMPLEMENTED     0xC0000002U
+#define STATUS_LENGTH_MISMATCH     0xC0000004U
 #define STATUS_INVALID_PARAMETER   0xC000000DU
 #define STATUS_PORT_DISCONNECTED   0xC0000037U
 #define STATUS_MESSAGE_NOT_FOUND   0xC0000109U
@@ -696,6 +698,55 @@ static void test_association(void)
 	finish();
 }
 
+/* What NtAlpcSetInformation says to each class. A class it does not serve must never succeed. */
+static void test_classes(void)
+{
+	enum { SIZES = 8, TOO_LONG = SIZES - 1, CLASSES = 15 };
+	static const uint32_t sizes[SIZES] = { 0, 4, 8, 16, 24, 32, 72, 80 };
+	struct port_attributes attributes = { 0 };
+	struct {
+		uint64_t buffer;
+		uint32_t size, threads, attributes, pad;
+	} list = { 0x10000, 0x40000, 2, 0xAA000000U, 0 };
+	uint64_t zero[16] = { 0 }, port = 0;
+	uint32_t class, st, i, bit;
+
+	CHECK(!SVC("NtAlpcCreatePort", PTR(&port), 0, PTR(&plain)), "a port");
+	for (class = 0; class < CLASSES; class++) {
+		for (i = 0; i < SIZES; i++) {
+			uint32_t wanted = STATUS_INVALID_PARAMETER;
+
+			if (i == TOO_LONG || (class == 1 && sizes[i] != 72) || (class == 2 && sizes[i] != 16))
+				wanted = STATUS_LENGTH_MISMATCH;
+			else if (class == 1 || (class == 5 && sizes[i] == 16) || (class == 7 && !sizes[i]))
+				wanted = STATUS_SUCCESS;
+			st = SVC("NtAlpcSetInformation", port, class, PTR(zero), sizes[i]);
+			CHECK(st == wanted, "class %u, %u bytes: %08x", class, sizes[i], st);
+		}
+		st = SVC("NtAlpcSetInformation", port, class, 0, 0);
+		CHECK(st == (class == 7 ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER), "class %u, nothing: %08x", class, st);
+	}
+	CHECK(SVC("NtAlpcSetInformation", 0, 1, PTR(&attributes), 72) == STATUS_INVALID_PARAMETER, "no port");
+	for (bit = 0; bit < 32; bit++) {
+		uint32_t basic[4] = { 0 };
+
+		attributes.flags = 1U << bit;
+		st = SVC("NtAlpcSetInformation", port, 1, PTR(&attributes), 72);
+		SVC("NtAlpcQueryInformation", port, INFO_BASIC, PTR(basic), sizeof(basic), 0);
+		CHECK(st == (bit >= 16 && bit < 26 ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER) &&
+		      basic[0] == (bit == 17 ? attributes.flags : 0), "flag %u: %08x, %08x", bit, st, basic[0]);
+	}
+	list.size = 0x3000;
+	CHECK(SVC("NtAlpcSetInformation", port, 6, PTR(&list), 24) == STATUS_INVALID_PARAMETER, "a list too small");
+	list.size = 0x40000;
+	list.threads = 0;
+	CHECK(SVC("NtAlpcSetInformation", port, 6, PTR(&list), 24) == STATUS_INVALID_PARAMETER, "a list for nobody");
+	list.threads = 2;
+	/* Windows registers this one. We have no completion lists, and rpcrt4 has to know. */
+	CHECK(SVC("NtAlpcSetInformation", port, 6, PTR(&list), 24) == STATUS_NOT_IMPLEMENTED, "a completion list");
+	close_handle(&port);
+}
+
 /* One message; the sender's context attribute as the kernel left it. */
 static uint32_t send_known(uint64_t port, uint32_t flags, uint32_t valid, struct attributes *a)
 {
@@ -850,6 +901,7 @@ int main(void)
 	test_cancel();
 	test_numbers();
 	test_association();
+	test_classes();
 	test_signals();
 	close(g_fd);
 	printf("alpc_counts: %d passed, %d failed\n", g_pass, g_fail);

@@ -387,8 +387,14 @@ apps from a package get a `CoreWindow` in the window bands of the shell.
   COM call never returns.
   Named ports are objects of the namespace. An app from a package needs that: `CreateProcess`
   gives it an `RPC Control` directory of its own with the system's directory in its shadow, and
-  `rpcrt4` looks for every service there (`samples/alpc_names`). Not done: a port does not check
-  who may connect to it.
+  `rpcrt4` looks for every service there (`samples/alpc_names`).
+  `NtAlpcSetInformation` answers every class as Windows 11 does, but for one: completion lists
+  (class 6) are refused. With them a busy `rpcrt4` server reads its messages from shared memory.
+  It goes on without them when it hears that they do not exist. An empty "success" made the
+  server wait at a list that nobody fills, and all its clients with it.
+  A kernel callback of a port (class 9) runs in the process that sent the message, as in Windows:
+  win32k finds the input thread of the DWM by the session of that process.
+  Not done: completion lists, and a port does not check who may connect to it.
 
 ### The network
 

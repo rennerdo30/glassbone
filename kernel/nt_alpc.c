@@ -140,15 +140,21 @@ static inline bool gb_alpc_kthread_stopping(void)
 #define GB_ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS 0x00010000U
 #define GB_ALPC_HANDLEFLG_INDIRECT              0x00040000U
 #define GB_ALPC_HANDLEFLG_DUPLICATE_INHERIT     0x00080000U
+#define GB_ALPC_PORFLG_ALLOW_LPC_REQUESTS      0x00020000U
 #define GB_ALPC_PORFLG_WAITABLE_PORT           0x00040000U
 #define GB_ALPC_PORFLG_ALLOW_MULTIHANDLE_ATTR   0x02000000U
 #define GB_ALPC_VIEWFLG_RELEASE_VIEW            0x00010000U
 #define GB_ALPC_MAX_ATTACHED_HANDLES            16U
 
 #define GB_ALPC_INFO_BASIC           0U
+#define GB_ALPC_INFO_PORT            1U
 #define GB_ALPC_INFO_ASSOC_IOCP      2U
 #define GB_ALPC_INFO_CONNECTED_SID   3U
+#define GB_ALPC_INFO_MESSAGE_ZONE    5U
+#define GB_ALPC_INFO_REGISTER_LIST   6U
+#define GB_ALPC_INFO_UNREGISTER_LIST 7U
 #define GB_ALPC_INFO_CALLBACK        9U
+#define GB_ALPC_INFO_RUNDOWN_LIST    10U
 #define GB_ALPC_INFO_SERVER_SESSION  12U
 
 #define GB_ALPC_MSG_INFO_SID         0U
@@ -308,6 +314,23 @@ struct gb_alpc_token_attr_u {
 static_assert(sizeof(struct gb_alpc_token_attr_u) == 0x18);
 
 /* ALPC_PORT_ASSOCIATE_COMPLETION_PORT (16 bytes) */
+/* ALPC_PORT_ATTRIBUTES, for NtAlpcSetInformation(AlpcPortInformation) */
+#define GB_ALPC_PORT_ATTRIBUTES_BYTES 72U
+#define GB_ALPC_PORFLG_UNKNOWN        0xFC00FFFFU
+#define GB_ALPC_MESSAGE_ZONE_BYTES    16U
+
+struct gb_alpc_list_u {
+	u64 buffer;
+	u32 size;
+	u32 concurrency;
+	u32 attributes;
+	u32 pad;
+};
+
+#define GB_ALPC_LIST_MIN_BYTES      0x4000U
+#define GB_ALPC_LIST_MAX_BYTES      0x40000000U
+#define GB_ALPC_LIST_NO_ATTRIBUTES  0x55FFFFFFU /* what a list cannot carry */
+
 struct gb_alpc_assoc_iocp_u {
 	u64 completion_key;
 	u64 completion_port;
@@ -818,6 +841,11 @@ static struct workqueue_struct *gb_alpc_cb_wq;
 static void gb_alpc_inbox_get(struct gb_alpc_inbox *in);
 static void gb_alpc_inbox_put(struct gb_alpc_inbox *in);
 
+/*
+ * Windows calls the callback of a port while it delivers a message, in the
+ * thread that sends it. Here a worker does, in the context of the sender's
+ * process: win32k looks its ports up by the session of that process.
+ */
 static void gb_alpc_inbox_cb_work_fn(struct work_struct *work)
 {
 	struct gb_alpc_inbox *in = container_of(work, struct gb_alpc_inbox, cb_work);
@@ -1207,6 +1235,7 @@ static atomic_t *gb_alpc_counter(struct gb_alpc_inbox *in, struct gb_alpc_conn *
 static void gb_alpc_inbox_push(struct gb_alpc_inbox *in, struct gb_alpc_msg *m)
 {
 	const u16 type = m->msg_type & GB_LPC_TYPE_MASK;
+	PEPROCESS sender = NULL;
 	PVOID iocp_ref = NULL;
 	u64 iocp_key = 0;
 	bool fire_cb = false;
@@ -1248,6 +1277,8 @@ static void gb_alpc_inbox_push(struct gb_alpc_inbox *in, struct gb_alpc_msg *m)
 		gb_iocp_post(iocp_ref, iocp_key, 0, STATUS_SUCCESS, 0);
 		gb_ob_dereference(iocp_ref);
 	}
+	if (sender)
+		gb_ps_dereference(sender); /* the one before */
 	if (fire_cb)
 		gb_alpc_schedule_cb(in);
 }
@@ -5332,6 +5363,57 @@ after_send:
 	return st;
 }
 
+/*
+ * A completion list lets a busy server take its messages from memory it shares with the kernel. It is not
+ * implemented, and the caller must know: rpcrt4 then stays with NtAlpcSendWaitReceivePort. Told that there
+ * is a list, it would never ask the port again and answer nobody.
+ */
+static NTSTATUS gb_alpc_register_list(const struct gb_alpc_port *port, const struct gb_alpc_list_u *list)
+{
+	if (port->kind != GB_ALPC_CONNECTION || !PAGE_ALIGNED(list->buffer) || !PAGE_ALIGNED((u64)list->size) ||
+	    list->size < GB_ALPC_LIST_MIN_BYTES || list->size > GB_ALPC_LIST_MAX_BYTES || !list->concurrency ||
+	    (list->attributes & GB_ALPC_LIST_NO_ATTRIBUTES))
+		return STATUS_INVALID_PARAMETER;
+	return STATUS_NOT_IMPLEMENTED;
+}
+
+/* The classes besides the completion port and the kernel's callback */
+static NTSTATUS gb_alpc_set_other(struct gb_alpc_port *port, bool from_kernel, u32 info_class, u64 buf_ptr,
+				  u32 buf_len)
+{
+	struct gb_alpc_list_u list;
+	unsigned long flags;
+	u32 port_flags;
+
+	switch (info_class) {
+	case GB_ALPC_INFO_PORT:
+		if (buf_len != GB_ALPC_PORT_ATTRIBUTES_BYTES)
+			return STATUS_INFO_LENGTH_MISMATCH;
+		if (gb_alpc_copy_in(from_kernel, &port_flags, buf_ptr, sizeof(port_flags)))
+			return STATUS_ACCESS_VIOLATION;
+		if (port_flags & GB_ALPC_PORFLG_UNKNOWN)
+			return STATUS_INVALID_PARAMETER;
+		/* The only thing about a port that can change */
+		spin_lock_irqsave(&port->inbox->lock, flags);
+		WRITE_ONCE(port->port_flags, (port->port_flags & ~GB_ALPC_PORFLG_ALLOW_LPC_REQUESTS) |
+						     (port_flags & GB_ALPC_PORFLG_ALLOW_LPC_REQUESTS));
+		spin_unlock_irqrestore(&port->inbox->lock, flags);
+		return STATUS_SUCCESS;
+	case GB_ALPC_INFO_MESSAGE_ZONE: /* Windows 11 still takes one and does nothing with it. */
+		return buf_len == GB_ALPC_MESSAGE_ZONE_BYTES ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+	case GB_ALPC_INFO_REGISTER_LIST:
+		if (buf_len != sizeof(list))
+			return STATUS_INVALID_PARAMETER;
+		if (gb_alpc_copy_in(from_kernel, &list, buf_ptr, sizeof(list)))
+			return STATUS_ACCESS_VIOLATION;
+		return gb_alpc_register_list(port, &list);
+	case GB_ALPC_INFO_UNREGISTER_LIST: /* also without one */
+		return buf_len ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+	default: /* The rest needs a list or does not exist. */
+		return STATUS_INVALID_PARAMETER;
+	}
+}
+
 /* NtAlpcSetInformation(HANDLE PortHandle, ULONG Class, PVOID Info, ULONG Length) */
 NTSTATUS gb_svc_NtAlpcSetInformation(const u64 *a)
 {
@@ -5354,6 +5436,11 @@ NTSTATUS gb_alpc_NtAlpcSetInformation(bool from_kernel, const u64 *a)
 	unsigned long flags;
 	NTSTATUS st;
 
+	if (!port_h || (!buf_ptr && info_class != GB_ALPC_INFO_UNREGISTER_LIST &&
+			info_class != GB_ALPC_INFO_RUNDOWN_LIST))
+		return STATUS_INVALID_PARAMETER;
+	if (!from_kernel && buf_len > GB_ALPC_PORT_ATTRIBUTES_BYTES)
+		return STATUS_INFO_LENGTH_MISMATCH;
 	st = gb_ob_reference_by_handle(port_h, gb_alpc_port_type, &port_obj, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -5361,16 +5448,11 @@ NTSTATUS gb_alpc_NtAlpcSetInformation(bool from_kernel, const u64 *a)
 
 	if (info_class == GB_ALPC_INFO_CALLBACK) {
 		struct gb_alpc_cb_info_u cb;
-		PEPROCESS new_proc = (gb_ob_is_kernel_handle(port_h) && port->owner_proc) ?
-				     port->owner_proc : gb_ps_current_process();
+		PEPROCESS new_proc = gb_ps_current_process();
 		PEPROCESS old_proc = NULL;
 		u32 queued_cnt = 0;
 
-		if (!from_kernel) {
-			gb_ob_dereference(port_obj);
-			return STATUS_ACCESS_DENIED;
-		}
-		if (!buf_ptr || buf_len < sizeof(cb)) {
+		if (!from_kernel || buf_len < sizeof(cb)) {
 			gb_ob_dereference(port_obj);
 			return STATUS_INVALID_PARAMETER;
 		}
@@ -5412,15 +5494,16 @@ NTSTATUS gb_alpc_NtAlpcSetInformation(bool from_kernel, const u64 *a)
 	}
 
 	if (info_class != GB_ALPC_INFO_ASSOC_IOCP) {
+		st = gb_alpc_set_other(port, from_kernel, info_class, buf_ptr, buf_len);
 		if (unlikely(gb_trace_session && from_kernel))
-			pr_info("glassbone[alpc]: ksetinfo unhandled class=%u len=%u -> 00000000\n",
-				info_class, buf_len);
+			pr_info("glassbone[alpc]: ksetinfo class=%u len=%u -> %08x\n", info_class, buf_len,
+				(u32)st);
 		gb_ob_dereference(port_obj);
-		return STATUS_SUCCESS;
+		return st;
 	}
-	if (!buf_ptr || buf_len < sizeof(assoc)) {
+	if (buf_len != sizeof(assoc)) {
 		gb_ob_dereference(port_obj);
-		return STATUS_INVALID_PARAMETER;
+		return STATUS_INFO_LENGTH_MISMATCH;
 	}
 	if (gb_alpc_copy_in(from_kernel, &assoc, buf_ptr, sizeof(assoc))) {
 		gb_ob_dereference(port_obj);
