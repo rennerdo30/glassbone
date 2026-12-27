@@ -89,6 +89,7 @@ struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 #define GB_SECTION_MAP_READ          0x04U
 #define GB_SECTION_MAP_EXECUTE       0x08U
 #define GB_FILE_READ_DATA            0x01U
+#define GB_FILE_EXECUTE              0x0020U
 #define GB_OBJ_INHERIT               0x00000002U
 #define GB_OBJ_OPENIF                0x00000080U
 
@@ -159,6 +160,8 @@ struct gb_section {
 	u32 alloc_attrs;
 	bool readonly;
 	bool is_file_backed;
+	bool by_loader; /* an image that gbexec maps: file is the layout all programs share */
+	u64 shared_base; /* where that is at home */
 };
 
 /* Windows reserve/commit and guard state need not coincide with VMA
@@ -646,17 +649,56 @@ NTSTATUS gb_section_ref_port_file(HANDLE h, bool kernel, struct file **out, u64 
 	return st;
 }
 
+/*
+ * What a program runs is an image section with the right to execute, or one that asks for no code
+ * (SEC_IMAGE_NO_EXECUTE). A plain read-only one is for looking at an image, with the addresses of the file.
+ */
+static bool gb_sec_is_for_loader(u32 page_prot, u32 alloc_attrs)
+{
+	return (alloc_attrs & GB_SEC_NOCACHE) || (page_prot & 0xFFU) != GB_PAGE_READONLY;
+}
+
+NTSTATUS gb_section_loader_image(HANDLE h, struct gb_image *out, char *path, size_t room)
+{
+	struct gb_section *sec;
+	ACCESS_MASK granted;
+	PVOID obj;
+	NTSTATUS st = gb_ob_reference_by_handle(h, gb_mm_section_object_type, &obj, &granted);
+
+	if (!NT_SUCCESS(st))
+		return st;
+	sec = obj;
+	if (!sec->by_loader) {
+		st = GB_STATUS_SECTION_NOT_IMAGE;
+	} else if (!(granted & (GB_SECTION_MAP_READ | GB_SECTION_MAP_EXECUTE))) {
+		st = STATUS_ACCESS_DENIED;
+	} else {
+		out->file = get_file(sec->file);
+		out->base = sec->shared_base;
+		out->preferred = sec->preferred_base;
+		out->size = sec->max_size;
+		out->info = sec->image;
+		strscpy(path, sec->file_nt_path, room);
+	}
+	gb_ob_dereference(obj);
+	return st;
+}
+
 static NTSTATUS gb_sec_build_image(struct gb_section *sec, struct file *source)
 {
 	struct gb_image image = { };
-	NTSTATUS st = gb_image_build(source, false, &image);
+	NTSTATUS st;
+
+	sec->by_loader = gb_sec_is_for_loader(sec->page_prot, sec->alloc_attrs);
+	st = sec->by_loader ? gb_image_shared(source, true, &image) : gb_image_build(source, false, &image);
 
 	if (!NT_SUCCESS(st))
 		return st;
 	sec->file = image.file;
 	sec->image_source = get_file(source);
 	sec->max_size = image.size;
-	sec->preferred_base = image.base;
+	sec->preferred_base = image.preferred;
+	sec->shared_base = image.base;
 	sec->image = image.info;
 	return STATUS_SUCCESS;
 }
@@ -699,7 +741,7 @@ static NTSTATUS gb_sec_alloc_object(const UNICODE_STRING *name, ULONG oa_attrs, 
 	if (alloc_attrs & GB_SEC_IMAGE) {
 		if (!backing_file)
 			return GB_STATUS_INVALID_FILE_SEC;
-		if (page_prot != GB_PAGE_READONLY)
+		if (!is_power_of_2(page_prot) || page_prot > GB_PAGE_EXECUTE_WRITECOPY)
 			return GB_STATUS_INVALID_PAGE_PROT;
 		if (max_size || (alloc_attrs & ~(GB_SEC_IMAGE | GB_SEC_NOCACHE)))
 			return STATUS_NOT_SUPPORTED;
@@ -788,14 +830,14 @@ static NTSTATUS gb_sec_create_user_image(u64 out_ptr, ACCESS_MASK desired, u64 o
 			return STATUS_ACCESS_VIOLATION;
 		if (oa.Length != sizeof(oa) || (oa.Attributes & GB_OBJ_KERNEL_HANDLE))
 			return STATUS_INVALID_PARAMETER;
-		if (oa.ObjectName || oa.RootDirectory || oa.SecurityDescriptor)
+		if (oa.ObjectName || oa.RootDirectory)
 			return STATUS_NOT_SUPPORTED;
 	}
 	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &file_obj, &granted);
 	if (!NT_SUCCESS(st))
 		return st;
 	/* An inspection view exposes the bytes even for executable sections. */
-	if (!(granted & GB_FILE_READ_DATA)) {
+	if (!(granted & (gb_sec_is_for_loader(prot, attrs) ? GB_FILE_READ_DATA | GB_FILE_EXECUTE : GB_FILE_READ_DATA))) {
 		gb_ob_dereference(file_obj);
 		return STATUS_ACCESS_DENIED;
 	}
@@ -806,7 +848,9 @@ static NTSTATUS gb_sec_create_user_image(u64 out_ptr, ACCESS_MASK desired, u64 o
 	if (NT_SUCCESS(st)) {
 		sec = obj;
 		gb_file_query_object_name(file_obj, sec->file_nt_path, sizeof(sec->file_nt_path));
-		st = gb_ob_create_handle(sec, desired, oa.Attributes & GB_OBJ_INHERIT, &h);
+		st = oa_ptr ? gb_se_set_creator_sd(obj, oa_ptr) : STATUS_SUCCESS;
+		if (NT_SUCCESS(st))
+			st = gb_ob_create_handle(sec, desired, oa.Attributes & GB_OBJ_INHERIT, &h);
 		gb_ob_dereference(obj);
 	}
 	gb_ob_dereference(file_obj);

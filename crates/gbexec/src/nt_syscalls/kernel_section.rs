@@ -4,14 +4,16 @@
 //! Anonymous and named pagefile-backed sections live as real `Section` Object
 //! Manager objects in `glassbone.ko` (`GB_HANDLE_KIND_KERNEL`), backed by
 //! kernel shmem (`shmem_file_setup`) with zero `/dev/shm/gb_ntsec_*` files and
-//! automatic unlink when the last handle closes. `SEC_IMAGE` PE image mapping
-//! and temporary WoW64 sections (`KnownDlls32`)
-//! continue to fall back to `gbexec` until real `smss`/`csrss` boot.
+//! automatic unlink when the last handle closes. Image sections of 64-bit
+//! programs are kernel objects as well, but `gbexec` maps them itself, from the
+//! layout that all programs share. 32-bit images, the display drivers it
+//! generates and the WoW64 sections (`KnownDlls32`) are still its own.
 
 use super::{
-    NtObject, ObjectAttributes, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS, UnicodeString,
-    kernel_sync, read_obj_attr_path, with_nt,
+    NtObject, ObjectAttributes, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS,
+    UnicodeString, kernel_sync, read_obj_attr_path, with_nt,
 };
+use crate::image_layout::ImageLayout;
 use crate::runtime::{kernel_service, kernel_service_call};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,6 +73,13 @@ fn call_with_resolved_oa(name: &str, args: &[u64; 11], oa_idx: usize) -> Option<
     let mut patched = *args;
     patched[oa_idx] = (&new_oa as *const ObjectAttributes) as u64;
     call_kernel(name, &patched)
+}
+
+/// Makes an image section in the kernel, so that the program can pass it on to others.
+pub fn create_image(args: &[u64; 11]) -> Option<i32> {
+    let mut plain = [0u64; 11];
+    plain[..7].copy_from_slice(&args[..7]);
+    call_kernel("NtCreateSection", &plain).filter(|st| *st != STATUS_NOT_SUPPORTED)
 }
 
 /// Dispatches Stage K7a Section system calls to `glassbone.ko`.
@@ -153,6 +162,10 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         }
         "NtMapViewOfSection" | "NtMapViewOfSectionEx" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
+                return None;
+            }
+            // An image is mapped by the loader in gbexec, whoever made the section.
+            if self_handle(args[1]) && ImageLayout::of_section(args[0]).is_some() {
                 return None;
             }
             if !self_handle(args[1]) || args[2] == 0 {

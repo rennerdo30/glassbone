@@ -171,6 +171,7 @@ static NTSTATUS gb_image_validate(struct gb_image *out, const u8 *headers, u32 h
 
 	out->size = img;
 	out->base = preferred;
+	out->preferred = preferred;
 	info->transfer_address = entry ? preferred + entry : 0;
 	info->stack_reserve = pe32 ? get_unaligned_le32(p + 72) : opt->SizeOfStackReserve;
 	info->stack_commit = pe32 ? get_unaligned_le32(p + 76) : opt->SizeOfStackCommit;
@@ -488,7 +489,7 @@ static void gb_image_trim(bool all)
 	}
 }
 
-static NTSTATUS gb_image_shared(struct file *source, bool movable, struct gb_image *out)
+NTSTATUS gb_image_shared(struct file *source, bool movable, struct gb_image *out)
 {
 	struct gb_image_entry *e;
 	struct kstat now;
@@ -560,15 +561,28 @@ long gb_image_layout_ioctl(unsigned long arg)
 	struct gb_image_layout req;
 	struct gb_image image = { };
 	struct file *source = NULL;
+	char *name = NULL;
 	int fd = -1;
 
 	if (copy_from_user(&req, user, sizeof(req)))
 		return -EFAULT;
-	if (req.flags & ~GB_IMAGE_LAYOUT_PREFERRED)
+	if (req.flags & ~(GB_IMAGE_LAYOUT_PREFERRED | GB_IMAGE_LAYOUT_SECTION))
 		return -EINVAL;
 	req.fd = -1;
-	req.status = gb_image_open_source(&req, &source);
-	if (NT_SUCCESS(req.status)) {
+	if (req.flags & GB_IMAGE_LAYOUT_SECTION) {
+		name = kzalloc(GLASSBONE_MAX_WIN_PATH, GFP_KERNEL);
+		req.status = name ? gb_section_loader_image((HANDLE)(uintptr_t)req.file_handle, &image, name,
+							   GLASSBONE_MAX_WIN_PATH) : STATUS_NO_MEMORY;
+		if (NT_SUCCESS(req.status) && req.name && req.name_room &&
+		    copy_to_user(u64_to_user_ptr(req.name), name, min_t(size_t, strlen(name) + 1, req.name_room))) {
+			fput(image.file);
+			req.status = STATUS_ACCESS_VIOLATION;
+		}
+		kfree(name);
+	} else {
+		req.status = gb_image_open_source(&req, &source);
+	}
+	if (source) {
 		req.status = gb_image_shared(source, !(req.flags & GB_IMAGE_LAYOUT_PREFERRED), &image);
 		fput(source);
 	}

@@ -32,12 +32,16 @@ static_assert(offsetof(struct gb_sec_image_info, machine) == 48);
 struct gb_image {
 	struct file *file;
 	u64 base; /* the address it is relocated to, and what its header says */
+	u64 preferred; /* what the file asks for */
 	u64 size;
 	struct gb_sec_image_info info;
 };
 
 /* The caller owns out->file. movable: a DLL that allows it gets a system-wide address. */
 NTSTATUS gb_image_build(struct file *source, bool movable, struct gb_image *out);
+
+/* The layout that all programs share. The caller owns out->file, which nobody can write to. */
+NTSTATUS gb_image_shared(struct file *source, bool movable, struct gb_image *out);
 
 /* Whether a mapping shows a layout that all programs share. */
 bool gb_image_is_shared(const struct file *file);

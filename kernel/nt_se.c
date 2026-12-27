@@ -4265,8 +4265,9 @@ NTSTATUS gb_svc_NtCreateLowBoxToken(const u64 *a)
 		}
 	}
 
+	/* It keeps the parent of its source: of a filtered token it is a brother, and can start a process like it. */
 	st = gb_se_duplicate_token_obj(src, src->token_type, src->impersonation_level,
-				       false, true, &dst);
+				       false, false, &dst);
 	if (!NT_SUCCESS(st))
 		goto out_free;
 

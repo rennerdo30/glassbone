@@ -337,6 +337,41 @@ static void test_child_and_impersonation_tokens(void)
 	close_token(foreign);
 }
 
+/*
+ * Which tokens a program can start a child with, without a privilege: its own, those that NtFilterToken made of
+ * it, and copies of both. A token for an app container counts like the one it was made of. As CreateProcessAsUser
+ * answers on Windows 11 x64.
+ */
+static void test_kinship(void)
+{
+	/* What is done to the own token, one after the other: Duplicate, Filter, Low box */
+	static const struct { const char *steps; int may_start; } kin[] = {
+		{ "", 1 }, { "D", 1 }, { "F", 1 }, { "FD", 1 }, { "FF", 0 }, { "DF", 0 }, { "L", 1 }, { "FL", 1 }, { "FDLD", 1 },
+		{ "LF", 0 }, { "FFL", 0 },
+	};
+	static const uint8_t package[] = { 1, 4, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 1, 1, 0, 0, 2, 1, 0, 0, 3, 1, 0, 0 };
+
+	for (unsigned i = 0; i < sizeof(kin) / sizeof(kin[0]); i++) {
+		uint64_t token = open_primary(0xf01ff);
+
+		for (const char *s = kin[i].steps; *s; s++) {
+			uint64_t next = 0;
+			int32_t status = *s == 'F' ? CALL("NtFilterToken", token, 1, 0, 0, 0, PTR(&next)) :
+					 *s == 'D' ? CALL("NtDuplicateToken", token, 0xf01ff, 0, 0, 1, PTR(&next)) :
+						     CALL("NtCreateLowBoxToken", PTR(&next), token, 0xf01ff, 0, PTR(package), 0, 0, 0, 0);
+
+			CHECK(status == 0 && next);
+			close_token(token);
+			token = next;
+		}
+		if (kin[i].may_start)
+			CHECK(close(prepare(token, 0)) == 0);
+		else
+			operation(GB_HANDLE_OP_PREPARE_CHILD, token, 0, PRIVILEGE_MISSING);
+		close_token(token);
+	}
+}
+
 static int32_t open_by_id(const char *name, pid_t pid, pid_t tid, uint32_t access, uint64_t *handle)
 {
 	uint64_t oa[6] = { sizeof(oa) }, id[2] = { (uint64_t)pid * ID_UNIT, (uint64_t)tid * ID_UNIT };
@@ -531,6 +566,7 @@ int main(void)
 	CHECK(reap_last());
 	CHECK(reap_last());
 	test_protection();
+	test_kinship();
 	test_child_and_impersonation_tokens();
 	close(fd);
 	puts("ps_child: PASS (inherited slot reuse, token checks, single use, concurrent sessions 0/1, descendant, protection)");

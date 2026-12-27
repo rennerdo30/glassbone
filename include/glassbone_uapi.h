@@ -490,6 +490,7 @@ struct gb_input_event {
  * cannot be written through; map it MAP_PRIVATE at base, or anywhere and relocate the view.
  */
 #define GB_IMAGE_LAYOUT_PREFERRED 0x1U /* keep the address the file asks for */
+#define GB_IMAGE_LAYOUT_SECTION   0x2U /* file_handle is an image section */
 
 struct gb_image_layout {
 	__u64 file_handle; /* in: NT handle of the image file, 0 to use file_fd */
@@ -500,6 +501,9 @@ struct gb_image_layout {
 	__s32 fd;          /* out: descriptor of the layout */
 	__u32 flags;       /* in: GB_IMAGE_LAYOUT_* */
 	__s32 status;      /* out: NTSTATUS, nothing else is valid unless it is a success */
+	__u64 name;        /* in: where the NT path of a section's image goes, or 0 */
+	__u32 name_room;   /* in: bytes there */
+	__u32 reserved;
 };
 
 #define GLASSBONE_IOC_LOAD_DRIVER         _IOWR(GLASSBONE_IOC_MAGIC, 1, struct gb_load_driver)

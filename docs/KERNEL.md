@@ -540,6 +540,11 @@ the moment of the question. The layouts and the refusals are measured on Windows
   programs keep the old one. One that nobody uses any more goes away after a minute, at the next new
   layout. 32-bit images, `wow64cpu.dll` and the display drivers `gbexec` generates still get a copy
   in each program. The whole image is read at once, not page by page.
+  The section is an object of the kernel (`gb_section_loader_image`), so a program can pass it on:
+  Edge opens the DLLs that its sandboxed processes may not open themselves. `gbexec` still maps it,
+  because it applies the protections and reports the module. A named image section is not done yet.
+  Some DLLs of Windows (`mf.dll`) have a few pieces of encrypted code, `?g_Encry`, that only the
+  kernel of Microsoft decrypts. They are mapped as they are in the file; calling one fails.
 
 ### Event tracing
 

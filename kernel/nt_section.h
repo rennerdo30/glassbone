@@ -15,6 +15,12 @@ struct task_struct;
 extern POBJECT_TYPE gb_mm_section_object_type;
 
 struct file *gb_sec_shmem_setup(const char *name, loff_t size);
+/*
+ * The layout of an image section that gbexec maps, and the NT path of its file. The caller owns
+ * out->file. STATUS_SECTION_NOT_IMAGE for all other sections.
+ */
+struct gb_image;
+NTSTATUS gb_section_loader_image(HANDLE h, struct gb_image *out, char *path, size_t room);
 int gb_section_init(void);
 void gb_section_exit(void);
 

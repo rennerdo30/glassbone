@@ -36,6 +36,20 @@ impl ImageLayout {
         })
     }
 
+    /// The layout behind an image section and the NT path of its file. `None` for all other sections.
+    pub fn of_section(section: u64) -> Option<(Self, String)> {
+        let mut name = [0u8; glassbone_uapi::GLASSBONE_MAX_WIN_PATH];
+        let layout = Self::request(glassbone_uapi::GbImageLayout {
+            file_handle: section,
+            flags: glassbone_uapi::GB_IMAGE_LAYOUT_SECTION,
+            name: name.as_mut_ptr() as u64,
+            name_room: name.len() as u32,
+            ..Default::default()
+        })?;
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        Some((layout, String::from_utf8_lossy(&name[..end]).into_owned()))
+    }
+
     /// The layout of a file at the address the file asks for.
     pub fn at_preferred_base(file: &File) -> Option<Self> {
         Self::request(glassbone_uapi::GbImageLayout {

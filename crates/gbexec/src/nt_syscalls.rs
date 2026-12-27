@@ -3404,35 +3404,21 @@ fn section_shm_path(canon: &str) -> String {
     shm
 }
 
-/// Code sections (`?g_Encry`) that only Microsoft's kernel can decrypt.
-fn has_encrypted_code(image: &[u8], meta: &glassbone_pe::PeMeta) -> bool {
-    (0..meta.num_sections as usize).any(|i| {
-        let name = meta.sections_offset + i * 40;
-        image
-            .get(name..name + 8)
-            .is_some_and(|name| name.starts_with(b"?g_Encry"))
-    })
-}
-
 /// An image section on the layout that all programs share. `None` when this image cannot have
 /// one: a 32-bit program needs low addresses, which are too few to reserve for all programs, and
 /// a generated display driver differs from program to program.
-fn create_shared_image_section(out_h: *mut u64, file_h: u64) -> Option<i32> {
+fn create_shared_image_section(args: &[u64; 11]) -> Option<i32> {
+    let out_h = args[0] as *mut u64;
+    let file_h = args[6];
     if !kernel_sync::is_kernel_handle(file_h) {
         return None;
     }
     let layout = ImageLayout::of_handle(file_h)?;
-    let (meta, encrypted) = layout.inspect(|image| {
-        let meta = glassbone_pe::validate_any(image).ok()?;
-        Some((meta, has_encrypted_code(image, &meta)))
-    })??;
+    let meta = layout.inspect(|image| glassbone_pe::validate_any(image).ok())??;
     let win_path = kernel_file::name(file_h);
     let name = win_path.rsplit('\\').next().unwrap_or_default();
     if meta.is_pe32 || needs_low_addresses(name) || crate::d3dkmt::is_generated_driver(name) {
         return None;
-    }
-    if encrypted {
-        return Some(STATUS_NOT_SUPPORTED);
     }
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         let _ = writeln!(
@@ -3440,6 +3426,10 @@ fn create_shared_image_section(out_h: *mut u64, file_h: u64) -> Option<i32> {
             "[gbexec-nt] NtCreateSection(SEC_IMAGE, '{win_path}', size_of_image={:#x}, shared)",
             meta.size_of_image
         );
+    }
+    // The kernel does not do images with a name or a size yet.
+    if let Some(status) = kernel_section::create_image(args) {
+        return Some(status);
     }
     let h = alloc_handle(NtObject::ImageSection {
         raw: Arc::default(),
@@ -3481,7 +3471,7 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
     const SEC_IMAGE: u32 = 0x0100_0000;
 
     if (alloc_attrs & SEC_IMAGE) != 0
-        && let Some(status) = create_shared_image_section(out_h, file_h)
+        && let Some(status) = create_shared_image_section(args)
     {
         return status;
     }
@@ -3518,9 +3508,6 @@ fn nt_create_section(args: &[u64; 11]) -> i32 {
             let Ok(meta) = glassbone_pe::validate_any(&raw) else {
                 return 0xc000_007b_u32 as i32; // STATUS_INVALID_IMAGE_FORMAT
             };
-            if has_encrypted_code(&raw, &meta) {
-                return STATUS_NOT_SUPPORTED;
-            }
             if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -3709,6 +3696,11 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
         } else {
             None
         }
+    })
+    .or_else(|| {
+        let (layout, win_path) = ImageLayout::of_section(sec_h)?;
+        let meta = layout.inspect(|image| glassbone_pe::validate_any(image).ok())??;
+        Some((Arc::default(), Some(Arc::new(layout)), meta, win_path))
     });
     if let Some((raw, layout, meta, win_path)) = img_opt {
         // The base has 64 KiB granularity. Only the image's pages belong
