@@ -4,6 +4,7 @@ glassbone-y += nt_afd.o
 glassbone-y += nt_netinfo.o
 glassbone-y += nt_nsi.o
 glassbone-y += nt_lrpc.o
+glassbone-y += nt_tm.o
 glassbone-y += nt_image.o
 glassbone-y += nt_nls.o
 glassbone-y += nt_job.o

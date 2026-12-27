@@ -7,17 +7,25 @@
  * {u32 key_len, u32 value_len, u32 type, u32 data_len, key, value, data}
  * with key and value names in UTF-8. Special types: a deleted value, a
  * created key (data: its class, UTF-16LE), a deleted key and a key's security
- * (data: the self-relative descriptor). Later records win.
+ * (data: the self-relative descriptor). Later records win. What a transaction
+ * changed is one record without names whose data are the records of its changes:
+ * after a crash all of them count, or none.
  *
  * A hive that is loaded later (NtLoadKey) has a log of its own in the same
  * format, next to its file, as Windows has. Its key names start at the hive's
  * root, because the hive may be loaded somewhere else the next time.
+ *
+ * A transaction has a layer of its own above the registry's changes. It holds
+ * the keys the transaction changed, each with its whole state (`own`), and
+ * entries which only list new subkeys. Whoever is in the transaction finds a
+ * key there first. The layer also keeps the changes in their order; the commit
+ * repeats them below.
  */
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/string.h>
-#include <linux/hashtable.h>
+#include <linux/hash.h>
 #include <linux/jhash.h>
 #include <linux/fs.h>
 #include <linux/nls.h>
@@ -35,7 +43,10 @@
 #define GB_CMO_KEY_DELETE      0xFFFFFFFDU
 #define GB_CMO_KEY_CREATE_LINK 0xFFFFFFFCU
 #define GB_CMO_KEY_SECURITY    0xFFFFFFFBU
+#define GB_CMO_GROUP           0xFFFFFFFAU /* a transaction: its records are the data */
 #define GB_CMO_HASH_BITS      14
+#define GB_CMO_TX_HASH_BITS   6
+#define GB_CMO_GROUP_FIRST    4096U /* bytes the buffer for a group starts with */
 #define GB_CMO_MAX_PATH       512
 #define GB_CMO_MAX_NAME       16383
 #define GB_CMO_MAX_DATA       (16U * 1024U * 1024U)
@@ -68,6 +79,7 @@ struct gb_cmo_key {
 	bool              masked;      /* the hive's copy is hidden */
 	bool              is_volatile; /* created volatile: its changes are not journaled */
 	bool              is_link;     /* created with REG_OPTION_CREATE_LINK */
+	bool              own;         /* in a transaction: this is the key's state, not the one below */
 	u16               class_len;
 	u8               *klass;
 	u8               *sd;          /* its security, when not the hive's */
@@ -83,8 +95,54 @@ struct gb_cmo_key {
 	u64               last_write;  /* FILETIME of the last change, 0: none */
 };
 
-static DEFINE_HASHTABLE(gb_cmo_keys, GB_CMO_HASH_BITS);
+/* A change of a transaction, kept for the commit */
+struct gb_cmo_change {
+	struct list_head link;
+	u32              type;        /* as in the journal */
+	bool             is_volatile;
+	bool             is_new;
+	size_t           chars;
+	size_t           name_chars;
+	u32              len;
+	WCHAR           *path;
+	WCHAR           *name;
+	u8              *data;
+	u8               buf[];
+};
+
+struct gb_cmo_layer {
+	struct hlist_head *keys;
+	unsigned int       bits;
+	bool               any_mask;
+	/* Only of transactions: */
+	struct list_head   link;      /* in gb_cmo_layers while the transaction is open */
+	struct list_head   changes;
+	gb_cmo_broken_fn   broken;
+	void              *owner;
+};
+
+static struct hlist_head gb_cmo_base_keys[1U << GB_CMO_HASH_BITS];
+/* What everybody sees */
+static struct gb_cmo_layer gb_cmo_base = { .keys = gb_cmo_base_keys, .bits = GB_CMO_HASH_BITS };
+static LIST_HEAD(gb_cmo_layers);
+
+#define gb_cmo_for_each_key(l, bkt, k) \
+	for ((bkt) = 0; (bkt) < 1U << (l)->bits; (bkt)++) \
+		hlist_for_each_entry(k, &(l)->keys[bkt], node)
+#define gb_cmo_for_each_key_safe(l, bkt, tmp, k) \
+	for ((bkt) = 0; (bkt) < 1U << (l)->bits; (bkt)++) \
+		hlist_for_each_entry_safe(k, tmp, &(l)->keys[bkt], node)
+
 static struct file *gb_cmo_journal;
+
+/* The records of a commit, until all are there: the buffer starts with the group's header */
+static struct {
+	bool         active;
+	struct file *file;
+	u8          *buf;
+	size_t       len;
+	size_t       cap;
+} gb_cmo_group;
 
 struct gb_cmo_log {
 	struct list_head link;
@@ -93,7 +151,6 @@ struct gb_cmo_log {
 	WCHAR            top[]; /* where its hive is loaded */
 };
 static LIST_HEAD(gb_cmo_logs);
-static bool gb_cmo_any_mask;
 /*
  * Journal records carry no time: while replaying, changes are dated with the
  * journal's own modification time (the last moment anything was written).
@@ -174,9 +231,8 @@ static bool gb_cmo_is_below(const WCHAR *p, size_t n, const WCHAR *top, size_t t
 	return n >= tn && (n == tn || p[tn] == '\\') && gb_cmo_eq(p, tn, top, tn);
 }
 
-static u32 gb_cmo_hash(const WCHAR *p, size_t n)
+static u32 gb_cmo_hash(const WCHAR *p, size_t n, u32 h)
 {
-	u32 h = 0;
 	size_t i;
 
 	for (i = 0; i < n; i++)
@@ -184,19 +240,55 @@ static u32 gb_cmo_hash(const WCHAR *p, size_t n)
 	return h;
 }
 
-static struct gb_cmo_key *gb_cmo_find(const WCHAR *p, size_t n)
+static struct hlist_head *gb_cmo_bucket(const struct gb_cmo_layer *l, u32 hash)
+{
+	return &l->keys[hash_32(hash, l->bits)];
+}
+
+/* The layer's entry of a key, whatever it says */
+static struct gb_cmo_key *gb_cmo_entry(const struct gb_cmo_layer *l, const WCHAR *p, size_t n)
 {
 	struct gb_cmo_key *k;
 
-	hash_for_each_possible(gb_cmo_keys, k, node, gb_cmo_hash(p, n))
+	hlist_for_each_entry(k, gb_cmo_bucket(l, gb_cmo_hash(p, n, 0)), node)
 		if (gb_cmo_eq(k->path, k->chars, p, n))
 			return k;
 	return NULL;
 }
 
-static struct gb_cmo_key *gb_cmo_get(const WCHAR *p, size_t n)
+/* As above, for a subkey */
+static struct gb_cmo_key *gb_cmo_child_entry(const struct gb_cmo_layer *l, const WCHAR *p, size_t n,
+					     const struct gb_cmo_child *c)
 {
-	struct gb_cmo_key *k = gb_cmo_find(p, n);
+	static const WCHAR separator = '\\';
+	u32 hash = gb_cmo_hash(c->name, c->chars, gb_cmo_hash(&separator, 1, gb_cmo_hash(p, n, 0)));
+	struct gb_cmo_key *k;
+
+	hlist_for_each_entry(k, gb_cmo_bucket(l, hash), node)
+		if (k->chars == n + 1 + c->chars && k->path[n] == separator &&
+		    gb_cmo_eq(k->path, n, p, n) &&
+		    gb_cmo_eq(k->path + n + 1, c->chars, c->name, c->chars))
+			return k;
+	return NULL;
+}
+
+/* The entry with the state of the key as `l` sees it (NULL: everybody) */
+static struct gb_cmo_key *gb_cmo_find(const struct gb_cmo_layer *l, const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k = l ? gb_cmo_entry(l, p, n) : NULL;
+
+	return k && k->own ? k : gb_cmo_entry(&gb_cmo_base, p, n);
+}
+
+/* A transaction's entry says that it deleted the key */
+static bool gb_cmo_is_gone(const struct gb_cmo_key *k)
+{
+	return k && k->own && k->masked && !k->created;
+}
+
+static struct gb_cmo_key *gb_cmo_get_entry(struct gb_cmo_layer *l, const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k = gb_cmo_entry(l, p, n);
 
 	if (k || n >= GB_CMO_MAX_PATH)
 		return k;
@@ -213,7 +305,7 @@ static struct gb_cmo_key *gb_cmo_get(const WCHAR *p, size_t n)
 	k->chars = (u16)n;
 	INIT_LIST_HEAD(&k->values);
 	INIT_LIST_HEAD(&k->children);
-	hash_add(gb_cmo_keys, &k->node, gb_cmo_hash(p, n));
+	hlist_add_head(&k->node, gb_cmo_bucket(l, gb_cmo_hash(p, n, 0)));
 	return k;
 }
 
@@ -225,17 +317,17 @@ static size_t gb_cmo_parent_len(const WCHAR *p, size_t n)
 }
 
 /* A subkey was created or deleted: the parent's LastWriteTime moves, as in NT */
-static void gb_cmo_touch_parent(const WCHAR *p, size_t n, u64 now)
+static void gb_cmo_touch_parent(struct gb_cmo_layer *l, const WCHAR *p, size_t n, u64 now)
 {
 	size_t pn = gb_cmo_parent_len(p, n);
-	struct gb_cmo_key *parent = pn ? gb_cmo_get(p, pn) : NULL;
+	struct gb_cmo_key *parent = pn ? gb_cmo_get_entry(l, p, pn) : NULL;
 
 	if (parent)
 		parent->last_write = now;
 }
 
 /* Lists the key under each ancestor so enumeration finds it. */
-static int gb_cmo_index_ancestors(struct gb_cmo_key *cur)
+static int gb_cmo_index_ancestors(struct gb_cmo_layer *l, struct gb_cmo_key *cur)
 {
 	while (cur && !cur->parent_entry) {
 		size_t n = cur->chars;
@@ -245,7 +337,7 @@ static int gb_cmo_index_ancestors(struct gb_cmo_key *cur)
 
 		if (!pn)
 			break;
-		parent = gb_cmo_get(cur->path, pn);
+		parent = gb_cmo_get_entry(l, cur->path, pn);
 		if (!parent)
 			return -ENOMEM;
 		c = kmalloc(struct_size(c, name, n - pn - 1), GFP_KERNEL);
@@ -295,6 +387,113 @@ static struct gb_cmo_val *gb_cmo_find_value(struct gb_cmo_key *k, const WCHAR *n
 	return NULL;
 }
 
+/* Forgets what the entry says about the key, except that its hive's copy is hidden. */
+static void gb_cmo_clear_state(struct gb_cmo_key *k)
+{
+	struct gb_cmo_val *v, *tmp;
+
+	list_for_each_entry_safe(v, tmp, &k->values, link)
+		gb_cmo_free_value(v);
+	k->live_values = 0;
+	k->value_entries = 0;
+	k->created = false;
+	k->is_volatile = false;
+	k->is_link = false;
+	kfree(k->klass);
+	k->klass = NULL;
+	k->class_len = 0;
+	kfree(k->sd);
+	k->sd = NULL;
+	k->sd_len = 0;
+}
+
+static void gb_cmo_free_key(struct gb_cmo_key *k)
+{
+	struct gb_cmo_child *c, *tmp;
+
+	gb_cmo_clear_state(k);
+	list_for_each_entry_safe(c, tmp, &k->children, link)
+		kfree(c);
+	hlist_del(&k->node);
+	kfree(k->path);
+	kfree(k);
+}
+
+/* A new value counts as deleted until it gets its data. */
+static struct gb_cmo_val *gb_cmo_add_value(struct gb_cmo_key *k, const WCHAR *name, size_t nn)
+{
+	struct gb_cmo_val *v = kzalloc(sizeof(*v), GFP_KERNEL);
+
+	if (v)
+		v->name = kmalloc_array(nn + 1, sizeof(WCHAR), GFP_KERNEL);
+	if (!v || !v->name) {
+		kfree(v);
+		return NULL;
+	}
+	memcpy(v->name, name, nn * sizeof(WCHAR));
+	v->name[nn] = 0;
+	v->name_chars = (u16)nn;
+	v->deleted = true;
+	list_add_tail(&v->link, &k->values);
+	k->value_entries++;
+	return v;
+}
+
+static bool gb_cmo_copy_state(struct gb_cmo_key *to, const struct gb_cmo_key *from)
+{
+	const struct gb_cmo_val *v;
+
+	to->created = from->created;
+	to->masked = from->masked;
+	to->is_volatile = from->is_volatile;
+	to->is_link = from->is_link;
+	if (from->klass) {
+		to->klass = kmemdup(from->klass, from->class_len, GFP_KERNEL);
+		to->class_len = from->class_len;
+		if (!to->klass)
+			return false;
+	}
+	if (from->sd) {
+		to->sd = kmemdup(from->sd, from->sd_len, GFP_KERNEL);
+		to->sd_len = from->sd_len;
+		if (!to->sd)
+			return false;
+	}
+	list_for_each_entry(v, &from->values, link) {
+		struct gb_cmo_val *copy = gb_cmo_add_value(to, v->name, v->name_chars);
+
+		if (copy && v->len)
+			copy->data = kvmalloc(v->len, GFP_KERNEL);
+		if (!copy || (v->len && !copy->data))
+			return false;
+		if (v->len)
+			memcpy(copy->data, v->data, v->len);
+		copy->len = v->len;
+		copy->type = v->type;
+		copy->deleted = v->deleted;
+		to->live_values += !v->deleted;
+	}
+	return true;
+}
+
+/* The entry in which `l` changes the key itself */
+static struct gb_cmo_key *gb_cmo_get(struct gb_cmo_layer *l, const WCHAR *p, size_t n)
+{
+	struct gb_cmo_key *k = gb_cmo_get_entry(l, p, n);
+	const struct gb_cmo_key *below;
+
+	if (l == &gb_cmo_base || !k || k->own)
+		return k;
+	below = gb_cmo_entry(&gb_cmo_base, p, n);
+	if (below && !gb_cmo_copy_state(k, below)) {
+		gb_cmo_clear_state(k);
+		k->masked = false;
+		return NULL;
+	}
+	k->own = true;
+	return k;
+}
+
 /* ---- Journal ---- */
 
 static int gb_cmo_utf8(const WCHAR *s, size_t n, u8 **out, size_t *len)
@@ -327,6 +526,55 @@ static struct gb_cmo_log *gb_cmo_log_of(const WCHAR *p, size_t n)
 	return found;
 }
 
+static void gb_cmo_write_log(struct file *file, const u8 *data, size_t len)
+{
+	loff_t pos = i_size_read(file_inode(file));
+
+	if (kernel_write(file, data, len, &pos) != (ssize_t)len)
+		pr_warn_ratelimited("glassbone: registry journal write failed\n");
+}
+
+/* Writes the group that was collected as one record. */
+static void gb_cmo_end_group(void)
+{
+	const size_t len = gb_cmo_group.len;
+
+	if (len > GB_CMO_RECORD_HDR) {
+		const u32 hdr[4] = { 0, 0, GB_CMO_GROUP, (u32)(len - GB_CMO_RECORD_HDR) };
+
+		memcpy(gb_cmo_group.buf, hdr, sizeof(hdr));
+		gb_cmo_write_log(gb_cmo_group.file, gb_cmo_group.buf, len);
+	}
+	gb_cmo_group.len = GB_CMO_RECORD_HDR;
+}
+
+/* Room for `more` bytes in the group of `file`; a commit in several files writes one group into each. */
+static u8 *gb_cmo_group_room(struct file *file, size_t more)
+{
+	size_t cap = gb_cmo_group.cap;
+	u8 *buf;
+
+	if (gb_cmo_group.file != file || gb_cmo_group.len + more > U32_MAX) {
+		gb_cmo_end_group();
+		gb_cmo_group.file = file;
+	}
+	while (cap < gb_cmo_group.len + more)
+		cap = cap ? cap * 2 : GB_CMO_GROUP_FIRST;
+	if (cap != gb_cmo_group.cap) {
+		buf = kvmalloc(cap, GFP_KERNEL);
+		if (!buf)
+			return NULL;
+		if (gb_cmo_group.buf)
+			memcpy(buf, gb_cmo_group.buf, gb_cmo_group.len);
+		kvfree(gb_cmo_group.buf);
+		gb_cmo_group.buf = buf;
+		gb_cmo_group.cap = cap;
+	}
+	buf = gb_cmo_group.buf + gb_cmo_group.len;
+	gb_cmo_group.len += more;
+	return buf;
+}
+
 static void gb_cmo_append(const WCHAR *key, size_t kn, const WCHAR *val, size_t vn, u32 type,
 			  const u8 *data, u32 dlen)
 {
@@ -335,7 +583,6 @@ static void gb_cmo_append(const WCHAR *key, size_t kn, const WCHAR *val, size_t 
 	u8 *kb = NULL, *vb = NULL, *rec;
 	size_t kl = 0, vl = 0, total;
 	u32 hdr[4];
-	loff_t pos;
 
 	/* The changes of an app hive go into its own file. */
 	if (!file || gb_cmo_is_below(key, kn, gb_cmo_app_hives, ARRAY_SIZE(gb_cmo_app_hives) - 1))
@@ -347,9 +594,11 @@ static void gb_cmo_append(const WCHAR *key, size_t kn, const WCHAR *val, size_t 
 	if ((kn && gb_cmo_utf8(key, kn, &kb, &kl)) || (vn && gb_cmo_utf8(val, vn, &vb, &vl)))
 		goto out;
 	total = GB_CMO_RECORD_HDR + kl + vl + dlen;
-	rec = kvmalloc(total, GFP_KERNEL);
-	if (!rec)
+	rec = gb_cmo_group.active ? gb_cmo_group_room(file, total) : kvmalloc(total, GFP_KERNEL);
+	if (!rec) {
+		pr_warn_ratelimited("glassbone: a registry change is not in the journal\n");
 		goto out;
+	}
 	hdr[0] = (u32)kl;
 	hdr[1] = (u32)vl;
 	hdr[2] = type;
@@ -361,10 +610,10 @@ static void gb_cmo_append(const WCHAR *key, size_t kn, const WCHAR *val, size_t 
 		memcpy(rec + GB_CMO_RECORD_HDR + kl, vb, vl);
 	if (dlen)
 		memcpy(rec + GB_CMO_RECORD_HDR + kl + vl, data, dlen);
-	pos = i_size_read(file_inode(file));
-	if (kernel_write(file, rec, total, &pos) != (ssize_t)total)
-		pr_warn_ratelimited("glassbone: registry journal write failed\n");
-	kvfree(rec);
+	if (!gb_cmo_group.active) {
+		gb_cmo_write_log(file, rec, total);
+		kvfree(rec);
+	}
 out:
 	kfree(kb);
 	kfree(vb);
@@ -372,12 +621,12 @@ out:
 
 /* ---- Changes (no journaling) ---- */
 
-static NTSTATUS gb_cmo_do_create(const WCHAR *p, size_t n, const u8 *cls, u16 cls_len,
-				 bool is_volatile, bool is_link)
+static NTSTATUS gb_cmo_do_create(struct gb_cmo_layer *l, const WCHAR *p, size_t n, const u8 *cls,
+				 u16 cls_len, bool is_volatile, bool is_link)
 {
-	struct gb_cmo_key *k = gb_cmo_get(p, n);
+	struct gb_cmo_key *k = gb_cmo_get(l, p, n);
 
-	if (!k || gb_cmo_index_ancestors(k))
+	if (!k || gb_cmo_index_ancestors(l, k))
 		return STATUS_INSUFFICIENT_RESOURCES;
 	kfree(k->klass);
 	k->klass = NULL;
@@ -391,14 +640,15 @@ static NTSTATUS gb_cmo_do_create(const WCHAR *p, size_t n, const u8 *cls, u16 cl
 	k->is_volatile = is_volatile;
 	k->is_link = is_link;
 	k->last_write = gb_cmo_now();
-	gb_cmo_touch_parent(p, n, k->last_write); /* both have the same time */
+	gb_cmo_touch_parent(l, p, n, k->last_write); /* both have the same time */
 	return STATUS_SUCCESS;
 }
 
 /* `is_new`: the key gets its first security while it is created, which is no change of it. */
-static NTSTATUS gb_cmo_do_security(const WCHAR *p, size_t n, const u8 *sd, u32 len, bool is_new)
+static NTSTATUS gb_cmo_do_security(struct gb_cmo_layer *l, const WCHAR *p, size_t n, const u8 *sd,
+				   u32 len, bool is_new)
 {
-	struct gb_cmo_key *k = gb_cmo_get(p, n);
+	struct gb_cmo_key *k = gb_cmo_get(l, p, n);
 	u8 *copy = k ? kmemdup(sd, len, GFP_KERNEL) : NULL;
 
 	if (!copy)
@@ -411,44 +661,32 @@ static NTSTATUS gb_cmo_do_security(const WCHAR *p, size_t n, const u8 *sd, u32 l
 	return STATUS_SUCCESS;
 }
 
-static void gb_cmo_do_delete_key(const WCHAR *p, size_t n)
+static NTSTATUS gb_cmo_do_delete_key(struct gb_cmo_layer *l, const WCHAR *p, size_t n)
 {
-	struct gb_cmo_key *k = gb_cmo_get(p, n);
-	struct gb_cmo_val *v, *tmp;
+	struct gb_cmo_key *k = gb_cmo_get(l, p, n);
 
 	if (!k)
-		return;
-	list_for_each_entry_safe(v, tmp, &k->values, link)
-		gb_cmo_free_value(v);
-	k->live_values = 0;
-	k->value_entries = 0;
-	k->created = false;
-	k->is_volatile = false;
-	k->is_link = false;
+		return STATUS_INSUFFICIENT_RESOURCES;
+	gb_cmo_clear_state(k);
 	if (!k->masked) {
 		size_t pn = gb_cmo_parent_len(p, n);
-		struct gb_cmo_key *parent = pn ? gb_cmo_get(p, pn) : NULL;
+		struct gb_cmo_key *parent = pn ? gb_cmo_get_entry(l, p, pn) : NULL;
 
 		if (parent)
 			parent->masked_children++;
 	}
 	k->masked = true;
-	gb_cmo_any_mask = true;
-	kfree(k->klass);
-	k->klass = NULL;
-	k->class_len = 0;
-	kfree(k->sd);
-	k->sd = NULL;
-	k->sd_len = 0;
+	l->any_mask = true;
 	k->last_write = 0;
 	gb_cmo_unindex(k);
-	gb_cmo_touch_parent(p, n, gb_cmo_now());
+	gb_cmo_touch_parent(l, p, n, gb_cmo_now());
+	return STATUS_SUCCESS;
 }
 
-static NTSTATUS gb_cmo_do_set(const WCHAR *p, size_t n, const WCHAR *name, size_t nn, u32 type,
-			      const u8 *data, u32 len, bool deleted)
+static NTSTATUS gb_cmo_do_set(struct gb_cmo_layer *l, const WCHAR *p, size_t n, const WCHAR *name,
+			      size_t nn, u32 type, const u8 *data, u32 len, bool deleted)
 {
-	struct gb_cmo_key *k = gb_cmo_get(p, n);
+	struct gb_cmo_key *k = gb_cmo_get(l, p, n);
 	struct gb_cmo_val *v;
 	u8 *copy = NULL;
 
@@ -461,21 +699,11 @@ static NTSTATUS gb_cmo_do_set(const WCHAR *p, size_t n, const WCHAR *name, size_
 		memcpy(copy, data, len);
 	}
 	v = gb_cmo_find_value(k, name, nn);
+	if (!v)
+		v = gb_cmo_add_value(k, name, nn);
 	if (!v) {
-		v = kzalloc(sizeof(*v), GFP_KERNEL);
-		if (v)
-			v->name = kmalloc_array(nn + 1, sizeof(WCHAR), GFP_KERNEL);
-		if (!v || !v->name) {
-			kfree(v);
-			kvfree(copy);
-			return STATUS_INSUFFICIENT_RESOURCES;
-		}
-		memcpy(v->name, name, nn * sizeof(WCHAR));
-		v->name[nn] = 0;
-		v->name_chars = (u16)nn;
-		v->deleted = true;
-		list_add_tail(&v->link, &k->values);
-		k->value_entries++;
+		kvfree(copy);
+		return STATUS_INSUFFICIENT_RESOURCES;
 	}
 	if (v->deleted && !deleted)
 		k->live_values++;
@@ -487,21 +715,26 @@ static NTSTATUS gb_cmo_do_set(const WCHAR *p, size_t n, const WCHAR *name, size_
 	v->type = type;
 	v->deleted = deleted;
 	k->last_write = gb_cmo_now();
-	if (!deleted && gb_cmo_index_ancestors(k))
+	if (!deleted && gb_cmo_index_ancestors(l, k))
 		return STATUS_INSUFFICIENT_RESOURCES;
 	return STATUS_SUCCESS;
 }
 
 /* ---- Queries ---- */
 
-bool gb_cmo_key_masked(const WCHAR *p, size_t n)
+static bool gb_cmo_no_mask(const struct gb_cmo_layer *l)
+{
+	return !gb_cmo_base.any_mask && !(l && l->any_mask);
+}
+
+bool gb_cmo_key_masked(const struct gb_cmo_layer *l, const WCHAR *p, size_t n)
 {
 	struct gb_cmo_key *k;
 
-	if (!gb_cmo_any_mask)
+	if (gb_cmo_no_mask(l))
 		return false;
 	while (n > 0) {
-		k = gb_cmo_find(p, n);
+		k = gb_cmo_find(l, p, n);
 		if (k && k->masked)
 			return true;
 		n = gb_cmo_parent_len(p, n);
@@ -509,64 +742,84 @@ bool gb_cmo_key_masked(const WCHAR *p, size_t n)
 	return false;
 }
 
-bool gb_cmo_key_masked_self(const WCHAR *p, size_t n)
+bool gb_cmo_key_masked_self(const struct gb_cmo_layer *l, const WCHAR *p, size_t n)
 {
 	struct gb_cmo_key *k;
 
-	if (!gb_cmo_any_mask)
+	if (gb_cmo_no_mask(l))
 		return false;
-	k = gb_cmo_find(p, n);
+	k = gb_cmo_find(l, p, n);
 	return k && k->masked;
 }
 
-bool gb_cmo_children_masked(const WCHAR *p, size_t n)
+bool gb_cmo_children_masked(const struct gb_cmo_layer *l, const WCHAR *p, size_t n)
 {
-	struct gb_cmo_key *k;
+	const struct gb_cmo_key *k;
 
-	if (!gb_cmo_any_mask)
+	if (gb_cmo_no_mask(l))
 		return false;
-	k = gb_cmo_find(p, n);
+	k = l ? gb_cmo_entry(l, p, n) : NULL;
+	if (k && k->masked_children)
+		return true;
+	k = gb_cmo_entry(&gb_cmo_base, p, n);
 	return k && k->masked_children;
 }
 
-u32 gb_cmo_value_entries(const WCHAR *p, size_t n)
+u32 gb_cmo_value_entries(const struct gb_cmo_layer *l, const WCHAR *p, size_t n)
 {
-	struct gb_cmo_key *k = gb_cmo_find(p, n);
+	struct gb_cmo_key *k = gb_cmo_find(l, p, n);
 
 	return k ? k->value_entries : 0;
 }
 
-bool gb_cmo_key_created(const WCHAR *p, size_t n)
+bool gb_cmo_key_created(const struct gb_cmo_layer *l, const WCHAR *p, size_t n)
 {
-	struct gb_cmo_key *k = gb_cmo_find(p, n);
+	const struct gb_cmo_key *k = gb_cmo_find(l, p, n);
+	const struct gb_cmo_child *c;
 
-	return k && (k->created || k->live_values || k->child_count);
+	if (k && (k->created || k->live_values || (!l && k->child_count)))
+		return true;
+	if (!l)
+		return false;
+	k = gb_cmo_entry(l, p, n);
+	if (k && k->child_count)
+		return true;
+	k = gb_cmo_entry(&gb_cmo_base, p, n);
+	if (k)
+		list_for_each_entry(c, &k->children, link)
+			if (!gb_cmo_is_gone(gb_cmo_child_entry(l, p, n, c)))
+				return true;
+	return false;
 }
 
-bool gb_cmo_key_volatile(const WCHAR *p, size_t n)
+bool gb_cmo_key_volatile(const struct gb_cmo_layer *l, const WCHAR *p, size_t n)
 {
-	struct gb_cmo_key *k = gb_cmo_find(p, n);
+	struct gb_cmo_key *k = gb_cmo_find(l, p, n);
 
 	return k && k->created && k->is_volatile;
 }
 
-bool gb_cmo_key_is_link(const WCHAR *p, size_t n)
+bool gb_cmo_key_is_link(const struct gb_cmo_layer *l, const WCHAR *p, size_t n)
 {
-	struct gb_cmo_key *k = gb_cmo_find(p, n);
+	struct gb_cmo_key *k = gb_cmo_find(l, p, n);
 
 	return k && k->created && k->is_link;
 }
 
-u64 gb_cmo_key_time(const WCHAR *p, size_t n)
+u64 gb_cmo_key_time(const struct gb_cmo_layer *l, const WCHAR *p, size_t n)
 {
-	struct gb_cmo_key *k = gb_cmo_find(p, n);
+	const struct gb_cmo_key *k = gb_cmo_entry(&gb_cmo_base, p, n);
 
-	return k ? k->last_write : 0;
+	if (k || !l)
+		return k ? k->last_write : 0;
+	/* Changes of a transaction get the time of its commit; only its new keys have one before. */
+	k = gb_cmo_entry(l, p, n);
+	return k && k->created ? k->last_write : 0;
 }
 
-const u8 *gb_cmo_key_class(const WCHAR *p, size_t n, u16 *len)
+const u8 *gb_cmo_key_class(const struct gb_cmo_layer *l, const WCHAR *p, size_t n, u16 *len)
 {
-	struct gb_cmo_key *k = gb_cmo_find(p, n);
+	struct gb_cmo_key *k = gb_cmo_find(l, p, n);
 
 	if (!k || !k->created || !k->class_len)
 		return NULL;
@@ -574,15 +827,19 @@ const u8 *gb_cmo_key_class(const WCHAR *p, size_t n, u16 *len)
 	return k->klass;
 }
 
-bool gb_cmo_child_at(const WCHAR *p, size_t n, u32 index, WCHAR *name, size_t *name_chars)
+bool gb_cmo_child_at(const struct gb_cmo_layer *l, const WCHAR *p, size_t n, u32 index, WCHAR *name,
+		     size_t *name_chars)
 {
-	struct gb_cmo_key *k = gb_cmo_find(p, n);
-	struct gb_cmo_child *c;
+	const struct gb_cmo_key *k = gb_cmo_entry(&gb_cmo_base, p, n);
+	const bool changed = l && gb_cmo_entry(l, p, n);
+	const struct gb_cmo_child *c;
 	u32 i = 0;
 
 	if (!k)
 		return false;
 	list_for_each_entry(c, &k->children, link) {
+		if (changed && gb_cmo_is_gone(gb_cmo_child_entry(l, p, n, c)))
+			continue;
 		if (i++ == index) {
 			memcpy(name, c->name, c->chars * sizeof(WCHAR));
 			*name_chars = c->chars;
@@ -592,17 +849,32 @@ bool gb_cmo_child_at(const WCHAR *p, size_t n, u32 index, WCHAR *name, size_t *n
 	return false;
 }
 
-u32 gb_cmo_child_count(const WCHAR *p, size_t n)
+bool gb_cmo_new_child_at(const struct gb_cmo_layer *l, const WCHAR *p, size_t n, u32 index,
+			 WCHAR *name, size_t *name_chars)
 {
-	struct gb_cmo_key *k = gb_cmo_find(p, n);
+	const struct gb_cmo_key *k = l ? gb_cmo_entry(l, p, n) : NULL, *below;
+	const struct gb_cmo_child *c;
+	u32 i = 0;
 
-	return k ? k->child_count : 0;
+	if (!k)
+		return false;
+	list_for_each_entry(c, &k->children, link) {
+		below = gb_cmo_child_entry(&gb_cmo_base, p, n, c);
+		if (below && below->parent_entry)
+			continue;
+		if (i++ == index) {
+			memcpy(name, c->name, c->chars * sizeof(WCHAR));
+			*name_chars = c->chars;
+			return true;
+		}
+	}
+	return false;
 }
 
-enum gb_cmo_lookup gb_cmo_get_value(const WCHAR *p, size_t n, const WCHAR *name, size_t nn,
-				    struct gb_cmo_value_ref *out)
+enum gb_cmo_lookup gb_cmo_get_value(const struct gb_cmo_layer *l, const WCHAR *p, size_t n,
+				    const WCHAR *name, size_t nn, struct gb_cmo_value_ref *out)
 {
-	struct gb_cmo_key *k = gb_cmo_find(p, n);
+	struct gb_cmo_key *k = gb_cmo_find(l, p, n);
 	struct gb_cmo_val *v;
 
 	if (!k)
@@ -620,9 +892,10 @@ enum gb_cmo_lookup gb_cmo_get_value(const WCHAR *p, size_t n, const WCHAR *name,
 	return GB_CMO_PRESENT;
 }
 
-bool gb_cmo_value_at(const WCHAR *p, size_t n, u32 index, struct gb_cmo_value_ref *out)
+bool gb_cmo_value_at(const struct gb_cmo_layer *l, const WCHAR *p, size_t n, u32 index,
+		     struct gb_cmo_value_ref *out)
 {
-	struct gb_cmo_key *k = gb_cmo_find(p, n);
+	struct gb_cmo_key *k = gb_cmo_find(l, p, n);
 	struct gb_cmo_val *v;
 	u32 i = 0;
 
@@ -643,39 +916,150 @@ bool gb_cmo_value_at(const WCHAR *p, size_t n, u32 index, struct gb_cmo_value_re
 	return false;
 }
 
-u32 gb_cmo_value_count(const WCHAR *p, size_t n)
+u32 gb_cmo_value_count(const struct gb_cmo_layer *l, const WCHAR *p, size_t n)
 {
-	struct gb_cmo_key *k = gb_cmo_find(p, n);
+	struct gb_cmo_key *k = gb_cmo_find(l, p, n);
 
 	return k ? k->live_values : 0;
 }
 
-/* ---- Changes (journaled unless volatile) ---- */
+/* ---- Changes (journaled unless volatile; kept for the commit in a transaction) ---- */
 
-NTSTATUS gb_cmo_create_key(const WCHAR *p, size_t n, const u8 *cls, u16 cls_len,
-			   bool is_volatile, bool is_link)
+enum gb_cmo_touch {
+	GB_CMO_TOUCH_CREATE,
+	GB_CMO_TOUCH_CHANGE,
+	GB_CMO_TOUCH_DELETE,
+};
+
+/*
+ * Before a change of a key: what other transactions have to do with it. A change made in a
+ * transaction is refused when another one is in the way. A change made outside takes place, and
+ * ends the transactions which had changed the same key. Reading is never in anybody's way.
+ */
+static NTSTATUS gb_cmo_claim(const struct gb_cmo_layer *l, const WCHAR *p, size_t n,
+			     enum gb_cmo_touch what)
 {
-	NTSTATUS st = gb_cmo_do_create(p, n, cls, cls_len, is_volatile, is_link);
+	const size_t pn = gb_cmo_parent_len(p, n);
+	struct gb_cmo_layer *o, *tmp;
+	const struct gb_cmo_key *k;
+	bool hit;
 
-	if (!st && !is_volatile)
-		gb_cmo_append(p, n, NULL, 0, is_link ? GB_CMO_KEY_CREATE_LINK : GB_CMO_KEY_CREATE,
-			      cls, cls_len);
+	/* A key which exists in a transaction only cannot be created a second time. */
+	if (what == GB_CMO_TOUCH_CREATE)
+		list_for_each_entry(o, &gb_cmo_layers, link) {
+			k = o == l ? NULL : gb_cmo_entry(o, p, n);
+			if (k && k->own && k->created)
+				return STATUS_OBJECT_NAME_NOT_FOUND;
+		}
+	list_for_each_entry_safe(o, tmp, &gb_cmo_layers, link) {
+		if (o == l)
+			continue;
+		if (what == GB_CMO_TOUCH_CREATE) {
+			hit = pn && gb_cmo_is_gone(gb_cmo_entry(o, p, pn));
+		} else {
+			k = gb_cmo_entry(o, p, n);
+			hit = k && (k->own || (what == GB_CMO_TOUCH_DELETE && k->child_count));
+		}
+		if (hit && l)
+			return STATUS_TRANSACTIONAL_CONFLICT;
+		if (hit)
+			o->broken(o, o->owner);
+	}
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_cmo_touch_key(struct gb_cmo_layer *l, const WCHAR *p, size_t n)
+{
+	return gb_cmo_claim(l, p, n, GB_CMO_TOUCH_CHANGE);
+}
+
+static struct gb_cmo_change *gb_cmo_new_change(const WCHAR *p, size_t n, const WCHAR *name,
+					       size_t nn, u32 type, const u8 *data, u32 len,
+					       bool is_volatile, bool is_new)
+{
+	struct gb_cmo_change *c = kvzalloc(sizeof(*c) + (n + nn) * sizeof(WCHAR) + len, GFP_KERNEL);
+
+	if (!c)
+		return NULL;
+	c->type = type;
+	c->is_volatile = is_volatile;
+	c->is_new = is_new;
+	c->chars = n;
+	c->name_chars = nn;
+	c->len = len;
+	c->path = (WCHAR *)c->buf;
+	c->name = c->path + n;
+	c->data = (u8 *)(c->name + nn);
+	memcpy(c->path, p, n * sizeof(WCHAR));
+	if (nn)
+		memcpy(c->name, name, nn * sizeof(WCHAR));
+	if (len)
+		memcpy(c->data, data, len);
+	return c;
+}
+
+static NTSTATUS gb_cmo_do(struct gb_cmo_layer *l, const WCHAR *p, size_t n, const WCHAR *name,
+			  size_t nn, u32 type, const u8 *data, u32 len, bool is_volatile,
+			  bool is_new)
+{
+	switch (type) {
+	case GB_CMO_KEY_CREATE:
+	case GB_CMO_KEY_CREATE_LINK:
+		return gb_cmo_do_create(l, p, n, data, (u16)len, is_volatile,
+					type == GB_CMO_KEY_CREATE_LINK);
+	case GB_CMO_KEY_SECURITY:
+		return gb_cmo_do_security(l, p, n, data, len, is_new);
+	case GB_CMO_KEY_DELETE:
+		return gb_cmo_do_delete_key(l, p, n);
+	case GB_CMO_TOMBSTONE:
+		return gb_cmo_do_set(l, p, n, name, nn, 0, NULL, 0, true);
+	default:
+		return gb_cmo_do_set(l, p, n, name, nn, type, data, len, false);
+	}
+}
+
+/* Makes a change and keeps it: in the journal, or in the transaction for its commit. */
+static NTSTATUS gb_cmo_make(struct gb_cmo_layer *l, const WCHAR *p, size_t n, const WCHAR *name,
+			    size_t nn, u32 type, const u8 *data, u32 len, bool is_volatile,
+			    bool is_new, enum gb_cmo_touch what)
+{
+	struct gb_cmo_change *c = NULL;
+	NTSTATUS st = gb_cmo_claim(l, p, n, what);
+
+	if (st)
+		return st;
+	if (l) {
+		c = gb_cmo_new_change(p, n, name, nn, type, data, len, is_volatile, is_new);
+		if (!c)
+			return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	st = gb_cmo_do(l ? l : &gb_cmo_base, p, n, name, nn, type, data, len, is_volatile, is_new);
+	if (st)
+		kvfree(c);
+	else if (l)
+		list_add_tail(&c->link, &l->changes);
+	else if (!is_volatile)
+		gb_cmo_append(p, n, name, nn, type, data, len);
 	return st;
 }
 
-NTSTATUS gb_cmo_set_security(const WCHAR *p, size_t n, const u8 *sd, u32 len, bool is_volatile,
-			     bool is_new)
+NTSTATUS gb_cmo_create_key(struct gb_cmo_layer *l, const WCHAR *p, size_t n, const u8 *cls,
+			   u16 cls_len, bool is_volatile, bool is_link)
 {
-	NTSTATUS st = gb_cmo_do_security(p, n, sd, len, is_new);
-
-	if (!st && !is_volatile)
-		gb_cmo_append(p, n, NULL, 0, GB_CMO_KEY_SECURITY, sd, len);
-	return st;
+	return gb_cmo_make(l, p, n, NULL, 0, is_link ? GB_CMO_KEY_CREATE_LINK : GB_CMO_KEY_CREATE,
+			   cls, cls_len, is_volatile, true, GB_CMO_TOUCH_CREATE);
 }
 
-const u8 *gb_cmo_key_security(const WCHAR *p, size_t n, u32 *len)
+NTSTATUS gb_cmo_set_security(struct gb_cmo_layer *l, const WCHAR *p, size_t n, const u8 *sd,
+			     u32 len, bool is_volatile, bool is_new)
 {
-	const struct gb_cmo_key *k = gb_cmo_find(p, n);
+	return gb_cmo_make(l, p, n, NULL, 0, GB_CMO_KEY_SECURITY, sd, len, is_volatile, is_new,
+			   GB_CMO_TOUCH_CHANGE);
+}
+
+const u8 *gb_cmo_key_security(const struct gb_cmo_layer *l, const WCHAR *p, size_t n, u32 *len)
+{
+	const struct gb_cmo_key *k = gb_cmo_find(l, p, n);
 
 	if (!k || !k->sd)
 		return NULL;
@@ -683,37 +1067,136 @@ const u8 *gb_cmo_key_security(const WCHAR *p, size_t n, u32 *len)
 	return k->sd;
 }
 
-NTSTATUS gb_cmo_delete_key(const WCHAR *p, size_t n)
+NTSTATUS gb_cmo_delete_key(struct gb_cmo_layer *l, const WCHAR *p, size_t n)
 {
-	bool was_volatile = gb_cmo_key_volatile(p, n);
-
-	gb_cmo_do_delete_key(p, n);
-	if (!was_volatile)
-		gb_cmo_append(p, n, NULL, 0, GB_CMO_KEY_DELETE, NULL, 0);
-	return STATUS_SUCCESS;
+	return gb_cmo_make(l, p, n, NULL, 0, GB_CMO_KEY_DELETE, NULL, 0,
+			   gb_cmo_key_volatile(l, p, n), false, GB_CMO_TOUCH_DELETE);
 }
 
-NTSTATUS gb_cmo_set_value(const WCHAR *p, size_t n, const WCHAR *name, size_t nn, u32 type,
-			  const u8 *data, u32 len, bool is_volatile)
+NTSTATUS gb_cmo_set_value(struct gb_cmo_layer *l, const WCHAR *p, size_t n, const WCHAR *name,
+			  size_t nn, u32 type, const u8 *data, u32 len, bool is_volatile)
 {
-	NTSTATUS st;
-
-	if (len > GB_CMO_MAX_DATA || nn > GB_CMO_MAX_NAME)
+	/* The last types mean something else in the journal. */
+	if (len > GB_CMO_MAX_DATA || nn > GB_CMO_MAX_NAME || type >= GB_CMO_GROUP)
 		return STATUS_INVALID_PARAMETER;
-	st = gb_cmo_do_set(p, n, name, nn, type, data, len, false);
-	if (!st && !is_volatile)
-		gb_cmo_append(p, n, name, nn, type, data, len);
-	return st;
+	return gb_cmo_make(l, p, n, name, nn, type, data, len, is_volatile, false,
+			   GB_CMO_TOUCH_CHANGE);
 }
 
-NTSTATUS gb_cmo_delete_value(const WCHAR *p, size_t n, const WCHAR *name, size_t nn,
-			     bool is_volatile)
+NTSTATUS gb_cmo_delete_value(struct gb_cmo_layer *l, const WCHAR *p, size_t n, const WCHAR *name,
+			     size_t nn, bool is_volatile)
 {
-	NTSTATUS st = gb_cmo_do_set(p, n, name, nn, 0, NULL, 0, true);
+	return gb_cmo_make(l, p, n, name, nn, GB_CMO_TOMBSTONE, NULL, 0, is_volatile, false,
+			   GB_CMO_TOUCH_CHANGE);
+}
 
-	if (!st && !is_volatile)
-		gb_cmo_append(p, n, name, nn, GB_CMO_TOMBSTONE, NULL, 0);
-	return st;
+/* ---- Transactions ---- */
+
+struct gb_cmo_layer *gb_cmo_new_layer(void)
+{
+	struct gb_cmo_layer *l = kzalloc(sizeof(*l), GFP_KERNEL);
+
+	if (!l)
+		return NULL;
+	l->keys = kcalloc(1U << GB_CMO_TX_HASH_BITS, sizeof(*l->keys), GFP_KERNEL);
+	if (!l->keys) {
+		kfree(l);
+		return NULL;
+	}
+	l->bits = GB_CMO_TX_HASH_BITS;
+	INIT_LIST_HEAD(&l->link);
+	INIT_LIST_HEAD(&l->changes);
+	return l;
+}
+
+void gb_cmo_open_layer(struct gb_cmo_layer *l, gb_cmo_broken_fn broken, void *owner)
+{
+	l->broken = broken;
+	l->owner = owner;
+	list_add_tail(&l->link, &gb_cmo_layers);
+}
+
+void gb_cmo_close_layer(struct gb_cmo_layer *l)
+{
+	list_del_init(&l->link);
+}
+
+void gb_cmo_commit_layer(struct gb_cmo_layer *l)
+{
+	const struct gb_cmo_change *c;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	list_del_init(&l->link);
+	gb_cmo_group.active = true;
+	gb_cmo_group.file = NULL;
+	gb_cmo_group.len = GB_CMO_RECORD_HDR;
+	list_for_each_entry(c, &l->changes, link) {
+		const enum gb_cmo_touch what =
+			c->type == GB_CMO_KEY_DELETE ? GB_CMO_TOUCH_DELETE : GB_CMO_TOUCH_CHANGE;
+		const NTSTATUS one = gb_cmo_make(NULL, c->path, c->chars, c->name, c->name_chars,
+						 c->type, c->data, c->len, c->is_volatile,
+						 c->is_new, what);
+
+		if (one)
+			st = one;
+	}
+	gb_cmo_end_group();
+	gb_cmo_group.active = false;
+	kvfree(gb_cmo_group.buf);
+	gb_cmo_group.buf = NULL;
+	gb_cmo_group.cap = 0;
+	if (st)
+		pr_warn("glassbone: not all changes of a registry transaction are made (%08x)\n",
+			(u32)st);
+}
+
+void gb_cmo_for_each_change(const struct gb_cmo_layer *l,
+			    void (*fn)(const WCHAR *path, size_t chars, enum gb_cmo_kind kind))
+{
+	const struct gb_cmo_change *c;
+
+	list_for_each_entry(c, &l->changes, link) {
+		if (c->type == GB_CMO_KEY_CREATE || c->type == GB_CMO_KEY_CREATE_LINK ||
+		    c->type == GB_CMO_KEY_DELETE)
+			fn(c->path, c->chars, GB_CMO_KIND_KEY);
+		else if (c->type != GB_CMO_KEY_SECURITY)
+			fn(c->path, c->chars, GB_CMO_KIND_VALUE);
+		else if (!c->is_new)
+			fn(c->path, c->chars, GB_CMO_KIND_SECURITY);
+	}
+}
+
+void gb_cmo_free_layer(struct gb_cmo_layer *l)
+{
+	struct gb_cmo_change *c, *ct;
+	struct gb_cmo_key *k;
+	struct hlist_node *tmp;
+	unsigned int bkt;
+
+	if (!l)
+		return;
+	list_for_each_entry_safe(c, ct, &l->changes, link)
+		kvfree(c);
+	gb_cmo_for_each_key_safe(l, bkt, tmp, k)
+		gb_cmo_free_key(k);
+	kfree(l->keys);
+	kfree(l);
+}
+
+void gb_cmo_break_below(const WCHAR *p, size_t n)
+{
+	struct gb_cmo_layer *l, *next;
+	const struct gb_cmo_key *k;
+	unsigned int bkt;
+	bool hit;
+
+	list_for_each_entry_safe(l, next, &gb_cmo_layers, link) {
+		hit = false;
+		gb_cmo_for_each_key(l, bkt, k)
+			hit |= k->own && gb_cmo_is_below(k->path, k->chars, p, n);
+		if (hit)
+			l->broken(l, l->owner);
+	}
 }
 
 /* ---- Replay ---- */
@@ -728,9 +1211,12 @@ static int gb_cmo_utf16(const u8 *s, size_t len, WCHAR *out, size_t cap, size_t 
 	return 0;
 }
 
-/* Applies the records of `buf`; returns the number applied. `log`: whose they are, or NULL. */
+/*
+ * Applies the records of `buf`; returns the number applied. `log`: whose they are, or NULL.
+ * `whole`: where the last complete record ends.
+ */
 static unsigned int gb_cmo_replay(const u8 *buf, size_t len, bool persist,
-				  const struct gb_cmo_log *log)
+				  const struct gb_cmo_log *log, size_t *whole)
 {
 	const size_t base = log ? log->chars : 0;
 	WCHAR *key = kmalloc_array(GB_CMO_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
@@ -738,6 +1224,7 @@ static unsigned int gb_cmo_replay(const u8 *buf, size_t len, bool persist,
 	size_t off = GB_CMO_MAGIC_LEN, kn, vn;
 	unsigned int applied = 0;
 
+	*whole = len;
 	if (!key || !val || base >= GB_CMO_MAX_PATH)
 		goto out;
 	if (base)
@@ -752,60 +1239,35 @@ static unsigned int gb_cmo_replay(const u8 *buf, size_t len, bool persist,
 		end = off + GB_CMO_RECORD_HDR + (size_t)hdr[0] + hdr[1] + hdr[3];
 		if (end > len)
 			break;  /* incomplete tail */
-		off = end;
+		/* The changes of a transaction follow as records of their own; all of them are there. */
+		off = hdr[2] == GB_CMO_GROUP ? end - hdr[3] : end;
+		if (hdr[2] == GB_CMO_GROUP)
+			continue;
 		if (gb_cmo_utf16(body, hdr[0], key + base, GB_CMO_MAX_PATH - 1 - base, &kn) ||
 		    gb_cmo_utf16(body + hdr[0], hdr[1], val, GB_CMO_MAX_NAME, &vn))
 			continue;
 		kn += base;
 		if (!log)
 			gb_cmo_canonical(key, &kn);
-		switch (hdr[2]) {
-		case GB_CMO_TOMBSTONE:
-			if (persist)
-				gb_cmo_delete_value(key, kn, val, vn, false);
-			else
-				gb_cmo_do_set(key, kn, val, vn, 0, NULL, 0, true);
-			break;
-		case GB_CMO_KEY_CREATE:
-		case GB_CMO_KEY_CREATE_LINK: {
-			bool link = (hdr[2] == GB_CMO_KEY_CREATE_LINK);
-
-			if (persist)
-				gb_cmo_create_key(key, kn, body + hdr[0] + hdr[1], (u16)hdr[3],
-						  false, link);
-			else
-				gb_cmo_do_create(key, kn, body + hdr[0] + hdr[1], (u16)hdr[3],
-						 false, link);
-			break;
-		}
-		case GB_CMO_KEY_SECURITY:
-			if (persist)
-				gb_cmo_set_security(key, kn, body + hdr[0] + hdr[1], hdr[3], false,
-						    false);
-			else
-				gb_cmo_do_security(key, kn, body + hdr[0] + hdr[1], hdr[3], false);
-			break;
-		case GB_CMO_KEY_DELETE:
-			if (persist)
-				gb_cmo_delete_key(key, kn);
-			else
-				gb_cmo_do_delete_key(key, kn);
-			break;
-		default:
-			if (persist)
-				gb_cmo_set_value(key, kn, val, vn, hdr[2], body + hdr[0] + hdr[1],
-						 hdr[3], false);
-			else
-				gb_cmo_do_set(key, kn, val, vn, hdr[2], body + hdr[0] + hdr[1],
-					      hdr[3], false);
-			break;
-		}
+		body += hdr[0] + hdr[1];
+		if (gb_cmo_do(&gb_cmo_base, key, kn, val, vn, hdr[2], body, hdr[3], false, false))
+			pr_warn_ratelimited("glassbone: a change of the registry is lost\n");
+		else if (persist)
+			gb_cmo_append(key, kn, val, vn, hdr[2], body, hdr[3]);
 		applied++;
 	}
+	*whole = min(off, len);
 out:
 	kfree(key);
 	kfree(val);
 	return applied;
+}
+
+/* What a crash left of a record at the end goes: the next one starts there. */
+static void gb_cmo_cut_log(struct file *f, size_t whole, size_t len)
+{
+	if (whole < len && vfs_truncate(&f->f_path, whole))
+		pr_warn("glassbone: cannot cut a registry journal\n");
 }
 
 static int gb_cmo_read_file(struct file *f, u8 **out, size_t *len)
@@ -834,7 +1296,7 @@ static int gb_cmo_read_file(struct file *f, u8 **out, size_t *len)
 int gb_cmo_attach_journal(const char *path, unsigned int *replayed)
 {
 	struct file *f = filp_open(path, O_RDWR | O_CREAT | O_LARGEFILE, 0600);
-	size_t len;
+	size_t len, whole;
 	u8 *buf;
 	int rc;
 
@@ -855,8 +1317,9 @@ int gb_cmo_attach_journal(const char *path, unsigned int *replayed)
 		rc = -EINVAL;
 	} else {
 		gb_cmo_replay_time = gb_cmo_filetime(inode_get_mtime(file_inode(f)));
-		*replayed = gb_cmo_replay(buf, len, false, NULL);
+		*replayed = gb_cmo_replay(buf, len, false, NULL, &whole);
 		gb_cmo_replay_time = 0;
+		gb_cmo_cut_log(f, whole, len);
 	}
 	vfree(buf);
 	if (rc) {
@@ -871,7 +1334,7 @@ int gb_cmo_import_journal(const char *path, unsigned int *imported)
 {
 	struct file *f = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
 	u64 written;
-	size_t len;
+	size_t len, whole;
 	u8 *buf;
 	int rc;
 
@@ -885,7 +1348,7 @@ int gb_cmo_import_journal(const char *path, unsigned int *imported)
 		return rc;
 	if (len >= GB_CMO_MAGIC_LEN && !memcmp(buf, GB_CMO_MAGIC, GB_CMO_MAGIC_LEN)) {
 		gb_cmo_replay_time = written;
-		*imported = gb_cmo_replay(buf, len, true, NULL);
+		*imported = gb_cmo_replay(buf, len, true, NULL, &whole);
 		gb_cmo_replay_time = 0;
 	} else
 		rc = -EINVAL;
@@ -900,13 +1363,13 @@ static void gb_cmo_fill_log(const struct gb_cmo_log *log)
 {
 	const struct gb_cmo_key *k;
 	const struct gb_cmo_val *v;
-	int bkt;
+	unsigned int bkt;
 
-	hash_for_each(gb_cmo_keys, bkt, k, node)
+	gb_cmo_for_each_key(&gb_cmo_base, bkt, k)
 		if (k->masked && !k->is_volatile &&
 		    gb_cmo_is_below(k->path, k->chars, log->top, log->chars))
 			gb_cmo_append(k->path, k->chars, NULL, 0, GB_CMO_KEY_DELETE, NULL, 0);
-	hash_for_each(gb_cmo_keys, bkt, k, node) {
+	gb_cmo_for_each_key(&gb_cmo_base, bkt, k) {
 		if (k->is_volatile || !gb_cmo_is_below(k->path, k->chars, log->top, log->chars))
 			continue;
 		if (k->created)
@@ -924,7 +1387,7 @@ static void gb_cmo_fill_log(const struct gb_cmo_log *log)
 int gb_cmo_attach_log(const WCHAR *top, size_t chars, struct file *file, unsigned int *replayed)
 {
 	struct gb_cmo_log *log = kzalloc(struct_size(log, top, chars), GFP_KERNEL);
-	size_t len;
+	size_t len, whole;
 	u8 *buf;
 	int rc;
 
@@ -942,8 +1405,9 @@ int gb_cmo_attach_log(const WCHAR *top, size_t chars, struct file *file, unsigne
 	if (len > GB_CMO_MAGIC_LEN && !memcmp(buf, GB_CMO_MAGIC, GB_CMO_MAGIC_LEN)) {
 		gb_cmo_forget(top, chars);
 		gb_cmo_replay_time = gb_cmo_filetime(inode_get_mtime(file_inode(file)));
-		*replayed = gb_cmo_replay(buf, len, false, log);
+		*replayed = gb_cmo_replay(buf, len, false, log, &whole);
 		gb_cmo_replay_time = 0;
+		gb_cmo_cut_log(file, whole, len);
 		list_add(&log->link, &gb_cmo_logs);
 	} else if (len > GB_CMO_MAGIC_LEN) {
 		rc = -EINVAL;
@@ -993,9 +1457,9 @@ void gb_cmo_flush(const WCHAR *path, size_t chars)
 bool gb_cmo_changed_below(const WCHAR *p, size_t n)
 {
 	struct gb_cmo_key *k;
-	int bkt;
+	unsigned int bkt;
 
-	hash_for_each(gb_cmo_keys, bkt, k, node)
+	gb_cmo_for_each_key(&gb_cmo_base, bkt, k)
 		if ((k->created || k->masked || k->value_entries || k->sd) &&
 		    gb_cmo_is_below(k->path, k->chars, p, n))
 			return true;
@@ -1006,25 +1470,15 @@ void gb_cmo_forget(const WCHAR *p, size_t n)
 {
 	struct gb_cmo_key *k;
 	struct hlist_node *tmp;
-	int bkt;
+	unsigned int bkt;
 
 	/* First out of the lists of their parents, which may go in the same pass */
-	hash_for_each(gb_cmo_keys, bkt, k, node)
+	gb_cmo_for_each_key(&gb_cmo_base, bkt, k)
 		if (gb_cmo_is_below(k->path, k->chars, p, n))
 			gb_cmo_unindex(k);
-	hash_for_each_safe(gb_cmo_keys, bkt, tmp, k, node) {
-		struct gb_cmo_val *v, *vt;
-
-		if (!gb_cmo_is_below(k->path, k->chars, p, n))
-			continue;
-		list_for_each_entry_safe(v, vt, &k->values, link)
-			gb_cmo_free_value(v);
-		hash_del(&k->node);
-		kfree(k->sd);
-		kfree(k->klass);
-		kfree(k->path);
-		kfree(k);
-	}
+	gb_cmo_for_each_key_safe(&gb_cmo_base, bkt, tmp, k)
+		if (gb_cmo_is_below(k->path, k->chars, p, n))
+			gb_cmo_free_key(k);
 }
 
 int gb_cmo_init(void)
@@ -1036,7 +1490,7 @@ void gb_cmo_exit(void)
 {
 	struct gb_cmo_key *k;
 	struct hlist_node *tmp;
-	int bkt;
+	unsigned int bkt;
 
 	while (!list_empty(&gb_cmo_logs))
 		gb_cmo_free_log(list_first_entry(&gb_cmo_logs, struct gb_cmo_log, link));
@@ -1044,19 +1498,7 @@ void gb_cmo_exit(void)
 		filp_close(gb_cmo_journal, NULL);
 		gb_cmo_journal = NULL;
 	}
-	hash_for_each_safe(gb_cmo_keys, bkt, tmp, k, node) {
-		struct gb_cmo_val *v, *vt;
-		struct gb_cmo_child *c, *ct;
-
-		list_for_each_entry_safe(v, vt, &k->values, link)
-			gb_cmo_free_value(v);
-		list_for_each_entry_safe(c, ct, &k->children, link)
-			kfree(c);
-		hash_del(&k->node);
-		kfree(k->sd);
-		kfree(k->klass);
-		kfree(k->path);
-		kfree(k);
-	}
-	gb_cmo_any_mask = false;
+	gb_cmo_for_each_key_safe(&gb_cmo_base, bkt, tmp, k)
+		gb_cmo_free_key(k);
+	gb_cmo_base.any_mask = false;
 }

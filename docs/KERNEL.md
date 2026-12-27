@@ -157,6 +157,28 @@ of the device's interfaces and its registry key come from it.
 - Kernel handles of any type duplicate through the kernel's object manager
   (`GB_HANDLE_OP_DUPLICATE`), out of the calling process or another one.
 
+### Transactions
+
+A transaction (`nt_tm.c`) bundles changes to the registry: nobody else sees them before the commit, and
+all of them take effect or none. Windows' package manager, the search service and the task scheduler rely
+on it. The rules are measured on Windows 11, and `samples/transactions` checks them.
+
+- There are full transactions (`NtCreateTransaction`: an id, a time limit, a description, and an end to wait
+  for) and light ones for the registry only (`NtCreateRegistryTransaction`). Keys work the same in both.
+- What a transaction changes is in a layer of its own above the registry's changes (`cm_overlay.c`). A key
+  handle that was opened in a transaction finds keys there first, and so do handles opened below it. The rest
+  is what everybody sees, at that moment. The layer also keeps the changes in order; the commit repeats them.
+- Conflicts are per key. A change made outside takes place and ends each transaction that has changed the same
+  key (its values, its security, or by deleting it). A transaction that wants to change a key another one has
+  changed is refused. New subkeys are in nobody's way, but the same one can only be created once.
+- A transaction also ends when its last handle is closed or its time is over. Handles to its keys are dead
+  after the end.
+- A commit is one record in the journal or in the log of a hive. When the machine stops while it is written,
+  none of the changes counts, and the rest of the record is cut off at the next start.
+- Unloading a hive ends the transactions that changed it.
+- Not done: files take no part in transactions, and there are no transaction managers, resource managers and
+  enlistments, with which programs would take part themselves.
+
 ### K2: the dispatcher
 
 - `nt_ke.c` implements the NT kernel dispatcher: wait blocks linked directly onto each

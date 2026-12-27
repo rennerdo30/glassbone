@@ -29,6 +29,7 @@
 #include "nt_se.h"
 #include "nt_exports.h"
 #include "nt_services.h"
+#include "nt_tm.h"
 #include "nt_win32k_exports.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
@@ -338,7 +339,8 @@ static bool ke_obj_is_waitable(PVOID object)
 	       t == gb_alpc_port_type ||
 	       t == gb_ob_session_type ||
 	       gb_ps_is_process(object) ||
-	       gb_ps_is_thread(object);
+	       gb_ps_is_thread(object) ||
+	       gb_tm_is_transaction(object);
 }
 
 static NTSTATUS ke_ref_typed(u64 handle_val, POBJECT_TYPE type, ACCESS_MASK needed, PVOID *out)
