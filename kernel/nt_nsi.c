@@ -12,6 +12,8 @@
  * the service "nsi", and the service registers here. It gets one call for each entry that came, went or
  * changed, and passes it on.
  *
+ * An echo request is an entry that a program adds to a table (nt_icmp.c).
+ *
  * Not done: changes to the network, neighbours, open connections, and the smaller structures of 32-bit
  * programs.
  */
@@ -25,6 +27,7 @@
 #include <net/ipv6.h>
 #include "nt_afd.h"
 #include "nt_exports.h"
+#include "nt_icmp.h"
 #include "nt_lrpc.h"
 #include "nt_netinfo.h"
 #include "nt_nsi.h"
@@ -666,6 +669,9 @@ static const struct module_id any_module = {
 	.guid = { 0xeb004a00U, 0x9b1a, 0x11d4, { 0x91, 0x23, 0x00, 0x50, 0x04, 0x77, 0x59, 0xbc } },
 };
 
+#define TABLE_ECHOES          4U /* of IPv4 and IPv6 */
+#define ACTION_ADD            6U
+#define ACTION_REMOVE         7U
 #define TABLE_CONNECTIONS_ALL 3U /* with the listeners */
 #define TABLE_CONNECTIONS     4U
 #define TABLE_LISTENERS       5U
@@ -728,6 +734,10 @@ struct row_request {
 	struct question about;
 	struct part_request part[PARTS];
 };
+struct set_request {
+	struct question about;
+	struct part_request key, value;
+};
 struct value_request {
 	struct question about;
 	struct part_request key;
@@ -739,6 +749,7 @@ struct value_request {
 #define QUESTION_FORM "ppppdd"
 #define PART_FORM     "pdx"
 #define ROW_FORM      QUESTION_FORM PART_FORM PART_FORM PART_FORM PART_FORM
+#define SET_FORM      QUESTION_FORM PART_FORM PART_FORM
 #define LIST_FORM     ROW_FORM "p"
 #define VALUE_FORM    QUESTION_FORM PART_FORM "ppdd"
 #define WAIT_FORM     "ppppp"
@@ -1361,9 +1372,9 @@ static void put_bytes(struct gb_ndr *ndr, const void *data, u32 size)
 	gb_ndr_put(ndr, data, size, 1);
 }
 
-/* @part, @offset, @size: what of the row has changed */
-static NTSTATUS tell(const struct table *table, const struct row *row, enum change change, enum part part, u32 offset,
-		     u32 size)
+/* telling_lock held. @kind, @offset, @value, @size: what of the entry has changed; the parts count without the key */
+static NTSTATUS tell_entry(u8 module, u32 number, const void *key, u32 key_size, enum change change, u16 kind, u32 offset,
+			   const void *value, u32 size)
 {
 	struct gb_ndr *ndr = kzalloc(sizeof(*ndr), GFP_KERNEL);
 	NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
@@ -1375,23 +1386,23 @@ static NTSTATUS tell(const struct table *table, const struct row *row, enum chan
 	/* the table */
 	gb_ndr_put32(ndr, 0);
 	gb_ndr_put32(ndr, GB_NDR_POINTER);
-	gb_ndr_put32(ndr, table->number);
+	gb_ndr_put32(ndr, number);
 	gb_ndr_put16(ndr, any_module.length);
 	gb_ndr_put16(ndr, (u16)any_module.type);
 	gb_ndr_put16(ndr, (u16)any_module.type);
-	gb_ndr_put32(ndr, any_module.guid.Data1 | table->module);
+	gb_ndr_put32(ndr, any_module.guid.Data1 | module);
 	gb_ndr_put(ndr, &any_module.guid.Data2, sizeof(GUID) - offsetof(GUID, Data2), 1);
 	/* the key of the entry */
 	gb_ndr_put32(ndr, GB_NDR_POINTER);
-	gb_ndr_put32(ndr, table->sizes[KEY]);
-	put_bytes(ndr, row->part[KEY], table->sizes[KEY]);
-	/* its new value; the service counts the parts without the key */
-	gb_ndr_put16(ndr, size ? (u16)(part - RW) : 0);
+	gb_ndr_put32(ndr, key_size);
+	put_bytes(ndr, key, key_size);
+	/* its new value */
+	gb_ndr_put16(ndr, size ? kind : 0);
 	gb_ndr_put32(ndr, size ? GB_NDR_POINTER : 0);
 	gb_ndr_put32(ndr, size);
 	gb_ndr_put32(ndr, offset);
 	if (size)
-		put_bytes(ndr, row->part[part] + offset, size);
+		put_bytes(ndr, value, size);
 	gb_ndr_put32(ndr, COMPARTMENT);
 	gb_ndr_put16(ndr, (u16)change);
 
@@ -1409,6 +1420,14 @@ static NTSTATUS tell(const struct table *table, const struct row *row, enum chan
 		pr_warn_ratelimited("glassbone[nsi]: the service did not take a change: 0x%08x, %u\n", (u32)st, refused);
 	kfree(ndr);
 	return st;
+}
+
+/* @part, @offset, @size: what of the row has changed */
+static NTSTATUS tell(const struct table *table, const struct row *row, enum change change, enum part part, u32 offset,
+		     u32 size)
+{
+	return tell_entry(table->module, table->number, row->part[KEY], table->sizes[KEY], change, (u16)(part - RW), offset,
+			  row->part[part] + offset, size);
 }
 
 static NTSTATUS tell_differences(const struct table *table, const struct row *before, const struct row *now)
@@ -1461,14 +1480,14 @@ out:
 	return st;
 }
 
-static bool is_registered(const struct table *table)
+static bool is_registered(u8 module, u32 table)
 {
 	struct registration *r;
 	bool found = false;
 
 	mutex_lock(&waiting_lock);
 	list_for_each_entry(r, &registrations, node)
-		found |= r->module == table->module && r->table == table->number;
+		found |= r->module == module && r->table == table;
 	mutex_unlock(&waiting_lock);
 	return found;
 }
@@ -1509,7 +1528,7 @@ static void tell_changes(struct work_struct *work)
 	if (told_any && !gb_net_read(&now, GB_NET_ALL)) {
 		forget_progress(&now);
 		for (i = 0; i < ARRAY_SIZE(tables) && NT_SUCCESS(st); i++)
-			if (tables[i].source != NOTHING && is_registered(&tables[i]))
+			if (tables[i].source != NOTHING && is_registered(tables[i].module, tables[i].number))
 				st = tell_table(&tables[i], &now);
 		gb_net_free(&told);
 		told = now;
@@ -1521,6 +1540,42 @@ static DECLARE_WORK(telling_work, tell_changes);
 /* ---- Waiting for a change ---- */
 
 /* Ends the waits in the list. */
+void gb_nsi_tell_echo(bool v6, const u8 *key, const void *answer, u32 size)
+{
+	const u8 module = v6 ? IPV6 : IPV4;
+
+	if (!is_registered(module, TABLE_ECHOES))
+		return;
+	mutex_lock(&telling_lock);
+	tell_entry(module, TABLE_ECHOES, key, GB_ECHO_KEY_SIZE, ENTRY_CHANGED, DYNAMIC - RW, 0, answer, size);
+	mutex_unlock(&telling_lock);
+}
+
+/* A program adds an entry to a table, or takes one away. It may do so with echo requests only. */
+static NTSTATUS answer_set_row(u64 in, u32 in_size)
+{
+	struct set_request ask;
+	u8 module;
+	NTSTATUS st;
+
+	st = read_request(&ask, sizeof(ask), in, in_size, SET_FORM);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = read_module_id(ask.about.module, &module);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (ask.about.table != TABLE_ECHOES || (module != IPV4 && module != IPV6))
+		return STATUS_ACCESS_DENIED;
+	switch (ask.about.action) {
+	case ACTION_ADD:
+		return gb_echo_start(module == IPV6, ask.key.data, ask.key.size, ask.value.data, ask.value.size);
+	case ACTION_REMOVE:
+		return gb_echo_cancel(ask.key.data, ask.key.size);
+	default:
+		return STATUS_INVALID_PARAMETER;
+	}
+}
+
 static void end_waits(struct list_head *over, NTSTATUS status)
 {
 	struct waiting *w, *next;
@@ -1756,6 +1811,7 @@ NTSTATUS gb_nsi_ioctl(PVOID file, u32 code, u64 in, u32 in_size, u64 out, u32 ou
 	BUILD_BUG_ON(sizeof(struct list_request) != 0x70 || sizeof(struct row_request) != 0x68);
 	BUILD_BUG_ON(sizeof(struct way4_key) != 0x20 || sizeof(struct way6_key) != 0x38);
 	BUILD_BUG_ON(sizeof(struct way4) != 0x68 || sizeof(struct way6) != 0x98);
+	BUILD_BUG_ON(sizeof(struct set_request) != 0x48);
 	BUILD_BUG_ON(sizeof(struct value_request) != 0x50 || sizeof(struct wait_request) != 0x28);
 	BUILD_BUG_ON(sizeof(struct registration_request) != 0x48 || sizeof(struct deregistration_request) != 0x28);
 	BUILD_BUG_ON(sizeof(struct connection_dynamic) != 24 || sizeof(struct connection_static) != 32);
@@ -1771,8 +1827,9 @@ NTSTATUS gb_nsi_ioctl(PVOID file, u32 code, u64 in, u32 in_size, u64 out, u32 ou
 		return answer_row(in, in_size, used);
 	case IOCTL_GET_PARAMETER:
 		return answer_value(in, in_size, used);
-	case IOCTL_SET_PARAMETER:
 	case IOCTL_SET_ROW:
+		return answer_set_row(in, in_size);
+	case IOCTL_SET_PARAMETER:
 		return STATUS_ACCESS_DENIED;
 	case IOCTL_REGISTER:
 		return answer_registration(file, in, in_size, used);

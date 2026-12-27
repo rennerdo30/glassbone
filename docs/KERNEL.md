@@ -435,6 +435,10 @@ the moment of the question. The layouts and the refusals are measured on Windows
   may register with the device. For each entry that came, went or changed, the kernel calls the service, which
   tells the programs. What changed comes from comparing the network with how it was the last time; counters
   and lifetimes that run down are no change. `samples/network_changes` plays the service.
+- An echo request, as `ping` makes it, is an entry that a program adds to table 4 of an ip module (`nt_icmp.c`). The
+  kernel sends it with a raw socket of its own and puts the data that comes back into the program's buffer. All the
+  rest, or the error of a router, is a change of that entry, which the service `nsi` passes on. Options of IPv4
+  packets (`ping -r`) are not done.
 - These calls are local RPC (`nt_lrpc.c`, on Windows `msrpc.sys`): the kernel asks the endpoint mapper for
   the port of an interface, connects, binds, and sends its parameters in NDR. The layouts are measured
   between `rpcrt4` and `rpcrt4` on Windows 11. Parameters and answers have to fit into one message.

@@ -14,6 +14,8 @@ bool gb_nsi_waits(u32 code);
 bool gb_nsi_cancels(u32 code);
 NTSTATUS gb_nsi_wait(PVOID file, u64 in, u32 in_size, gb_lock_done_fn done, void *context);
 unsigned int gb_nsi_cancel(PVOID file, gb_lock_match_fn match, void *arg);
+/* The answer to an echo request (nt_icmp.c): a changed entry, whose key the program had chosen */
+void gb_nsi_tell_echo(bool v6, const u8 *key, const void *answer, u32 size);
 /* Ends all that a file waits for and is registered for. */
 void gb_nsi_close(PVOID file);
 void gb_nsi_exit(void);

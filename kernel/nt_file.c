@@ -64,6 +64,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #include "nt_ps.h"
 #include "nt_iocp.h"
 #include "nt_exports.h"
+#include "nt_icmp.h"
 #include "nt_nsi.h"
 #include "nt_pipe.h"
 #include "nt_services.h"
@@ -10364,7 +10365,7 @@ int gb_file_init(void)
 	gb_lock_init();
 	gb_host_register_builtin_fs_driver("Mup");
 	gb_host_register_builtin_driver("nsiproxy"); /* \Device\Nsi, see nt_nsi.c */
-	if (gb_pipe_init())
+	if (gb_pipe_init() || gb_echo_init())
 		return -ENOMEM;
 	return gb_afd_init();
 }
@@ -10374,6 +10375,7 @@ void gb_file_exit(void)
 	gb_dirindex_forget();
 	gb_parked_requests_sweep();
 	gb_pipe_exit();
+	gb_echo_exit();
 	gb_nsi_exit();
 	gb_lock_exit();
 	gb_pagefile_exit();
