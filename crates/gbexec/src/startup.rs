@@ -4,10 +4,15 @@
 
 use crate::nt_syscalls::{NT_STDERR_HANDLE, NT_STDIN_HANDLE, NT_STDOUT_HANDLE};
 
-const STRINGS64: [usize; 6] = [0x38, 0x50, 0x60, 0x70, 0xb0, 0xc0];
-const STRINGS32: [usize; 6] = [0x24, 0x30, 0x38, 0x40, 0x70, 0x78];
+/// `CurrentDirectory`, `DllPath`, `ImagePathName`, `CommandLine`, `WindowTitle`, `DesktopInfo`, `ShellInfo`
+pub const STRINGS64: [usize; 7] = [0x38, 0x50, 0x60, 0x70, 0xb0, 0xc0, 0xd0];
+const STRINGS32: [usize; 7] = [0x24, 0x30, 0x38, 0x40, 0x70, 0x78, 0x80];
+pub const RUNTIME_DATA64: usize = 0xe0;
+const RUNTIME_DATA32: usize = 0x88;
 const HEADER: usize = 0x1000;
-pub const CAPACITY: usize = HEADER + STRINGS64.len() * 65536;
+/// The current folder may change to any other of up to 260 characters without a new buffer.
+const FOLDER_ROOM: usize = 520;
+pub const CAPACITY: usize = HEADER + (STRINGS64.len() + 1) * 65536;
 const STARTF_USESTDHANDLES: u32 = 0x100;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -16,11 +21,36 @@ pub struct Parameters {
     handles: [u8; 0x30],
     // StartingX through ShowWindowFlags, inclusive.
     window: [u8; 0x24],
-    strings: [Vec<u16>; 6],
+    strings: [Vec<u16>; 7],
+    // What the C runtime of the creator says to that of the child: the files it hands down.
+    runtime: Vec<u8>,
 }
 
 fn put32(out: &mut [u8], off: usize, v: u32) {
     out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Writes a `UNICODE_STRING` whose text is at `cursor` of the same block.
+fn put_string(
+    out: &mut [u8],
+    off: usize,
+    len: usize,
+    room: usize,
+    cursor: usize,
+    wow: bool,
+) -> Result<(), &'static str> {
+    let addr = out.as_ptr() as usize + cursor;
+    let len = u16::try_from(len).map_err(|_| "process string too long")?;
+    let room = u16::try_from(room).map_err(|_| "process string too long")?;
+    out[off..off + 2].copy_from_slice(&len.to_le_bytes());
+    out[off + 2..off + 4].copy_from_slice(&room.to_le_bytes());
+    if wow {
+        let addr = u32::try_from(addr).map_err(|_| "WoW64 parameters above 4 GiB")?;
+        put32(out, off + 4, addr);
+    } else {
+        out[off + 8..off + 16].copy_from_slice(&(addr as u64).to_le_bytes());
+    }
+    Ok(())
 }
 
 impl Parameters {
@@ -44,12 +74,14 @@ impl Parameters {
                 command,
                 image,
                 desktop,
+                "",
             ]
             .map(|s| s.encode_utf16().collect()),
+            Vec::new(),
         )
     }
 
-    pub fn capture(params: &[u8], strings: [Vec<u16>; 6]) -> Self {
+    pub fn capture(params: &[u8], strings: [Vec<u16>; 7], runtime: Vec<u8>) -> Self {
         let mut handles: [u8; 0x30] = params[8..0x38].try_into().unwrap();
         handles[0] |= 1; // RTL_USER_PROC_PARAMS_NORMALIZED after relocation
         handles[0x14..0x18].fill(0); // ABI padding
@@ -57,6 +89,7 @@ impl Parameters {
             handles,
             window: params[0x88..0xac].try_into().unwrap(),
             strings,
+            runtime,
         }
     }
 
@@ -70,6 +103,9 @@ impl Parameters {
             data.extend_from_slice(&(s.len() as u16).to_le_bytes());
             data.extend(s.iter().flat_map(|w| w.to_le_bytes()));
         }
+        let len = u16::try_from(self.runtime.len()).map_err(|_| "runtime data too long")?;
+        data.extend_from_slice(&len.to_le_bytes());
+        data.extend_from_slice(&self.runtime);
         Ok(data)
     }
 
@@ -93,13 +129,15 @@ impl Parameters {
             );
             data = rest;
         }
-        if !data.is_empty() || (handles[0] & 1) == 0 {
+        let (n, runtime) = data.split_at_checked(2)?;
+        if runtime.len() != usize::from(u16::from_le_bytes([n[0], n[1]])) || (handles[0] & 1) == 0 {
             return None;
         }
         Some(Self {
             handles: handles.try_into().ok()?,
             window: window.try_into().ok()?,
             strings,
+            runtime: runtime.to_vec(),
         })
     }
 
@@ -122,7 +160,6 @@ impl Parameters {
         if out.len() < CAPACITY {
             return Err("short process parameter block");
         }
-        let base = out.as_ptr() as usize;
         let offsets = if wow {
             out[8..0x10].copy_from_slice(&self.handles[..8]);
             for (dst, src) in [
@@ -142,8 +179,9 @@ impl Parameters {
             STRINGS64
         };
         let mut cursor = HEADER;
-        for (off, s) in offsets.into_iter().zip(&self.strings) {
-            if s.is_empty() {
+        for (i, (off, s)) in offsets.into_iter().zip(&self.strings).enumerate() {
+            let least = if i == 0 { FOLDER_ROOM } else { 0 };
+            if s.is_empty() && least == 0 {
                 continue;
             }
             let len = s
@@ -151,18 +189,8 @@ impl Parameters {
                 .checked_mul(2)
                 .filter(|n| *n <= 65532)
                 .ok_or("process string too long")?;
-            out[off..off + 2].copy_from_slice(&(len as u16).to_le_bytes());
-            out[off + 2..off + 4].copy_from_slice(&((len + 2) as u16).to_le_bytes());
-            let addr = base + cursor;
-            if wow {
-                put32(
-                    out,
-                    off + 4,
-                    u32::try_from(addr).map_err(|_| "WoW64 parameters above 4 GiB")?,
-                );
-            } else {
-                out[off + 8..off + 16].copy_from_slice(&(addr as u64).to_le_bytes());
-            }
+            let room = least.max(len + 2);
+            put_string(out, off, len, room, cursor, wow)?;
             for (word, value) in out[cursor..cursor + len]
                 .as_chunks_mut::<2>()
                 .0
@@ -171,8 +199,15 @@ impl Parameters {
             {
                 word.copy_from_slice(&value.to_le_bytes());
             }
-            out[cursor + len..cursor + len + 2].fill(0);
-            cursor = (cursor + len + 9) & !7;
+            out[cursor + len..cursor + room].fill(0);
+            cursor = (cursor + room).next_multiple_of(8);
+        }
+        if !self.runtime.is_empty() {
+            let len = self.runtime.len();
+            let off = if wow { RUNTIME_DATA32 } else { RUNTIME_DATA64 };
+            put_string(out, off, len, len, cursor, wow)?;
+            out[cursor..cursor + len].copy_from_slice(&self.runtime);
+            cursor = (cursor + len).next_multiple_of(8);
         }
         put32(out, 0, cursor as u32);
         put32(out, 4, cursor as u32);
@@ -201,6 +236,24 @@ mod tests {
         assert!(title >= cmd + 60002);
         assert_eq!(&block[cmd + 60000..cmd + 60002], &[0, 0]);
         assert_eq!(&block[title..title + 4], b"a\0p\0");
+    }
+
+    #[test]
+    fn the_current_folder_has_room_for_any_other_and_runtime_data_is_handed_down() {
+        let mut p = Parameters::launcher("C:\\", "app.exe", "app", "", false);
+        p.runtime = vec![1, 0, 0, 0, 7]; // an odd number of bytes is usual
+        let mut block = vec![0; CAPACITY];
+        let p = Parameters::decode(&p.encode().unwrap()).unwrap();
+        p.populate(&mut block, false).unwrap();
+        let word = |off: usize| usize::from(u16::from_le_bytes([block[off], block[off + 1]]));
+        let at = |off: usize| {
+            u64::from_le_bytes(block[off..off + 8].try_into().unwrap()) as usize
+                - block.as_ptr() as usize
+        };
+        assert_eq!((word(0x38), word(0x3a)), (6, 520));
+        assert!(at(0x58) >= at(0x40) + 520);
+        assert_eq!((word(0xe0), word(0xe2)), (5, 5));
+        assert_eq!(&block[at(0xe8)..at(0xe8) + 5], &[1, 0, 0, 0, 7]);
     }
 
     #[test]

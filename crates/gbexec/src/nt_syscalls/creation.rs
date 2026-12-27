@@ -880,7 +880,7 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     let mut captured = None;
     let mut env = None;
     if a[8] != 0 {
-        let params = read::<0xd0>(a[8])?;
+        let params = read::<0xf0>(a[8])?;
         if attr.image.is_empty() {
             attr.image = parameters_string(&params, 0x60)?;
         }
@@ -889,7 +889,7 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
         // Rebase all strings in the child. Do not carry over any parent
         // addresses, including CurrentDirectory.Handle and environment data.
         let mut fields = std::array::from_fn(|_| Vec::new());
-        for (dest, off) in fields.iter_mut().zip([0x38, 0x50, 0x60, 0x70, 0xb0, 0xc0]) {
+        for (dest, off) in fields.iter_mut().zip(crate::startup::STRINGS64) {
             let n = u16::from_le_bytes([params[off], params[off + 1]]) as usize;
             let capacity = u16::from_le_bytes([params[off + 2], params[off + 3]]) as usize;
             if n > capacity || !n.is_multiple_of(2) {
@@ -900,8 +900,19 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
                 transfer(word(&params, off + 8), dest.as_mut_ptr() as u64, n, false)?;
             }
         }
+        let at = crate::startup::RUNTIME_DATA64;
+        let mut runtime = vec![0u8; usize::from(u16::from_le_bytes([params[at], params[at + 1]]))];
+        if !runtime.is_empty() {
+            let len = runtime.len();
+            transfer(
+                word(&params, at + 8),
+                runtime.as_mut_ptr() as u64,
+                len,
+                false,
+            )?;
+        }
         captured = Some(
-            crate::startup::Parameters::capture(&params, fields)
+            crate::startup::Parameters::capture(&params, fields, runtime)
                 .encode()
                 .map_err(|_| STATUS_INVALID_PARAMETER)?,
         );
