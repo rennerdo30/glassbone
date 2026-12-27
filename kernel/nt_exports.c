@@ -62,6 +62,7 @@
 #include "seh.h"
 #include "nt_ob.h"
 #include "nt_se.h"
+#include "nt_volume.h"
 #include "nt_wnf.h"
 #include "nt_power.h"
 #include "nt_iocp.h"
@@ -465,6 +466,30 @@ static size_t gb_snapshot_notifies(struct gb_notify_snap *out, size_t max_n,
 	return n;
 }
 
+#define GB_READ_ATTRIBUTES    0x80U
+#define GB_SHARE_ALL          7U
+#define GB_DISPOSITION_OPEN   1U
+#define GB_OPEN_REPARSE_POINT 0x00200000U
+
+/* The File object of a program that starts, referenced, or NULL */
+static PVOID gb_image_file_object(PUNICODE_STRING path)
+{
+	OBJECT_ATTRIBUTES oa = {
+		.Length = sizeof(oa), .ObjectName = path, .Attributes = GB_OBJ_CASE_INSENSITIVE | GB_OBJ_KERNEL_HANDLE,
+	};
+	IO_STATUS_BLOCK iosb;
+	PVOID file = NULL;
+	HANDLE h;
+
+	if (!NT_SUCCESS(gb_file_create_kernel(&h, GB_READ_ATTRIBUTES, &oa, &iosb, 0, GB_SHARE_ALL,
+					      GB_DISPOSITION_OPEN, 0)))
+		return NULL;
+	if (!NT_SUCCESS(gb_ob_reference_by_handle(h, gb_io_file_object_type, &file, NULL)))
+		file = NULL;
+	gb_ob_close_handle(h);
+	return file;
+}
+
 int gb_nt_register_process(struct file *owner, const struct gb_register_process *req, u64 *cookie)
 {
 	struct gb_win_proc *wp, *old;
@@ -617,7 +642,8 @@ int gb_nt_register_process(struct file *owner, const struct gb_register_process 
 	n_img = gb_snapshot_notifies(snaps, ARRAY_SIZE(snaps), false, true);
 	if (n_img > 0 && req->image_base != 0) {
 		UNICODE_STRING img_u;
-		IMAGE_INFO iinfo;
+		/* Drivers go from the inner structure to the outer one, which names the file. */
+		IMAGE_INFO_EX image = { .Size = sizeof(image) };
 		size_t img_chars = strlen(req->image_path);
 
 		if (!img_w) {
@@ -630,9 +656,10 @@ int gb_nt_register_process(struct file *owner, const struct gb_register_process 
 			img_u.MaximumLength = (USHORT)((img_chars + 1) * sizeof(WCHAR));
 			img_u.Buffer = img_w;
 
-			memset(&iinfo, 0, sizeof(iinfo));
-			iinfo.ImageBase = (PVOID)(uintptr_t)req->image_base;
-			iinfo.ImageSize = (SIZE_T)req->image_size;
+			image.ImageInfo.Properties = IMAGE_ADDRESSING_MODE_64BIT | IMAGE_INFO_EXTENDED;
+			image.ImageInfo.ImageBase = (PVOID)(uintptr_t)req->image_base;
+			image.ImageInfo.ImageSize = (SIZE_T)req->image_size;
+			image.FileObject = gb_image_file_object(&img_u);
 
 			for (i = 0; i < n_img; i++) {
 				if (unlikely(gb_trace_nt))
@@ -643,8 +670,10 @@ int gb_nt_register_process(struct file *owner, const struct gb_register_process 
 				gb_win64_call3(snaps[i].routine,
 					       (u64)(uintptr_t)&img_u,
 					       (u64)(uintptr_t)gb_ps_encode_cid(tgid),
-					       (u64)(uintptr_t)&iinfo);
+					       (u64)(uintptr_t)&image.ImageInfo);
 			}
+			if (image.FileObject)
+				gb_ob_dereference(image.FileObject);
 		}
 	}
 	up_read(&gb_notify_exec_rwsem);
@@ -7892,6 +7921,11 @@ static void NTAPI nt_IoCompleteRequest(PIRP irp, CCHAR priority_boost)
 		nt_KeSetEvent(irp->UserEvent, 0, 0);
 }
 
+void gb_nt_complete_irp(PIRP irp)
+{
+	nt_IoCompleteRequest(irp, IO_NO_INCREMENT);
+}
+
 void gb_nt_complete_request(PIRP irp, CCHAR priority_boost)
 {
 	nt_IoCompleteRequest(irp, priority_boost);
@@ -8097,15 +8131,29 @@ void gb_dev_iface_unregister_pdo(PDEVICE_OBJECT pdo)
 	gb_pnp_props_remove_pdo(pdo);
 }
 
+/* The File keeps the device. The caller owns a reference to the File. */
+NTSTATUS gb_nt_open_device(const char *name, ACCESS_MASK access, PVOID *out_file, PDEVICE_OBJECT *out_device)
+{
+	PDEVICE_OBJECT top;
+	PVOID file;
+	NTSTATUS st = gb_open_driver_file(name, access, 3, 0, 1, 0, &file, &top);
+
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_create_driver_file(top, file, NULL);
+	if (NT_SUCCESS(st)) {
+		*out_file = file;
+		*out_device = top;
+	}
+	return st;
+}
+
 static NTSTATUS NTAPI nt_IoGetDeviceObjectPointer(PUNICODE_STRING obj_name,
 						  ACCESS_MASK desired_access,
 						  PVOID *out_file_obj,
 						  PDEVICE_OBJECT *out_dev_obj)
 {
 	char name_a[GLASSBONE_MAX_NAME];
-	PDEVICE_OBJECT top;
-	PVOID file;
-	NTSTATUS st;
 
 	if (!obj_name || !out_dev_obj || !out_file_obj)
 		return STATUS_INVALID_PARAMETER;
@@ -8113,15 +8161,7 @@ static NTSTATUS NTAPI nt_IoGetDeviceObjectPointer(PUNICODE_STRING obj_name,
 	*out_dev_obj = NULL;
 	if (gb_utf16_to_ascii(obj_name, name_a, sizeof(name_a)) <= 0)
 		return STATUS_OBJECT_NAME_NOT_FOUND;
-	st = gb_open_driver_file(name_a, desired_access, 3, 0, 1, 0, &file, &top);
-	if (!NT_SUCCESS(st))
-		return st;
-	st = gb_create_driver_file(top, file, NULL);
-	if (NT_SUCCESS(st)) {
-		*out_file_obj = file;
-		*out_dev_obj = top;
-	}
-	return st;
+	return gb_nt_open_device(name_a, desired_access, out_file_obj, out_dev_obj);
 }
 
 static NTSTATUS NTAPI nt_IoValidateDeviceIoControlAccess(PIRP irp, ULONG required_access)
@@ -9400,6 +9440,51 @@ static int NTAPI nt_snwprintf_s(WCHAR *buf, SIZE_T buf_elems, SIZE_T count, cons
 	n = nt_vsnwprintf_s(buf, buf_elems, count, fmt, ap);
 	__builtin_ms_va_end(ap);
 	return n;
+}
+
+#define GB_SCAN_FIELDS 8U
+#define GB_SCAN_CHARS  256U
+
+/* Numbers only. Text fields would come with a size for each buffer. */
+static int NTAPI nt_swscanf_s(const WCHAR *text, const WCHAR *fmt, ...)
+{
+	char ascii[GB_SCAN_CHARS], format[GB_SCAN_CHARS];
+	void *out[GB_SCAN_FIELDS] = {};
+	__builtin_ms_va_list ap;
+	size_t i, n = 0, fields = 0;
+
+	if (!text || !fmt)
+		return -1;
+	for (i = 0; text[i] && i < sizeof(ascii) - 1; i++)
+		ascii[i] = text[i] < 0x80U ? (char)text[i] : '?';
+	ascii[i] = '\0';
+	for (i = 0; fmt[i]; i++) {
+		if (n + 3 > sizeof(format) || fmt[i] >= 0x80U)
+			return -1;
+		if (fmt[i] == 'I' && fmt[i + 1] == '3' && fmt[i + 2] == '2') {
+			i += 2;
+			continue;
+		}
+		if (fmt[i] == 'I' && fmt[i + 1] == '6' && fmt[i + 2] == '4') {
+			format[n++] = 'l';
+			format[n++] = 'l';
+			i += 2;
+			continue;
+		}
+		if (fmt[i] == '%' && fmt[i + 1] != '*' && fmt[i + 1] != '%')
+			fields++;
+		else if (fmt[i] == 's' || fmt[i] == 'c' || fmt[i] == '[')
+			return -1;
+		format[n++] = (char)fmt[i];
+	}
+	format[n] = '\0';
+	if (fields > GB_SCAN_FIELDS)
+		return -1;
+	__builtin_ms_va_start(ap, fmt);
+	for (i = 0; i < fields; i++)
+		out[i] = __builtin_va_arg(ap, void *);
+	__builtin_ms_va_end(ap);
+	return sscanf(ascii, format, out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]);
 }
 
 static int NTAPI nt_sprintf_s(char *buf, SIZE_T buf_sz, const char *fmt, ...)
@@ -11215,6 +11300,18 @@ static ULONG NTAPI nt_IoCancelIrp(PIRP irp)
 	return 1;
 }
 
+/*
+ * METHOD_NEITHER from a program: the driver reads and writes the program's memory itself. Only then
+ * does a wrong pointer end in the driver's exception handler. That includes a null pointer.
+ */
+static bool gb_irp_has_user_memory(const IRP *irp, const IO_STACK_LOCATION *sl)
+{
+	const uintptr_t in = (uintptr_t)sl->Parameters.DeviceIoControl.Type3InputBuffer;
+
+	return irp->RequestorMode == UserMode && sl->MajorFunction == IRP_MJ_DEVICE_CONTROL &&
+	       (sl->Parameters.DeviceIoControl.IoControlCode & 3U) == 3U && in < TASK_SIZE_MAX;
+}
+
 static NTSTATUS NTAPI nt_IofCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp)
 {
 	PIO_STACK_LOCATION sl;
@@ -11245,9 +11342,13 @@ static NTSTATUS NTAPI nt_IofCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp)
 
 		if (switch_mode)
 			prev_mode = gb_ps_set_previous_mode(KernelMode);
-		st = (NTSTATUS)gb_win64_call2(fn,
-					      (u64)(uintptr_t)dev_obj,
-					      (u64)(uintptr_t)irp);
+		if (gb_irp_has_user_memory(irp, sl)) {
+			const u64 args[] = { (uintptr_t)dev_obj, (uintptr_t)irp };
+
+			st = (NTSTATUS)gb_win64_call_varargs_uac(fn, args, ARRAY_SIZE(args));
+		} else {
+			st = (NTSTATUS)gb_win64_call2(fn, (uintptr_t)dev_obj, (uintptr_t)irp);
+		}
 		if (switch_mode)
 			gb_ps_set_previous_mode(prev_mode);
 		gb_driver_scope_leave(&scope);
@@ -13570,9 +13671,6 @@ static NTSTATUS NTAPI nt_ZwWaitForSingleObject(HANDLE handle,
 #ifndef STATUS_VARIABLE_NOT_FOUND
 #define STATUS_VARIABLE_NOT_FOUND       ((NTSTATUS)0xC0000100U)
 #endif
-#ifndef STATUS_INVALID_IMAGE_FORMAT
-#define STATUS_INVALID_IMAGE_FORMAT     ((NTSTATUS)0xC000007BU)
-#endif
 #ifndef STATUS_NAME_TOO_LONG
 #endif
 #ifndef STATUS_FLT_NO_DEVICE_OBJECT
@@ -13686,38 +13784,55 @@ static const void *NTAPI nt_IoGetFileObjectGenericMapping(void)
 
 static NTSTATUS NTAPI nt_IoQueryFileDosDeviceName(PVOID file_obj, PUNICODE_STRING *out_name)
 {
+	static const char volume[] = "\\Device\\HarddiskVolume1";
+	static const char dos[] = "\\??\\";
 	PUNICODE_STRING ustr;
-	WCHAR *buf;
-	static const char fallback[] = "C:\\";
+	const char *path;
+	size_t cap;
+	char *name;
 	int n;
 
-	(void)file_obj;
-	if (!out_name)
+	if (!out_name || !file_obj)
 		return STATUS_INVALID_PARAMETER;
-	ustr = gb_pool_alloc_common(sizeof(UNICODE_STRING) + 16, 0x6E446F49U, true);
-	if (!ustr)
+	name = kmalloc(GLASSBONE_MAX_WIN_PATH, GFP_KERNEL);
+	if (!name)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	buf = (WCHAR *)(ustr + 1);
-	n = gb_ascii_to_utf16(fallback, buf, 8);
-	ustr->Buffer = buf;
-	ustr->Length = (USHORT)(n * sizeof(WCHAR));
-	ustr->MaximumLength = 16;
-	*out_name = ustr;
-	return STATUS_SUCCESS;
+	if (!gb_file_query_object_name(file_obj, name, GLASSBONE_MAX_WIN_PATH)) {
+		kfree(name);
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+	}
+	path = name;
+	if (!strncasecmp(path, volume, sizeof(volume) - 1))
+		path += sizeof(volume) - 1;
+	else if (!strncmp(path, dos, sizeof(dos) - 1))
+		path += sizeof(dos) - 1;
+	cap = strlen(path) + sizeof("C:");
+	ustr = gb_pool_alloc_common(sizeof(*ustr) + cap * sizeof(WCHAR), 0x6E446F49U, true);
+	if (ustr) {
+		ustr->Buffer = (WCHAR *)(ustr + 1);
+		n = path == name || *path != '\\' ? 0 : gb_ascii_to_utf16("C:", ustr->Buffer, cap);
+		n += gb_name_to_wide(path, strlen(path), ustr->Buffer + n, cap - n);
+		ustr->Length = (USHORT)(n * sizeof(WCHAR));
+		ustr->MaximumLength = (USHORT)(cap * sizeof(WCHAR));
+		*out_name = ustr;
+	}
+	kfree(name);
+	return ustr ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
 static NTSTATUS NTAPI nt_IoVolumeDeviceToDosName(PVOID vol_dev, PUNICODE_STRING dos_name)
 {
+	const char letter = gb_volume_letter(vol_dev);
+	const char drive[] = { letter ? letter : 'C', ':', '\0' };
 	WCHAR *buf;
 	int n;
 
-	(void)vol_dev;
 	if (!dos_name)
 		return STATUS_INVALID_PARAMETER;
 	buf = gb_pool_alloc_common(8, 0x64566F49U, true);
 	if (!buf)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	n = gb_ascii_to_utf16("C:", buf, 4);
+	n = gb_ascii_to_utf16(drive, buf, 4);
 	dos_name->Buffer = buf;
 	dos_name->Length = (USHORT)(n * sizeof(WCHAR));
 	dos_name->MaximumLength = 8;
@@ -22988,6 +23103,22 @@ static NTSTATUS NTAPI nt_ZwQueryFullAttributesFile(POBJECT_ATTRIBUTES oa, PVOID 
 	return st;
 }
 
+/* A question about a file that needs no handle */
+static NTSTATUS NTAPI nt_ZwQueryInformationByName(POBJECT_ATTRIBUTES oa, PIO_STATUS_BLOCK iosb, PVOID info,
+						  ULONG len, ULONG info_class)
+{
+	IO_STATUS_BLOCK opened = {};
+	HANDLE h = NULL;
+	NTSTATUS st = nt_ZwCreateFile(&h, GB_READ_ATTRIBUTES, oa, &opened, NULL, 0, GB_SHARE_ALL,
+				      GB_DISPOSITION_OPEN, GB_OPEN_REPARSE_POINT, NULL, 0);
+
+	if (!NT_SUCCESS(st))
+		return st;
+	st = nt_ZwQueryInformationFile(h, iosb, info, len, info_class);
+	nt_ZwClose(h);
+	return st;
+}
+
 static NTSTATUS NTAPI nt_ZwDeleteFile(POBJECT_ATTRIBUTES oa)
 {
 	(void)oa;
@@ -25948,6 +26079,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "_snwprintf_s",                       (void *)nt_snwprintf_s },
 	{ "sprintf_s",                          (void *)nt_sprintf_s },
 	{ "swprintf_s",                         (void *)nt_swprintf_s },
+	{ "swscanf_s",                          (void *)nt_swscanf_s },
 	{ "bsearch",                            (void *)nt_bsearch },
 	{ "qsort",                              (void *)nt_qsort },
 
@@ -26736,6 +26868,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ZwOpenKeyEx",                        (void *)nt_ZwOpenKeyEx },
 	{ "NtOpenKeyEx",                        (void *)nt_ZwOpenKeyEx },
 	{ "ZwQueryAttributesFile",              (void *)nt_ZwQueryAttributesFile },
+	{ "ZwQueryInformationByName",           (void *)nt_ZwQueryInformationByName },
 	{ "ZwQueryFullAttributesFile",          (void *)nt_ZwQueryFullAttributesFile },
 	{ "ZwDeleteFile",                       (void *)nt_ZwDeleteFile },
 	{ "ZwCreateNamedPipeFile",              (void *)nt_ZwCreateNamedPipeFile },

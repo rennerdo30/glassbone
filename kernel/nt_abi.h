@@ -76,6 +76,7 @@ typedef union _LARGE_INTEGER {
 #define STATUS_NO_MORE_ENTRIES          ((NTSTATUS)0x8000001AL)
 #define STATUS_UNSUCCESSFUL             ((NTSTATUS)0xC0000001L)
 #define STATUS_NOT_IMPLEMENTED          ((NTSTATUS)0xC0000002L)
+#define STATUS_INVALID_IMAGE_FORMAT     ((NTSTATUS)0xC000007BU)
 #define STATUS_INVALID_INFO_CLASS       ((NTSTATUS)0xC0000003L)
 #define STATUS_INFO_LENGTH_MISMATCH     ((NTSTATUS)0xC0000004L)
 #define STATUS_ACCESS_VIOLATION         ((NTSTATUS)0xC0000005L)
@@ -780,6 +781,15 @@ typedef struct _IMAGE_INFO {
 	ULONG     ImageSectionNumber;
 	ULONG     _pad1;
 } IMAGE_INFO, *PIMAGE_INFO;
+
+#define IMAGE_ADDRESSING_MODE_64BIT 3U
+#define IMAGE_INFO_EXTENDED         0x400U /* in Properties: it is part of the structure below */
+
+typedef struct _IMAGE_INFO_EX {
+	SIZE_T     Size;
+	IMAGE_INFO ImageInfo;
+	PVOID      FileObject;
+} IMAGE_INFO_EX;
 
 typedef void (NTAPI *PLOAD_IMAGE_NOTIFY_ROUTINE)(
 	PUNICODE_STRING FullImageName,

@@ -157,6 +157,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtAssignProcessToJobObject", gb_svc_NtAssignProcessToJobObject },
 	{ "NtTerminateJobObject",       gb_svc_NtTerminateJobObject },
 	{ "NtIsProcessInJob",           gb_svc_NtIsProcessInJob },
+	{ "NtApphelpCacheControl",      gb_svc_NtApphelpCacheControl },
 	{ "NtQueryInformationJobObject", gb_svc_NtQueryInformationJobObject },
 	{ "NtSetInformationJobObject",  gb_svc_NtSetInformationJobObject },
 	{ "NtCreateWnfStateName",       gb_svc_NtCreateWnfStateName },

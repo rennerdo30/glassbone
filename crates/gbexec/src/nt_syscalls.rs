@@ -11681,7 +11681,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             STATUS_SUCCESS
         }
         "NtManageHotPatch" => STATUS_NOT_SUPPORTED,
-        "NtSetInformationKey" | "NtApphelpCacheControl" => STATUS_SUCCESS,
+        "NtSetInformationKey" => STATUS_SUCCESS,
+        "NtApphelpCacheControl" => crate::runtime::kernel_service(name)
+            .map_or(STATUS_NOT_IMPLEMENTED, |id| {
+                crate::runtime::kernel_service_call(id, args)
+            }),
         "NtPowerInformation" => {
             if let Some(id) = crate::runtime::kernel_service(name) {
                 return crate::runtime::kernel_service_call(id, args);

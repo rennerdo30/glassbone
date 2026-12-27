@@ -243,6 +243,19 @@ statuses and defaults were measured on Windows 11; `samples/job_services` tests 
 - Not done yet: the counters behind the wake channel stay 0, so nothing wakes a frozen app by
   itself. A socket call that waits while its program is frozen ends with `STATUS_CANCELLED`.
 
+#### Application compatibility cache
+
+`NtApphelpCacheControl` goes to the original `ahcache.sys`, as on Windows: `nt_ahc.c` opens
+`\Device\ahcache` and sends the caller's request on. `gbctl boot --drivers` starts the driver. It looks
+programs up in the compatibility database and maps the table of quirks into a process. No app from a
+package starts without that table.
+
+- The driver reads and writes the program's memory itself (`METHOD_NEITHER`). Such a request runs
+  with access to that memory, and a wrong pointer ends in the driver's exception handler.
+- Drivers find a file's volume in its File object (`nt_volume.c`) and its full name through
+  `IoQueryFileDosDeviceName`. Notifications about loaded images carry the File object as well.
+- Not done: the question for a hardware id (class 9) is refused.
+
 ### K4: security and tokens
 
 - `nt_se.c` registers the Object Manager `Token` type (`SeTokenObjectType`) with standard

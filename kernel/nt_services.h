@@ -180,6 +180,7 @@ NTSTATUS gb_svc_NtOpenJobObject(const u64 *a);
 NTSTATUS gb_svc_NtAssignProcessToJobObject(const u64 *a);
 NTSTATUS gb_svc_NtTerminateJobObject(const u64 *a);
 NTSTATUS gb_svc_NtIsProcessInJob(const u64 *a);
+NTSTATUS gb_svc_NtApphelpCacheControl(const u64 *a);
 NTSTATUS gb_svc_NtQueryInformationJobObject(const u64 *a);
 NTSTATUS gb_svc_NtSetInformationJobObject(const u64 *a);
 

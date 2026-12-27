@@ -94,6 +94,9 @@ int gb_ascii_to_utf16(const char *src, WCHAR *dst, size_t max_chars);
 
 /* Internal IRP helpers for Glassbone's Root PnP Manager */
 PIRP     gb_nt_alloc_irp(CCHAR stack_size);
+void     gb_nt_complete_irp(PIRP irp);
+/* Opens a driver's device for the kernel itself. The caller releases the File, which keeps the device. */
+NTSTATUS gb_nt_open_device(const char *name, ACCESS_MASK access, PVOID *out_file, PDEVICE_OBJECT *out_device);
 void     gb_nt_free_irp(PIRP irp);
 NTSTATUS gb_nt_call_driver(PDEVICE_OBJECT dev_obj, PIRP irp);
 void     gb_nt_complete_request(PIRP irp, CCHAR priority_boost);

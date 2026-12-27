@@ -4864,6 +4864,26 @@ static bool gb_rsrc_find_entry(const u8 *rsrc, u32 rsrc_sz, u32 dir_off, u64 id_
 	return false;
 }
 
+#define GB_RES_LEVELS   3U       /* type, name, language */
+#define GB_RES_AS_FILE  0x200U   /* mapped as a plain file, not as an image */
+
+/* ids: one for each level. For a plain file the caller maps an image after this answer. */
+static NTSTATUS NTAPI rt_LdrResFindResource(PVOID dll_handle, u64 type, u64 name, u64 lang,
+					    PVOID *out_addr, PSIZE_T out_sz, PVOID msg_buf,
+					    PSIZE_T msg_len, ULONG flags);
+static NTSTATUS NTAPI rt_LdrResSearchResource(PVOID dll_handle, const u64 *ids, ULONG count, ULONG flags,
+					      PVOID *out_addr, PSIZE_T out_sz, PVOID found_lang,
+					      PSIZE_T found_len)
+{
+	(void)found_lang;
+	(void)found_len;
+	if (!ids || count != GB_RES_LEVELS)
+		return STATUS_INVALID_PARAMETER;
+	if (flags & GB_RES_AS_FILE)
+		return STATUS_INVALID_IMAGE_FORMAT;
+	return rt_LdrResFindResource(dll_handle, ids[0], ids[1], ids[2], out_addr, out_sz, NULL, NULL, flags);
+}
+
 static NTSTATUS NTAPI rt_LdrResFindResource(PVOID dll_handle, u64 type, u64 name, u64 lang,
 					    PVOID *out_addr, PSIZE_T out_sz, PVOID msg_buf,
 					    PSIZE_T msg_len, ULONG flags)
@@ -5189,6 +5209,7 @@ static const struct nt_export_entry gb_win32k_rt_exports[] = {
 	{ "MmPrefetchVirtualAddresses",                (void *)rt_MmPrefetchVirtualAddresses },
 	{ "MmRotatePhysicalView",                      (void *)rt_MmRotatePhysicalView },
 	{ "LdrResFindResource",                        (void *)rt_LdrResFindResource },
+	{ "LdrResSearchResource",                      (void *)rt_LdrResSearchResource },
 	{ "LdrResFindResourceDirectory",               (void *)rt_LdrResFindResourceDirectory },
 };
 

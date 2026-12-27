@@ -55,6 +55,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 				  u64 out_ptr, u32 out_len, HANDLE ev_h, u64 apc_ctx,
 				  u64 iosb_ptr);
 #include "nt_ob.h"
+#include "nt_volume.h"
 #include "nt_se.h"
 #include "nt_ke.h"
 #include "nt_ps.h"
@@ -3506,6 +3507,14 @@ static void gb_file_name_of_disk(const struct gb_file *f, char *part, size_t cap
 	part[pos] = 0;
 }
 
+/* The drive of an NT path: "\\??\\Z:\\..." is on the Linux file system, all else on C:. */
+static char gb_file_drive_letter(const char *nt_path)
+{
+	const char *colon = strnchr(nt_path, sizeof("\\DosDevices\\C:"), ':');
+
+	return colon && colon > nt_path && toupper(colon[-1]) == 'Z' ? 'Z' : 'C';
+}
+
 /* FILE_OBJECT.FileName, and what FileNameInformation returns: the name on its volume. */
 static bool gb_file_set_name(struct gb_file *f, const char *nt_path)
 {
@@ -3520,6 +3529,8 @@ static bool gb_file_set_name(struct gb_file *f, const char *nt_path)
 	kfree(f->nt_name_w);
 	f->nt_name = name;
 	f->nt_name_w = NULL;
+	if (!f->held_device)
+		f->fo.device_object = gb_volume_device(gb_file_drive_letter(name));
 	f->fo.file_name.Length = 0;
 	f->fo.file_name.MaximumLength = 0;
 	f->fo.file_name.Buffer = NULL;

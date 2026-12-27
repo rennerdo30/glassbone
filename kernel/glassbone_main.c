@@ -30,6 +30,7 @@
 #include "nt_nls.h"
 #include "nt_cm.h"
 #include "nt_input.h"
+#include "nt_volume.h"
 #include "nt_audio.h"
 #include "nt_condrv.h"
 #include "nt_iocp.h"
@@ -753,7 +754,12 @@ static int __init glassbone_init(void)
 		return rc;
 	}
 
-	rc = gb_input_init();
+	rc = gb_volume_init();
+	if (!rc) {
+		rc = gb_input_init();
+		if (rc)
+			gb_volume_exit();
+	}
 	if (rc) {
 		gb_driver_host_exit();
 		gb_wfpu_exit_module();
@@ -763,6 +769,7 @@ static int __init glassbone_init(void)
 	rc = gb_audio_init();
 	if (rc) {
 		gb_input_exit();
+		gb_volume_exit();
 		gb_driver_host_exit();
 		gb_wfpu_exit_module();
 		return rc;
@@ -772,6 +779,7 @@ static int __init glassbone_init(void)
 	if (rc) {
 		gb_audio_exit();
 		gb_input_exit();
+		gb_volume_exit();
 		gb_driver_host_exit();
 		gb_wfpu_exit_module();
 		return rc;
@@ -782,6 +790,7 @@ static int __init glassbone_init(void)
 		pr_err("glassbone: misc_register failed (%d)\n", rc);
 		gb_audio_exit();
 		gb_input_exit();
+		gb_volume_exit();
 		gb_driver_host_exit();
 		gb_condrv_exit();
 		gb_wfpu_exit_module();
@@ -799,6 +808,7 @@ static void __exit glassbone_exit(void)
 	gb_audio_exit();
 	gb_input_exit();
 	gb_wddm_quiesce();
+	gb_volume_exit();
 	gb_driver_host_exit();
 	gb_condrv_exit();
 	gb_wddm_exit();
