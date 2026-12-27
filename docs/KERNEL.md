@@ -80,6 +80,14 @@ for csrss. The stages without that dependency go first:
 2. K5 registry (done), K2 waits and unnamed dispatcher objects (done), K4 security and tokens (done), K3 process & thread objects and core services (done; `NtCreateUserProcess` / `NtCreateThreadEx` stay in `gbexec` until PE mapping moves or delegates cleanly), K6 WNF, I/O completion, worker factories, and ALPC (done), K7 kernel Section and File objects, mapped views, and file I/O (done).
 3. Real boot through smss.exe; then the namespace switch and named objects.
 
+### The end of a program with windows
+
+Windows ends a program in a fixed order; Linux reports the ends of its threads in any order, and the
+last ones after the program itself is gone. `nt_win32k_rt.c` makes the order: win32k cleans up each
+window thread, then once the process, then the exit callbacks of the drivers run, then the handles
+are closed. Win32k takes the process data away first and lets GDI and `dxgkrnl` clean up after that,
+so an empty `Win32Process` does not mean that it is done.
+
 ### Exceptions in drivers
 
 `__try`, `__except` and `__finally` work in drivers as on Windows (`seh.c`, `seh_entry.S`). An

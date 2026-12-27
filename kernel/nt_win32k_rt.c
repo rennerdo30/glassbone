@@ -1730,6 +1730,13 @@ static void gb_w32_exit_free(struct gb_w32_exit *x)
 	kfree(x);
 }
 
+/* win32k's callout for the end of a process: it comes once. */
+enum gb_w32_cleanup {
+	GB_W32_CLEANUP_TO_COME,
+	GB_W32_CLEANUP_RUNS,
+	GB_W32_CLEANUP_DONE,
+};
+
 enum gb_w32_exit_state {
 	GB_W32_EXIT_LATER, /* another exit of the process comes, or cleans up already */
 	GB_W32_EXIT_CALLS, /* all of them are done, but a call of a dead thread still runs */
@@ -1745,10 +1752,15 @@ enum gb_w32_exit_state {
  *
  * x is done and may be gone, because another exit can finish it. Then that one also cleans up the
  * process, and this one must not touch the window data.
+ *
+ * The process can be gone while the end of one of its threads is still to be reported. Such a late
+ * exit finds nobody else on the list, but the cleanup has been given away: a second one at the same
+ * time broke dxgkrnl's list of processes.
  */
 static enum gb_w32_exit_state gb_w32_exit_finish(const struct gb_w32_exit *x, PEPROCESS process,
 						 struct list_head *finished)
 {
+	struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(process);
 	bool dead = false, pending = false, listed = false, window_left;
 	enum gb_w32_exit_state state = GB_W32_EXIT_LATER;
 	struct gb_w32_exit *y, *tmp;
@@ -1770,8 +1782,14 @@ static enum gb_w32_exit_state gb_w32_exit_finish(const struct gb_w32_exit *x, PE
 			listed = true;
 		}
 	}
-	if (dead && listed && !pending)
-		state = window_left ? GB_W32_EXIT_CALLS : GB_W32_EXIT_LAST;
+	if (dead && listed && !pending) {
+		if (window_left) {
+			state = GB_W32_EXIT_CALLS;
+		} else if (attrs->win32k_cleanup == GB_W32_CLEANUP_TO_COME) {
+			state = GB_W32_EXIT_LAST;
+			WRITE_ONCE(attrs->win32k_cleanup, GB_W32_CLEANUP_RUNS);
+		}
+	}
 	if (!pending && state != GB_W32_EXIT_CALLS)
 		list_for_each_entry_safe(y, tmp, &gb_w32_exits, node)
 			if (y->process == process && (dead || y != x))
@@ -1823,6 +1841,45 @@ static bool gb_w32_exit_is_last(struct gb_w32_exit *x, PEPROCESS process, struct
 	return state == GB_W32_EXIT_LAST;
 }
 
+/* For a process that ends its use of windows itself: false when somebody else cleans up. */
+static bool gb_w32_begin_cleanup(PEPROCESS process)
+{
+	struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(process);
+	unsigned long flags;
+	bool first;
+
+	spin_lock_irqsave(&gb_w32_exit_lock, flags);
+	first = attrs && attrs->win32k_cleanup == GB_W32_CLEANUP_TO_COME;
+	if (first)
+		WRITE_ONCE(attrs->win32k_cleanup, GB_W32_CLEANUP_RUNS);
+	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
+	return first;
+}
+
+static void gb_w32_end_cleanup(PEPROCESS process)
+{
+	WRITE_ONCE(*gb_w32_process_slot(process), NULL);
+	smp_store_release(&gb_ps_process_attrs(process)->win32k_cleanup, GB_W32_CLEANUP_DONE);
+	wake_up_all(&gb_w32_exit_wait);
+}
+
+static bool gb_w32_cleans_up(PEPROCESS process)
+{
+	const struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(process);
+
+	return attrs && smp_load_acquire(&attrs->win32k_cleanup) == GB_W32_CLEANUP_RUNS;
+}
+
+/*
+ * Whether win32k has data of the process or still cleans up. The process data alone does not say it:
+ * win32k takes the pointer away first and has GDI and dxgkrnl clean up after that.
+ */
+static bool gb_w32_has_process(PEPROCESS process)
+{
+	/* The cleanup begins while the pointer is still there, so look at the pointer first. */
+	return smp_load_acquire(gb_w32_process_slot(process)) || gb_w32_cleans_up(process);
+}
+
 /* Whether another process of the session still has window data, or its clean-up still to come */
 static bool gb_w32_session_has_others(PEPROCESS server)
 {
@@ -1840,8 +1897,7 @@ static bool gb_w32_session_has_others(PEPROCESS server)
 	if (found)
 		return true;
 	for (p = gb_ps_next_process(NULL); p; p = next) {
-		found = p != server && gb_ps_process_session_id(p) == session &&
-			READ_ONCE(*gb_w32_process_slot(p));
+		found = p != server && gb_ps_process_session_id(p) == session && gb_w32_has_process(p);
 		next = found ? NULL : gb_ps_next_process(p);
 		gb_ps_dereference(p);
 	}
@@ -1902,8 +1958,7 @@ static void gb_w32_exit_fn(struct work_struct *work)
 		if (READ_ONCE(*gb_w32_process_slot(process)))
 			gb_w32_exit_callout(thread, mm, GB_W32_CALLOUT_PROCESS, process,
 					    GB_W32_PROCESS_EXIT);
-		WRITE_ONCE(*gb_w32_process_slot(process), NULL);
-		wake_up_all(&gb_w32_exit_wait);
+		gb_w32_end_cleanup(process);
 	}
 	list_for_each_entry_safe(y, tmp, &finished, node) {
 		list_del(&y->node);
@@ -1978,16 +2033,19 @@ void gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm
 	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
 }
 
-/* The handles of a process are closed after win32k's cleanup, which still uses them. */
+/*
+ * The handles of a process are closed after win32k's cleanup, which still uses them, and the exit
+ * callbacks of the drivers run after it. A cleanup that has begun has all the time it needs.
+ */
 void gb_w32_wait_process_exit(PEPROCESS process)
 {
 	/* csrss may first have to wait for the other programs of its session. */
 	const u32 limit = (gb_w32_is_window_server(process) ? 4U : 2U) * GB_W32_EXIT_LIMIT_MS;
 	u32 waited = 0;
 
-	while (READ_ONCE(*gb_w32_process_slot(process)) && !gb_ke_is_unloading() &&
-	       waited < limit) {
-		wait_event_timeout(gb_w32_exit_wait, !READ_ONCE(*gb_w32_process_slot(process)),
+	while (gb_w32_has_process(process) && !gb_ke_is_unloading() &&
+	       (waited < limit || gb_w32_cleans_up(process))) {
+		wait_event_timeout(gb_w32_exit_wait, !gb_w32_has_process(process),
 				   msecs_to_jiffies(GB_W32_EXIT_STEP_MS));
 		waited += GB_W32_EXIT_STEP_MS;
 	}
@@ -2293,9 +2351,10 @@ void gb_w32_teardown_current_process(void)
 	}
 	/* Other threads may still have windows. The process ends after the last of them. */
 	if (!gb_ps_window_threads(proc) &&
-	    READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process))) {
+	    READ_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process)) &&
+	    gb_w32_begin_cleanup(proc)) {
 		(void)gb_w32_invoke_callout(0, proc, 0); /* ProcessCallout Exit */
-		WRITE_ONCE(*(PVOID *)gb_ps_field(proc, gb_ps_layout.eprocess_win32_process), NULL);
+		gb_w32_end_cleanup(proc);
 	}
 	mutex_unlock(&gb_w32_gui_conv_lock);
 }

@@ -401,6 +401,7 @@ struct gb_ps_proc_attrs {
 	bool subsystem_process;
 	bool window_server; /* csrss: its NtUserInitialize set the session's windows up */
 	PETHREAD input_thread; /* csrss: only for comparisons */
+	u8 win32k_cleanup; /* enum gb_w32_cleanup, set with gb_w32_exit_lock held */
 	u32 debug_flags;
 	u32 handle_checking;
 	u32 extension_points_disabled;

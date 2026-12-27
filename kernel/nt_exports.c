@@ -695,6 +695,10 @@ static void gb_win_proc_exit(struct gb_win_proc *wp)
 	KAPC_STATE attached;
 	size_t n_proc, i;
 
+	/* In Windows win32k has cleaned up by then and had dxgkrnl destroy its object of the process.
+	 * dxgkrnl's callback would destroy it as well, and win32k does not hear of that.
+	 */
+	gb_w32_wait_process_exit(wp->process);
 	/* Windows calls the exit callbacks in the process that ends. dxgkrnl looks up its
 	 * own state of the current process there, and a system worker has none.
 	 */
