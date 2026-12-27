@@ -589,6 +589,7 @@ static struct gb_ps_object *gb_ps_user_process_get(struct task_struct *task)
 	gb_ps_init_process_body(proc, (u64)(uintptr_t)gb_ps_encode_cid(pid_vnr(tgid)), parent_id,
 				gb_ps_task_start_time(task->group_leader), task->group_leader->comm);
 	proc->session_id = GB_PS_INTERACTIVE_SESSION;
+	proc->attrs.default_hard_error_mode = GB_PS_SHOWS_HARD_ERRORS;
 
 	spin_lock_irqsave(&gb_ps_lock, flags);
 	existing = gb_ps_find_pid(true, tgid);
@@ -615,6 +616,8 @@ static struct gb_ps_object *gb_ps_user_process_get(struct task_struct *task)
 		 */
 		if (!parent_obj && parent_id != GB_PS_SYSTEM_PROCESS_ID)
 			*(u64 *)gb_ps_at(proc, L.eprocess_inherited_from_unique_process_id) = 0;
+		if (parent_obj)
+			proc->attrs.default_hard_error_mode = READ_ONCE(parent_obj->attrs.default_hard_error_mode);
 		if (parent_obj && parent_obj->primary_token) {
 			inherited_tok = parent_obj->primary_token;
 			gb_ob_reference(inherited_tok);

@@ -392,6 +392,8 @@ void gb_ps_clear_kthread_alias(struct task_struct *kthread);
 struct gb_ke_thread;
 struct gb_ke_thread *gb_ps_thread_ke(PETHREAD thread);
 
+#define GB_PS_SHOWS_HARD_ERRORS 1U /* in the hard error mode; SetErrorMode(SEM_FAILCRITICALERRORS) takes it away */
+
 /* Per-process NT attributes queried/set via Nt{Query,Set}InformationProcess. */
 struct gb_ps_proc_attrs {
 	u32 default_hard_error_mode;

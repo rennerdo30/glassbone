@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <linux/types.h>
 #include "glassbone_uapi.h"
@@ -175,6 +176,34 @@ static void expect_moved(uint64_t port)
 	CHECK(word(buf + 0x28) && word(buf + 0x28) == word(buf + 8));
 }
 
+#define MODE(set, value) CALL(set ? "NtSetInformationProcess" : "NtQueryInformationProcess", UINT64_MAX, 12, PTR(value), 4, 0)
+
+/* SetErrorMode: a program that does not want errors shown goes on at once, and so do those that it starts. */
+static void silent_program(void)
+{
+	uint32_t mode = 9, silent = 2, shown = 1, response = UNWRITTEN;
+	pid_t child;
+	int status;
+
+	CHECK(MODE(0, &mode) == 0 && mode == 1);
+	CHECK(MODE(1, &silent) == 0);
+	CHECK(CALL("NtRaiseHardError", TEST_STATUS, 0, 0, 0, 1, PTR(&response)) == 0 && response == 0);
+	response = UNWRITTEN;
+	CHECK(CALL("NtRaiseHardError", TEST_STATUS, 0, 0, 0, 9, PTR(&response)) == INVALID_PARAMETER);
+	CHECK(CALL("NtRaiseHardError", TEST_STATUS, 0, 0, 0, 1, 0) == ACCESS_VIOLATION);
+	CHECK(CALL("NtRaiseHardError", TEST_STATUS | 0x10000000, 0, 0, 0, 1, PTR(&response)) == DISCONNECTED);
+	CHECK(response == UNWRITTEN);
+	child = fork();
+	if (!child) {
+		CHECK(close(fd) == 0);
+		fd = open(GLASSBONE_DEVICE_PATH, O_RDWR | O_CLOEXEC);
+		CHECK(MODE(0, &mode) == 0 && mode == 2);
+		_exit(0);
+	}
+	CHECK(waitpid(child, &status, 0) == child && status == 0);
+	CHECK(MODE(1, &shown) == 0);
+}
+
 int main(void)
 {
 	uint32_t response = UNWRITTEN;
@@ -185,6 +214,7 @@ int main(void)
 	alarm(12);
 	fd = open(GLASSBONE_DEVICE_PATH, O_RDWR | O_CLOEXEC);
 	CHECK(fd >= 0);
+	silent_program();
 	port = create_port('A');
 	CHECK(CALL("NtAlpcCreatePort", PTR(&other), 0, 0) == 0 && other);
 	test_identity(23); /* SeChangeNotifyPrivilege only */

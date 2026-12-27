@@ -6685,9 +6685,12 @@ static struct gb_alpc_port *gb_reference_error_port(void)
  * Only the registered receiver supplies a response. A missing, unresponsive
  * or disconnected port must not appear to have acknowledged an error.
  */
+#define GB_HARD_ERROR_OVERRIDE 0x10000000U /* HARDERROR_OVERRIDE_ERRORMODE, in the status */
+
 NTSTATUS gb_svc_NtRaiseHardError(const u64 *a)
 {
 	struct gb_hard_error_message req = { 0 }, reply;
+	struct gb_ps_proc_attrs *attrs;
 	struct gb_alpc_port *port;
 	u32 __user *response = (u32 __user *)(uintptr_t)a[5];
 	size_t size = sizeof(reply);
@@ -6729,6 +6732,10 @@ NTSTATUS gb_svc_NtRaiseHardError(const u64 *a)
 				   fault_in_readable((const char __user *)str.Buffer, str.Length)))
 			return STATUS_ACCESS_VIOLATION;
 	}
+	attrs = gb_ps_process_attrs(gb_ps_current_process());
+	if (attrs && !(READ_ONCE(attrs->default_hard_error_mode) & GB_PS_SHOWS_HARD_ERRORS) &&
+	    !((u32)a[0] & GB_HARD_ERROR_OVERRIDE)) /* nobody is asked, the program goes on */
+		return put_user(0U, response) ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 	port = gb_reference_error_port();
 	if (!port)
 		return GB_STATUS_PORT_DISCONNECTED;
