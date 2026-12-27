@@ -21849,6 +21849,9 @@ static NTSTATUS NTAPI nt_MmUnmapViewOfSection(PEPROCESS proc, PVOID base_addr)
 	return gb_section_unmap_process(proc, base_addr);
 }
 
+/* SEC_PARTITION_OWNER_HANDLE: instead of a file it is a memory partition that is to pay. There is only one. */
+#define GB_SEC_PARTITION_OWNER 0x00040000U
+
 static atomic_t gb_trace_mm_csec_cnt = ATOMIC_INIT(0);
 
 static NTSTATUS NTAPI nt_MmCreateSection(PVOID *sec_obj, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
@@ -21863,6 +21866,11 @@ static NTSTATUS NTAPI nt_MmCreateSection(PVOID *sec_obj, ACCESS_MASK access, POB
 	(void)oa;
 	if (!sec_obj)
 		return STATUS_INVALID_PARAMETER;
+	if (alloc_attrs & GB_SEC_PARTITION_OWNER) {
+		alloc_attrs &= ~GB_SEC_PARTITION_OWNER;
+		file_h = NULL;
+		file_obj = NULL;
+	}
 	if (file_h) {
 		filp = gb_file_ref_filp(file_h, &is_dir);
 		if (!filp && !is_dir) {
