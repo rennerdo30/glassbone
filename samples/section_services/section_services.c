@@ -39,6 +39,7 @@
 #define MEM_PRESERVE_PLACEHOLDER       0x00000002U
 #define MEM_COMMIT                     0x1000U
 #define MEM_RESERVE                    0x2000U
+#define MEM_RELEASE                    0x8000U
 #define MEM_FREE                       0x10000U
 #define MEM_PRIVATE                    0x20000U
 #define MEM_MAPPED                     0x40000U
@@ -348,16 +349,26 @@ static void kernel_private_reserve_commit_decommit(void)
 	int s_alloc = svc_lookup("NtAllocateVirtualMemory");
 	int s_free = svc_lookup("NtFreeVirtualMemory");
 	uint64_t base = 0, size = 4 * 1024 * 1024;
-	uint64_t bad_base = 0, bad_size = 4096;
+	static const uint32_t protections[] = { 0x01, 0x02, 0x04, 0x10, 0x20, 0x40, 0x08, 0x80, 0x03, 0x00 };
+	const size_t allowed = 6; /* of these; not the two that copy on write, nor what is no protection */
+	int ok = 1;
+	size_t i;
 	uint64_t alloc[11] = { UINT64_MAX, (uintptr_t)&base, 0, (uintptr_t)&size,
 			       MEM_RESERVE, PAGE_READWRITE };
-	uint64_t bad_exec[11] = { UINT64_MAX, (uintptr_t)&bad_base, 0, (uintptr_t)&bad_size,
-				  MEM_RESERVE, 0x40 };
 	uint64_t caddr, csize;
 	const uint64_t m1 = 0x1122334455667788ULL, m2 = 0x99aabbccddeeff00ULL;
 
-	check(svc_call(s_alloc, bad_exec) == 0xc0000045U && !bad_base,
-	      "pure MEM_RESERVE still rejects PAGE_EXECUTE_READWRITE (0x40)");
+	for (i = 0; i < sizeof(protections) / sizeof(protections[0]); i++) {
+		uint64_t at = 0, bytes = 4096, none = 0;
+		uint64_t reserve[11] = { UINT64_MAX, (uintptr_t)&at, 0, (uintptr_t)&bytes, MEM_RESERVE, protections[i] };
+		uint64_t release[11] = { UINT64_MAX, (uintptr_t)&at, (uintptr_t)&none, MEM_RELEASE };
+		const uint32_t st = svc_call(s_alloc, reserve);
+
+		ok &= st == (i < allowed ? 0 : 0xc0000045U) && !at == (i >= allowed);
+		if (at)
+			ok &= !svc_call(s_free, release);
+	}
+	check(ok, "the protections memory can be reserved with");
 	if (svc_call(s_alloc, alloc) || !base) {
 		check(0, "pure MEM_RESERVE 4 MiB succeeds");
 		return;
