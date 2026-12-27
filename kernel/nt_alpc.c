@@ -346,7 +346,7 @@ struct gb_alpc_inbox {
 	u64 iocp_key;
 	PVOID cb_obj;   /* PCALLBACK_OBJECT from AlpcPortCallbackInformation (class 9) */
 	PVOID cb_ctx;   /* CallbackContext passed as Argument1 to ExNotifyCallback */
-	PEPROCESS cb_proc; /* referenced EPROCESS for session context during callback */
+	PEPROCESS cb_proc; /* referenced: who sent the last message, for the callback */
 	u32 cb_pending; /* queued notifications awaiting callback delivery */
 	struct work_struct cb_work;
 	bool closed;
@@ -1235,6 +1235,11 @@ static void gb_alpc_inbox_push(struct gb_alpc_inbox *in, struct gb_alpc_msg *m)
 	if (in->cb_obj) {
 		in->cb_pending++;
 		fire_cb = true;
+		sender = gb_ps_current_process();
+		if (sender && gb_ps_reference(sender))
+			swap(in->cb_proc, sender);
+		else
+			sender = NULL;
 	}
 	wake_up_interruptible(&in->wq);
 	spin_unlock_irqrestore(&in->lock, flags);
