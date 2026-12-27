@@ -1886,6 +1886,9 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
             let er_src = args[0] as *const u8;
             let ctx_src = args[1] as *const u8;
             let exc_addr = unsafe { *(er_src.add(16) as *const u64) };
+            if runtime::TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
+                unsafe { trace_debug_output(er_src) };
+            }
             // In WoW64 mode, dispatch 32-bit first-chance SEH directly to ntdll32!KiUserExceptionDispatcher
             // by placing EXCEPTION_RECORD32 + WOW64_CONTEXT on the 32-bit stack and redirecting cpu_area.
             let ki32 = NTDLL32_KI_USER_EXC_DISP_ADDR.load(Ordering::Acquire) as u32;
@@ -2357,6 +2360,37 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
     uc.uc_mcontext.gregs[REG_RAX] = (status as u32) as i64;
     user_apc::deliver(uc);
     sud_set(SUD_BLOCK);
+}
+
+/// OutputDebugString raises an exception with the text for a debugger. Traces show it.
+unsafe fn trace_debug_output(record: *const u8) {
+    const DBG_PRINTEXCEPTION_C: u32 = 0x4001_0006;
+    const DBG_PRINTEXCEPTION_WIDE_C: u32 = 0x4001_000A;
+    const LONGEST: usize = 4096;
+    let code = unsafe { *(record as *const u32) };
+    let length = unsafe { *(record.add(32) as *const u64) } as usize;
+    let text = unsafe { *(record.add(40) as *const u64) };
+    if text == 0 || length == 0 {
+        return;
+    }
+    let length = length.min(LONGEST);
+    let shown = match code {
+        DBG_PRINTEXCEPTION_C => {
+            let bytes = unsafe { std::slice::from_raw_parts(text as *const u8, length) };
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+        DBG_PRINTEXCEPTION_WIDE_C => {
+            let units: Vec<u16> = (0..length)
+                .map(|i| unsafe { (text as *const u16).add(i).read_unaligned() })
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => return,
+    };
+    eprintln!(
+        "[gbexec-dbg] {}",
+        shown.trim_end_matches(['\0', '\r', '\n'])
+    );
 }
 
 /// `GLASSBONE_BT_SYSCALL=NtFoo,NtBar` prints a module-relative stack scan whenever one of

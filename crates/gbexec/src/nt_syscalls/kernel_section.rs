@@ -125,10 +125,7 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                     _ => String::new(),
                 });
                 // Pre-boot/WoW64 special sections handled in gbexec until real smss/csrss.
-                if root_lower.contains("knowndlls32")
-                    || lower.starts_with("\\knowndlls32\\")
-                    || lower.contains("dbwin_buffer")
-                {
+                if root_lower.contains("knowndlls32") || lower.starts_with("\\knowndlls32\\") {
                     return None;
                 }
             }
@@ -196,12 +193,6 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                 trace_winrt_error(error);
             }
             let base = args[1] as usize;
-            // Fixed-base DBWIN_BUFFER stays mapped for the process debug capture hook.
-            if self_handle(args[0])
-                && with_nt(|st| st.dbwin_buf != 0 && base == st.dbwin_buf as usize)
-            {
-                return Some(STATUS_SUCCESS);
-            }
             // If gbexec tracks this view (SEC_IMAGE or legacy section), let gbexec unmap it.
             if self_handle(args[0])
                 && with_nt(|st| {

@@ -2145,8 +2145,6 @@ struct NtState {
     // Only SEC_IMAGE mappings of this installation's PE32 runtime can
     // supply WDDM callbacks. Keep exact executable section bounds.
     wow64_d3d9_code: Vec<(usize, std::ops::Range<usize>)>,
-    dbwin_buf: u64,
-    dbwin_data_ready_h: u64,
     hive_software: Option<crate::regf::RegfHive>,
     hive_system: Option<crate::regf::RegfHive>,
     hive_default: Option<crate::regf::RegfHive>,
@@ -2290,8 +2288,6 @@ impl NtState {
             image_cookies: HashMap::new(),
             image_ranges: Vec::new(),
             wow64_d3d9_code: Vec::new(),
-            dbwin_buf: 0,
-            dbwin_data_ready_h: 0,
             hive_software: None,
             hive_system: None,
             hive_default: None,
@@ -8574,38 +8570,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 }
                 return STATUS_SUCCESS;
             }
-            if lower.contains("dbwin_buffer")
-                && (TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
-                    || std::env::var_os("GLASSBONE_DBWIN").is_some())
-            {
-                let mem = unsafe {
-                    mmap(
-                        ptr::null_mut(),
-                        4096,
-                        PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS,
-                        -1,
-                        0,
-                    )
-                };
-                if mem != MAP_FAILED {
-                    let base = mem as u64;
-                    let h = alloc_handle(NtObject::Section {
-                        fd: None,
-                        size: 4096,
-                        readonly: false,
-                        fixed_base: base,
-                    });
-                    with_nt(|st| {
-                        st.named_sections.insert(canon.clone(), h);
-                        st.dbwin_buf = base;
-                    });
-                    if !out_h.is_null() {
-                        unsafe { *out_h = h };
-                    }
-                    return STATUS_SUCCESS;
-                }
-            }
             if lower.contains("windows_shell_global_counters") {
                 let shm = "/dev/shm/gb_ntsec_windows_shell_global_counters";
                 if let Ok(f) = OpenOptions::new()
@@ -10698,39 +10662,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     unsafe { *out_h = nh };
                 }
                 STATUS_SUCCESS
-            } else if lower.contains("dbwin_buffer_ready")
-                && (TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
-                    || std::env::var_os("GLASSBONE_DBWIN").is_some())
-            {
-                let h = alloc_handle(NtObject::Event {
-                    state: Arc::new((Mutex::new(true), Condvar::new())),
-                    manual_reset: true,
-                    shm_ptr: 0,
-                });
-                with_nt(|st| {
-                    st.named_events.insert(lower, h);
-                });
-                if !out_h.is_null() {
-                    unsafe { *out_h = h };
-                }
-                STATUS_SUCCESS
-            } else if lower.contains("dbwin_data_ready")
-                && (TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
-                    || std::env::var_os("GLASSBONE_DBWIN").is_some())
-            {
-                let h = alloc_handle(NtObject::Event {
-                    state: Arc::new((Mutex::new(false), Condvar::new())),
-                    manual_reset: false,
-                    shm_ptr: 0,
-                });
-                with_nt(|st| {
-                    st.named_events.insert(lower, h);
-                    st.dbwin_data_ready_h = h;
-                });
-                if !out_h.is_null() {
-                    unsafe { *out_h = h };
-                }
-                STATUS_SUCCESS
             } else if let Some((shm_ptr, manual_reset, _)) = match kernel_named_event(&lower) {
                 // Created by the kernel at boot: materialize the shared object on first open.
                 // Owner 0 marks it permanent (it never dies with an opener).
@@ -10768,12 +10699,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             let h = args[0];
             ensure_remote_handle_imported(h);
             let prev = args[1] as *mut i32;
-            let (dbwin_ptr, shm_ptr) = with_nt(|st| {
-                let dbp = if st.dbwin_data_ready_h != 0 && h == st.dbwin_data_ready_h {
-                    st.dbwin_buf
-                } else {
-                    0
-                };
+            let shm_ptr = with_nt(|st| {
                 let mut sp = 0usize;
                 if let Some(NtObject::Event { state, shm_ptr, .. }) = st.handles.get(&h) {
                     sp = *shm_ptr;
@@ -10787,15 +10713,10 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         cvar.notify_all();
                     }
                 }
-                (dbp, sp)
+                sp
             });
             if shm_ptr != 0 {
                 shm_event_set(shm_ptr);
-            }
-            if dbwin_ptr != 0 {
-                let msg =
-                    unsafe { crate::runtime::read_ansi_cstr((dbwin_ptr + 4) as *const u8, 4000) };
-                let _ = writeln!(std::io::stderr(), "[OutputDebugString] {}", msg.trim_end());
             }
             STATUS_SUCCESS
         }

@@ -1572,18 +1572,6 @@ pub fn alloc_bootstrap_bytes(size: usize) -> *mut u8 {
     Box::leak(vec![0u8; size.max(1)].into_boxed_slice()).as_mut_ptr()
 }
 
-pub unsafe fn read_ansi_cstr(ptr: *const u8, max_bytes: usize) -> String {
-    if ptr.is_null() {
-        return String::new();
-    }
-    let mut len = 0usize;
-    while len < max_bytes && unsafe { *ptr.add(len) } != 0 {
-        len += 1;
-    }
-    let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
-    String::from_utf8_lossy(slice).into_owned()
-}
-
 #[cfg(test)]
 mod vm_tests {
     use super::*;
