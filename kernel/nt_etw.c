@@ -62,10 +62,13 @@
 #define GB_ETW_REFERENCE_TIME          25
 #define GB_ETW_TRACK_BINARY            26
 #define GB_ETW_ADD_NOTIFICATION_EVENT  27
+#define GB_ETW_SET_DISALLOW_LIST       28
 #define GB_ETW_SET_PROVIDER_TRAITS     30
 #define GB_ETW_USE_DESCRIPTOR_TYPE     31
 #define GB_ETW_ENUM_TRACE_GROUP_LIST   32
 #define GB_ETW_GET_TRACE_GROUP_INFO    33
+#define GB_ETW_GET_DISALLOW_LIST       34
+#define GB_ETW_SET_BINARY_TRACKING     41
 #define GB_ETW_MAX_LOGGERS             42
 #define GB_ETW_MAX_PMC_COUNTER         43
 #define GB_ETW_QUERY_USED_PROC_COUNT   44
@@ -78,12 +81,9 @@
 #ifndef STATUS_NO_SYSTEM_RESOURCES
 #define STATUS_NO_SYSTEM_RESOURCES     ((NTSTATUS)0xC000009A)
 #endif
-#ifndef STATUS_WMI_INSTANCE_NOT_FOUND
-#define STATUS_WMI_INSTANCE_NOT_FOUND  ((NTSTATUS)0xC0000295)
-#endif
-#ifndef STATUS_WMI_ITEMID_NOT_FOUND
-#define STATUS_WMI_ITEMID_NOT_FOUND    ((NTSTATUS)0xC0000296)
-#endif
+/* No such provider or group, no such session. A program starts its session when it hears the second. */
+#define STATUS_WMI_GUID_NOT_FOUND      ((NTSTATUS)0xC0000295)
+#define STATUS_WMI_INSTANCE_NOT_FOUND  ((NTSTATUS)0xC0000296)
 
 /*
  * _WMI_LOGGER_INFORMATION (0xb0 bytes on Windows 10/11 x64, verified against
@@ -642,6 +642,9 @@ struct gb_etw_session {
 	u16   name_chars;
 	WCHAR log_file[GB_ETW_MAX_NAME_CHARS + 1];
 	u16   log_file_chars;
+	u8    *disallowed;       /* GUIDs of providers which a group of providers does not bring along */
+	u32   disallowed_count;
+	bool  track_binaries;    /* the events of a provider's program file are wanted */
 };
 
 static DEFINE_MUTEX(gb_etw_sessions_lock);
@@ -930,6 +933,8 @@ static NTSTATUS gb_etw_logger_control(u32 fn, u64 in, u32 in_len, u64 out, u32 o
 		}
 		tmp->snap = *s;
 		s->active = false;
+		kfree(s->disallowed);
+		s->disallowed = NULL;
 		break;
 	case GB_ETW_QUERY_LOGGER:
 	case GB_ETW_FLUSH_LOGGER:
@@ -1443,7 +1448,7 @@ static NTSTATUS gb_etw_send_data_block(u64 in, u32 in_len, u64 out, u32 out_len,
 			active = true;
 		mutex_unlock(&gb_etw_sessions_lock);
 		if (!active)
-			return STATUS_WMI_ITEMID_NOT_FOUND;
+			return STATUS_WMI_INSTANCE_NOT_FOUND;
 	}
 	if (hdr.notification_type == 4U && in_len < 128U) /* EtwNotificationTypeUpdateEnable */
 		return STATUS_BUFFER_TOO_SMALL;
@@ -1518,7 +1523,7 @@ static NTSTATUS gb_etw_send_data_block(u64 in, u32 in_len, u64 out, u32 out_len,
 	}
 
 	if (matched == 0 && hdr.notification_type != 4U && hdr.notification_type != 3U)
-		return STATUS_WMI_INSTANCE_NOT_FOUND;
+		return STATUS_WMI_GUID_NOT_FOUND;
 
 	proc = gb_ps_current_process();
 	hdr.reply_count = matched;
@@ -1640,15 +1645,105 @@ static NTSTATUS gb_etw_receive_notifications(u32 in_len, u64 out, u32 out_len, u
 	return st;
 }
 
+/* What comes with a setting of a session */
+struct gb_etw_setting {
+	u32 logger_id;
+	u32 value;
+};
+
+#define GB_ETW_MAX_DISALLOWED 512U
+
+static struct gb_etw_session *gb_etw_session_by_id_locked(u32 id)
+{
+	struct gb_etw_session *s = gb_etw_sessions && id && id < GB_ETW_MAX_SESSIONS ? &gb_etw_sessions[id] : NULL;
+
+	return s && s->active ? s : NULL;
+}
+
+/*
+ * The providers which are not enabled at a session when it enables a group of providers that they
+ * belong to. The setting is followed by as many GUIDs as it says, which replace the ones before.
+ */
+static NTSTATUS gb_etw_set_disallow_list(u64 in, u32 in_len)
+{
+	struct gb_etw_setting set;
+	struct gb_etw_session *s;
+	u8 *list = NULL;
+
+	if (!in || in_len < sizeof(set))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&set, (const void __user *)(uintptr_t)in, sizeof(set)))
+		return STATUS_ACCESS_VIOLATION;
+	if (set.value > GB_ETW_MAX_DISALLOWED || in_len != sizeof(set) + set.value * GB_ETW_GUID_SIZE)
+		return STATUS_INVALID_PARAMETER;
+	if (set.value) {
+		list = memdup_user((const void __user *)(uintptr_t)(in + sizeof(set)), set.value * GB_ETW_GUID_SIZE);
+		if (IS_ERR(list))
+			return PTR_ERR(list) == -ENOMEM ? STATUS_INSUFFICIENT_RESOURCES : STATUS_ACCESS_VIOLATION;
+	}
+	mutex_lock(&gb_etw_sessions_lock);
+	s = gb_etw_session_by_id_locked(set.logger_id);
+	if (s) {
+		swap(s->disallowed, list);
+		s->disallowed_count = set.value;
+	}
+	mutex_unlock(&gb_etw_sessions_lock);
+	kfree(list);
+	return s ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS gb_etw_get_disallow_list(u64 in, u32 in_len, u64 out, u32 out_len, u32 *ret)
+{
+	const struct gb_etw_session *s;
+	NTSTATUS st = STATUS_SUCCESS;
+	struct gb_etw_setting set;
+
+	*ret = 0;
+	if (!in || in_len != sizeof(set))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&set, (const void __user *)(uintptr_t)in, sizeof(set)))
+		return STATUS_ACCESS_VIOLATION;
+	mutex_lock(&gb_etw_sessions_lock);
+	s = gb_etw_session_by_id_locked(set.logger_id);
+	if (!s) {
+		st = STATUS_INVALID_PARAMETER;
+	} else {
+		*ret = s->disallowed_count * GB_ETW_GUID_SIZE;
+		if (*ret > out_len || (*ret && !out))
+			st = STATUS_BUFFER_TOO_SMALL;
+		else if (*ret && copy_to_user((void __user *)(uintptr_t)out, s->disallowed, *ret))
+			st = STATUS_ACCESS_VIOLATION;
+	}
+	mutex_unlock(&gb_etw_sessions_lock);
+	return st;
+}
+
+static NTSTATUS gb_etw_set_binary_tracking(u64 in, u32 in_len)
+{
+	struct gb_etw_setting set;
+	struct gb_etw_session *s;
+
+	if (!in || in_len < sizeof(set))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&set, (const void __user *)(uintptr_t)in, sizeof(set)))
+		return STATUS_ACCESS_VIOLATION;
+	mutex_lock(&gb_etw_sessions_lock);
+	s = gb_etw_session_by_id_locked(set.logger_id);
+	if (s)
+		s->track_binaries = set.value != 0;
+	mutex_unlock(&gb_etw_sessions_lock);
+	return s ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
 /*
  * EtwQueryUsedProcessorCount (fn = 44 / 0x2c): in[8] = u64 LoggerHandle/Id,
  * out[4] = u32 ActiveProcessorCount.
  */
 static NTSTATUS gb_etw_query_used_proc_count(u64 in, u32 in_len, u64 out, u32 out_len, u32 *ret)
 {
+	const struct gb_etw_session *s;
 	u64 handle = 0;
 	u32 cpus = min_t(u32, num_online_cpus(), 64U);
-	bool found = false;
 
 	*ret = 0;
 	if (!in || in_len < sizeof(u32) || !out || out_len < sizeof(u32))
@@ -1656,23 +1751,14 @@ static NTSTATUS gb_etw_query_used_proc_count(u64 in, u32 in_len, u64 out, u32 ou
 	if (copy_from_user(&handle, (const void __user *)(uintptr_t)in,
 			   min_t(u32, in_len, sizeof(handle))))
 		return STATUS_ACCESS_VIOLATION;
-	if (handle == 0) {
-		found = true;
-	} else {
-		struct gb_etw_session *s;
-
-		mutex_lock(&gb_etw_sessions_lock);
-		s = gb_etw_sessions ? gb_etw_find_session_locked(handle, NULL, 0, NULL) : NULL;
-		if (s) {
-			found = true;
-			/* EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING (0x10000000): single buffer stream */
-			if (s->log_file_mode & 0x10000000U)
-				cpus = 1U;
-		}
-		mutex_unlock(&gb_etw_sessions_lock);
-	}
-	if (!found)
-		return STATUS_WMI_INSTANCE_NOT_FOUND;
+	mutex_lock(&gb_etw_sessions_lock);
+	s = gb_etw_sessions && handle ? gb_etw_find_session_locked(handle, NULL, 0, NULL) : NULL;
+	/* EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING (0x10000000): single buffer stream */
+	if (s && (s->log_file_mode & 0x10000000U))
+		cpus = 1U;
+	mutex_unlock(&gb_etw_sessions_lock);
+	if (!s)
+		return STATUS_INVALID_PARAMETER;
 	if (copy_to_user((void __user *)(uintptr_t)out, &cpus, sizeof(cpus)))
 		return STATUS_ACCESS_VIOLATION;
 	*ret = sizeof(cpus);
@@ -1737,7 +1823,7 @@ static NTSTATUS gb_etw_realtime_connect(u64 in, u32 in_len, u64 out, u32 out_len
 	}
 	mutex_unlock(&gb_etw_sessions_lock);
 	if (!active)
-		return STATUS_WMI_ITEMID_NOT_FOUND;
+		return STATUS_WMI_INSTANCE_NOT_FOUND;
 
 	if (ctx.disc_ev) {
 		st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)ctx.disc_ev,
@@ -2591,7 +2677,7 @@ static NTSTATUS gb_etw_reference_time(u64 in, u32 in_len, u64 out, u32 out_len, 
 	mutex_unlock(&gb_etw_sessions_lock);
 
 	if (!found)
-		return STATUS_WMI_ITEMID_NOT_FOUND;
+		return STATUS_WMI_INSTANCE_NOT_FOUND;
 	if (copy_to_user((void __user *)(uintptr_t)out, clock, sizeof(clock)))
 		return STATUS_ACCESS_VIOLATION;
 	*ret = sizeof(clock);
@@ -2868,7 +2954,7 @@ static NTSTATUS gb_etw_query_trace_guid(u64 in, u32 in_len, u64 out, u32 out_len
 	spin_unlock_irqrestore(&gb_etw_regs_lock, irq_flags);
 
 	if (matched == 0)
-		return STATUS_WMI_INSTANCE_NOT_FOUND;
+		return STATUS_WMI_GUID_NOT_FOUND;
 
 	needed = 8U + matched * 16U;
 	*ret = needed;
@@ -3036,7 +3122,7 @@ NTSTATUS gb_svc_NtTraceControl(const u64 *a)
 	case GB_ETW_GET_TRACE_GROUP_INFO:
 		ret = 0;
 		st = (!a[1] || in_len != GB_ETW_GUID_SIZE) ?
-		     STATUS_INVALID_PARAMETER : STATUS_WMI_INSTANCE_NOT_FOUND;
+		     STATUS_INVALID_PARAMETER : STATUS_WMI_GUID_NOT_FOUND;
 		break;
 	case GB_ETW_MAX_LOGGERS:
 		st = gb_etw_max_loggers(a[3], out_len, &ret);
@@ -3046,6 +3132,15 @@ NTSTATUS gb_svc_NtTraceControl(const u64 *a)
 		break;
 	case GB_ETW_QUERY_USED_PROC_COUNT:
 		st = gb_etw_query_used_proc_count(a[1], in_len, a[3], out_len, &ret);
+		break;
+	case GB_ETW_SET_DISALLOW_LIST:
+		st = gb_etw_set_disallow_list(a[1], in_len);
+		break;
+	case GB_ETW_GET_DISALLOW_LIST:
+		st = gb_etw_get_disallow_list(a[1], in_len, a[3], out_len, &ret);
+		break;
+	case GB_ETW_SET_BINARY_TRACKING:
+		st = gb_etw_set_binary_tracking(a[1], in_len);
 		break;
 	case GB_ETW_GET_PMC_SESSIONS:
 		ret = 0;
@@ -3532,6 +3627,8 @@ void gb_etw_exit(void)
 	}
 
 	mutex_lock(&gb_etw_sessions_lock);
+	for (u32 i = 0; gb_etw_sessions && i < GB_ETW_MAX_SESSIONS; i++)
+		kfree(gb_etw_sessions[i].disallowed);
 	kvfree(gb_etw_sessions);
 	gb_etw_sessions = NULL;
 	mutex_unlock(&gb_etw_sessions_lock);

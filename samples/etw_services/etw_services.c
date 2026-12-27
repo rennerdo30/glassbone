@@ -26,8 +26,8 @@
 #define STATUS_BUFFER_TOO_SMALL       ((int32_t)0xC0000023)
 #define STATUS_OBJECT_TYPE_MISMATCH   ((int32_t)0xC0000024)
 #define STATUS_OBJECT_NAME_COLLISION  ((int32_t)0xC0000035)
-#define STATUS_WMI_INSTANCE_NOT_FOUND ((int32_t)0xC0000295)
-#define STATUS_WMI_ITEMID_NOT_FOUND   ((int32_t)0xC0000296)
+#define STATUS_WMI_GUID_NOT_FOUND     ((int32_t)0xC0000295)
+#define STATUS_WMI_INSTANCE_NOT_FOUND ((int32_t)0xC0000296)
 #define STATUS_ALREADY_REGISTERED     ((int32_t)0xC0000718)
 #define STATUS_NOT_SUPPORTED          ((int32_t)0xC00000BB)
 #define ETW_START_LOGGER              1
@@ -44,13 +44,17 @@
 #define ETW_SEND_REPLY_DATA_BLOCK     18
 #define ETW_RECV_REPLY_DATA_BLOCK     19
 #define ETW_ENUM_TRACE_GUID_LIST      21
+#define ETW_QUERY_TRACE_GUID          22
 #define ETW_REFERENCE_TIME            25
 #define ETW_TRACK_BINARY              26
 #define ETW_ADD_NOTIFICATION_EVENT    27
+#define ETW_SET_DISALLOW_LIST         28
 #define ETW_SET_PROVIDER_TRAITS       30
 #define ETW_USE_DESCRIPTOR_TYPE       31
 #define ETW_ENUM_TRACE_GROUP_LIST     32
 #define ETW_GET_TRACE_GROUP_INFO      33
+#define ETW_GET_DISALLOW_LIST         34
+#define ETW_SET_BINARY_TRACKING       41
 #define ETW_MAX_LOGGERS               42
 #define ETW_MAX_PMC_COUNTER           43
 #define ETW_QUERY_USED_PROC_COUNT     44
@@ -309,6 +313,49 @@ static void check_reader_pages(uint64_t reg_h, uint8_t *reserve, uint64_t *map)
 	      "buffers fill the free pages and leave one being read alone");
 }
 
+#define MOST_DISALLOWED 512U
+
+/* A setting of a session with a number, followed by @guids GUIDs */
+static int32_t set_session(uint32_t id, uint32_t fn, uint32_t value, uint32_t guids)
+{
+	static uint32_t block[2 + 4 * (MOST_DISALLOWED + 1)];
+	uint32_t ret, i;
+
+	block[0] = id;
+	block[1] = value;
+	for (i = 0; i < guids; i++)
+		block[2 + 4 * i] = i + 1;
+	return trace_control(fn, block, 8 + 16 * guids, NULL, 0, &ret);
+}
+
+/* The settings of a session, as measured on Windows 11 */
+static void test_settings(uint32_t id)
+{
+	static uint32_t list[4 * MOST_DISALLOWED];
+	uint32_t ask[2] = { id, 0 }, ret = 0;
+	int32_t st;
+
+	check(set_session(id, ETW_SET_DISALLOW_LIST, 2, 2) == STATUS_SUCCESS, "SetDisallowList(28) takes two providers");
+	st = trace_control(ETW_GET_DISALLOW_LIST, ask, 8, list, sizeof(list), &ret);
+	check(st == STATUS_SUCCESS && ret == 32 && list[0] == 1 && list[4] == 2, "GetDisallowList(34) has both");
+	check(trace_control(ETW_GET_DISALLOW_LIST, ask, 8, list, 16, &ret) == STATUS_BUFFER_TOO_SMALL && ret == 32,
+	      "GetDisallowList(34) says how much room it needs");
+	check(set_session(id, ETW_SET_DISALLOW_LIST, 1, 1) == STATUS_SUCCESS &&
+	      trace_control(ETW_GET_DISALLOW_LIST, ask, 8, list, sizeof(list), &ret) == STATUS_SUCCESS && ret == 16,
+	      "a new list replaces the one before");
+	check(set_session(id, ETW_SET_DISALLOW_LIST, 1, 0) == STATUS_INVALID_PARAMETER &&
+	      set_session(id, ETW_SET_DISALLOW_LIST, 0, 1) == STATUS_INVALID_PARAMETER, "its number has to be right");
+	check(set_session(id, ETW_SET_DISALLOW_LIST, MOST_DISALLOWED, MOST_DISALLOWED) == STATUS_SUCCESS &&
+	      set_session(id, ETW_SET_DISALLOW_LIST, MOST_DISALLOWED + 1, MOST_DISALLOWED + 1) ==
+	      STATUS_INVALID_PARAMETER, "512 providers at most");
+	check(set_session(id, ETW_SET_DISALLOW_LIST, 0, 0) == STATUS_SUCCESS &&
+	      trace_control(ETW_GET_DISALLOW_LIST, ask, 8, NULL, 0, &ret) == STATUS_SUCCESS && !ret, "or none");
+	check(set_session(id, ETW_SET_BINARY_TRACKING, 1, 0) == STATUS_SUCCESS &&
+	      set_session(id, ETW_SET_BINARY_TRACKING, 0, 0) == STATUS_SUCCESS, "SetBinaryTracking(41)");
+	check(set_session(0, ETW_SET_DISALLOW_LIST, 0, 0) == STATUS_INVALID_PARAMETER &&
+	      set_session(0, ETW_SET_BINARY_TRACKING, 0, 0) == STATUS_INVALID_PARAMETER, "no such session");
+}
+
 int main(void)
 {
 	static const uint8_t guid[16] = { 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe,
@@ -482,6 +529,7 @@ int main(void)
 
 		st = trace_control(ETW_FLUSH_LOGGER, sbuf, sizeof(sbuf), sbuf, sizeof(sbuf), &ret);
 		check(st == STATUS_SUCCESS, "FlushLogger succeeds on active session");
+		test_settings((uint32_t)handle);
 
 		st = trace_control(ETW_QUERY_LOGGER, sbuf, sizeof(sbuf), sbuf, sizeof(sbuf), &ret);
 		check(st == STATUS_SUCCESS && *(uint32_t *)(sbuf + 0x44) == 5 &&
@@ -494,6 +542,8 @@ int main(void)
 		st = trace_control(ETW_QUERY_LOGGER, sbuf, sizeof(sbuf), sbuf, sizeof(sbuf), &ret);
 		check(st == STATUS_WMI_INSTANCE_NOT_FOUND,
 		      "QueryLogger returns WMI_INSTANCE_NOT_FOUND after stop");
+		check(set_session((uint32_t)handle, ETW_SET_BINARY_TRACKING, 1, 0) == STATUS_INVALID_PARAMETER,
+		      "a session that ended has no settings");
 	}
 
 	/* EtwSendDataBlock (fn = 17 / 0x11): in=120, out=72 ETW_NOTIFICATION_HEADER */
@@ -528,13 +578,13 @@ int main(void)
 		      "SendDataBlock(17) rejects undersized input/output (< 72)");
 
 		check(trace_control(ETW_SEND_DATA_BLOCK, sdb_in, sizeof(sdb_in),
-				    sdb_out, sizeof(sdb_out), &ret) == STATUS_WMI_INSTANCE_NOT_FOUND,
-		      "SendDataBlock(17) returns WMI_INSTANCE_NOT_FOUND for unregistered GUID");
+				    sdb_out, sizeof(sdb_out), &ret) == STATUS_WMI_GUID_NOT_FOUND,
+		      "SendDataBlock(17) returns WMI_GUID_NOT_FOUND for unregistered GUID");
 
 		*(uint32_t *)(sdb_in + 0x00) = 3U; /* EtwNotificationTypeReply */
 		check(trace_control(ETW_SEND_DATA_BLOCK, sdb_in, sizeof(sdb_in),
-				    sdb_out, sizeof(sdb_out), &ret) == STATUS_WMI_ITEMID_NOT_FOUND,
-		      "SendDataBlock(17) returns WMI_ITEMID_NOT_FOUND for Reply type");
+				    sdb_out, sizeof(sdb_out), &ret) == STATUS_WMI_INSTANCE_NOT_FOUND,
+		      "SendDataBlock(17) returns WMI_INSTANCE_NOT_FOUND for Reply type");
 
 		/* Register target_guid, send notification, verify 72B reply, then unregister */
 		memset(rbuf, 0, sizeof(rbuf));
@@ -563,8 +613,8 @@ int main(void)
 			close_handle(reg_h);
 
 		check(trace_control(ETW_SEND_DATA_BLOCK, sdb_in, sizeof(sdb_in),
-				    sdb_out, sizeof(sdb_out), &ret) == STATUS_WMI_INSTANCE_NOT_FOUND,
-		      "SendDataBlock(17) returns WMI_INSTANCE_NOT_FOUND after provider close");
+				    sdb_out, sizeof(sdb_out), &ret) == STATUS_WMI_GUID_NOT_FOUND,
+		      "SendDataBlock(17) returns WMI_GUID_NOT_FOUND after provider close");
 
 		/* EtwNotificationTypeUpdateEnable (4) succeeds even before provider registers */
 		{
@@ -642,8 +692,8 @@ int main(void)
 			uint32_t lid = 0;
 
 			check(trace_control(ETW_REFERENCE_TIME, &bad_id, 4, clk, sizeof(clk),
-					    &ret) == STATUS_WMI_ITEMID_NOT_FOUND,
-			      "ReferenceTime(25) returns WMI_ITEMID_NOT_FOUND for logger 0");
+					    &ret) == STATUS_WMI_INSTANCE_NOT_FOUND,
+			      "ReferenceTime(25) returns WMI_INSTANCE_NOT_FOUND for logger 0");
 			check(trace_control(ETW_REFERENCE_TIME, &bad_id, 4, clk, 8, &ret) ==
 			      STATUS_INVALID_PARAMETER,
 			      "ReferenceTime(25) rejects non-16B output buffer");
@@ -665,6 +715,19 @@ int main(void)
 			} else {
 				check(0, "StartLogger for ReferenceTime(25) test");
 			}
+		}
+
+		/* What does not exist, as measured on Windows 11 */
+		{
+			uint64_t numbers[] = { 0, 62, 1000 };
+			uint8_t nobody[16] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+			uint32_t cpus;
+
+			for (size_t i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++)
+				check(trace_control(ETW_QUERY_USED_PROC_COUNT, &numbers[i], 8, &cpus, 4, &ret) ==
+				      STATUS_INVALID_PARAMETER, "QueryUsedProcessorCount(44) of an unknown session");
+			check(trace_control(ETW_QUERY_TRACE_GUID, nobody, 16, out_buf, sizeof(out_buf), &ret) ==
+			      STATUS_WMI_GUID_NOT_FOUND, "QueryTraceGuid(22) of an unknown provider");
 		}
 
 		/* SendReply(18), RecvReply(19), TrackBinary(26), GroupList(32), GroupInfo(33),
@@ -691,8 +754,8 @@ int main(void)
 					    sizeof(out_buf), &ret) == STATUS_SUCCESS && ret == 0U,
 			      "EnumTraceGroupList(32) returns empty group list cleanly");
 			check(trace_control(ETW_GET_TRACE_GROUP_INFO, g16, sizeof(g16), out_buf,
-					    sizeof(out_buf), &ret) == STATUS_WMI_INSTANCE_NOT_FOUND,
-			      "GetTraceGroupInfo(33) returns WMI_INSTANCE_NOT_FOUND for unknown group");
+					    sizeof(out_buf), &ret) == STATUS_WMI_GUID_NOT_FOUND,
+			      "GetTraceGroupInfo(33) returns WMI_GUID_NOT_FOUND for unknown group");
 			check(trace_control(ETW_MAX_PMC_COUNTER, NULL, 0, &pmc, sizeof(pmc),
 					    &ret) == STATUS_SUCCESS && ret == 4U && pmc == 0U,
 			      "MaxPmcCounter(43) returns 0 cleanly");
