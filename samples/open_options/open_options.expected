@@ -1,0 +1,106 @@
+option 00000001: taken, with all rights taken, all but to append taken, for a folder taken
+option 00000002: taken, with all rights taken, all but to append taken, for a folder taken
+option 00000004: taken, with all rights taken, all but to append taken, for a folder refused
+option 00000008: taken, with all rights refused, all but to append taken, for a folder refused
+option 00000010: taken, with all rights taken, all but to append taken, for a folder taken
+option 00000020: taken, with all rights taken, all but to append taken, for a folder taken
+option 00000040: taken, with all rights taken, all but to append taken, for a folder taken
+option 00000080: taken, with all rights taken, all but to append taken, for a folder refused
+option 00000100: taken, with all rights taken, all but to append taken, for a folder taken
+option 00000200: taken, with all rights taken, all but to append taken, for a folder refused
+option 00000400: taken, with all rights taken, all but to append taken, for a folder taken
+option 00000800: taken, with all rights taken, all but to append taken, for a folder refused
+option 00001000: refused, with all rights taken, all but to append taken, for a folder taken
+option 00002000: taken, with all rights taken, all but to append taken, for a folder taken
+option 00004000: taken, with all rights taken, all but to append taken, for a folder taken
+option 00008000: taken, with all rights taken, all but to append taken, for a folder taken
+option 00010000: taken, with all rights taken, all but to append taken, for a folder taken
+option 00020000: taken, with all rights taken, all but to append taken, for a folder taken
+option 00040000: taken, with all rights taken, all but to append taken, for a folder refused
+option 00080000: taken, with all rights taken, all but to append taken, for a folder refused
+option 00100000: taken, with all rights taken, all but to append taken, for a folder refused
+option 00200000: taken, with all rights taken, all but to append taken, for a folder taken
+option 00400000: taken, with all rights taken, all but to append taken, for a folder refused
+option 00800000: taken, with all rights taken, all but to append taken, for a folder taken
+option 01000000: refused, with all rights refused, all but to append refused, for a folder refused
+option 02000000: refused, with all rights refused, all but to append refused, for a folder refused
+option 04000000: refused, with all rights refused, all but to append refused, for a folder refused
+option 08000000: refused, with all rights refused, all but to append refused, for a folder refused
+option 10000000: refused, with all rights refused, all but to append refused, for a folder refused
+option 20000000: refused, with all rights refused, all but to append refused, for a folder refused
+option 40000000: refused, with all rights refused, all but to append refused, for a folder refused
+option 80000000: refused, with all rights refused, all but to append refused, for a folder refused
+right 00000001: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00000002: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00000004: taken, synchronous refused, delete on close refused, unbuffered refused
+right 00000008: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00000010: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00000020: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00000040: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00000080: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00000100: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00000200: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00000400: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00000800: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00001000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00002000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00004000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00008000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00010000: taken, synchronous refused, delete on close taken, unbuffered taken
+right 00020000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00040000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00080000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00100000: taken, synchronous taken, delete on close refused, unbuffered taken
+right 00200000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00400000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 00800000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 01000000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 02000000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 04000000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 08000000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 10000000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 20000000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 40000000: taken, synchronous refused, delete on close refused, unbuffered taken
+right 80000000: taken, synchronous refused, delete on close refused, unbuffered taken
+both ways of being synchronous: refused
+oplock filter and complete if oplocked: refused
+disposition 0: taken, for a folder refused
+disposition 1: taken, for a folder taken
+disposition 2: taken, for a folder taken
+disposition 3: taken, for a folder taken
+disposition 4: taken, for a folder refused
+disposition 5: taken, for a folder refused
+disposition 6: refused, for a folder refused
+disposition 7: refused, for a folder refused
+share 1: taken, attribute: taken
+share 2: taken, attribute: taken
+share 4: taken, attribute: taken
+share 8: refused, attribute: refused
+share 10: refused, attribute: taken
+share 20: refused, attribute: taken
+share 40: refused, attribute: refused
+share 80: refused, attribute: taken
+share 100: refused, attribute: taken
+share 200: refused, attribute: taken
+share 400: refused, attribute: taken
+share 800: refused, attribute: taken
+share 1000: refused, attribute: taken
+share 2000: refused, attribute: taken
+share 4000: refused, attribute: taken
+share 8000: refused, attribute: taken
+share 10000: refused, attribute: refused
+share 20000: refused, attribute: taken
+share 40000: refused, attribute: refused
+share 80000: refused, attribute: taken
+share 100000: refused, attribute: taken
+share 200000: refused, attribute: refused
+share 400000: refused, attribute: taken
+share 800000: refused, attribute: refused
+share 1000000: refused, attribute: refused
+share 2000000: refused, attribute: refused
+share 4000000: refused, attribute: refused
+share 8000000: refused, attribute: refused
+share 10000000: refused, attribute: refused
+share 20000000: refused, attribute: refused
+share 40000000: refused, attribute: refused
+share 80000000: refused, attribute: refused

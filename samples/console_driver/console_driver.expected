@@ -1,0 +1,135 @@
+the server: 00000000
+a reference: 00000000
+the device: c0000225
+nothing: c0000225
+a reference to nothing: c0000008
+\Input without a console: c0000008
+\CurrentIn without a console: c0000008
+at the server, no name: c0000225
+at the server, \Reference: 00000000
+at the server, \Input: c0000184
+at the server, \Nothing: c0000225
+at the server, \Connect: c0000008
+at the server, \Server: 00000000
+at a reference, \Reference: c0000024
+\Output before the server has given its event: c0000184
+4 bytes as the event: c0000206
+the event: 00000000
+a second time: c0000184
+an unknown request: c0000010
+server: volume class 1 c0000010, info 0, 0 0
+server: volume class 2 c0000003, info 0, 0 0
+server: volume class 3 c0000010, info 0, 0 0
+server: volume class 4 00000000, info 8, 50 20000
+server: volume class 5 c0000010, info 0, 0 0
+server: volume class 6 c0000010, info 0, 0 0
+server: volume class 7 c0000010, info 0, 0 0
+server: file class 4 c0000010, info 0, 0 0
+server: file class 5 c0000010, info 0, 0 0
+server: file class 6 c0000010, info 0, 0 0
+server: file class 7 c0000010, info 0, 0 0
+server: file class 8 00000000, info 4, 1f01ff 0
+server: file class 9 c0000010, info 0, 0 0
+server: file class 14 c0000010, info 0, 0 0
+server: file class 16 00000000, info 4, 0 0
+server: file class 17 00000000, info 4, 0 0
+server: file class 35 c0000010, info 0, 0 0
+server: file class 43 00000000, info 4, 2 0
+server: file class 51 00000000, info 1, 0 0
+reference: volume class 1 c0000010, info 0, 0 0
+reference: volume class 2 c0000003, info 0, 0 0
+reference: volume class 3 c0000010, info 0, 0 0
+reference: volume class 4 00000000, info 8, 50 20000
+reference: volume class 5 c0000010, info 0, 0 0
+reference: volume class 6 c0000010, info 0, 0 0
+reference: volume class 7 c0000010, info 0, 0 0
+reference: file class 4 c0000010, info 0, 0 0
+reference: file class 5 c0000010, info 0, 0 0
+reference: file class 6 c0000010, info 0, 0 0
+reference: file class 7 c0000010, info 0, 0 0
+reference: file class 8 00000000, info 4, 12019f 0
+reference: file class 9 c0000010, info 0, 0 0
+reference: file class 14 00000000, info 8, 0 0
+reference: file class 16 00000000, info 4, 20 0
+reference: file class 17 00000000, info 4, 0 0
+reference: file class 35 c0000010, info 0, 0 0
+reference: file class 43 00000000, info 4, 2 0
+reference: file class 51 00000000, info 1, 0 0
+a refused connection: server: 00000000, 73 bytes: connect object 0 in 33 out 24 [6120736572766572206d657373616765]
+a refused connection: c0000022, info 0
+a connection: server: 00000000, 73 bytes: connect object 0 in 33 out 24 [6120736572766572206d657373616765]
+a connection: 00000000, info 0
+the server's process: 00000000, info 0, right
+into 4 bytes: c0000206
+\Input: 00000000
+\Output: 00000000
+output: volume class 1 c0000010, info 0, 0 0
+output: volume class 2 c0000003, info 0, 0 0
+output: volume class 3 c0000010, info 0, 0 0
+output: volume class 4 00000000, info 8, 50 20000
+output: volume class 5 c0000010, info 0, 0 0
+output: volume class 6 c0000010, info 0, 0 0
+output: volume class 7 c0000010, info 0, 0 0
+output: file class 4 c0000010, info 0, 0 0
+output: file class 5 c0000010, info 0, 0 0
+output: file class 6 c0000010, info 0, 0 0
+output: file class 7 c0000010, info 0, 0 0
+output: file class 8 00000000, info 4, 12019f 0
+output: file class 9 c0000010, info 0, 0 0
+output: file class 14 00000000, info 8, 0 0
+output: file class 16 00000000, info 4, 20 0
+output: file class 17 00000000, info 4, 0 0
+output: file class 35 c0000010, info 0, 0 0
+output: file class 43 00000000, info 4, 2 0
+output: file class 51 00000000, info 1, 0 0
+\CurrentIn: server: 00000000, 52 bytes: create object 1 in 12 out 0 [0100000003000000000000c0]
+\CurrentIn: 00000000, info 0
+\CurrentOut: server: 00000000, 52 bytes: create object 2 in 12 out 0 [0200000003000000000000c0]
+\CurrentOut: 00000000, info 0
+\ScreenBuffer: server: 00000000, 52 bytes: create object 3 in 12 out 0 [0300000007000000000000c0]
+\ScreenBuffer: 00000000, info 0
+\Console: server: 00000000, 52 bytes: create object 4 in 12 out 0 [0400000003000000000000c0]
+\Console: 00000000, info 0
+\Output with 80000000: c000000d
+\Output with 40000000: c000000d
+\Output with 0012019f: 00000000
+\Output with 00000001: c000000d
+\Output with 02000000: c000000d
+\Output with 001f01ff: c0000022
+user request: server: 00000000, 51 bytes: user object 333 in 11 out 16 [6162636465666731323334]
+its input from 4: 00000000, info 6: efg123
+its output from 2: 00000000, info 6
+too much of it: 00000000, info 14
+complete 00000000
+user request: 00000000, info 77, got xyAB CDEFGHIJKLMN
+complete it again: c0000120
+without an object: server: 00000000, 51 bytes: user object 0 in 11 out 0 [6162636465666731323334]
+without an object: 40000001, info 5
+a connection as the object: c0000008
+no handle as the object: c0000008
+15 bytes: c0000206
+a buffer less than it says: c0000206
+a bad buffer: c0000005
+write: server: 00000000, 47 bytes: write object 333 in 7 out 0 [7772697474656e]
+write: 00000000, info 7
+a refused write: server: 00000000, 47 bytes: write object 333 in 7 out 0 [7772697474656e]
+a refused write: c0000022, info 0
+read: server: 00000000, 40 bytes: read object 222 in 0 out 12 []
+read: 00000000, info 5
+read: input.......
+flush: server: 00000000, 40 bytes: flush object 222 in 0 out 0 []
+flush: 00000000, info 0
+wait for the input 00000102, for the output 00000102
+with the server's event: the input 00000000, the output 00000000
+write to the connection: c00000bb
+write to \Output without a console: c0000008
+closed: server: 00000000, 40 bytes: close object 1001 in 0 out 0 []
+closed: server: 00000000, 40 bytes: close object 1002 in 0 out 0 []
+closed: server: 00000000, 40 bytes: close object 1003 in 0 out 0 []
+closed: server: 00000000, 40 bytes: close object 1004 in 0 out 0 []
+closed the connection: server: 00000000, 40 bytes: disconnect object 0 in 0 out 0 []
+another connection: server: 00000000, 73 bytes: connect object 0 in 33 out 24 [6120736572766572206d657373616765]
+another connection: 00000000, info 0
+the last write: server: 00000000, 44 bytes: write object 333 in 4 out 0 [6c617374]
+the last write: c00000b0
+a write after it: c00000b0

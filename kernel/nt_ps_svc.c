@@ -36,6 +36,7 @@
 #include "nt_alpc.h"
 #include "nt_se.h"
 #include "nt_services.h"
+#include "nt_thread.h"
 #include "nt_system_info.h"
 #include "nt_exports.h"
 
@@ -50,6 +51,7 @@
 #define GB_PROCESS_QUERY_LIMITED   0x00001000U
 #define GB_PROCESS_SET_LIMITED     0x00002000U
 #define GB_SE_DEBUG_PRIVILEGE     20U
+#define GB_PROCESS_CREATE_THREAD  0x00000002U
 #define GB_PROCESS_VM_OPERATION   0x00000008U
 #define GB_PROCESS_VM_READ        0x00000010U
 #define GB_PROCESS_VM_WRITE       0x00000020U
@@ -801,6 +803,117 @@ NTSTATUS gb_svc_NtOpenThread(const u64 *a)
 	st = gb_ps_write_handle_user(out_ptr, h);
 	if (!NT_SUCCESS(st))
 		gb_ob_close_handle(h);
+	return st;
+}
+
+/* ---- NtCreateThreadEx ---- */
+
+#define GB_STATUS_INVALID_PARAMETER_7 ((NTSTATUS)0xC00000F5L)
+#define GB_CREATE_SUSPENDED           0x00000001U
+/* not attached to the DLLs, hidden from debuggers, loader worker, no loader start, not frozen with its process */
+#define GB_THREAD_CREATE_FLAGS        0x0000007FU
+#define GB_PS_ATTRIBUTE_CLIENT_ID     0x10003U
+#define GB_PS_ATTRIBUTE_TEB_ADDRESS   0x10004U
+#define GB_PS_ATTRIBUTES              32U
+
+struct gb_ps_attribute {
+	u64 id, size, value, used;
+};
+
+/* Tells the creator who the new thread is, if it asked. */
+static NTSTATUS gb_ps_answer_thread_attributes(u64 list, PETHREAD thread)
+{
+	const CLIENT_ID cid = { .UniqueProcess = gb_ps_thread_process_id(thread), .UniqueThread = gb_ps_thread_id(thread) };
+	const u64 teb = READ_ONCE(*(u64 *)gb_ps_field(thread, gb_ps_layout.kthread_teb));
+	u64 total, count, i;
+
+	if (!list)
+		return STATUS_SUCCESS;
+	if (get_user(total, (const u64 __user *)(uintptr_t)list))
+		return STATUS_ACCESS_VIOLATION;
+	count = total < sizeof(total) ? 0 : (total - sizeof(total)) / sizeof(struct gb_ps_attribute);
+	for (i = 0; i < min_t(u64, count, GB_PS_ATTRIBUTES); i++) {
+		struct gb_ps_attribute attribute;
+		const void *from;
+		u64 size;
+
+		if (copy_from_user(&attribute, (const void __user *)(uintptr_t)(list + sizeof(total) + i * sizeof(attribute)),
+				   sizeof(attribute)))
+			return STATUS_ACCESS_VIOLATION;
+		if (attribute.id == GB_PS_ATTRIBUTE_CLIENT_ID) {
+			from = &cid;
+			size = sizeof(cid);
+		} else if (attribute.id == GB_PS_ATTRIBUTE_TEB_ADDRESS) {
+			from = &teb;
+			size = sizeof(teb);
+		} else {
+			continue;
+		}
+		if (attribute.size < size)
+			return STATUS_INVALID_PARAMETER;
+		if (copy_to_user((void __user *)(uintptr_t)attribute.value, from, size) ||
+		    (attribute.used && put_user(size, (u64 __user *)(uintptr_t)attribute.used)))
+			return STATUS_ACCESS_VIOLATION;
+	}
+	return STATUS_SUCCESS;
+}
+
+/*
+ * NtCreateThreadEx(PHANDLE ThreadHandle, ACCESS_MASK, POBJECT_ATTRIBUTES, HANDLE ProcessHandle, PVOID StartRoutine,
+ *		    PVOID Argument, ULONG CreateFlags, SIZE_T ZeroBits, SIZE_T StackSize, SIZE_T MaximumStackSize,
+ *		    PPS_ATTRIBUTE_LIST)
+ * Answers for all; the loader itself creates the threads of its own process (STATUS_NOT_IMPLEMENTED).
+ */
+NTSTATUS gb_svc_NtCreateThreadEx(const u64 *a)
+{
+	const u32 desired = gb_ps_map_thread_access((u32)a[1]), create = (u32)a[6];
+	ULONG attributes = 0;
+	PEPROCESS process;
+	ACCESS_MASK granted;
+	PETHREAD thread;
+	HANDLE h = NULL;
+	bool referenced;
+	NTSTATUS st;
+
+	if (create & ~GB_THREAD_CREATE_FLAGS)
+		return GB_STATUS_INVALID_PARAMETER_7;
+	if (a[2]) {
+		OBJECT_ATTRIBUTES oa;
+
+		if (copy_from_user(&oa, (const void __user *)(uintptr_t)a[2], sizeof(oa)))
+			return STATUS_ACCESS_VIOLATION;
+		attributes = oa.Attributes & GB_OBJ_INHERIT;
+	}
+	st = gb_ps_write_handle_user(a[0], NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ps_resolve_process_handle((HANDLE)(uintptr_t)a[3], &process, &granted, &referenced);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (!(granted & GB_PROCESS_CREATE_THREAD) || !desired)
+		st = STATUS_ACCESS_DENIED;
+	else if (process == gb_ps_current_process())
+		st = STATUS_NOT_IMPLEMENTED;
+	else
+		st = gb_thread_start(process, a[4], a[5], &thread);
+	if (!NT_SUCCESS(st))
+		goto out;
+	st = gb_ob_create_handle(thread, desired, attributes, &h);
+	if (NT_SUCCESS(st)) {
+		st = gb_ps_answer_thread_attributes(a[10], thread);
+		if (NT_SUCCESS(st))
+			st = gb_ps_write_handle_user(a[0], h);
+		if (!NT_SUCCESS(st))
+			gb_ob_close_handle(h);
+	}
+	if (!NT_SUCCESS(st))
+		gb_ps_cancel_start(thread);
+	else if (!(create & GB_CREATE_SUSPENDED))
+		(void)gb_ps_adjust_suspend_count(thread, false, NULL);
+	gb_ps_dereference(thread);
+out:
+	if (referenced)
+		gb_ob_dereference(process);
 	return st;
 }
 

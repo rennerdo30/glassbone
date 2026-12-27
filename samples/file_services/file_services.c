@@ -34,6 +34,7 @@
 #define FILE_DELETE_ON_CLOSE          0x00001000U
 
 #define FILE_ALL_ACCESS               0x001F01FFU
+#define UNBUFFERED_ACCESS 0x001F01FBU /* a file without buffering cannot be opened to append */
 #define PAGE_READWRITE                0x04U
 #define SEC_COMMIT                    0x08000000U
 #define SECTION_ALL_ACCESS            0x000F001FU
@@ -705,9 +706,9 @@ static void test_scattered_transfers(const char *dir)
 	uint8_t *mem = mmap(NULL, 8 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	uint8_t *fixed = mmap(NULL, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	uint8_t *none = mmap(NULL, PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	uint64_t h = open_scratch(dir, "scatter.bin", FILE_ALL_ACCESS, FILE_NO_BUFFERING | FILE_DELETE_ON_CLOSE);
+	uint64_t h = open_scratch(dir, "scatter.bin", UNBUFFERED_ACCESS, FILE_NO_BUFFERING | FILE_DELETE_ON_CLOSE);
 	uint64_t buffered = open_scratch(dir, "scatter.bin", FILE_ALL_ACCESS, 0);
-	uint64_t waiting = open_scratch(dir, "scatter.bin", FILE_ALL_ACCESS, FILE_NO_BUFFERING | FILE_SYNCHRONOUS_IO_NONALERT);
+	uint64_t waiting = open_scratch(dir, "scatter.bin", UNBUFFERED_ACCESS, FILE_NO_BUFFERING | FILE_SYNCHRONOUS_IO_NONALERT);
 	uint64_t reader = open_scratch(dir, "scatter.bin", 0x100001, FILE_NO_BUFFERING);
 	uint64_t event = 0, args[11] = { (uintptr_t)&event, 0x1F0003, 0, 0, 0 };
 	int64_t now = 0;

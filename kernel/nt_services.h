@@ -169,6 +169,7 @@ NTSTATUS gb_svc_NtSetUuidSeed(const u64 *a);
 /* Processes and threads (nt_ps_svc.c) */
 NTSTATUS gb_svc_NtOpenProcess(const u64 *a);
 NTSTATUS gb_svc_NtOpenThread(const u64 *a);
+NTSTATUS gb_svc_NtCreateThreadEx(const u64 *a);
 NTSTATUS gb_svc_NtTerminateProcess(u64 *a);
 NTSTATUS gb_svc_NtTerminateThread(u64 *a);
 NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a);

@@ -8,7 +8,8 @@ use super::{
 };
 use crate::runtime::{GB_FD, TRACE_SYSCALLS, ioctl, kernel_service, kernel_service_call};
 use glassbone_uapi::{
-    GB_WORKER_DROP, GB_WORKER_JOIN, GB_WORKER_WAIT, GLASSBONE_IOC_WORKER_START, GbWorkerStart,
+    GB_WORKER_DROP, GB_WORKER_HELD, GB_WORKER_HOLD, GB_WORKER_JOIN, GB_WORKER_WAIT,
+    GLASSBONE_IOC_WORKER_START, GbWorkerStart,
 };
 use std::io::{Error, ErrorKind, Write};
 use std::sync::Mutex;
@@ -37,8 +38,17 @@ fn worker_start(op: u32, ticket: u64) -> std::io::Result<GbWorkerStart> {
     }
 }
 
-pub(crate) fn attach_worker(ticket: u64) -> bool {
-    worker_start(GB_WORKER_JOIN, ticket).is_ok()
+/// Reports a new thread to the kernel. `Some(true)`: another process created it, and it has to use
+/// [`wait_for_creator`] before it runs Windows code.
+pub(crate) fn attach_worker(ticket: u64) -> Option<bool> {
+    worker_start(GB_WORKER_JOIN, ticket)
+        .ok()
+        .map(|req| req.flags & GB_WORKER_HELD != 0)
+}
+
+/// Returns true once the thread may run.
+pub(crate) fn wait_for_creator() -> bool {
+    worker_start(GB_WORKER_HOLD, 0).is_ok()
 }
 
 fn serve_starts() {
@@ -75,7 +85,8 @@ fn serve_starts() {
     }
 }
 
-fn ensure_starter() -> bool {
+/// The thread that starts others for the kernel: for worker factories and for other processes.
+pub(crate) fn ensure_starter() -> bool {
     let Ok(mut guard) = STARTER.lock() else {
         return false;
     };

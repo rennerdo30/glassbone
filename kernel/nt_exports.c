@@ -2088,6 +2088,11 @@ static PVOID NTAPI nt_PsGetProcessWow64Process(PEPROCESS process)
 	return (PVOID)(uintptr_t)peb32;
 }
 
+u64 gb_win_proc_peb32(PEPROCESS process)
+{
+	return (u64)(uintptr_t)nt_PsGetProcessWow64Process(process);
+}
+
 static PVOID NTAPI nt_PsGetProcessPeb(PEPROCESS process)
 {
 	u64 peb;

@@ -8,6 +8,9 @@ use crate::nt_syscalls::{NT_STDERR_HANDLE, NT_STDIN_HANDLE, NT_STDOUT_HANDLE};
 pub const STRINGS64: [usize; 7] = [0x38, 0x50, 0x60, 0x70, 0xb0, 0xc0, 0xd0];
 const STRINGS32: [usize; 7] = [0x24, 0x30, 0x38, 0x40, 0x70, 0x78, 0x80];
 pub const RUNTIME_DATA64: usize = 0xe0;
+/// How much of `RTL_USER_PROCESS_PARAMETERS` says how a program starts, up to `RuntimeData`
+pub const SIZE64: usize = 0xf0;
+pub const SIZE32: usize = 0x90;
 const RUNTIME_DATA32: usize = 0x88;
 const HEADER: usize = 0x1000;
 /// The current folder may change to any other of up to 260 characters without a new buffer.
@@ -28,6 +31,35 @@ pub struct Parameters {
 
 fn put32(out: &mut [u8], off: usize, v: u32) {
     out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// The parameters a 32-bit program made, in the form of 64-bit programs. The strings stay where they are.
+pub fn widen(narrow: &[u8; SIZE32]) -> [u8; SIZE64] {
+    let mut wide = [0u8; SIZE64];
+    let mut copy = |to: usize, from: usize, size: usize| {
+        wide[to..to + size].copy_from_slice(&narrow[from..from + size]);
+    };
+    copy(0, 0, 0x10); // lengths and flags
+    for (to, from) in [
+        (0x10, 0x10), // console
+        (0x18, 0x14),
+        (0x20, 0x18), // standard handles
+        (0x28, 0x1c),
+        (0x30, 0x20),
+        (0x80, 0x48), // environment
+    ] {
+        copy(to, from, 4);
+    }
+    copy(0x88, 0x4c, 0x24); // the window
+    for (to, from) in STRINGS64
+        .into_iter()
+        .zip(STRINGS32)
+        .chain([(RUNTIME_DATA64, RUNTIME_DATA32)])
+    {
+        copy(to, from, 4);
+        copy(to + 8, from + 4, 4);
+    }
+    wide
 }
 
 /// Writes a `UNICODE_STRING` whose text is at `cursor` of the same block.
@@ -236,6 +268,33 @@ mod tests {
         assert!(title >= cmd + 60002);
         assert_eq!(&block[cmd + 60000..cmd + 60002], &[0, 0]);
         assert_eq!(&block[title..title + 4], b"a\0p\0");
+    }
+
+    #[test]
+    fn parameters_of_a_32_bit_program_become_wide() {
+        let p = Parameters::launcher("C:\\", "app.exe", "app 1", "Sta\\Desk", true);
+        let mut wide = vec![0; CAPACITY];
+        p.populate(&mut wide, false).unwrap();
+        // The narrow form by hand: `populate` wants memory below 4 GiB for it.
+        let mut narrow = [0u8; SIZE32];
+        narrow[8..16].copy_from_slice(&wide[8..16]);
+        narrow[0x4c..0x70].copy_from_slice(&wide[0x88..0xac]);
+        for (i, off) in STRINGS32.into_iter().enumerate() {
+            narrow[off..off + 4].copy_from_slice(&wide[STRINGS64[i]..STRINGS64[i] + 4]);
+            put32(&mut narrow, off + 4, 0x1000 * (i as u32 + 1));
+        }
+        put32(&mut narrow, 0x48, 0x9000);
+        let made = widen(&narrow);
+        assert_eq!(made[8..16], wide[8..16]);
+        assert_eq!(made[0x88..0xac], wide[0x88..0xac]);
+        assert_eq!(made[0x80..0x88], 0x9000u64.to_le_bytes());
+        for (i, off) in STRINGS64.into_iter().enumerate() {
+            assert_eq!(made[off..off + 4], wide[off..off + 4]);
+            assert_eq!(
+                made[off + 8..off + 16],
+                (0x1000 * (i as u64 + 1)).to_le_bytes()
+            );
+        }
     }
 
     #[test]

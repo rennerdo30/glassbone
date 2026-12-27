@@ -471,6 +471,8 @@ pub const GB_WORKER_WAIT: u32 = 1;
 pub const GB_WORKER_JOIN: u32 = 2;
 pub const GB_WORKER_DROP: u32 = 3;
 pub const GB_WORKER_TRY: u32 = 4;
+pub const GB_WORKER_HOLD: u32 = 5;
+pub const GB_WORKER_HELD: u32 = 0x8000_0000;
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]

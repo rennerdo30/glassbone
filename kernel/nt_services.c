@@ -141,6 +141,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtSetUuidSeed",              gb_svc_NtSetUuidSeed },
 	{ "NtOpenProcess",              gb_svc_NtOpenProcess },
 	{ "NtOpenThread",               gb_svc_NtOpenThread },
+	{ "NtCreateThreadEx",           gb_svc_NtCreateThreadEx },
 	{ "NtTerminateProcess",         .terminate = gb_svc_NtTerminateProcess },
 	{ "NtGetCurrentProcessorNumber", gb_svc_NtGetCurrentProcessorNumber },
 	{ "NtGetCurrentProcessorNumberEx", gb_svc_NtGetCurrentProcessorNumberEx },

@@ -30,6 +30,7 @@
 #include "nt_ob.h"
 #include "nt_ps.h"
 #include "nt_services.h"
+#include "nt_thread.h"
 #include "nt_win32k_exports.h"
 
 #define GB_IOCP_ALL_ACCESS        0x001F0003U
@@ -320,7 +321,13 @@ static bool gb_wf_needs_thread(const struct gb_wf_obj *wf)
 /* After a change of a factory, without its lock */
 static void gb_wf_wake_starter(const struct gb_wf_obj *wf)
 {
-	wake_up_interruptible(&gb_wf_group_of(wf->owner)->wq);
+	gb_iocp_wake_starter(wf->owner);
+}
+
+/* Programs share these queues. The start may be for another one than the first that wakes. */
+void gb_iocp_wake_starter(const struct pid *program)
+{
+	wake_up_interruptible_all(&gb_wf_group_of(program)->wq);
 }
 
 static bool gb_wf_take(struct gb_worker_start *req)
@@ -329,6 +336,8 @@ static bool gb_wf_take(struct gb_worker_start *req)
 	struct gb_wf_obj *wf;
 	unsigned long flags;
 
+	if (gb_thread_start_take(req, atomic64_inc_return(&gb_next_worker)))
+		return true;
 	spin_lock_irqsave(&group->lock, flags);
 	list_for_each_entry(wf, &group->factories, node) {
 		if (!gb_wf_ours(wf))
@@ -438,7 +447,15 @@ int gb_iocp_worker_start(unsigned long arg)
 	case GB_WORKER_DROP:
 		if (!req.ticket)
 			return -EINVAL;
-		return gb_wf_finish(req.ticket, req.op == GB_WORKER_JOIN);
+		rc = gb_thread_start_finish(req.ticket, req.op == GB_WORKER_JOIN);
+		if (rc == -ENOENT)
+			return gb_wf_finish(req.ticket, req.op == GB_WORKER_JOIN);
+		if (rc || req.op == GB_WORKER_DROP)
+			return rc;
+		req.flags = GB_WORKER_HELD;
+		return copy_to_user(p, &req, sizeof(req)) ? -EFAULT : 0;
+	case GB_WORKER_HOLD:
+		return NT_SUCCESS(gb_ps_wait_for_start(gb_ps_current_thread())) ? 0 : -ECANCELED;
 	default:
 		return -EINVAL;
 	}

@@ -1,11 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Clean-room kernel Console Driver (ConDrv) for Glassbone.
- *
- * Implements the Windows 10/11 kernel console pseudo-device namespace
- * (Server, Connect, Reference, Input, Output, CurrentIn, CurrentOut, Console)
- * and IOCTL_CONDRV_* (FILE_DEVICE_CONSOLE = 0x50) including
- * IOCTL_CONDRV_ISSUE_USER_IO (0x00500016) console API dispatch.
+ * \Device\ConDrv: consoles, their programs and their servers. nt_file.c owns the File objects and the calls of
+ * a program.
  */
 #ifndef _GLASSBONE_NT_CONDRV_H
 #define _GLASSBONE_NT_CONDRV_H
@@ -13,54 +9,58 @@
 #include <linux/types.h>
 #include "nt_abi.h"
 
-#define GB_FILE_DEVICE_CONSOLE 0x00000050U
+/* FILE_FS_DEVICE_INFORMATION. conhost.exe looks at it before it takes a handle for that of a console. */
+#define GB_CONDRV_DEVICE_TYPE  0x50U    /* FILE_DEVICE_CONSOLE */
+#define GB_CONDRV_DEVICE_FLAGS 0x20000U /* FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL */
 
-struct gb_condrv_handle;
+struct mm_struct;
+struct con_message;
+struct gb_condrv_handle; /* what a File object of the device points to */
 
-int gb_condrv_init(void);
+/*
+ * A request that may wait. The owner fills in the first part; @done is called once, without any lock, if and
+ * only if the call that took the request returned STATUS_PENDING.
+ */
+struct gb_condrv_request {
+	struct mm_struct *mm; /* whose memory the request is about; the owner holds a reference (mmgrab) */
+	void (*done)(struct gb_condrv_request *r, NTSTATUS st, u64 info);
+	/* nt_condrv.c only */
+	const struct gb_condrv_handle *owner;
+	struct list_head node;
+	struct con_message *message;
+	u64 user;
+	u32 room;
+};
+
 void gb_condrv_stop(void);
-void gb_condrv_exit(void);
 
-/* Matches absolute NT paths targeting the kernel ConDrv device namespace. */
-bool gb_condrv_is_path(const char *nt_path);
+/* Whether a path is about the device. CON, CONIN$ and CONOUT$ become paths of it. */
+bool gb_condrv_is_path(const char *path);
+const char *gb_condrv_real_path(const char *path);
 
-/* Matches relative subpaths opened against an existing ConDrv File handle. */
-bool gb_condrv_is_rel_subpath(const char *rel_path);
+/*
+ * Opens a file of the device: @path in full, or at @parent. @access: what is wanted, and then what is granted.
+ * @ea: the extended attributes in user memory.
+ */
+NTSTATUS gb_condrv_open(struct gb_condrv_handle **out, struct gb_condrv_handle *parent, const char *path, u32 *access,
+			u32 share, u64 ea, u32 ea_size);
+void gb_condrv_close(struct gb_condrv_handle *h); /* the last handle */
+void gb_condrv_free(struct gb_condrv_handle *h);  /* the last reference */
 
-/* Open a ConDrv handle (absolute when parent == NULL, or relative to parent). */
-NTSTATUS gb_condrv_open(struct gb_condrv_handle **out,
-			struct gb_condrv_handle *parent,
-			const char *nt_path,
-			u64 ea_ptr, u32 ea_len,
-			char *out_canonical_nt, size_t canonical_sz);
+/* The event that a wait on the file waits for, or NULL for the file's own */
+PVOID gb_condrv_event(const struct gb_condrv_handle *h);
 
-/* Handle-close hook (signals server disconnect on Server handle close). */
-void gb_condrv_close(struct gb_condrv_handle *h);
+/* These start a request: STATUS_PENDING, or what it came to at once. */
+NTSTATUS gb_condrv_control(struct gb_condrv_handle *h, u32 code, u64 in, u32 in_size, u64 out, u32 out_size,
+			   struct gb_condrv_request *r, u64 *info);
+NTSTATUS gb_condrv_transfer(struct gb_condrv_handle *h, bool write, u64 user, u32 size, struct gb_condrv_request *r);
+NTSTATUS gb_condrv_flush(struct gb_condrv_handle *h, struct gb_condrv_request *r);
+/* Ends the waiting requests that match with STATUS_CANCELLED; how many that were */
+unsigned int gb_condrv_cancel(struct gb_condrv_handle *h, bool (*match)(struct gb_condrv_request *r, void *arg), void *arg);
 
-/* Final object-delete hook (releases handle and drops server reference). */
-void gb_condrv_free(struct gb_condrv_handle *h);
+NTSTATUS gb_condrv_query_info(u32 granted, u32 mode, bool synchronous, u32 info_class, u8 *buf, u32 size, u32 *written);
 
-/* Dispatch IOCTL_CONDRV_* on an open ConDrv handle. */
-NTSTATUS gb_condrv_ioctl(struct gb_condrv_handle *h,
-			 ACCESS_MASK grant,
-			 u32 ioctl_code,
-			 u64 in_ptr, u32 in_len,
-			 u64 out_ptr, u32 out_len,
-			 u64 *out_info);
-
-/* Direct NtReadFile / NtWriteFile on ConDrv handles. */
-NTSTATUS gb_condrv_read(struct gb_condrv_handle *h,
-			u64 user_buf, u32 len, u64 *out_bytes);
-NTSTATUS gb_condrv_write(struct gb_condrv_handle *h,
-			 u64 user_buf, u32 len, u64 *out_bytes);
-
-/* NtQueryInformationFile on ConDrv handles. */
-NTSTATUS gb_condrv_query_info(struct gb_condrv_handle *h,
-			      u32 granted_access, u32 mode,
-			      u32 info_class, u8 *buf, u32 len,
-			      u32 *out_written);
-
-/* Helper exported by nt_file.c so ConDrv can inspect Client handles safely. */
+/* nt_file.c: the console file of a handle of the caller, or NULL; @out_obj is its File object, referenced */
 struct gb_condrv_handle *gb_file_ref_condrv(HANDLE h, PVOID *out_obj);
 
 #endif /* _GLASSBONE_NT_CONDRV_H */

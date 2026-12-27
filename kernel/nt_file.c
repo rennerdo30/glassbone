@@ -3684,7 +3684,9 @@ PVOID gb_file_event(PVOID object)
 {
 	struct gb_file *f = object;
 
-	return gb_ob_type_of(object) == gb_io_file_object_type ? &f->fo.event : NULL;
+	if (gb_ob_type_of(object) != gb_io_file_object_type)
+		return NULL;
+	return (f->condrv ? gb_condrv_event(f->condrv) : NULL) ?: &f->fo.event;
 }
 
 /* With GB_STATUS_REPARSE_NOT_HANDLED, `out_info` is the tag of the reparse point. */
@@ -3732,7 +3734,7 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 		u64 dev_info = GB_FILE_OPENED;
 
 		if (!root_h) {
-			nt_raw = gb_file_strip_globalroot(nt_raw);
+			nt_raw = gb_condrv_real_path(gb_file_strip_globalroot(nt_raw));
 			if (strcmp(nt_raw, "\\") == 0) {
 				st = STATUS_OBJECT_TYPE_MISMATCH;
 				goto out_free;
@@ -3792,7 +3794,7 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 				if (pf->audio && gb_audio_is_pin_subpath(nt_raw)) {
 					audio_parent = pf->audio;
 					dk = GB_FILE_DEV_AUDIO;
-				} else if (pf->condrv && gb_condrv_is_rel_subpath(nt_raw)) {
+				} else if (pf->condrv) {
 					condrv_parent = pf->condrv;
 					dk = GB_FILE_DEV_CONDRV;
 				} else {
@@ -3870,9 +3872,11 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 					goto device_fail;
 				}
 			} else if (dk == GB_FILE_DEV_CONDRV) {
-				st = gb_condrv_open(&f->condrv, condrv_parent, nt_raw,
-						    ea, ea_len, nt_full,
-						    GLASSBONE_MAX_WIN_PATH);
+				f->granted_access = desired_access;
+				st = gb_condrv_open(&f->condrv, condrv_parent, nt_raw, &f->granted_access,
+						    share_mode, ea, ea_len);
+				/* The driver keeps no names: all its files are called like the device. */
+				strscpy(nt_full, "\\Device\\ConDrv", GLASSBONE_MAX_WIN_PATH);
 				if (parent_obj) {
 					gb_ob_dereference(parent_obj);
 					parent_obj = NULL;
@@ -4304,6 +4308,8 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 	u64 fsz, alloc_sz;
 	u32 attrs, tag;
 
+	if (f->condrv)
+		return gb_condrv_query_info(f->granted_access, f->mode, f->sync_io, info_class, buf, len, out_written);
 	if (!f->filp) {
 		*out_written = 0;
 		if (info_class == 9 || info_class == 48) {
@@ -4326,9 +4332,6 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 			*out_written = need;
 			return STATUS_SUCCESS;
 		}
-		if (f->condrv)
-			return gb_condrv_query_info(f->condrv, f->granted_access, f->mode,
-						    info_class, buf, len, out_written);
 		if (f->dev_kind == GB_FILE_DEV_NPFS_DIR) {
 			if (info_class == 4) { /* FileBasicInformation (40B) */
 				if (len < 40)
@@ -5572,6 +5575,38 @@ static NTSTATUS gb_file_set_creator_sd(HANDLE h, u64 oa_ptr)
 	return st;
 }
 
+/* Which rights and options go together, measured with samples/open_options. The file itself has no say in it. */
+#define GB_FILE_OPTIONS               0x00FFFFFFU
+#define GB_FILE_DIRECTORY_OPTIONS     0x00A3F573U /* that may come with FILE_DIRECTORY_FILE */
+#define GB_FILE_COMPLETE_IF_OPLOCKED  0x00000100U
+#define GB_FILE_RESERVE_OPFILTER      0x00100000U
+#define GB_FILE_LAST_DISPOSITION      5U
+#define GB_FILE_SHARE_ALL             7U
+#define GB_FILE_CREATE_ATTRIBUTES     0x005AFFB7U
+#define GB_FILE_RIGHT_APPEND          0x00000004U
+#define GB_FILE_RIGHT_DELETE          0x00010000U
+#define GB_FILE_RIGHT_SYNCHRONIZE     0x00100000U
+
+static bool gb_file_arguments_valid(u32 rights, u32 attrs, u32 share, u32 disposition, u32 options)
+{
+	const u32 synchronous = options & (GB_FILE_SYNCHRONOUS_IO_ALERT | GB_FILE_SYNCHRONOUS_IO_NONALT);
+
+	if (options & ~GB_FILE_OPTIONS || disposition > GB_FILE_LAST_DISPOSITION || share & ~GB_FILE_SHARE_ALL ||
+	    attrs & ~GB_FILE_CREATE_ATTRIBUTES)
+		return false;
+	if (synchronous && (!is_power_of_2(synchronous) || !(rights & GB_FILE_RIGHT_SYNCHRONIZE)))
+		return false;
+	if (options & GB_FILE_DELETE_ON_CLOSE && !(rights & GB_FILE_RIGHT_DELETE))
+		return false;
+	if (options & GB_FILE_NO_INTERMEDIATE_BUFFERING && rights & GB_FILE_RIGHT_APPEND)
+		return false;
+	if (options & GB_FILE_COMPLETE_IF_OPLOCKED && options & GB_FILE_RESERVE_OPFILTER)
+		return false;
+	return !(options & GB_FILE_DIRECTORY_FILE) ||
+	       (!(options & ~GB_FILE_DIRECTORY_OPTIONS) &&
+		(disposition == GB_FILE_OPEN || disposition == GB_FILE_CREATE || disposition == GB_FILE_OPEN_IF));
+}
+
 static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 {
 	u64 out_h_ptr = a[0];
@@ -5590,7 +5625,8 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 	u8 *raw_bytes = NULL;
 	size_t raw_len = 0;
 
-	if (!out_h_ptr)
+	if (!out_h_ptr || !gb_file_arguments_valid(desired, is_create ? (u32)a[5] : 0, (u32)a[is_create ? 6 : 4], create_disp,
+						    create_opts))
 		return STATUS_INVALID_PARAMETER;
 	/* The name would be a number: files are not found by that. */
 	if (create_opts & GB_FILE_OPEN_BY_FILE_ID)
@@ -5663,6 +5699,9 @@ NTSTATUS gb_svc_NtOpenFile(const u64 *a)
 #define GB_FILE_FIRST_ERROR 0xC0000000U /* NT_ERROR: a request that fails at once has no APC */
 
 struct gb_io_request;
+static NTSTATUS gb_condrv_file_control(struct gb_file *f, const u64 *a);
+static NTSTATUS gb_condrv_file_transfer(struct gb_file *f, ACCESS_MASK granted, const u64 *a, bool write);
+static NTSTATUS gb_condrv_file_flush(HANDLE file_h, u64 iosb, bool *mine);
 static struct gb_io_request *gb_io_request_resumed(const u64 *a);
 static NTSTATUS gb_io_request_waited(struct gb_io_request *r);
 static NTSTATUS gb_pipe_file_read(struct gb_file *f, ACCESS_MASK granted, const u64 *a);
@@ -5798,15 +5837,8 @@ NTSTATUS gb_svc_NtReadFile(const u64 *a)
 		return gb_afd_file_transfer(f, granted, a, false);
 	if (f->dev_kind == GB_FILE_DEV_NULL)
 		return gb_null_move(f, granted, a, false);
-	if (f->condrv) {
-		u64 got = 0;
-
-		st = gb_condrv_read(f->condrv, buf_ptr, len, &got);
-		gb_file_write_iosb_user(iosb_ptr, st, got);
-		gb_file_complete_io(f, ev_h, a[2], apc_ctx, iosb_ptr, st, got);
-		gb_ob_dereference(obj);
-		return st;
-	}
+	if (f->condrv)
+		return gb_condrv_file_transfer(f, granted, a, false);
 	if (!f->filp) {
 		gb_file_write_iosb_user(iosb_ptr, GB_STATUS_INVALID_DEV_REQ, 0);
 		gb_ob_dereference(obj);
@@ -5889,15 +5921,8 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 		return gb_afd_file_transfer(f, granted, a, true);
 	if (f->dev_kind == GB_FILE_DEV_NULL)
 		return gb_null_move(f, granted, a, true);
-	if (f->condrv) {
-		u64 wrote = 0;
-
-		st = gb_condrv_write(f->condrv, buf_ptr, len, &wrote);
-		gb_file_write_iosb_user(iosb_ptr, st, wrote);
-		gb_file_complete_io(f, ev_h, a[2], apc_ctx, iosb_ptr, st, wrote);
-		gb_ob_dereference(obj);
-		return st;
-	}
+	if (f->condrv)
+		return gb_condrv_file_transfer(f, granted, a, true);
 	if (!f->filp) {
 		gb_file_write_iosb_user(iosb_ptr, GB_STATUS_INVALID_DEV_REQ, 0);
 		gb_ob_dereference(obj);
@@ -6393,8 +6418,12 @@ NTSTATUS gb_svc_NtFlushBuffersFile(const u64 *a)
 	HANDLE file_h = (HANDLE)(uintptr_t)a[0];
 	u64 iosb_ptr = a[1];
 	IO_STATUS_BLOCK iosb;
-	NTSTATUS st = gb_file_flush_kernel(file_h, &iosb);
+	bool console;
+	NTSTATUS st = gb_condrv_file_flush(file_h, iosb_ptr, &console);
 
+	if (console)
+		return st;
+	st = gb_file_flush_kernel(file_h, &iosb);
 	if (NT_SUCCESS(st))
 		gb_file_write_iosb_user(iosb_ptr, iosb.Status, iosb.Information);
 	return st;
@@ -6405,8 +6434,12 @@ NTSTATUS gb_svc_NtFlushBuffersFileEx(const u64 *a)
 	HANDLE file_h = (HANDLE)(uintptr_t)a[0];
 	u64 iosb_ptr = a[4];
 	IO_STATUS_BLOCK iosb;
-	NTSTATUS st = gb_file_flush_kernel(file_h, &iosb);
+	bool console;
+	NTSTATUS st = gb_condrv_file_flush(file_h, iosb_ptr, &console);
 
+	if (console)
+		return st;
+	st = gb_file_flush_kernel(file_h, &iosb);
 	if (NT_SUCCESS(st))
 		gb_file_write_iosb_user(iosb_ptr, iosb.Status, iosb.Information);
 	return st;
@@ -6815,6 +6848,7 @@ static unsigned int gb_file_cancel_locks(struct gb_file *f, PETHREAD thread, u64
 
 static unsigned int gb_pipe_file_cancel(struct gb_file *f, PETHREAD thread, u64 iosb);
 static unsigned int gb_afd_file_cancel(struct gb_file *f, PETHREAD thread, u64 iosb);
+static unsigned int gb_condrv_file_cancel(struct gb_file *f, PETHREAD thread, u64 iosb);
 
 static NTSTATUS gb_cancel_file_io(const u64 *a, bool extended)
 {
@@ -6840,6 +6874,11 @@ static NTSTATUS gb_cancel_file_io(const u64 *a, bool extended)
 		st = count || !extended ? STATUS_SUCCESS : STATUS_NOT_FOUND;
 	} else if (f->afd) {
 		unsigned int count = gb_afd_file_cancel(f, extended ? NULL : gb_ps_current_thread(), extended ? a[1] : 0);
+
+		st = count || !extended ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+	} else if (f->condrv) {
+		unsigned int count = gb_condrv_file_cancel(f, extended ? NULL : gb_ps_current_thread(),
+							   extended ? a[1] : 0);
 
 		st = count || !extended ? STATUS_SUCCESS : STATUS_NOT_FOUND;
 	} else {
@@ -8787,6 +8826,8 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 	}
 	if (f->afd)
 		return gb_afd_file_control(f, a);
+	if (f->condrv)
+		return gb_condrv_file_control(f, a);
 	if (f->cmnotify) {
 		st = gb_file_device_ioctl(f, grant, a);
 		gb_ob_dereference(obj);
@@ -8797,10 +8838,7 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 		gb_ob_dereference(obj);
 		return st;
 	}
-	if (f->condrv) {
-		st = gb_condrv_ioctl(f->condrv, grant, ioctl_code,
-				     in_ptr, in_len, out_ptr, out_len, &info);
-	} else if (f->audio) {
+	if (f->audio) {
 		st = gb_audio_ioctl(f->audio, grant, a, &info);
 	} else if (f->dev_kind == GB_FILE_DEV_CMAPI) {
 		st = gb_file_cmapi_ioctl(ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
@@ -9001,6 +9039,7 @@ struct gb_io_request {
 	union { /* zeroed: nothing to release */
 		struct gb_pipe_request pipe;
 		struct gb_afd_request afd;
+		struct gb_condrv_request console;
 	};
 	bool socket;
 };
@@ -9084,6 +9123,11 @@ static void gb_io_request_pipe_done(struct gb_pipe_request *p, NTSTATUS st, u64 
 static void gb_io_request_afd_done(struct gb_afd_request *p, NTSTATUS st, u64 info)
 {
 	gb_io_request_ends(container_of(p, struct gb_io_request, afd), st, info);
+}
+
+static void gb_io_request_condrv_done(struct gb_condrv_request *p, NTSTATUS st, u64 info)
+{
+	gb_io_request_ends(container_of(p, struct gb_io_request, console), st, info);
 }
 
 struct gb_io_cancel_arg {
@@ -9723,6 +9767,115 @@ static NTSTATUS gb_afd_file_transfer(struct gb_file *f, ACCESS_MASK granted, con
 	return gb_pipe_request_begun(r, st, info, sync, false);
 }
 
+/* ---- Consoles. These take over the caller's reference to the file. ---- */
+
+static bool gb_condrv_request_matches(struct gb_condrv_request *p, void *arg)
+{
+	const struct gb_pipe_match *m = arg;
+
+	return m->match(container_of(p, struct gb_io_request, console), m->arg);
+}
+
+static unsigned int gb_condrv_request_cancel(PVOID file, gb_lock_match_fn match, void *arg)
+{
+	struct gb_pipe_match m = { .match = match, .arg = arg };
+	struct gb_file *f = file;
+
+	return gb_condrv_cancel(f->condrv, gb_condrv_request_matches, &m);
+}
+
+static unsigned int gb_condrv_file_cancel(struct gb_file *f, PETHREAD thread, u64 iosb)
+{
+	struct gb_io_cancel_arg arg = { .thread = thread, .iosb = iosb };
+
+	return gb_condrv_request_cancel(f, gb_io_request_matches, &arg);
+}
+
+static NTSTATUS gb_condrv_request(struct gb_file *f, const u64 *a, struct gb_io_request **out)
+{
+	struct gb_io_request *r;
+	NTSTATUS st = gb_waiting_request(f, a, gb_condrv_request_cancel, &r);
+
+	if (!NT_SUCCESS(st))
+		return st;
+	memset(&r->console, 0, sizeof(r->console)); /* the part for pipes was filled in */
+	r->console.mm = r->mm;
+	r->console.done = gb_io_request_condrv_done;
+	*out = r;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_condrv_file_control(struct gb_file *f, const u64 *a)
+{
+	const bool sync = f->sync_io;
+	struct gb_io_request *r;
+	u64 info = 0;
+	NTSTATUS st;
+
+	if (!a[4]) {
+		gb_ob_dereference(f);
+		return STATUS_ACCESS_VIOLATION;
+	}
+	st = gb_condrv_request(f, a, &r);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_condrv_control(f->condrv, (u32)a[5], a[6], (u32)a[7], a[8], (u32)a[9], &r->console, &info);
+	return gb_pipe_request_begun(r, st, info, sync, false);
+}
+
+static NTSTATUS gb_condrv_file_transfer(struct gb_file *f, ACCESS_MASK granted, const u64 *a, bool write)
+{
+	const bool sync = f->sync_io;
+	struct gb_io_request *r;
+	NTSTATUS st;
+
+	if (!a[4] || !(granted & (write ? GB_FILE_WRITE_DATA : GB_FILE_READ_DATA))) {
+		gb_ob_dereference(f);
+		return a[4] ? STATUS_ACCESS_DENIED : STATUS_ACCESS_VIOLATION;
+	}
+	if (!sync && !a[7]) { /* every file for overlapped requests wants a position */
+		gb_ob_dereference(f);
+		return STATUS_INVALID_PARAMETER;
+	}
+	st = gb_condrv_request(f, a, &r);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_condrv_transfer(f->condrv, write, a[5], (u32)a[6], &r->console);
+	return gb_pipe_request_begun(r, st, 0, sync, false);
+}
+
+/* NtFlushBuffersFile and its Ex: they wait, whatever the handle is. */
+static NTSTATUS gb_condrv_file_flush(HANDLE file_h, u64 iosb, bool *mine)
+{
+	const u64 a[5] = { (u64)(uintptr_t)file_h, 0, 0, 0, iosb };
+	struct gb_io_request *r = gb_io_request_resumed(a);
+	struct gb_file *f;
+	PVOID obj;
+	NTSTATUS st;
+
+	*mine = true;
+	if (r)
+		return gb_io_request_waited(r);
+	if (gb_ob_is_kernel_handle(file_h) ||
+	    !NT_SUCCESS(gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, NULL))) {
+		*mine = false;
+		return STATUS_INVALID_HANDLE;
+	}
+	f = obj;
+	if (!f->condrv) {
+		gb_ob_dereference(obj);
+		*mine = false;
+		return STATUS_INVALID_HANDLE;
+	}
+	st = gb_condrv_request(f, a, &r);
+	if (!NT_SUCCESS(st))
+		return st;
+	r->synchronous = true;
+	r->to_port = false;
+	st = gb_condrv_flush(f->condrv, &r->console);
+	return gb_pipe_request_begun(r, st, 0, true, false);
+}
+
 /* ---- Pipes: moving data. These four take over the caller's reference to the file. ---- */
 static NTSTATUS gb_pipe_file_read(struct gb_file *f, ACCESS_MASK granted, const u64 *a)
 {
@@ -10031,6 +10184,7 @@ static NTSTATUS gb_pipe_file_set(struct gb_file *f, ACCESS_MASK granted, u32 inf
 
 #define GB_VOLUME_LABEL        1U
 #define GB_VOLUME_SIZE         3U
+#define GB_VOLUME_SET_LABEL    2U
 #define GB_VOLUME_DEVICE       4U
 #define GB_VOLUME_ATTRIBUTES   5U
 #define GB_VOLUME_FULL_SIZE    7U
@@ -10048,7 +10202,7 @@ NTSTATUS gb_svc_NtQueryVolumeInformationFile(const u64 *a)
 {
 	static const WCHAR label[] = { 'N', 'a', 'm', 'e', 'd', 'P', 'i', 'p', 'e' }, system[] = { 'N', 'P', 'F', 'S' };
 	u32 v[16] = {}, size = 0;
-	bool pipes, null_device;
+	bool pipes, null_device, console;
 	struct gb_file *f;
 	PVOID obj;
 	NTSTATUS st;
@@ -10059,10 +10213,13 @@ NTSTATUS gb_svc_NtQueryVolumeInformationFile(const u64 *a)
 	f = obj;
 	pipes = f->dev_kind == GB_FILE_DEV_PIPE || f->dev_kind == GB_FILE_DEV_PIPES;
 	null_device = f->dev_kind == GB_FILE_DEV_NULL;
+	console = f->condrv;
 	gb_ob_dereference(obj);
-	if (!pipes && !null_device)
+	if (!pipes && !null_device && !console)
 		return STATUS_NOT_IMPLEMENTED;
-	if (null_device && (u32)a[4] != GB_VOLUME_DEVICE)
+	if (console && (u32)a[4] == GB_VOLUME_SET_LABEL)
+		return STATUS_INVALID_INFO_CLASS;
+	if (!pipes && (u32)a[4] != GB_VOLUME_DEVICE)
 		return GB_STATUS_INVALID_DEV_REQ;
 	switch ((u32)a[4]) {
 	case GB_VOLUME_LABEL: /* the time it was made, the serial number, then the label */
@@ -10075,8 +10232,8 @@ NTSTATUS gb_svc_NtQueryVolumeInformationFile(const u64 *a)
 		size = 24;
 		break;
 	case GB_VOLUME_DEVICE:
-		v[0] = null_device ? GB_NULL_DEVICE_TYPE : GB_PIPE_DEVICE_TYPE;
-		v[1] = null_device ? GB_NULL_DEVICE_FLAGS : GB_PIPE_DEVICE_FLAGS;
+		v[0] = console ? GB_CONDRV_DEVICE_TYPE : null_device ? GB_NULL_DEVICE_TYPE : GB_PIPE_DEVICE_TYPE;
+		v[1] = console ? GB_CONDRV_DEVICE_FLAGS : null_device ? GB_NULL_DEVICE_FLAGS : GB_PIPE_DEVICE_FLAGS;
 		size = 8;
 		break;
 	case GB_VOLUME_ATTRIBUTES:

@@ -9,7 +9,7 @@
 //! use their specialized handlers in `gbexec`.
 
 use super::{
-    IoStatusBlock, ObjectAttributes, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS,
+    IoStatusBlock, ObjectAttributes, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS, console,
     find_glassbone_driver_device, kernel_security, kernel_sync, read_obj_attr_path,
 };
 use crate::runtime::{TRACE_SYSCALLS, kernel_service, kernel_service_call};
@@ -196,12 +196,22 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         | "NtCancelIoFile"
         | "NtCancelIoFileEx"
         | "NtLockFile"
-        | "NtUnlockFile"
-        | "NtDeviceIoControlFile" => {
+        | "NtUnlockFile" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
                 return None;
             }
             call_kernel(name, args)
+        }
+        "NtDeviceIoControlFile" => {
+            if !kernel_sync::is_kernel_handle(args[0]) {
+                return None;
+            }
+            let status = call_kernel(name, args)?;
+            // The kernel has seen that this is the server's file of a console.
+            if args[5] as u32 == console::LAUNCH_SERVER && status == STATUS_SUCCESS {
+                return Some(console::launch_console_server(args[0], args[6]));
+            }
+            Some(status)
         }
         "NtCreateNamedPipeFile" => Some(kernel_security::call_with_stack_args(
             name,

@@ -77,7 +77,7 @@ for csrss. The stages without that dependency go first:
 
 1. K1 core (done): objects, types, handle tables (every handle value comes from the kernel),
    namespace services in the kernel (`GLASSBONE_IOC_SERVICE_*`, not forwarded yet).
-2. K5 registry (done), K2 waits and unnamed dispatcher objects (done), K4 security and tokens (done), K3 process & thread objects and core services (done; `NtCreateUserProcess` / `NtCreateThreadEx` stay in `gbexec` until PE mapping moves or delegates cleanly), K6 WNF, I/O completion, worker factories, and ALPC (done), K7 kernel Section and File objects, mapped views, and file I/O (done).
+2. K5 registry (done), K2 waits and unnamed dispatcher objects (done), K4 security and tokens (done), K3 process & thread objects and core services (done; `NtCreateUserProcess` and the threads a program starts in itself stay in `gbexec` until PE mapping moves or delegates cleanly), K6 WNF, I/O completion, worker factories, and ALPC (done), K7 kernel Section and File objects, mapped views, and file I/O (done).
 3. Real boot through smss.exe; then the namespace switch and named objects.
 
 ### The end of a program with windows
@@ -562,9 +562,25 @@ the moment of the question. The layouts and the refusals are measured on Windows
   - `samples/wow64_requests` has all of this with the answers of Windows 11 to a 32-bit program.
 - A File object has an event that ends of requests set, so programs can wait for the handle itself.
 - The null device is a File object, too (`samples/null_device`).
+- `NtCreateFile` refuses rights, options, sharing and attributes that do not go together before it looks for the
+  file (`samples/open_options`). A synchronous file needs the right to wait, for example.
+- Console windows (`nt_condrv.c`, `samples/console_driver`): the driver only stands between programs and the
+  console's server, which is the real `conhost.exe`. It has no idea of a screen or a keyboard.
+  - A program that needs a console opens `\Server` and has the driver start `conhost.exe` with that handle
+    (`gbexec` does the start, `nt_syscalls/console.rs`). It then connects through a `\Reference` to the server.
+    Each `WriteConsole` is a message that the server reads, answers and completes.
+  - `\Input` and `\Output` belong to no console. A request goes to the console of the program that makes it, so
+    standard handles can be handed down.
+  - The server's process is the one that hands over the event, not the one that made the file. csrss compares the
+    two before it does anything about Ctrl+C.
+  - A new program gets a copy of its creator's console handle, and of the creator's standard handles if it does
+    not inherit any (`child_handles` in `nt_syscalls/creation.rs`).
+- `NtCreateThreadEx` with another process (`nt_thread.c`): only a task of a process can give it another Linux
+  thread. The one that starts the threads of worker factories does it, and the new thread waits in the kernel
+  until its creator has a handle to it. csrss needs this for Ctrl+C, debuggers to break in.
 - `gbexec` routes regular filesystem file/directory syscalls (`nt_syscalls/kernel_file.rs`)
   and pagefile/file-backed section syscalls (`nt_syscalls/kernel_section.rs`) to
-  `glassbone.ko`, keeping virtual devices (`ConDrv`, `KsecDD`, `CNG`, `DeviceApi`,
+  `glassbone.ko`, keeping virtual devices (`KsecDD`, `CNG`, `DeviceApi`,
   Ring-0 driver devices) and pre-csrss/WoW64 sections (`KnownDlls32`,
   `SharedSection`) on their specialized handlers. `lsass.exe`, `services.exe`, `sc.exe`, and
   all 7 running Windows 11 services run on it.

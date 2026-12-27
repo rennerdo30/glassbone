@@ -779,16 +779,6 @@ static int __init glassbone_init(void)
 		return rc;
 	}
 
-	rc = gb_condrv_init();
-	if (rc) {
-		gb_audio_exit();
-		gb_input_exit();
-		gb_volume_exit();
-		gb_driver_host_exit();
-		gb_wfpu_exit_module();
-		return rc;
-	}
-
 	rc = misc_register(&gb_misc_dev);
 	if (rc) {
 		pr_err("glassbone: misc_register failed (%d)\n", rc);
@@ -796,7 +786,6 @@ static int __init glassbone_init(void)
 		gb_input_exit();
 		gb_volume_exit();
 		gb_driver_host_exit();
-		gb_condrv_exit();
 		gb_wfpu_exit_module();
 		return rc;
 	}
@@ -814,7 +803,6 @@ static void __exit glassbone_exit(void)
 	gb_wddm_quiesce();
 	gb_volume_exit();
 	gb_driver_host_exit();
-	gb_condrv_exit();
 	gb_wddm_exit();
 	gb_wfpu_exit_module();
 	gb_nls_exit();

@@ -9,7 +9,8 @@ EXEC = ROOT / "crates/gbexec/src"
 # Reject known substitution mechanisms in production, including alternate loaders.
 # The checks are a regression net. Behavioral tests exercise the actual call sites.
 RULES = {
-    "fabricated device": r"(?:NtObject|Self)::(?:DeviceApi|ConDrv)|\\{1,2}device\\{1,2}condrv",
+    "fabricated device": r"(?:NtObject|Self)::(?:DeviceApi|ConDrv)",
+    "console device outside the kernel": r"\\{1,2}device\\{1,2}condrv",
     "PID-based remote allocation": r"(?:crate::)?remote_vm::|/dev/shm/gb_(?:arena|rvm)_",
     "per-process system identifier": r'\bNEXT_LUID\b|"NtAllocateLocallyUniqueId"\s*=>\s*\{',
     "local security driver": r"(?:NtObject|Self)::(?:KsecDD|CngDevice)|cng_BCrypt|cng_exports|parse_ksec_cng|IOCTL_KSEC_ENCRYPT_MEMORY",
@@ -26,13 +27,17 @@ RULES = {
     "third-party translation": r'["/\\](?:wine(?:server|64|boot)?|dxvk|vkd3d)(?:[\\/."_-]|\b)',
 }
 PATTERNS = [(key, re.compile(value, re.I)) for key, value in RULES.items()]
+# The kernel's own console driver, the file system that finds it by name, and its test. The loader is not among them.
+CONSOLE_DRIVER = {"kernel/nt_condrv.c", "kernel/nt_condrv.h", "kernel/nt_file.c", "samples/console_driver/console_driver.c"}
 
 
-def violations(source):
+def violations(source, name=""):
     # Preserve line numbers across line breaks in calls. Do not skip lines
     # starting with an asterisk, which can be a C or Rust pointer write.
     code = re.sub(r"(?m)^[ \t]*(?://|# )[^\n]*", "", source)
     for reason, pattern in PATTERNS:
+        if name in CONSOLE_DRIVER and reason == "console device outside the kernel":
+            continue
         for hit in pattern.finditer(code):
             yield f"{1 + code.count(chr(10), 0, hit.start())} {reason}"
 
@@ -57,6 +62,9 @@ class Architecture(unittest.TestCase):
             with self.subTest(sample=sample):
                 self.assertTrue(list(violations(sample)))
         self.assertEqual(list(violations('load("glassbone_umd64.dll");\nscan_syscall_stubs();')), [])
+        console = r'open("\\Device\\ConDrv\\Server")'
+        self.assertEqual(list(violations(console, "kernel/nt_condrv.c")), [])
+        self.assertTrue(list(violations(console, "crates/gbexec/src/nt_syscalls/console.rs")))
 
     def test_no_user_mode_substitution(self):
         problems = []
@@ -68,8 +76,9 @@ class Architecture(unittest.TestCase):
                            if path.suffix in {".sh", ".ps1"})]
         self.assertIn(EXEC / "main.rs", sources)
         for path in sources:
-            for failure in violations(path.read_text(encoding="utf-8")):
-                problems.append(f"{path.relative_to(ROOT)}:{failure}")
+            name = path.relative_to(ROOT).as_posix()
+            for failure in violations(path.read_text(encoding="utf-8"), name):
+                problems.append(f"{name}:{failure}")
         self.assertFalse(bool(problems), f"{len(problems)} forbidden sites\n" + "\n".join(problems[:25]))
 
     def test_presenter_only_observes_an_existing_session(self):

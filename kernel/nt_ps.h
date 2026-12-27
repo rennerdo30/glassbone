@@ -242,6 +242,9 @@ static inline void *gb_ps_field(PVOID object, u32 offset)
 	return (u8 *)object + offset;
 }
 
+/* The Linux id behind a thread or process object, as long as the object is referenced */
+struct pid *gb_ps_linux_pid(PVOID object);
+
 /* Whether a thread or process object is signaled, i.e. has terminated. */
 bool gb_ps_signaled(PVOID object);
 
@@ -250,6 +253,10 @@ void gb_ps_thread_terminated(PETHREAD thread, NTSTATUS status);
 
 /* Callers hold a thread reference through arm/wait and all count operations. */
 NTSTATUS gb_ps_arm_start_suspended(PETHREAD thread);
+/* The same for a thread that another process created (nt_thread.c). */
+NTSTATUS gb_ps_hold_start(PETHREAD thread);
+/* A held thread never starts. */
+void gb_ps_cancel_start(PETHREAD thread);
 NTSTATUS gb_ps_wait_for_start(PETHREAD thread);
 NTSTATUS gb_ps_suspend_count(PETHREAD thread, u32 *out);
 NTSTATUS gb_ps_adjust_suspend_count(PETHREAD thread, bool suspend, u32 __user *previous);

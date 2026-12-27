@@ -137,6 +137,11 @@ pub(crate) fn process_session_id() -> u32 {
 
 static MAIN_TEB_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static MAIN_PEB_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The 64-bit PEB of this process
+pub(crate) fn own_peb() -> u64 {
+    MAIN_PEB_ADDR.load(Ordering::Acquire)
+}
 static MAIN_LDR_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static MAIN_TLS_ARRAY_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static NTDLL_BASE_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -3504,10 +3509,12 @@ fn spawn_win32_thread_cb(
                 if runtime::kernel_register_thread(teb as u64).is_err() {
                     return;
                 }
-                if let Some(ticket) = worker_ticket
-                    && !nt_syscalls::attach_worker(ticket)
-                {
-                    return;
+                let mut held = false;
+                if let Some(ticket) = worker_ticket {
+                    let Some(by_other_process) = nt_syscalls::attach_worker(ticket) else {
+                        return;
+                    };
+                    held = by_other_process;
                 }
                 nt_syscalls::register_thread_teb(tid, teb as u64);
                 nt_syscalls::register_thread_done(tid, Arc::clone(&done_c), Arc::clone(&gate_c));
@@ -3516,6 +3523,10 @@ fn spawn_win32_thread_cb(
                     return;
                 }
                 drop(tid_ready);
+                if held && !nt_syscalls::wait_for_creator() {
+                    nt_syscalls::unregister_thread_teb(tid);
+                    return;
+                }
                 {
                     let (lock, cvar) = &*gate_c;
                     if let Ok(mut s) = lock.lock() {
@@ -4590,6 +4601,12 @@ fn main() -> ExitCode {
                 let gb_fd = GB_FD.load(Ordering::Acquire);
                 if gb_fd < 0 {
                     eprintln!("gbexec: missing kernel device for process registration");
+                    return ExitCode::FAILURE;
+                }
+                // Other processes may start threads here from the registration on, even while
+                // the first thread is still suspended.
+                if !nt_syscalls::ensure_starter() {
+                    eprintln!("gbexec: cannot start the thread that starts others");
                     return ExitCode::FAILURE;
                 }
                 if unsafe {

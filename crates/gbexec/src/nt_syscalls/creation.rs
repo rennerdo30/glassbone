@@ -436,7 +436,7 @@ fn string(address: u64, bytes: usize) -> Result<String, i32> {
     Ok(String::from_utf16_lossy(&units))
 }
 
-fn parameters_string(bytes: &[u8], offset: usize) -> Result<String, i32> {
+pub(super) fn parameters_string(bytes: &[u8], offset: usize) -> Result<String, i32> {
     let len = u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
     string(word(bytes, offset + 8), len as usize)
 }
@@ -468,6 +468,8 @@ fn read_environment(address: u64) -> Result<Option<Vec<u8>>, i32> {
 /// `PsAttributeJobList`: the jobs a process joins before its first instruction.
 const PS_ATTRIBUTE_JOB_LIST: u64 = 19;
 const JOB_LIST_LIMIT: usize = 4096;
+/// `PsAttributeStdHandleInfo`: a pointer to PS_STD_HANDLE_INFO, see [`standard_subsystem`].
+const PS_ATTRIBUTE_STD_HANDLE_INFO: u64 = 10;
 /// `PsAttributeProtectionLevel`: a PS_PROTECTION byte, in the attribute itself.
 const PS_ATTRIBUTE_PROTECTION_LEVEL: u64 = 17;
 /// `PROCESS_CREATE_FLAGS_PROTECTED_PROCESS`
@@ -537,6 +539,25 @@ pub(crate) fn peb_protection_bits() -> u8 {
     }
 }
 
+/// PS_STD_HANDLE_INFO: how to treat the standard handles (2 bits), which of them are pseudo handles (3 bits), then
+/// the subsystem of the programs that get them. Returns this subsystem if the creator wants copies made.
+fn standard_subsystem(info: [u8; 8]) -> Result<Option<u32>, i32> {
+    const HOW: u32 = 3;
+    const ON_REQUEST: u32 = 1;
+    const ALWAYS: u32 = 2;
+    const PSEUDO: u32 = 7 << 2;
+    let flags = u32::from_le_bytes([info[0], info[1], info[2], info[3]]);
+    let subsystem = u32::from_le_bytes([info[4], info[5], info[6], info[7]]);
+    if flags & PSEUDO != 0 {
+        return Err(STATUS_NOT_SUPPORTED);
+    }
+    match flags & HOW {
+        ON_REQUEST => Ok(Some(subsystem)),
+        how if how <= ALWAYS => Ok(None), // Windows copies none for "always" either
+        _ => Err(STATUS_INVALID_PARAMETER),
+    }
+}
+
 #[derive(Default)]
 struct Attributes {
     image: String,
@@ -547,6 +568,7 @@ struct Attributes {
     client: (u64, u64),
     image_info: (u64, u64),
     protection: Option<u8>,
+    standard: Option<u32>,
 }
 
 impl Attributes {
@@ -566,7 +588,7 @@ impl Attributes {
             let n = word(&slot, 8) as usize;
             let value = word(&slot, 16);
             let used = word(&slot, 24);
-            if matches!(id, 2 | 3 | 5 | 6 | 9 | 11 | PS_ATTRIBUTE_JOB_LIST) && !seen.insert(id) {
+            if matches!(id, 2 | 3 | 5 | 6 | 9..=11 | PS_ATTRIBUTE_JOB_LIST) && !seen.insert(id) {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             match id {
@@ -578,6 +600,9 @@ impl Attributes {
                 // comes from the validated primary token, never this value.
                 9 if n == 4 => result.error_mode = Some(value as u32),
                 PS_ATTRIBUTE_PROTECTION_LEVEL if n == 1 => result.protection = Some(value as u8),
+                PS_ATTRIBUTE_STD_HANDLE_INFO if n == 8 => {
+                    result.standard = standard_subsystem(read(value)?)?;
+                }
                 11 if (8..=8 * 1024 * 1024).contains(&n) && n.is_multiple_of(8) => {
                     result.handles.resize(n / 8, 0);
                     transfer(value, result.handles.as_mut_ptr() as u64, n, false)?;
@@ -588,7 +613,7 @@ impl Attributes {
                     result.jobs.resize(n / 8, 0);
                     transfer(value, result.jobs.as_mut_ptr() as u64, n, false)?;
                 }
-                2 | 3 | 5 | 6 | 9 | 11 | PS_ATTRIBUTE_PROTECTION_LEVEL | PS_ATTRIBUTE_JOB_LIST => {
+                2 | 3 | 5 | 6 | 9..=11 | PS_ATTRIBUTE_PROTECTION_LEVEL | PS_ATTRIBUTE_JOB_LIST => {
                     return Err(STATUS_INVALID_PARAMETER);
                 }
                 _ => {}
@@ -846,6 +871,132 @@ fn process_manifest(process: u64, peb: u64) -> Option<(u64, u32)> {
     Some((base + rva, size))
 }
 
+fn write_child(process: u64, address: u64, data: &[u8]) -> Result<(), i32> {
+    call(
+        "NtWriteVirtualMemory",
+        &[process, address, data.as_ptr() as u64, data.len() as u64, 0],
+    )
+}
+
+/// ConsoleHandle, StandardInput, StandardOutput and StandardError in RTL_USER_PROCESS_PARAMETERS
+const HANDLE_FIELDS64: [u64; 4] = [0x10, 0x20, 0x28, 0x30];
+const HANDLE_FIELDS32: [u64; 4] = [0x10, 0x18, 0x1c, 0x20];
+
+/// The console and the standard handles that a new process finds in its parameters, from what its creator put
+/// there. `own`: the standard handles of the creator, if the new process is to have copies of them. `copy` duplicates
+/// a handle of the creator into the new process.
+fn child_handles(
+    given: [u64; 4],
+    console_program: bool,
+    own: Option<[u64; 3]>,
+    mut copy: impl FnMut(u64) -> Option<u64>,
+) -> [u64; 4] {
+    // Negative numbers are pseudo handles, or tell the program what to do about a console.
+    let mut copy = |h: u64| (h as i64 > 0).then(|| copy(h)).flatten();
+    let [console, standard @ ..] = given;
+    let console = console_program
+        .then(|| copy(console))
+        .flatten()
+        .unwrap_or(console);
+    let [input, output, error] = match own {
+        Some(own) => own.map(|h| {
+            if is_console_pseudo(h) {
+                h
+            } else {
+                copy(h).unwrap_or(0)
+            }
+        }),
+        None => standard,
+    };
+    [console, input, output, error]
+}
+
+/// `StandardInput`, `StandardOutput` and `StandardError` of this program. A 32-bit one changes its own copy of the
+/// parameters.
+fn own_standard_handles() -> Result<[u64; 3], i32> {
+    let narrow = get_peb32_address();
+    let mut handles = [0u64; 3];
+    if narrow != 0 {
+        let parameters = u64::from(u32::from_le_bytes(read(narrow + 0x10)?));
+        for (h, field) in handles.iter_mut().zip(&HANDLE_FIELDS32[1..]) {
+            *h = u64::from(u32::from_le_bytes(read(parameters + field)?));
+        }
+    } else {
+        let parameters = u64::from_le_bytes(read(crate::own_peb() + 0x20)?);
+        for (h, field) in handles.iter_mut().zip(&HANDLE_FIELDS64[1..]) {
+            *h = u64::from_le_bytes(read(parameters + field)?);
+        }
+    }
+    Ok(handles)
+}
+
+/// Gives the suspended child its console and its standard handles.
+fn hand_over_handles(
+    cid_ptr: u64,
+    peb: u64,
+    inherits: bool,
+    subsystem: u32,
+    standard: Option<u32>,
+) -> Result<(), i32> {
+    const CONSOLE_PROGRAM: u32 = 3;
+    const DUPLICATE_SAME_ACCESS: u64 = 2;
+    // PROCESS_VM_OPERATION | VM_READ | VM_WRITE | DUP_HANDLE | QUERY_LIMITED_INFORMATION | QUERY_INFORMATION
+    let process = PendingHandle::open("NtOpenProcess", &mut [0, 0x1478, 0, cid_ptr])?;
+    let mut pointer = [0u8; 8];
+    read_child(process.0, peb + 0x20, &mut pointer).ok_or(INVALID_IMAGE)?;
+    let parameters = u64::from_le_bytes(pointer);
+    let mut given = [0u64; 4];
+    for (value, field) in given.iter_mut().zip(HANDLE_FIELDS64) {
+        read_child(process.0, parameters + field, &mut pointer).ok_or(INVALID_IMAGE)?;
+        *value = u64::from_le_bytes(pointer);
+    }
+    let own = if !inherits && standard == Some(subsystem) {
+        Some(own_standard_handles()?)
+    } else {
+        None
+    };
+    let result = child_handles(given, subsystem == CONSOLE_PROGRAM, own, |h| {
+        let mut copied = 0u64;
+        call(
+            "NtDuplicateObject",
+            &[
+                u64::MAX,
+                h,
+                process.0,
+                &mut copied as *mut u64 as u64,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            ],
+        )
+        .is_ok()
+        .then_some(copied)
+    });
+    if result == given {
+        return Ok(());
+    }
+    for (value, field) in result.iter().zip(HANDLE_FIELDS64) {
+        write_child(process.0, parameters + field, &value.to_le_bytes())?;
+    }
+    let mut peb32 = 0u64;
+    call(
+        "NtQueryInformationProcess",
+        &[process.0, 26, &mut peb32 as *mut u64 as u64, 8, 0],
+    )?;
+    if peb32 != 0 {
+        let mut pointer = [0u8; 4];
+        read_child(process.0, peb32 + 0x10, &mut pointer).ok_or(INVALID_IMAGE)?;
+        for (value, field) in result.iter().zip(HANDLE_FIELDS32) {
+            write_child(
+                process.0,
+                u64::from(u32::from_le_bytes(pointer)) + field,
+                &(*value as u32).to_le_bytes(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn output(attr: (u64, u64), data: &[u8]) -> Result<(), i32> {
     if attr.0 != 0 {
         write(attr.0, data)?;
@@ -880,7 +1031,7 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     let mut captured = None;
     let mut env = None;
     if a[8] != 0 {
-        let params = read::<0xf0>(a[8])?;
+        let params = read::<{ crate::startup::SIZE64 }>(a[8])?;
         if attr.image.is_empty() {
             attr.image = parameters_string(&params, 0x60)?;
         }
@@ -1020,13 +1171,15 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     }
     let proc_out = PendingHandle::open("NtOpenProcess", &mut [0, a[2], a[4], cid_ptr])?;
     let thread_out = PendingHandle::open("NtOpenThread", &mut [0, a[3], a[5], cid_ptr])?;
-    if attr.image_info.0 != 0 {
-        let mut info = [0u8; 64];
-        call(
-            "NtQueryInformationProcess",
-            &[process.0, 37, info.as_mut_ptr() as u64, 64, 0],
-        )?;
-        output(attr.image_info, &info)?;
+    let mut image_info = [0u8; 64];
+    call(
+        "NtQueryInformationProcess",
+        &[process.0, 37, image_info.as_mut_ptr() as u64, 64, 0],
+    )?;
+    output(attr.image_info, &image_info)?;
+    if a[8] != 0 {
+        let subsystem = u32::from_le_bytes(image_info[0x20..0x24].try_into().unwrap());
+        hand_over_handles(cid_ptr, peb, flags & 4 != 0, subsystem, attr.standard)?;
     }
     if let Some((file, section)) = &handles {
         let mut upp = 0u64;
@@ -1148,6 +1301,48 @@ mod tests {
             Err(STATUS_INVALID_PARAMETER)
         ));
         assert!(matches!(Attributes::capture(1), Err(ACCESS_VIOLATION)));
+    }
+
+    #[test]
+    fn console_and_standard_handles_go_to_console_programs() {
+        // The new process numbers its handles on its own; 0x48 is not one of the creator's.
+        let take = |given, console, own| {
+            child_handles(given, console, own, |h| (h != 0x48).then_some(h + 0x1000))
+        };
+        let own = Some([0x44u64, 0x48, 0x4c]);
+        assert_eq!(
+            take([0x40, 0, 0, 0], true, own),
+            [0x1040, 0x1044, 0, 0x104c]
+        );
+        assert_eq!(take([0x40, 0, 0, 0], true, None), [0x1040, 0, 0, 0]);
+        let handed_down = [0x40, 0x44, 0x48, 0x4c];
+        assert_eq!(take(handed_down, true, None), [0x1040, 0x44, 0x48, 0x4c]);
+        assert_eq!(take(handed_down, false, None), handed_down);
+        // Nothing, this process and this thread are not handles that can be copied.
+        let odd = Some([0, u64::MAX, u64::MAX - 1]);
+        assert_eq!(take([0x48, 0, 0, 0], true, odd), [0x48, 0, 0, 0]);
+        let new_console = [u64::MAX - 1, 0, 0, 0];
+        assert_eq!(take(new_console, true, None), new_console);
+
+        let info = |flags: u32, subsystem: u32| {
+            let raw = (u64::from(subsystem) << 32 | u64::from(flags)).to_le_bytes();
+            standard_subsystem(raw)
+        };
+        assert_eq!(info(1, 3), Ok(Some(3)));
+        assert_eq!(info(0, 3), Ok(None));
+        assert_eq!(info(2, 3), Ok(None));
+        assert_eq!(info(0x20, 3), Ok(None));
+        assert_eq!(info(3, 3), Err(STATUS_INVALID_PARAMETER));
+        assert_eq!(info(5, 3), Err(STATUS_NOT_SUPPORTED));
+        let raw = [1u32, 3];
+        let attrs = [40u64, 0x2000a, 8, raw.as_ptr() as u64, 0];
+        let parsed = Attributes::capture(attrs.as_ptr() as u64).unwrap();
+        assert_eq!(parsed.standard, Some(3));
+        let short = [40u64, 0x2000a, 4, raw.as_ptr() as u64, 0];
+        assert!(matches!(
+            Attributes::capture(short.as_ptr() as u64),
+            Err(STATUS_INVALID_PARAMETER)
+        ));
     }
 
     #[test]

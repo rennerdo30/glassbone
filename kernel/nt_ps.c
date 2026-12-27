@@ -41,6 +41,7 @@
 
 #include "../include/glassbone_uapi.h"
 #include "nt_ps.h"
+#include "nt_thread.h"
 #include "nt_scheduler.h"
 #include "nt_child.h"
 #include "nt_ke.h"
@@ -1263,6 +1264,18 @@ KPROCESSOR_MODE gb_ps_set_previous_mode(KPROCESSOR_MODE mode)
 	return prev;
 }
 
+struct pid *gb_ps_linux_pid(PVOID object)
+{
+	struct gb_ps_object *obj;
+	struct pid *pid;
+
+	rcu_read_lock();
+	obj = gb_ps_from_body(object);
+	pid = obj ? obj->pid : NULL;
+	rcu_read_unlock();
+	return pid;
+}
+
 bool gb_ps_signaled(PVOID object)
 {
 	DISPATCHER_HEADER *hdr = object;
@@ -1330,6 +1343,24 @@ NTSTATUS gb_ps_arm_start_suspended(PETHREAD thread)
 	if (old == GB_START_TERMINATED)
 		return STATUS_THREAD_IS_TERMINATING;
 	return old == GB_START_UNARMED ? STATUS_SUCCESS : STATUS_ALREADY_REGISTERED;
+}
+
+NTSTATUS gb_ps_hold_start(PETHREAD thread)
+{
+	struct gb_ps_object *obj = gb_ps_start_object(thread);
+
+	if (!obj || obj->pid != task_pid(current))
+		return STATUS_INVALID_PARAMETER;
+	return atomic_cmpxchg(&obj->start_count, GB_START_UNARMED, 1) == GB_START_UNARMED ?
+		STATUS_SUCCESS : STATUS_THREAD_IS_TERMINATING;
+}
+
+void gb_ps_cancel_start(PETHREAD thread)
+{
+	struct gb_ps_object *obj = gb_ps_start_object(thread);
+
+	if (obj && atomic_xchg(&obj->start_count, GB_START_TERMINATED) > 0)
+		wake_up_all(&obj->start_wait);
 }
 
 NTSTATUS gb_ps_wait_for_start(PETHREAD thread)
@@ -3226,6 +3257,8 @@ static void gb_ps_exit_probe(void *data, struct task_struct *p)
 			gb_ps_unhash_locked(proc, &victims);
 	}
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	if (proc)
+		gb_thread_start_process_ended((PEPROCESS)proc->body);
 
 	/* A suspended callback can outlive its task on a shared descriptor.
 	 * Its pinned ETHREAD is the identity, including across TID reuse.

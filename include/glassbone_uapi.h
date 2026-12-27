@@ -166,11 +166,16 @@ struct gb_register_image_guarded {
 /* A launcher may only claim work for its own process and address space.
  * WAIT reserves one startup. The new thread consumes it with JOIN before
  * entering the loader. DROP returns an unconsumed reservation on failure.
+ * JOIN answers with GB_WORKER_HELD in the flags when another process created
+ * the thread. Such a thread uses HOLD before it runs any Windows code: it
+ * returns once the creator, or whoever resumes it, lets the thread go.
  */
 #define GB_WORKER_WAIT  1U
 #define GB_WORKER_JOIN  2U
 #define GB_WORKER_DROP  3U
 #define GB_WORKER_TRY   4U
+#define GB_WORKER_HOLD  5U
+#define GB_WORKER_HELD  0x80000000U
 
 struct gb_worker_start {
 	__u32 op;

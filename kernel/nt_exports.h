@@ -163,4 +163,7 @@ PVOID gb_nt_mdl_map_kernel(PMDL mdl);
 /* Drain boot-queued ExQueueWorkItem / PoRegisterPowerSettingCallback / DPC work. */
 void gb_nt_flush_boot_work(void);
 
+/* The PEB of a 32-bit program, 0 for others */
+u64 gb_win_proc_peb32(PEPROCESS process);
+
 #endif /* _GLASSBONE_NT_EXPORTS_H */

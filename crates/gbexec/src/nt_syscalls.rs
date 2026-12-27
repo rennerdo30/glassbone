@@ -35,11 +35,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod console;
 pub(crate) mod creation;
 mod kernel_alpc;
 mod kernel_file;
 mod kernel_iocp;
-pub(crate) use kernel_iocp::attach_worker;
+pub(crate) use kernel_iocp::{attach_worker, ensure_starter, wait_for_creator};
 mod kernel_ps;
 mod kernel_registry;
 mod kernel_section;
@@ -9229,6 +9230,13 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             })
         }
         "NtCreateThreadEx" => {
+            // The kernel checks the request and starts threads in other processes itself.
+            if let Some(id) = crate::runtime::kernel_service(name) {
+                let status = crate::runtime::kernel_service_call(id, args);
+                if status != STATUS_NOT_IMPLEMENTED {
+                    return status;
+                }
+            }
             let out_h = args[0] as *mut u64;
             let desired = args[1];
             let oa_ptr = args[2];
@@ -9276,6 +9284,12 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         let attr_id = u64::from_le_bytes(attr_b);
                         let sz = usize::from_le_bytes(sz_b);
                         let val_ptr = u64::from_le_bytes(val_b) as *mut u8;
+                        let written = |size: u64| unsafe {
+                            let to = ptr::read_unaligned(attr_list.add(off + 24) as *const u64);
+                            if to != 0 {
+                                ptr::write_unaligned(to as *mut u64, size);
+                            }
+                        };
                         const PS_ATTRIBUTE_TEB_ADDRESS: u64 = 0x10004;
                         if attr_id == PS_ATTRIBUTE_TEB_ADDRESS && !val_ptr.is_null() && sz >= 8 {
                             // CreateRemoteThreadEx copies per-thread state into the new TEB.
@@ -9287,6 +9301,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                                     .unwrap_or(0)
                             });
                             unsafe { ptr::write_unaligned(val_ptr as *mut u64, teb) };
+                            written(8);
                         }
                         if attr_id == 0x10003 && !val_ptr.is_null() && sz >= 16 {
                             let pid = crate::runtime::current_win_pid() as u64;
@@ -9298,6 +9313,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                                     8,
                                 );
                             }
+                            written(16);
                         }
                         off += 32;
                     }
