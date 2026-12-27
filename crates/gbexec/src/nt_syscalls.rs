@@ -9873,6 +9873,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                         }
                         let _ = writeln!(std::io::stderr());
                     }
+                    if code == crate::STATUS_STOWED_EXCEPTION && nparams == 2 {
+                        unsafe { crate::print_stowed_errors(er) };
+                    }
                     if !ctx.is_null() {
                         let r64 = |off: usize| -> u64 {
                             unsafe { ptr::read_unaligned(ctx.add(off) as *const u64) }
