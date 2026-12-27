@@ -119,6 +119,18 @@ impl ImageLayout {
         Some(mapped)
     }
 
+    /// Maps the image read-only where a 32-bit pointer reaches it.
+    pub fn map_low(&self) -> Option<*mut c_void> {
+        let start = crate::runtime::alloc_low32_pages(self.size, 0, 0)? as usize;
+        let mapped = self.map_at(start, MAP_FIXED);
+        let reserved = self.size.next_multiple_of(GRANULARITY);
+        let kept = if mapped.is_some() { self.size } else { 0 };
+        if reserved > kept {
+            unsafe { munmap((start + kept) as *mut c_void, reserved - kept) };
+        }
+        mapped
+    }
+
     /// Maps the image read-only at its base or, when that is taken, somewhere else.
     pub fn map(&self) -> Option<*mut c_void> {
         if let Some(mapped) = self.map_at_base() {

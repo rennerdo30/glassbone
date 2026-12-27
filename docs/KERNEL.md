@@ -446,7 +446,7 @@ the moment of the question. The layouts and the refusals are measured on Windows
   `NtCreateSection[Ex]`, `NtOpenSection`, `NtMapViewOfSection[Ex]` (64KB allocation
   granularity via `vm_mmap`/`vm_munmap`, `PAGE_WRITECOPY` via `MAP_PRIVATE`),
   `NtUnmapViewOfSection[Ex]` (including `MEM_PRESERVE_PLACEHOLDER` and interior-address
-  unmap), `NtQuerySection`, `NtExtendSection` (`vfs_truncate`), `NtAreMappedFilesTheSame`,
+  unmap; a view for a 32-bit program is below 4 GB, also that of a 64-bit program file), `NtQuerySection`, `NtExtendSection` (`vfs_truncate`), `NtAreMappedFilesTheSame`,
   and `NtQueryVirtualMemory` (`MemoryBasicInformation` and `MemoryRegionInformation`) for
   kernel-mapped views. `NtProtectVirtualMemory` applies the measured rules for every process:
   shared writing and executing need a view that was mapped with these rights, while

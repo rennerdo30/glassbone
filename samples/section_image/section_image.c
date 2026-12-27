@@ -219,6 +219,13 @@ static void valid_image(int pe32)
 	CHECK(mprotect((void *)view, size, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
 	CHECK(mprotect((void *)view, size, PROT_READ | PROT_EXEC) == -1 && errno == EACCES);
 	CHECK(CALL("NtUnmapViewOfSectionEx", UINT64_MAX, base, 2) == 0xc00000bbU);
+	/* a call leaves rubbish above the 32 bits of an argument; ZeroBits: where a 32-bit pointer reaches */
+	alt = alt_size = 0;
+	CHECK(CALL("NtMapViewOfSection", image, UINT64_MAX, PTR(&alt), 0x7ffeffff, 0, 0, PTR(&alt_size), 2,
+		   0x7fb200000000ULL, 0x7fb200000000ULL | READONLY) == 0x40000003U);
+	CHECK(alt && alt + alt_size <= 1ULL << 32);
+	unmap(alt);
+	alt = alt_size = 0;
 	alt = base;
 	CHECK(map(image, &alt, &alt_size, READONLY) == 0xc0000018U);
 	CHECK(!memcmp(view + 0x1010, "ENTRY", 5));

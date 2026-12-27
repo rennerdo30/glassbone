@@ -1601,13 +1601,13 @@ static NTSTATUS gb_sec_image_view(struct gb_section *sec, u64 base, u64 zero_bit
 {
 	struct gb_sec_view *v;
 	struct vm_area_struct *vma;
-	bool low = sec->image.machine == 0x14c || zero_bits == 32;
+	bool low = sec->image.machine == 0x14c || zero_bits; /* wow64.dll sets them for a 32-bit program */
 	unsigned long size = sec->max_size, addr = base ?: sec->preferred_base;
 	unsigned long limit = low ? (1ULL << 32) : (1ULL << 47);
 	unsigned long flags = MAP_PRIVATE | MAP_FIXED_NOREPLACE;
 	unsigned long mapped = -EEXIST;
 
-	if (!current->mm || (zero_bits && zero_bits != 32))
+	if (!current->mm)
 		return STATUS_NOT_SUPPORTED;
 	if (prot != GB_PAGE_READONLY || (current->personality & READ_IMPLIES_EXEC))
 		return GB_STATUS_SECTION_PROTECTION;
@@ -3086,7 +3086,7 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 NTSTATUS gb_svc_NtMapViewOfSection(const u64 *a)
 {
 	return gb_sec_map_view_common((HANDLE)(uintptr_t)a[0], (HANDLE)(uintptr_t)a[1],
-				      a[2], a[3], a[5], a[6], (u32)a[9], a[4] || a[8]);
+				      a[2], a[3], a[5], a[6], (u32)a[9], (u32)a[8]); /* the rest of a[8] is rubbish */
 }
 
 /*
@@ -3097,7 +3097,7 @@ NTSTATUS gb_svc_NtMapViewOfSection(const u64 *a)
 NTSTATUS gb_svc_NtMapViewOfSectionEx(const u64 *a)
 {
 	return gb_sec_map_view_common((HANDLE)(uintptr_t)a[0], (HANDLE)(uintptr_t)a[1],
-				      a[2], 0, a[3], a[4], (u32)a[6], a[5] || a[8]);
+				      a[2], 0, a[3], a[4], (u32)a[6], (u32)a[5] || (u32)a[8]);
 }
 
 static NTSTATUS gb_sec_unmap_common(HANDLE proc_h, u64 base, u32 flags)

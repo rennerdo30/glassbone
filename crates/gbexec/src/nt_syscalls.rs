@@ -3731,7 +3731,13 @@ fn nt_map_view_of_section(args: &[u64; 11]) -> i32 {
         // MUST be mapped strictly below 2GB so 32-bit code can call them via 32-bit pointers.
         let need_low32 = meta.is_pe32 || needs_low_addresses(&base_name);
         let mapped = if let Some(layout) = &layout {
-            let Some(view) = layout.map() else {
+            // ZeroBits: wow64.dll sets it for every view that a 32-bit program asks for.
+            let view = if args[3] != 0 && !meta.is_pe32 {
+                layout.map_low()
+            } else {
+                layout.map()
+            };
+            let Some(view) = view else {
                 return STATUS_ACCESS_DENIED;
             };
             view
