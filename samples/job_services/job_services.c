@@ -530,6 +530,134 @@ static void messages(void)
 	}
 }
 
+/* What came to a port since the last time: the kinds of the messages, and "0" after one without a program */
+static const char *came(uint64_t port, const char *expected)
+{
+	static char line[200];
+	uint64_t key, program, io[2];
+	int64_t now = 0;
+	int i;
+
+	line[0] = 0;
+	/* The last ones come when Linux is done with the program. */
+	for (i = 0; i < 100 && (i < 5 || strlen(line) < strlen(expected)); i++) {
+		while (call("NtRemoveIoCompletion", port, (uintptr_t)&key, (uintptr_t)&program, (uintptr_t)io,
+			    (uintptr_t)&now) == STATUS_SUCCESS)
+			snprintf(line + strlen(line), sizeof(line) - strlen(line), " %u%s", (unsigned int)io[1],
+				 program ? "" : "(0)");
+		usleep(10000);
+	}
+	return line;
+}
+
+static uint64_t number(uint64_t job)
+{
+	uint64_t n = UINT64_MAX;
+	uint32_t got;
+
+	get(job, 17, &n, sizeof(n), &got);
+	return n;
+}
+
+static int32_t give(uint64_t job, uint64_t port)
+{
+	const uint64_t link[2] = { 0x11, port };
+
+	return set(job, 7, link, sizeof(link));
+}
+
+#define TOLD(job, port, count, kinds, ...) do { \
+	const char *line_ = came(port, kinds); \
+	const uint64_t n_ = number(job); \
+	CHECK(n_ == (count) && !strcmp(line_, kinds), __VA_ARGS__); \
+	if (n_ != (count) || strcmp(line_, kinds)) \
+		printf("  number %llu, messages%s; Windows %u,%s\n", (unsigned long long)n_, line_, count, kinds); \
+} while (0)
+
+static void end_with(pid_t pid, uint64_t h, uint32_t status)
+{
+	call("NtTerminateProcess", h, status, 0, 0, 0);
+	ended(pid, "ended");
+	close_handle(h);
+}
+
+/*
+ * The messages of a job and their number, as measured on Windows 11. The thread pool of ntdll frees the
+ * memory of a job's port after as many messages as the number says.
+ */
+static void message_numbers(void)
+{
+	static const uint32_t abnormal[] = { 0x80000001U, 0x80000003U, 0xC0000005U, 0xC000001DU, 0xC0000094U, 0xC00000FDU,
+		0xC000013AU };
+	static const uint32_t normal[] = { 0, 3, 0x40010004U, 0x80000005U, 0xC0000001U, 0xC0000142U, 0xC0000374U, 0xC0000409U };
+	uint64_t job = new_job(), inner, port = 0, other = 0, a, b;
+	uint32_t i, only_none = 0x10, n;
+	pid_t pa, pb;
+
+	call("NtCreateIoCompletion", (uintptr_t)&port, 0x1F0003, 0, 1, 0);
+	call("NtCreateIoCompletion", (uintptr_t)&other, 0x1F0003, 0, 1, 0);
+	pa = child(1, &a);
+	put(job, a);
+	TOLD(job, port, 0U, "", "a program in a job without a port");
+	CHECK(give(job, port) == STATUS_SUCCESS, "give it one");
+	TOLD(job, port, 1U, " 6", "it is told about the program");
+	end_with(pa, a, 0);
+	TOLD(job, port, 3U, " 7 4(0)", "the program ended, and it was the last one");
+	for (i = 0, n = 3; i < sizeof(normal) / sizeof(normal[0]); i++, n += 3) {
+		pa = child(1, &a);
+		put(job, a);
+		end_with(pa, a, normal[i]);
+		TOLD(job, port, n + 3, " 6 7 4(0)", "%08x is an end like others", normal[i]);
+	}
+	for (i = 0; i < sizeof(abnormal) / sizeof(abnormal[0]); i++, n += 3) {
+		pa = child(1, &a);
+		put(job, a);
+		end_with(pa, a, abnormal[i]);
+		TOLD(job, port, n + 3, " 6 8 4(0)", "%08x is abnormal", abnormal[i]);
+	}
+	pa = child(1, &a);
+	put(job, a);
+	TOLD(job, port, n + 1, " 6", "one more program");
+	CHECK(give(job, port) == STATUS_INVALID_PARAMETER && give(job, other) == STATUS_INVALID_PARAMETER,
+	      "a job has one port at a time");
+	CHECK(give(job, 0) == STATUS_SUCCESS, "take it away");
+	TOLD(job, port, n + 1, "", "the number stays");
+	end_with(pa, a, 0);
+	TOLD(job, port, n + 1, "", "nobody is told");
+	CHECK(give(job, other) == STATUS_SUCCESS, "another one");
+	TOLD(job, other, 0U, "", "starts with nothing");
+	CHECK(set(job, 16, &only_none, 4) == STATUS_SUCCESS, "only the message that no program is left");
+	pa = child(1, &a);
+	put(job, a);
+	end_with(pa, a, 0);
+	TOLD(job, other, 1U, " 4(0)", "the others do not count");
+	close_handle(job);
+
+	job = new_job();
+	inner = new_job();
+	give(job, port);
+	give(inner, other);
+	pa = child(1, &a);
+	pb = child(2, &b);
+	put(job, a);
+	put(job, b);
+	put(inner, a);
+	put(inner, b);
+	TOLD(job, port, 2U, " 6 6", "two programs in a job");
+	TOLD(inner, other, 2U, " 6 6", "and in one inside it");
+	CHECK(call("NtTerminateJobObject", inner, 5, 0, 0, 0) == STATUS_SUCCESS, "terminate the inner one");
+	ended(pa, "the first ended");
+	ended(pb, "the second ended");
+	TOLD(job, port, 3U, " 4(0)", "the outer job hears only that none is left");
+	TOLD(inner, other, 3U, " 4(0)", "the inner one as well");
+	close_handle(a);
+	close_handle(b);
+	close_handle(job);
+	close_handle(inner);
+	close_handle(port);
+	close_handle(other);
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -541,6 +669,7 @@ int main(void)
 	}
 	requests();
 	programs();
+	message_numbers();
 	lengths();
 	rates();
 	contents();

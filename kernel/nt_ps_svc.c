@@ -4137,8 +4137,11 @@ NTSTATUS gb_svc_NtQueryInformationJobObject(const u64 *a)
 		break;
 	}
 	case GB_JOB_INFO_COMPLETION_COUNTER: {
-		u64 cnt = 0;
+		u64 cnt;
 
+		gb_ps_job_lock_acquire();
+		cnt = job->messages;
+		gb_ps_job_lock_release();
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &cnt, sizeof(cnt));
 		break;
 	}
@@ -4186,13 +4189,10 @@ static NTSTATUS gb_job_set_port(struct gb_ps_job *job, u64 buf_ptr)
 		if (!NT_SUCCESS(st))
 			return st;
 	}
-	gb_ps_job_lock_acquire();
-	swap(job->iocp, iocp);
-	job->iocp_key = acp.key;
-	gb_ps_job_lock_release();
-	if (iocp)
+	st = gb_ps_job_give_port(job, iocp, acp.key);
+	if (!NT_SUCCESS(st) && iocp)
 		gb_ob_dereference(iocp);
-	return STATUS_SUCCESS;
+	return st;
 }
 
 /* NtSetInformationJobObject(HANDLE JobHandle, ULONG InfoClass, PVOID Info, ULONG Len) */

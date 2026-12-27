@@ -225,6 +225,7 @@ struct gb_ps_object {
 	void                *handle_table; /* processes: the object manager's table */
 	bool                 wnf_active; /* WNF names/subscriptions are not handles */
 	bool                 has_job; /* processes: assigned to at least one Job object */
+	bool                 ended_with_job; /* processes: a job of theirs was terminated */
 	struct list_head     job_links; /* processes: links into gb_ps_job.members */
 	u32                  frozen_by; /* processes: how many of these jobs are frozen */
 	u64                  etw_notification; /* processes: ETW notification event handle */
@@ -3439,13 +3440,68 @@ static void gb_ps_job_keep_usage(struct gb_ps_job_link *link)
 		gb_ps_job_add_usage(job->gone, &link->used);
 }
 
-/* gb_ps_job_lock held. The port for a message that the job's filter lets through, referenced */
-static PVOID gb_ps_job_port_for(const struct gb_ps_job *job, u64 message)
+/*
+ * gb_ps_job_lock held. The port for a message that the job's filter lets through, referenced; the caller
+ * sends it. The message is counted here. The thread pool of ntdll takes the port away from a job, asks for
+ * the number, and frees its memory after as many messages. With a number that is too small the next message
+ * runs into freed memory.
+ */
+static PVOID gb_ps_job_port_for(struct gb_ps_job *job, u64 message)
 {
 	if (!job->iocp || !(job->completion_filter & BIT(message)))
 		return NULL;
+	job->messages++;
 	gb_ob_reference(job->iocp);
 	return job->iocp;
+}
+
+/*
+ * Gives a job the port for its messages, whose reference it takes over on success, or none. A job has one
+ * port at a time. The programs it has already are told to a new one.
+ */
+NTSTATUS gb_ps_job_give_port(struct gb_ps_job *job, PVOID iocp, u64 key)
+{
+	struct gb_ps_job_link *cur;
+	PVOID to;
+
+	mutex_lock(&gb_ps_job_lock);
+	if (iocp && job->iocp) {
+		mutex_unlock(&gb_ps_job_lock);
+		return STATUS_INVALID_PARAMETER;
+	}
+	swap(job->iocp, iocp);
+	if (job->iocp) {
+		job->iocp_key = key;
+		job->messages = 0;
+		list_for_each_entry(cur, &job->members, job_node) {
+			to = gb_ps_job_port_for(job, GB_JOB_MSG_NEW_PROCESS);
+			if (!to)
+				break;
+			gb_iocp_post(to, key, (u64)(uintptr_t)gb_ps_process_id((PEPROCESS)cur->proc->body),
+				     STATUS_SUCCESS, GB_JOB_MSG_NEW_PROCESS);
+			gb_ob_dereference(to);
+		}
+	}
+	mutex_unlock(&gb_ps_job_lock);
+	if (iocp)
+		gb_ob_dereference(iocp);
+	return STATUS_SUCCESS;
+}
+
+/* The exit codes for which a job tells of an abnormal end: exceptions and Ctrl+C, but not all of them */
+static bool gb_ps_job_calls_abnormal(u32 status)
+{
+	switch (status) {
+	case 0x80000001U ... 0x80000004U: /* guard page, misaligned data, breakpoint, single step */
+	case 0xC0000005U ... 0xC0000006U: /* access violation, in-page error */
+	case 0xC000001DU:                 /* illegal instruction */
+	case 0xC0000025U ... 0xC0000026U: /* noncontinuable, invalid disposition */
+	case 0xC000008CU ... 0xC0000096U: /* array bounds, float, integer, privileged instruction */
+	case 0xC00000FDU:                 /* stack overflow */
+	case 0xC000013AU:                 /* Ctrl+C */
+		return true;
+	}
+	return false;
 }
 
 NTSTATUS gb_ps_job_assign(struct gb_ps_job *job, PEPROCESS process)
@@ -3676,8 +3732,10 @@ NTSTATUS gb_ps_job_terminate(struct gb_ps_job *job, NTSTATUS exit_status)
 		victims = kmalloc_array(cap, sizeof(*victims), GFP_KERNEL);
 		if (victims) {
 			list_for_each_entry(cur, &job->members, job_node) {
-				if (count < cap && gb_ps_reference((PEPROCESS)cur->proc->body))
-					victims[count++] = (PEPROCESS)cur->proc->body;
+				if (count >= cap || !gb_ps_reference((PEPROCESS)cur->proc->body))
+					continue;
+				victims[count++] = (PEPROCESS)cur->proc->body;
+				cur->proc->ended_with_job = true;
 			}
 			job->total_terminated_processes += (u32)count;
 		}
@@ -3748,8 +3806,11 @@ static void gb_ps_job_on_process_exit(struct gb_ps_object *proc_obj)
 		if (notes && n < cap) {
 			notes[n].job = job;
 			notes[n].key = job->iocp_key;
-			notes[n].msg = exit_st ? GB_JOB_MSG_ABNORMAL_EXIT : GB_JOB_MSG_EXIT_PROCESS;
-			notes[n].iocp = gb_ps_job_port_for(job, notes[n].msg);
+			notes[n].msg = gb_ps_job_calls_abnormal((u32)exit_st) ? GB_JOB_MSG_ABNORMAL_EXIT :
+										GB_JOB_MSG_EXIT_PROCESS;
+			/* Who terminates a job is not told about each of its programs. */
+			notes[n].iocp = proc_obj->ended_with_job ? NULL :
+						gb_ps_job_port_for(job, notes[n].msg);
 			notes[n].zero_iocp = job->active_processes ? NULL :
 					     gb_ps_job_port_for(job, GB_JOB_MSG_ACTIVE_PROCESS_ZERO);
 			n++;
@@ -3785,8 +3846,10 @@ static void gb_ps_job_close(PEPROCESS process, PVOID object, ULONG handle_count)
 	mutex_lock(&gb_ps_job_lock);
 	limit_flags = gb_ps_job_limit_flags(job);
 	mutex_unlock(&gb_ps_job_lock);
-	if (limit_flags & GB_JOB_LIMIT_KILL_ON_JOB_CLOSE)
+	if (limit_flags & GB_JOB_LIMIT_KILL_ON_JOB_CLOSE) {
+		gb_ps_job_give_port(job, NULL, 0); /* nobody hears of this end */
 		gb_ps_job_terminate(job, STATUS_SUCCESS);
+	}
 }
 
 static void gb_ps_job_delete(PVOID object)

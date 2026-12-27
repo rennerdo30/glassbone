@@ -149,6 +149,7 @@ struct gb_ps_job {
 	bool              cpu_rate_used;
 	PVOID             iocp;
 	u64               iocp_key;
+	u64               messages; /* sent to the port since it was given; see gb_ps_job_port_for */
 	bool              terminated;
 	/* nt_job.c; all under the job lock */
 	bool              frozen;
@@ -451,6 +452,7 @@ void gb_ps_reap(void);
 /* Kernel Job object operations (nt_ps.c / nt_ps_svc.c). */
 void     gb_ps_job_init_body(PVOID body, const void *ctx);
 void     gb_ps_job_lock_acquire(void);
+NTSTATUS gb_ps_job_give_port(struct gb_ps_job *job, PVOID iocp, u64 key);
 void     gb_ps_job_lock_release(void);
 NTSTATUS gb_ps_job_assign(struct gb_ps_job *job, PEPROCESS process);
 NTSTATUS gb_ps_job_check_breakaway(PEPROCESS parent);

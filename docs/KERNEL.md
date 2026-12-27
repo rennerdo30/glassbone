@@ -292,6 +292,9 @@ statuses and defaults were measured on Windows 11; `samples/job_services` tests 
   end is not in the sum.
 - Kept without an effect, because Linux decides these things: background mode, virtual timers, I/O
   and priority limits, energy tracking, and the request to swap a frozen job out.
+- A job counts the messages it sends to its completion port. The thread pool of ntdll takes the port away,
+  asks for the number and frees its memory after as many messages. While the answer was always 0, the
+  service host of DCOM crashed some minutes after it had begun to watch background tasks.
 - Not done yet: the counters behind the wake channel stay 0, so nothing wakes a frozen app by
   itself. A socket call that waits while its program is frozen ends with `STATUS_CANCELLED`.
 
