@@ -29,6 +29,7 @@
 #include "nt_ps.h"
 #include "nt_system_info.h"
 #include "nt_win32k_exports.h"
+#include "nt_worker.h"
 
 /* The extension of pcw.sys and its functions */
 #define PCW_EXTENSION         1U
@@ -76,6 +77,13 @@ static PVOID *pcw_functions(void)
 	return gb_ext_table(PCW_EXTENSION, PCW_EXTENSION_VERSION, PCW_FUNCTIONS);
 }
 
+static u64 ask_pcw(PVOID function, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5)
+{
+	const u64 args[] = { a1, a2, a3, a4, a5, 0 };
+
+	return gb_win64_call_on_worker(function, args, ARRAY_SIZE(args));
+}
+
 /* ---- What ntoskrnl exports. Without pcw.sys nobody asks for counters. ---- */
 
 NTSTATUS NTAPI gb_PcwRegister(PVOID *registration, PVOID information)
@@ -83,7 +91,7 @@ NTSTATUS NTAPI gb_PcwRegister(PVOID *registration, PVOID information)
 	PVOID *f = pcw_functions();
 
 	if (f)
-		return (NTSTATUS)gb_win64_call2(f[PCW_REGISTER], (u64)(uintptr_t)registration, (u64)(uintptr_t)information);
+		return (NTSTATUS)ask_pcw(f[PCW_REGISTER], (u64)(uintptr_t)registration, (u64)(uintptr_t)information, 0, 0, 0);
 	if (registration)
 		*registration = NULL;
 	return STATUS_SUCCESS;
@@ -94,7 +102,7 @@ void NTAPI gb_PcwUnregister(PVOID registration)
 	PVOID *f = pcw_functions();
 
 	if (f && registration)
-		gb_win64_call1(f[PCW_UNREGISTER], (u64)(uintptr_t)registration);
+		ask_pcw(f[PCW_UNREGISTER], (u64)(uintptr_t)registration, 0, 0, 0, 0);
 }
 
 NTSTATUS NTAPI gb_PcwCreateInstance(PVOID *instance, PVOID registration, PUNICODE_STRING name, ULONG count, PVOID data)
@@ -102,8 +110,8 @@ NTSTATUS NTAPI gb_PcwCreateInstance(PVOID *instance, PVOID registration, PUNICOD
 	PVOID *f = pcw_functions();
 
 	if (f && registration)
-		return (NTSTATUS)gb_win64_call6(f[PCW_CREATE_INSTANCE], (u64)(uintptr_t)instance, (u64)(uintptr_t)registration,
-						(u64)(uintptr_t)name, count, (u64)(uintptr_t)data, 0);
+		return (NTSTATUS)ask_pcw(f[PCW_CREATE_INSTANCE], (u64)(uintptr_t)instance, (u64)(uintptr_t)registration,
+						(u64)(uintptr_t)name, count, (u64)(uintptr_t)data);
 	if (instance)
 		*instance = NULL;
 	return STATUS_SUCCESS;
@@ -114,15 +122,15 @@ void NTAPI gb_PcwCloseInstance(PVOID instance)
 	PVOID *f = pcw_functions();
 
 	if (f && instance)
-		gb_win64_call1(f[PCW_CLOSE_INSTANCE], (u64)(uintptr_t)instance);
+		ask_pcw(f[PCW_CLOSE_INSTANCE], (u64)(uintptr_t)instance, 0, 0, 0, 0);
 }
 
 NTSTATUS NTAPI gb_PcwAddInstance(PVOID buffer, PUNICODE_STRING name, ULONG id, ULONG count, PVOID data)
 {
 	PVOID *f = pcw_functions();
 
-	return f ? (NTSTATUS)gb_win64_call6(f[PCW_ADD_INSTANCE], (u64)(uintptr_t)buffer, (u64)(uintptr_t)name, id, count,
-					    (u64)(uintptr_t)data, 0) :
+	return f ? (NTSTATUS)ask_pcw(f[PCW_ADD_INSTANCE], (u64)(uintptr_t)buffer, (u64)(uintptr_t)name, id, count,
+					    (u64)(uintptr_t)data) :
 		   STATUS_NOT_SUPPORTED;
 }
 

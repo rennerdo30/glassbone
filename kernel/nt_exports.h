@@ -48,9 +48,11 @@ u64 gb_nt_image_commit(struct task_struct *task, struct mm_struct *mm);
 
 /* Driver lookup for system threads spawned via PsCreateSystemThread */
 struct gb_loaded_driver *gb_nt_thread_driver(void);
+struct gb_ex_work_wrapper;
+struct gb_ex_work_wrapper *gb_ex_work_prepare(const WORK_QUEUE_ITEM *item, PVOID caller);
+void gb_ex_work_drop(struct gb_ex_work_wrapper *ww);
+void gb_ex_work_queue(struct gb_ex_work_wrapper *ww);
 void gb_maybe_terminate_stopping_kthread(NTSTATUS status);
-void gb_eres_abandon_current(void);
-void gb_eres_wake_waiters(void);
 u64 gb_ke_attachment_mark(void);
 void gb_ke_unwind_attachments(u64 mark);
 void gb_ex_notify_callback(PVOID cb_obj, PVOID arg1, PVOID arg2);

@@ -28,6 +28,7 @@
 #include "nt_ps.h"
 #include "nt_win32k_exports.h"
 #include "driver_host.h"
+#include "nt_worker.h"
 
 struct gb_ke_io_apc {
 	struct list_head node;
@@ -45,7 +46,6 @@ struct gb_ke_io_apc {
 /* Inline wait blocks on stack before falling back to kmalloc */
 #define GB_KE_INLINE_BLOCKS       4
 /* Waits of drivers and of the kernel are idle time: no load, no "hung task" */
-#define GB_KERNEL_WAIT_STATE      (TASK_KILLABLE | TASK_NOLOAD)
 
 struct gb_ke_waiter;
 
@@ -682,6 +682,47 @@ bool gb_ke_try_consume(DISPATCHER_HEADER *object)
 	return ok;
 }
 
+/*
+ * A driver that waits in kernel mode is not alerted when the thread is killed: what it waits for uses its stack, or it has a lock.
+ * It returns, and then the thread ends.
+ */
+static unsigned int ke_wait_state(KPROCESSOR_MODE mode, bool alertable)
+{
+	if (mode == UserMode)
+		return TASK_INTERRUPTIBLE;
+	return alertable ? TASK_KILLABLE | TASK_NOLOAD : TASK_IDLE;
+}
+
+/*
+ * Whether a wait ends before what it waits for. The state of the task is set already, so that a wake-up after this is not lost.
+ * @forever: the wait has no limit of time.
+ */
+static bool ke_cut_short_locked(PETHREAD thread, struct gb_ke_thread *kt, KPROCESSOR_MODE mode, bool alertable, bool forever,
+				NTSTATUS *status)
+{
+	const bool kernel_thread = current->flags & PF_KTHREAD;
+
+	if (ke_alerted_locked(kt, mode, alertable)) {
+		*status = STATUS_USER_APC;
+		return true;
+	}
+	/* The end of a thread cuts user mode and alertable waits short, no others. */
+	if ((mode == UserMode || alertable) && (fatal_signal_pending(current) || gb_call_user_wait_is_over())) {
+		*status = STATUS_USER_APC;
+		return true;
+	}
+	if (mode == UserMode && signal_pending(current)) {
+		*status = STATUS_KERNEL_APC;
+		return true;
+	}
+	if ((mode == KernelMode || kernel_thread) &&
+	    (atomic_read(&gb_ke_unloading) || gb_call_must_end() || (forever && ke_nobody_answers(thread)))) {
+		*status = STATUS_ALERTED;
+		return true;
+	}
+	return false;
+}
+
 NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_MODE mode,
 		    bool alertable, const s64 *timeout)
 {
@@ -829,31 +870,9 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 			status = w.status;
 			break;
 		}
-		if (ke_alerted_locked(kt, mode, alertable)) {
-			status = STATUS_USER_APC;
+		set_current_state(ke_wait_state(mode, alertable));
+		if (ke_cut_short_locked(cur_thread, kt, mode, alertable, !has_timeout, &status))
 			break;
-		}
-		/* The end of a thread cuts user mode and alertable waits short, no others. */
-		if ((mode == UserMode && fatal_signal_pending(current)) ||
-		    ((mode == UserMode || alertable) && gb_w32_current_user_wait_over())) {
-			status = STATUS_USER_APC;
-			break;
-		}
-		if (fatal_signal_pending(current)) {
-			status = STATUS_THREAD_IS_TERMINATING;
-			break;
-		}
-		if (mode == UserMode && signal_pending(current)) {
-			status = STATUS_KERNEL_APC;
-			break;
-		}
-		if ((mode == KernelMode || (current->flags & PF_KTHREAD)) &&
-		    (atomic_read(&gb_ke_unloading) ||
-		     ((current->flags & PF_KTHREAD) && kthread_should_stop()) ||
-		     gb_w32_current_frame_aborted() || (!has_timeout && ke_nobody_answers(cur_thread)))) {
-			status = STATUS_ALERTED;
-			break;
-		}
 		if (kt && !list_empty(&kt->io_apcs)) {
 			__set_current_state(TASK_RUNNING);
 			spin_unlock_irqrestore(&gb_ke_lock, flags);
@@ -866,7 +885,6 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 			break;
 		}
 
-		set_current_state(mode == UserMode ? TASK_INTERRUPTIBLE : GB_KERNEL_WAIT_STATE);
 		spin_unlock_irqrestore(&gb_ke_lock, flags);
 
 		if (has_timeout) {
@@ -926,31 +944,9 @@ NTSTATUS gb_ke_delay(KPROCESSOR_MODE mode, bool alertable, s64 interval)
 	list_add_tail(&w.active_node, &gb_ke_active_waiters);
 
 	for (;;) {
-		if (ke_alerted_locked(kt, mode, alertable)) {
-			status = STATUS_USER_APC;
+		set_current_state(ke_wait_state(mode, alertable));
+		if (ke_cut_short_locked(cur_thread, kt, mode, alertable, false, &status))
 			break;
-		}
-		/* The end of a thread cuts user mode and alertable waits short, no others. */
-		if ((mode == UserMode && fatal_signal_pending(current)) ||
-		    ((mode == UserMode || alertable) && gb_w32_current_user_wait_over())) {
-			status = STATUS_USER_APC;
-			break;
-		}
-		if (fatal_signal_pending(current)) {
-			status = STATUS_THREAD_IS_TERMINATING;
-			break;
-		}
-		if (mode == UserMode && signal_pending(current)) {
-			status = STATUS_KERNEL_APC;
-			break;
-		}
-		if ((mode == KernelMode || (current->flags & PF_KTHREAD)) &&
-		    (atomic_read(&gb_ke_unloading) ||
-		     ((current->flags & PF_KTHREAD) && kthread_should_stop()) ||
-		     gb_w32_current_frame_aborted())) {
-			status = STATUS_ALERTED;
-			break;
-		}
 		if (kt && !list_empty(&kt->io_apcs)) {
 			__set_current_state(TASK_RUNNING);
 			spin_unlock_irqrestore(&gb_ke_lock, flags);
@@ -963,7 +959,6 @@ NTSTATUS gb_ke_delay(KPROCESSOR_MODE mode, bool alertable, s64 interval)
 			break;
 		}
 
-		set_current_state(mode == UserMode ? TASK_INTERRUPTIBLE : GB_KERNEL_WAIT_STATE);
 		spin_unlock_irqrestore(&gb_ke_lock, flags);
 
 		{
@@ -1203,6 +1198,21 @@ bool gb_ke_has_io_apcs(PETHREAD thread)
 	return has;
 }
 
+/* Completion already published the IOSB before signalling. The callback owns the image hold until return or guarded unwind. */
+static void ke_run_io_apc(void *arg)
+{
+	struct gb_ke_io_apc *apc = arg;
+	PVOID routine = apc->routine, ctx = apc->ctx, iosb = apc->iosb;
+	struct gb_driver_scope scope;
+	const bool entered = gb_driver_activity_enter(&scope, apc->activity);
+
+	kfree(apc);
+	if (!entered)
+		return;
+	gb_win64_call4(routine, (u64)(uintptr_t)ctx, (u64)(uintptr_t)iosb, 0, 0);
+	gb_driver_scope_leave(&scope);
+}
+
 bool gb_ke_drain_io_apcs(void)
 {
 	PETHREAD cur = gb_ps_current_thread();
@@ -1223,29 +1233,13 @@ bool gb_ke_drain_io_apcs(void)
 		list_for_each_entry(apc, &kt->io_apcs, node)
 			remaining++;
 	while (remaining && !list_empty(&kt->io_apcs)) {
-		struct gb_driver_scope scope;
-		PVOID routine, ctx;
-		PIO_STATUS_BLOCK iosb;
-		bool entered;
-
 		remaining--;
 		apc = list_first_entry(&kt->io_apcs, struct gb_ke_io_apc, node);
 		list_del(&apc->node);
 		spin_unlock_irqrestore(&gb_ke_lock, flags);
 
-		/* Completion already published the IOSB before signalling. The
-		 * callback owns the image hold until return or guarded unwind.
-		 */
-		routine = apc->routine;
-		ctx = apc->ctx;
-		iosb = apc->iosb;
-		entered = gb_driver_activity_enter(&scope, apc->activity);
-		kfree(apc);
-		if (entered) {
-			gb_win64_call4(routine, (u64)(uintptr_t)ctx, (u64)(uintptr_t)iosb, 0, 0);
-			gb_driver_scope_leave(&scope);
-			ran = true;
-		}
+		gb_on_worker(ke_run_io_apc, apc);
+		ran = true;
 		spin_lock_irqsave(&gb_ke_lock, flags);
 	}
 	spin_unlock_irqrestore(&gb_ke_lock, flags);

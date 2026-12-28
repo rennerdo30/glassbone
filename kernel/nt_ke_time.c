@@ -620,9 +620,9 @@ struct gb_ex_work_wrapper {
 
 static DEFINE_SPINLOCK(gb_io_work_lock);
 
-static void gb_io_workitem_fn(struct work_struct *w)
+static void gb_io_workitem_run(void *arg)
 {
-	struct gb_io_workitem *wi = container_of(w, struct gb_io_workitem, work);
+	struct gb_io_workitem *wi = arg;
 	struct gb_driver_activity *activity;
 	struct gb_driver_scope scope;
 	unsigned long flags;
@@ -682,9 +682,14 @@ done:
 		kfree(wi);
 }
 
-static void gb_ex_work_fn(struct work_struct *w)
+static void gb_io_workitem_fn(struct work_struct *w)
 {
-	struct gb_ex_work_wrapper *ww = container_of(w, struct gb_ex_work_wrapper, work);
+	gb_on_system_worker(gb_io_workitem_run, container_of(w, struct gb_io_workitem, work));
+}
+
+static void gb_ex_work_run(void *arg)
+{
+	struct gb_ex_work_wrapper *ww = arg;
 	struct gb_driver_scope scope;
 
 	if (gb_ke_is_unloading())
@@ -694,6 +699,44 @@ static void gb_ex_work_fn(struct work_struct *w)
 		gb_driver_scope_leave(&scope);
 	}
 	kfree(ww);
+}
+
+static void gb_ex_work_fn(struct work_struct *w)
+{
+	gb_on_system_worker(gb_ex_work_run, container_of(w, struct gb_ex_work_wrapper, work));
+}
+
+/* A work item that is queued later, when what it waits for has happened. NULL when there is no memory. */
+struct gb_ex_work_wrapper *gb_ex_work_prepare(const WORK_QUEUE_ITEM *item, PVOID caller)
+{
+	struct gb_ex_work_wrapper *ww;
+
+	if (!item->WorkerRoutine)
+		return NULL;
+	ww = kmalloc(sizeof(*ww), in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
+	if (!ww)
+		return NULL;
+	INIT_WORK(&ww->work, gb_ex_work_fn);
+	ww->fn = item->WorkerRoutine;
+	ww->param = item->Parameter;
+	ww->activity = gb_driver_activity_get(caller, ww->fn);
+	if (!ww->activity) {
+		kfree(ww);
+		return NULL;
+	}
+	return ww;
+}
+
+void gb_ex_work_drop(struct gb_ex_work_wrapper *ww)
+{
+	gb_driver_activity_put(ww->activity);
+	kfree(ww);
+}
+
+void gb_ex_work_queue(struct gb_ex_work_wrapper *ww)
+{
+	if (!gb_work_wq || !queue_work(gb_work_wq, &ww->work))
+		gb_ex_work_drop(ww);
 }
 
 static ULONG NTAPI nt_IoSizeofWorkItem(void)
@@ -799,28 +842,11 @@ static void NTAPI nt_IoQueueWorkItemEx(PVOID wi_mem, PIO_WORKITEM_ROUTINE_EX rou
 
 static void NTAPI nt_ExQueueWorkItem(PWORK_QUEUE_ITEM item, ULONG queue_type)
 {
-	struct gb_ex_work_wrapper *ww;
+	struct gb_ex_work_wrapper *ww = item ? gb_ex_work_prepare(item, __builtin_return_address(0)) : NULL;
 
 	(void)queue_type;
-	if (!item || !item->WorkerRoutine || !gb_work_wq)
-		return;
-	ww = kmalloc(sizeof(*ww), in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
-	if (!ww)
-		return;
-	INIT_WORK(&ww->work, gb_ex_work_fn);
-	ww->fn = item->WorkerRoutine;
-	ww->param = item->Parameter;
-	ww->activity = gb_driver_activity_get(__builtin_return_address(0), ww->fn);
-	if (!ww->activity || !queue_work(gb_work_wq, &ww->work)) {
-		if (unlikely(gb_trace_session && !strcmp(current->comm, "gbctl")))
-			pr_info("glassbone[work]: ExQueueWorkItem DROPPED fn=%px param=%px act=%px\n",
-				ww->fn, ww->param, ww->activity);
-		gb_driver_activity_put(ww->activity);
-		kfree(ww);
-	} else if (unlikely(gb_trace_session && !strcmp(current->comm, "gbctl"))) {
-		pr_info("glassbone[work]: ExQueueWorkItem queued fn=%px param=%px\n",
-			ww->fn, ww->param);
-	}
+	if (ww)
+		gb_ex_work_queue(ww);
 }
 
 typedef ULONGLONG            *PULONGLONG;

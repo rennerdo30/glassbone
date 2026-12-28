@@ -132,9 +132,6 @@ static void gb_bugcheck_common(ULONG code, ULONG_PTR p1, ULONG_PTR p2,
 	gb_host_print_win_stack("bugcheck", (uintptr_t)&img_base, GB_BUGCHECK_STACK_ENTRIES);
 	gb_w32_report_current_call();
 	dump_stack();
-	gb_eres_release_for_task(current);
-	gb_fast_res_release_for_task(current);
-	gb_ps_lower_current_irql(PASSIVE_LEVEL);
 	if (gb_in_system_thread())
 		nt_PsTerminateSystemThread(STATUS_UNSUCCESSFUL);
 	gb_win64_try_bugcheck_unwind((u64)(u32)STATUS_UNSUCCESSFUL);
@@ -328,7 +325,7 @@ static ULONG_PTR NTAPI nt_KeIpiGenericCall(void *broadcast_fn, ULONG_PTR ctx_arg
 
 /*
  * An exception nobody handles (seh.c) stops Windows. Here it ends the driver's thread, or the
- * driver call with the status. The locks go, or the next call would wait for them forever.
+ * driver call with the status.
  */
 void gb_driver_exception_unhandled(NTSTATUS status, const void *caller)
 {
@@ -338,9 +335,6 @@ void gb_driver_exception_unhandled(NTSTATUS status, const void *caller)
 	gb_host_describe_ptr((PVOID)caller, name, sizeof(name), &rva);
 	pr_warn_ratelimited("glassbone: driver exception 0x%08x raised at %s+0x%lx (%s)\n", (u32)status,
 			    name, rva, current->comm);
-	gb_eres_release_for_task(current);
-	gb_fast_res_release_for_task(current);
-	gb_ps_lower_current_irql(PASSIVE_LEVEL);
 	if (gb_in_system_thread())
 		nt_PsTerminateSystemThread(status);
 	gb_win64_try_bugcheck_unwind((u64)(u32)status);

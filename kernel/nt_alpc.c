@@ -93,6 +93,7 @@ static inline struct file *gb_shmem_file_setup(const char *name, loff_t size)
 #include "nt_power.h"
 #include "nt_win32k_exports.h"
 #include "nt_caller.h"
+#include "nt_worker.h"
 
 static bool gb_alpc_exiting;
 
@@ -100,7 +101,7 @@ static inline bool gb_alpc_kthread_stopping(void)
 {
 	return (current->flags & PF_KTHREAD) &&
 	       (kthread_should_stop() || gb_ke_is_unloading() ||
-		READ_ONCE(gb_alpc_exiting) || gb_w32_current_frame_aborted());
+		READ_ONCE(gb_alpc_exiting) || gb_call_is_aborted());
 }
 
 /* ---- NT ALPC ABI constants (exact x64 Windows 11 26100 layouts) ---- */

@@ -27,7 +27,7 @@ jobs:
             cc -O1 -fsanitize=address,undefined -Wall -Wextra -Werror "tests/$name.c" -o "$RUNNER_TEMP/$name"
             "$RUNNER_TEMP/$name" "tests/$name.expected"
           done
-          for name in ps_query ob_services ps_services se_services hard_error ps_resume ps_child section_image image_layout section_services process_memory alpc_services alpc_names registry_files device_query file_names job_services network_info network_changes network_neighbours transactions driver_memory pipe_services pipe_waits null_device file_rename file_positions device_requests thread_pause open_options console_driver socket_services socket_waits process_image wow64_requests alpc_attributes folder_watch token_security info_classes privileged_calls thread_requests object_names ps_tls volume_info kernel_sockets locale_time; do
+          for name in ps_query ob_services ps_services se_services hard_error ps_resume ps_child section_image image_layout section_services process_memory alpc_services alpc_names registry_files device_query file_names job_services network_info network_changes network_neighbours transactions driver_memory pipe_services pipe_waits null_device file_rename file_positions device_requests driver_locks thread_pause open_options console_driver socket_services socket_waits process_image wow64_requests alpc_attributes folder_watch token_security info_classes privileged_calls thread_requests object_names ps_tls volume_info kernel_sockets locale_time; do
             cc -O2 -Wall -Wextra -Werror -pthread -Iinclude "samples/$name/$name.c" -o "$RUNNER_TEMP/$name"
           done
 
@@ -59,6 +59,7 @@ jobs:
         run: |
           make sample
           make -C samples/device_requests
+          make -C samples/driver_locks
           make -C samples/kernel_sockets
           make -C samples/native_child
           make -C samples/native_endpoints

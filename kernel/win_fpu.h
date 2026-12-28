@@ -23,11 +23,23 @@
 /* Per-thread context, embedded in the thread object (nt_ps.c) */
 struct gb_bc_trap;
 
+/* The locks that a driver has on this thread, see nt_ex_lock.h */
+#define GB_LOCKS_INSIDE 16U /* more of them are rare and get memory of their own */
+
+struct gb_held_lock {
+	void *lock;
+	u8 kind;
+};
+
 struct gb_wfpu_thread {
 	struct preempt_notifier notifier;
 	struct gb_bc_trap       *guard;  /* innermost guarded call on this Linux task */
 	unsigned int            depth;   /* nesting of Windows calls in task context */
-	void                    *stack;  /* own stack for guarded driver calls, or NULL */
+	void                    *stack;  /* own stack for driver calls, or NULL */
+	u32                     locks;   /* places in use, some of them empty */
+	u32                     more_room;
+	struct gb_held_lock     *more;
+	struct gb_held_lock     lock[GB_LOCKS_INSIDE];
 	u8                      area[GB_WFPU_AREA_SIZE] __aligned(64);
 };
 
@@ -50,6 +62,8 @@ void gb_wfpu_unwind_current(void);
 /* A stack of Windows' size for the guarded driver calls of a worker (win_fpu.c) */
 bool gb_driver_stack_alloc(struct gb_wfpu_thread *t);
 void gb_driver_stack_free(struct gb_wfpu_thread *t);
+/* Runs @fn on that stack */
+void gb_on_stack(struct gb_wfpu_thread *t, void (*fn)(void *arg), void *arg);
 void gb_driver_stack_limits(uintptr_t sp, uintptr_t *low, uintptr_t *high);
 
 #endif /* _GLASSBONE_WIN_FPU_H */

@@ -36,6 +36,7 @@
 #include "nt_win32k_exports.h"
 #include "nt_wmi.h"
 #include "nt_caller.h"
+#include "nt_worker.h"
 
 #define GB_IOCP_ALL_ACCESS        0x001F0003U
 #define GB_WAIT_PKT_SET_STATE     0x0001U
@@ -210,7 +211,7 @@ static inline bool gb_iocp_kthread_stopping(void)
 {
 	return (current->flags & PF_KTHREAD) &&
 	       (kthread_should_stop() || gb_ke_is_unloading() ||
-		gb_w32_current_user_wait_over());
+		gb_call_user_wait_is_over());
 }
 
 /* ---- Object Manager Delete Procedures ---- */
@@ -223,7 +224,7 @@ static void gb_iocp_give_back(struct list_head *packets)
 
 		list_del_init(&p->packet.node);
 		if (p->seen.routine)
-			gb_win64_call2(p->seen.routine, (u64)(uintptr_t)p, (u64)(uintptr_t)p->seen.context);
+			gb_win64_call_on_worker(p->seen.routine, (const u64[]){ (u64)(uintptr_t)p, (u64)(uintptr_t)p->seen.context }, 2);
 	}
 }
 

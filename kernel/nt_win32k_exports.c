@@ -42,6 +42,8 @@
 #include "nt_wnf.h"
 #include "nt_services.h"
 #include "nt_exports.h"
+#include "nt_ex_lock.h"
+#include "nt_worker.h"
 
 #ifndef STATUS_BUFFER_ALL_ZEROS
 #define STATUS_BUFFER_ALL_ZEROS ((NTSTATUS)0x00000117L)
@@ -1953,25 +1955,12 @@ static void NTAPI w32_SkInitializePushLock(ULONG_PTR *lock)
 
 static void NTAPI w32_SkAcquirePushLockExclusive(ULONG_PTR *lock)
 {
-	if (!lock)
-		return;
-	while (!__sync_bool_compare_and_swap(lock, 0ULL, 1ULL)) {
-		if (fatal_signal_pending(current) || gb_w32_current_aborted() ||
-		    gb_ke_is_unloading()) {
-			gb_maybe_terminate_stopping_kthread(STATUS_ALERTED);
-			return;
-		}
-		if (in_atomic())
-			cpu_relax();
-		else
-			schedule_timeout_killable(1);
-	}
+	nt_ExAcquirePushLockExclusiveEx(lock, 0);
 }
 
 static void NTAPI w32_SkReleasePushLockExclusive(ULONG_PTR *lock)
 {
-	if (lock)
-		__sync_lock_test_and_set(lock, 0ULL);
+	nt_ExReleasePushLockExclusiveEx(lock, 0);
 }
 
 static PVOID NTAPI w32_SkAllocatePool(ULONG pool_type, SIZE_T bytes, ULONG tag)

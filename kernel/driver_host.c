@@ -55,6 +55,7 @@
 #include "nt_wsk.h"
 #include "nt_win32k_exports.h"
 #include "win_fpu.h"
+#include "nt_worker.h"
 
 struct gb_shutdown_entry {
 	struct list_head         list;
@@ -389,11 +390,30 @@ unsigned long gb_host_win32k_session_state(u32 session_id, unsigned int *age_ms)
 	return mask;
 }
 
+struct gb_session_start {
+	struct gb_loaded_driver *drv;
+	NTSTATUS st;
+};
+
+/* In the name of the session's first program: win32k takes the session from it. */
+static void gb_start_session(void *arg)
+{
+	struct gb_session_start *start = arg;
+	const KPROCESSOR_MODE mode = gb_ps_set_previous_mode(KernelMode);
+	struct gb_driver_scope scope;
+
+	gb_driver_scope_push(&scope, start->drv, true);
+	start->st = (NTSTATUS)gb_win64_call2_catch(start->drv->drv_obj->DriverInit, (u64)(uintptr_t)start->drv->drv_obj,
+						   (u64)(uintptr_t)&start->drv->reg_path);
+	gb_driver_scope_leave(&scope);
+	gb_ps_set_previous_mode(mode);
+}
+
 NTSTATUS gb_host_ensure_win32k_session(u32 session_id)
 {
 	NTSTATUS st = STATUS_SUCCESS;
 	struct gb_loaded_driver *drv;
-	struct gb_driver_scope scope;
+	struct gb_session_start start;
 
 	if (session_id >= BITS_PER_LONG)
 		return STATUS_INVALID_PARAMETER;
@@ -417,23 +437,9 @@ NTSTATUS gb_host_ensure_win32k_session(u32 session_id)
 		/* Win32k work of other sessions that overlaps this session's init */
 		gb_w32_trace_active_frames("session-init-start", session_id);
 	}
-	gb_driver_scope_push(&scope, drv, true);
-	{
-		PETHREAD thr = gb_ps_current_thread();
-		s8 prev_mode = thr ? READ_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode))
-				   : KernelMode;
-
-		if (thr)
-			WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
-				   KernelMode);
-		st = (NTSTATUS)gb_win64_call2_catch(drv->drv_obj->DriverInit,
-						    (u64)(uintptr_t)drv->drv_obj,
-						    (u64)(uintptr_t)&drv->reg_path);
-		if (thr)
-			WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
-				   prev_mode);
-	}
-	gb_driver_scope_leave(&scope);
+	start.drv = drv;
+	gb_on_worker(gb_start_session, &start);
+	st = start.st;
 	pr_info("glassbone: '%s' Session %u init returned 0x%08x\n",
 		drv->name, session_id, (u32)st);
 	if (unlikely(gb_trace_session))
@@ -1213,6 +1219,33 @@ void gb_host_print_win_stack(const char *why, uintptr_t sp, unsigned int limit)
 	}
 }
 
+/* On Windows a driver starts and ends on a thread of the system. */
+struct gb_system_run {
+	struct gb_loaded_driver *drv;
+	bool boot;
+	void *fn;
+	u64 a1, a2;
+	NTSTATUS st;
+};
+
+static void gb_system_run_fn(void *arg)
+{
+	struct gb_system_run *r = arg;
+	struct gb_driver_scope scope;
+
+	gb_driver_scope_push(&scope, r->drv, r->boot);
+	r->st = (NTSTATUS)gb_win64_call2(r->fn, r->a1, r->a2);
+	gb_driver_scope_leave(&scope);
+}
+
+static NTSTATUS gb_run_in_system(struct gb_loaded_driver *drv, bool boot, void *fn, u64 a1, u64 a2)
+{
+	struct gb_system_run r = { .drv = drv, .boot = boot, .fn = fn, .a1 = a1, .a2 = a2 };
+
+	gb_on_system_worker(gb_system_run_fn, &r);
+	return r.st;
+}
+
 /* Serialize entry with unload and other callers, including reentrant ZwLoadDriver.
  * An import may have been mapped or have run DllInitialize before DriverEntry.
  * Preserve any failure so a retry cannot silently reuse a half-initialized image. */
@@ -1245,7 +1278,6 @@ static void gb_finish_entry(struct gb_loaded_driver *drv, bool driver_entry, NTS
 NTSTATUS gb_host_init_driver_by_name(const char *svc_name, PUNICODE_STRING reg_path)
 {
 	struct gb_loaded_driver *drv = NULL, *iter;
-	struct gb_driver_scope scope;
 	char with_sys[GLASSBONE_MAX_NAME];
 	char with_dll[GLASSBONE_MAX_NAME];
 	unsigned long flags;
@@ -1283,31 +1315,8 @@ NTSTATUS gb_host_init_driver_by_name(const char *svc_name, PUNICODE_STRING reg_p
 	}
 
 	pr_info("glassbone: ZwLoadDriver initializing '%s' (DriverEntry)\n", drv->name);
-	gb_driver_scope_push(&scope, drv, true);
-	{
-		PETHREAD thr = gb_ps_current_thread();
-		PEPROCESS prev_proc = thr ? gb_ps_thread_apc_process(thr) : NULL;
-		PEPROCESS sys_proc = gb_ps_system_process();
-		s8 prev_mode = thr ? READ_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode))
-				   : KernelMode;
-
-		if (thr) {
-			WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
-				   KernelMode);
-			if (sys_proc)
-				gb_ps_set_thread_apc_process(thr, sys_proc);
-		}
-		st = (NTSTATUS)gb_win64_call2(drv->drv_obj->DriverInit,
-					      (u64)(uintptr_t)drv->drv_obj,
-					      (u64)(uintptr_t)(reg_path ? reg_path : &drv->reg_path));
-		if (thr) {
-			if (prev_proc)
-				gb_ps_set_thread_apc_process(thr, prev_proc);
-			WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
-				   prev_mode);
-		}
-	}
-	gb_driver_scope_leave(&scope);
+	st = gb_run_in_system(drv, true, drv->drv_obj->DriverInit, (u64)(uintptr_t)drv->drv_obj,
+			      (u64)(uintptr_t)(reg_path ? reg_path : &drv->reg_path));
 	pr_info("glassbone: ZwLoadDriver '%s' returned 0x%08x\n", drv->name, (u32)st);
 	gb_finish_entry(drv, true, st);
 	return st;
@@ -2501,7 +2510,6 @@ int gb_host_load_driver(const char *name, const u8 *raw, size_t raw_size,
 {
 	struct gb_pe_image meta;
 	struct gb_loaded_driver *drv = NULL;
-	struct gb_driver_scope scope;
 	DRIVER_OBJECT *drv_obj = NULL;
 	UNICODE_STRING reg_path;
 	WCHAR reg_buf[128];
@@ -2659,33 +2667,9 @@ int gb_host_load_driver(const char *name, const u8 *raw, size_t raw_size,
 	spin_lock_irqsave(&gb_registry_lock, flags);
 	list_add_tail(&drv->list, &gb_starting_drivers);
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
-	gb_driver_scope_push(&scope, drv, true);
 	mutex_unlock(&gb_host_lock);
-	{
-		PETHREAD thr = gb_ps_current_thread();
-		PEPROCESS prev_proc = thr ? gb_ps_thread_apc_process(thr) : NULL;
-		PEPROCESS sys_proc = gb_ps_system_process();
-		s8 prev_mode = thr ? READ_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode))
-				   : KernelMode;
-
-		if (thr) {
-			WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
-				   KernelMode);
-			if (sys_proc)
-				gb_ps_set_thread_apc_process(thr, sys_proc);
-		}
-		st = (NTSTATUS)gb_win64_call2(entry_fn,
-					      (u64)(uintptr_t)drv_obj,
-					      (u64)(uintptr_t)&reg_path);
-		if (thr) {
-			if (prev_proc)
-				gb_ps_set_thread_apc_process(thr, prev_proc);
-			WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
-				   prev_mode);
-		}
-	}
+	st = gb_run_in_system(drv, true, entry_fn, (u64)(uintptr_t)drv_obj, (u64)(uintptr_t)&reg_path);
 	mutex_lock(&gb_host_lock);
-	gb_driver_scope_leave(&scope);
 
 	spin_lock_irqsave(&gb_registry_lock, flags);
 	list_del_init(&drv->list);
@@ -3966,6 +3950,61 @@ bool gb_host_pdo_service_name(PDEVICE_OBJECT pdo, char *out, size_t out_sz)
 	return len > 0;
 }
 
+struct gb_image_start {
+	struct gb_loaded_driver *drv;
+	void *init;
+	bool is_driver; /* else a library of drivers */
+	NTSTATUS st;
+};
+
+static void gb_start_image(void *arg)
+{
+	struct gb_image_start *start = arg;
+	struct gb_loaded_driver *drv = start->drv;
+	struct gb_driver_scope scope;
+	void *set_kexp, *add_tbl;
+
+	gb_driver_scope_push(&scope, drv, true);
+	if (!start->is_driver) {
+		start->st = (NTSTATUS)gb_win64_call2_catch(start->init, (u64)(uintptr_t)&drv->reg_path, 0);
+		goto out;
+	}
+	start->st = (NTSTATUS)gb_win64_call2_catch(start->init, (u64)(uintptr_t)drv->drv_obj, (u64)(uintptr_t)&drv->reg_path);
+	if (!NT_SUCCESS(start->st))
+		goto out;
+	/*
+	 * After win32k.sys has started, Windows hands it the functions of the kernel and has it register its table of
+	 * system calls. For each session with windows its DriverEntry is called again (gb_host_ensure_win32k_session).
+	 */
+	set_kexp = gb_pe_find_export(drv->image_base, drv->image_size, "Win32kKernelExportsSet");
+	add_tbl = gb_pe_find_export(drv->image_base, drv->image_size, "Win32kSystemTableAdd");
+	if (set_kexp)
+		gb_w32_register_kernel_exports(set_kexp);
+	if (add_tbl) {
+		(void)gb_win64_call2_catch(add_tbl, 0, 0);
+		WRITE_ONCE(gb_w32_main_drv, drv);
+		gb_w32_mark_session_inited(GB_PS_SYSTEM_SESSION, true);
+	}
+	if (drv->drv_obj && drv->drv_obj->DriverExtension && drv->drv_obj->DriverExtension->AddDevice) {
+		if (gb_pnp_service_start_type(drv) <= 1U)
+			gb_pnp_start_root_device(drv);
+		else
+			gb_pnp_attach_existing_children(drv);
+		/* The next driver or a session of win32k may use these devices at once. */
+		if (gb_pnp_wq)
+			flush_workqueue(gb_pnp_wq);
+	}
+out:
+	gb_driver_scope_leave(&scope);
+}
+
+static void gb_finish_starting(void *unused)
+{
+	gb_run_late_starts();
+	gb_wfp_start();
+	gb_wsk_start();
+}
+
 int gb_host_load_image_set(struct gb_load_image_set *req,
 			   struct gb_image_set_entry *entries,
 			   const struct gb_image_alias *aliases,
@@ -4063,7 +4102,7 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 		gb_host_record_aliases(aliases, req->alias_count);
 	for (i = 0; i < req->entry_count; i++) {
 		struct gb_loaded_driver *drv = find_driver_locked(entries[i].name);
-		struct gb_driver_scope scope;
+		struct gb_image_start start;
 		bool driver_entry = entries[i].flags == GB_IMAGE_CALL_DRIVER_ENTRY;
 		void *init = NULL;
 		NTSTATUS st = STATUS_SUCCESS;
@@ -4102,69 +4141,11 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 		pr_info("glassbone: initializing '%s' (%s base=%px size=0x%x)\n", drv->name,
 			driver_entry ? "DriverEntry" : "DllInitialize",
 			drv->image_base, drv->image_size);
-		gb_driver_scope_push(&scope, drv, true);
+		start = (struct gb_image_start){ .drv = drv, .init = init, .is_driver = driver_entry };
 		mutex_unlock(&gb_host_lock);
-		{
-			PETHREAD thr = gb_ps_current_thread();
-			PEPROCESS prev_proc = thr ? gb_ps_thread_apc_process(thr) : NULL;
-			PEPROCESS sys_proc = gb_ps_system_process();
-			s8 prev_mode = thr ? READ_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode))
-					   : KernelMode;
-
-			if (thr) {
-				WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
-					   KernelMode);
-				if (sys_proc)
-					gb_ps_set_thread_apc_process(thr, sys_proc);
-			}
-			if (entries[i].flags & GB_IMAGE_CALL_DRIVER_ENTRY)
-				st = (NTSTATUS)gb_win64_call2_catch(init, (u64)(uintptr_t)drv->drv_obj,
-								    (u64)(uintptr_t)&drv->reg_path);
-			else
-				st = (NTSTATUS)gb_win64_call2_catch(init, (u64)(uintptr_t)&drv->reg_path, 0);
-			/*
-			 * On Windows 11, ntoskrnl invokes win32k.sys!Win32kKernelExportsSet
-			 * (binding the 8 Kf* kernel callbacks) and Win32kSystemTableAdd
-			 * (registering the W32pServiceTable 0x1000+ via KeAddSystemServiceTable)
-			 * after win32k's Session 0 DriverEntry succeeds, and then invokes
-			 * win32k!DriverEntry again in Session 1 to initialize the interactive
-			 * console W32SESSIONSTATE.
-			 */
-			if (NT_SUCCESS(st) && (entries[i].flags & GB_IMAGE_CALL_DRIVER_ENTRY)) {
-				void *set_kexp = gb_pe_find_export(drv->image_base, drv->image_size,
-								   "Win32kKernelExportsSet");
-				void *add_tbl = gb_pe_find_export(drv->image_base, drv->image_size,
-								  "Win32kSystemTableAdd");
-				if (set_kexp)
-					gb_w32_register_kernel_exports(set_kexp);
-				if (add_tbl) {
-					(void)gb_win64_call2_catch(add_tbl, 0, 0);
-					WRITE_ONCE(gb_w32_main_drv, drv);
-					gb_w32_mark_session_inited(GB_PS_SYSTEM_SESSION, true);
-				}
-				if (drv->drv_obj && drv->drv_obj->DriverExtension &&
-				    drv->drv_obj->DriverExtension->AddDevice) {
-					if (gb_pnp_service_start_type(drv) <= 1U)
-						gb_pnp_start_root_device(drv);
-					else
-						gb_pnp_attach_existing_children(drv);
-					/*
-					 * Drain queued BusRelations work synchronously before the
-					 * next driver or Win32k session touches this device stack.
-					 */
-					if (gb_pnp_wq)
-						flush_workqueue(gb_pnp_wq);
-				}
-			}
-			if (thr) {
-				if (prev_proc)
-					gb_ps_set_thread_apc_process(thr, prev_proc);
-				WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
-					   prev_mode);
-			}
-		}
+		gb_on_system_worker(gb_start_image, &start);
 		mutex_lock(&gb_host_lock);
-		gb_driver_scope_leave(&scope);
+		st = start.st;
 		gb_finish_entry(drv, driver_entry, st);
 		entries[i].nt_status = st;
 		pr_info("glassbone: '%s' initialization returned 0x%08x\n", drv->name, (u32)st);
@@ -4178,9 +4159,7 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 	if (gb_pnp_wq)
 		flush_workqueue(gb_pnp_wq);
 	gb_nt_flush_boot_work();
-	gb_run_late_starts();
-	gb_wfp_start();
-	gb_wsk_start();
+	gb_on_system_worker(gb_finish_starting, NULL);
 	kfree(sc.drvs);
 	return 0;
 
@@ -4241,15 +4220,10 @@ int gb_host_unload_driver(const char *name)
 	 * Only the opener or final descriptor release retires a host file ID.
 	 */
 	if (drv->drv_obj && drv->drv_obj->DriverUnload) {
-		PDRIVER_UNLOAD unload_fn = drv->drv_obj->DriverUnload;
-		struct gb_driver_scope scope;
-
 		pr_info("glassbone: invoking DriverUnload for '%s'\n", drv->name);
-		gb_driver_scope_push(&scope, drv, false);
 		mutex_unlock(&gb_host_lock);
-		gb_win64_call1(unload_fn, (u64)(uintptr_t)drv->drv_obj);
+		gb_run_in_system(drv, false, drv->drv_obj->DriverUnload, (u64)(uintptr_t)drv->drv_obj, 0);
 		mutex_lock(&gb_host_lock);
-		gb_driver_scope_leave(&scope);
 	}
 
 	spin_lock_irqsave(&gb_registry_lock, flags);
@@ -4575,6 +4549,24 @@ void gb_host_release_files(struct gb_nt_process *opener)
 
 #define GB_STATUS_DRIVER_INTERNAL_ERROR ((NTSTATUS)0xC0000183L)
 
+struct gb_fast_call {
+	PVOID routine;
+	const u64 *args;
+	u32 nargs;
+	bool done;
+};
+
+static void gb_fast_call_run(void *arg)
+{
+	struct gb_fast_call *call = arg;
+	struct gb_driver_scope scope;
+
+	if (!gb_driver_callback_enter(&scope, call->routine))
+		return;
+	call->done = (u8)gb_win64_call_varargs_uac(call->routine, call->args, call->nargs);
+	gb_driver_scope_leave(&scope);
+}
+
 /*
  * A device request goes to the driver's fast path first. It gets the caller's own buffers and
  * may decline; then the request becomes an IRP. Some requests exist only here: lsass hands
@@ -4583,8 +4575,6 @@ void gb_host_release_files(struct gb_nt_process *opener)
 bool gb_host_fast_control(PDEVICE_OBJECT device, PVOID file, const struct gb_device_question *q, PIO_STATUS_BLOCK iosb)
 {
 	const GB_FAST_IO_DISPATCH *table = device->DriverObject ? device->DriverObject->FastIoDispatch : NULL;
-	struct gb_driver_scope scope;
-	bool done;
 
 	if (!table || table->SizeOfFastIoDispatch < sizeof(*table) || !table->FastIoDeviceControl)
 		return false;
@@ -4596,14 +4586,12 @@ bool gb_host_fast_control(PDEVICE_OBJECT device, PVOID file, const struct gb_dev
 			(uintptr_t)file, 1 /* may wait */, q->in, q->in_len, q->out,
 			q->out_len, q->code, (uintptr_t)iosb, (uintptr_t)device,
 		};
+		struct gb_fast_call call = { .routine = (PVOID)table->FastIoDeviceControl, .args = args,
+					     .nargs = ARRAY_SIZE(args) };
 
-		if (!gb_driver_callback_enter(&scope, (PVOID)table->FastIoDeviceControl))
-			return false;
-		done = (u8)gb_win64_call_varargs_uac((void *)table->FastIoDeviceControl,
-						     args, ARRAY_SIZE(args));
-		gb_driver_scope_leave(&scope);
+		gb_on_worker(gb_fast_call_run, &call);
+		return call.done;
 	}
-	return done;
 }
 
 int gb_host_device_ioctl(struct gb_nt_process *opener, struct gb_device_ioctl *req,
@@ -4916,34 +4904,9 @@ void gb_driver_host_exit(void)
 		if (drv->from_image_set)
 			continue;
 		if (drv->drv_obj && drv->drv_obj->DriverUnload) {
-			PDRIVER_UNLOAD unload_fn = drv->drv_obj->DriverUnload;
-			struct gb_driver_scope scope;
-			PETHREAD thr;
-			PEPROCESS prev_proc, sys_proc;
-			s8 prev_mode;
-
-			gb_driver_scope_push(&scope, drv, false);
 			mutex_unlock(&gb_host_lock);
-			thr = gb_ps_current_thread();
-			prev_proc = thr ? gb_ps_thread_apc_process(thr) : NULL;
-			sys_proc = gb_ps_system_process();
-			prev_mode = thr ? READ_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode))
-					: KernelMode;
-			if (thr) {
-				WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
-					   KernelMode);
-				if (sys_proc)
-					gb_ps_set_thread_apc_process(thr, sys_proc);
-			}
-			gb_win64_call1(unload_fn, (u64)(uintptr_t)drv->drv_obj);
-			if (thr) {
-				if (prev_proc)
-					gb_ps_set_thread_apc_process(thr, prev_proc);
-				WRITE_ONCE(*(s8 *)gb_ps_field(thr, gb_ps_layout.kthread_previous_mode),
-					   prev_mode);
-			}
+			gb_run_in_system(drv, false, drv->drv_obj->DriverUnload, (u64)(uintptr_t)drv->drv_obj, 0);
 			mutex_lock(&gb_host_lock);
-			gb_driver_scope_leave(&scope);
 		}
 	}
 

@@ -1,0 +1,445 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * The threads that drivers run on, see nt_worker.h.
+ */
+#include <linux/completion.h>
+#include <linux/jiffies.h>
+#include <linux/kthread.h>
+#include <linux/mm.h>
+#include <linux/mmu_context.h>
+#include <linux/module.h>
+#include <linux/sched/mm.h>
+#include <linux/sched/signal.h>
+#include <linux/sched/task.h>
+#include <linux/slab.h>
+#include <linux/version.h>
+#include <linux/workqueue.h>
+#include "driver_host.h"
+#include "nt_exports.h"
+#include "nt_ex_lock.h"
+#include "nt_ke.h"
+#include "nt_ps.h"
+#include "nt_win32k_exports.h"
+#include "nt_worker.h"
+#include "win_fpu.h"
+
+#define SPARE_WORKERS  16U /* idle ones that stay */
+#define IDLE_SECONDS   30U /* then the others end */
+#define LONG_CALL_MS   15000U
+#define RETRY_MS       20U /* when there is no memory for another worker */
+#define WAITS_FOR_CALL (TASK_KILLABLE | TASK_NOLOAD)
+
+struct worker {
+	struct list_head node, idle_node;
+	struct task_struct *task;
+	struct completion wake;
+	struct gb_call *call;
+	unsigned long idle_since;
+	bool ending;
+	struct gb_wfpu_thread wfpu;
+};
+
+LIST_HEAD(gb_calls);
+DEFINE_SPINLOCK(gb_calls_lock);
+DECLARE_WAIT_QUEUE_HEAD(gb_call_ended);
+
+static DEFINE_MUTEX(pool_lock);
+static LIST_HEAD(workers);
+static LIST_HEAD(idle_workers); /* the one that worked last is the first */
+static unsigned int idle_count;
+static atomic_t worker_number = ATOMIC_INIT(0);
+
+static void end_spare_workers(struct work_struct *work);
+static DECLARE_DELAYED_WORK(spare_work, end_spare_workers);
+
+static struct workqueue_struct *unbound_queue(void)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+	return system_dfl_wq;
+#else
+	return system_unbound_wq;
+#endif
+}
+
+/* ---- The worker ---- */
+
+static void run_on_driver_stack(void *arg)
+{
+	struct gb_call *call = arg;
+
+	call->run(call);
+}
+
+static void run_call(struct worker *w, struct gb_call *call)
+{
+	unsigned long flags;
+
+	if (call->mm) {
+		kthread_use_mm(call->mm);
+		call->mm_used = true;
+	}
+	gb_on_stack(&w->wfpu, run_on_driver_stack, call);
+	if (gb_locks_abandon(0))
+		pr_warn_ratelimited("glassbone: a driver returned from %ps with a lock\n", call->run);
+	gb_ke_unwind_attachments(0);
+	if (call->mm_used) {
+		call->mm_used = false;
+		kthread_unuse_mm(call->mm);
+	}
+
+	spin_lock_irqsave(&gb_calls_lock, flags);
+	list_del_init(&call->node);
+	WRITE_ONCE(w->call, NULL);
+	spin_unlock_irqrestore(&gb_calls_lock, flags);
+	if (wq_has_sleeper(&gb_call_ended))
+		wake_up_all(&gb_call_ended);
+}
+
+static void become_idle(struct worker *w)
+{
+	mutex_lock(&pool_lock);
+	w->idle_since = jiffies;
+	if (!w->ending) {
+		list_add(&w->idle_node, &idle_workers);
+		if (++idle_count > SPARE_WORKERS && !gb_ke_is_unloading())
+			queue_delayed_work(unbound_queue(), &spare_work, IDLE_SECONDS * HZ);
+	}
+	mutex_unlock(&pool_lock);
+}
+
+static int worker_main(void *data)
+{
+	struct worker *w = data;
+
+	for (;;) {
+		struct gb_call *call;
+
+		wait_for_completion_state(&w->wake, TASK_IDLE);
+		call = READ_ONCE(w->call);
+		if (!call)
+			return 0; /* kthread_stop() finds that the thread has ended */
+		run_call(w, call);
+		/* First free for others: the next call of the same program finds it warm. */
+		become_idle(w);
+		call->over(call);
+	}
+}
+
+static struct worker *current_worker(void)
+{
+	if (likely(!(current->flags & PF_KTHREAD)) || kthread_func(current) != worker_main)
+		return NULL;
+	return kthread_data(current);
+}
+
+struct gb_wfpu_thread *gb_worker_wfpu(void)
+{
+	struct worker *w = current_worker();
+
+	return w ? &w->wfpu : NULL;
+}
+
+/* ---- The pool ---- */
+
+static struct worker *new_worker(void)
+{
+	struct worker *w = kzalloc(sizeof(*w), GFP_KERNEL);
+
+	if (!w)
+		return NULL;
+	INIT_LIST_HEAD(&w->idle_node);
+	init_completion(&w->wake);
+	if (gb_driver_stack_alloc(&w->wfpu)) {
+		w->task = kthread_create(worker_main, w, "gb_driver/%d", atomic_inc_return(&worker_number));
+		if (!IS_ERR(w->task)) {
+			get_task_struct(w->task);
+			mutex_lock(&pool_lock);
+			list_add_tail(&w->node, &workers);
+			mutex_unlock(&pool_lock);
+			wake_up_process(w->task);
+			return w;
+		}
+		gb_driver_stack_free(&w->wfpu);
+	}
+	kfree(w);
+	return NULL;
+}
+
+struct making {
+	struct work_struct work;
+	struct worker *w;
+};
+
+static void make_worker(struct work_struct *work)
+{
+	struct making *m = container_of(work, struct making, work);
+
+	m->w = new_worker();
+}
+
+static struct worker *get_worker(void)
+{
+	struct worker *w;
+
+	for (;;) {
+		struct making m = { };
+
+		mutex_lock(&pool_lock);
+		w = list_first_entry_or_null(&idle_workers, struct worker, idle_node);
+		if (w) {
+			list_del_init(&w->idle_node);
+			idle_count--;
+		}
+		mutex_unlock(&pool_lock);
+		if (!w)
+			w = new_worker();
+		if (w)
+			return w;
+		/* Linux makes no thread for a program that is being killed. */
+		INIT_WORK_ONSTACK(&m.work, make_worker);
+		queue_work(unbound_queue(), &m.work);
+		flush_work(&m.work);
+		destroy_work_on_stack(&m.work);
+		if (m.w)
+			return m.w;
+		pr_warn_ratelimited("glassbone: no memory for another driver thread\n");
+		schedule_timeout_uninterruptible(msecs_to_jiffies(RETRY_MS));
+	}
+}
+
+static void end_worker(struct worker *w)
+{
+	complete(&w->wake);
+	kthread_stop(w->task);
+	put_task_struct(w->task);
+	gb_driver_stack_free(&w->wfpu);
+	kfree(w);
+}
+
+static void end_spare_workers(struct work_struct *work)
+{
+	struct worker *w, *next;
+	LIST_HEAD(ending);
+
+	mutex_lock(&pool_lock);
+	while (idle_count > SPARE_WORKERS) {
+		w = list_last_entry(&idle_workers, struct worker, idle_node);
+		if (time_before(jiffies, w->idle_since + IDLE_SECONDS * HZ)) {
+			queue_delayed_work(unbound_queue(), &spare_work, IDLE_SECONDS * HZ);
+			break;
+		}
+		list_del_init(&w->idle_node);
+		idle_count--;
+		w->ending = true;
+		list_move_tail(&w->node, &ending);
+	}
+	mutex_unlock(&pool_lock);
+	list_for_each_entry_safe(w, next, &ending, node)
+		end_worker(w);
+}
+
+/* Every program is gone. What still runs cleans up after them, and has been aborted. */
+void gb_workers_shutdown(void)
+{
+	struct worker *w, *next;
+	struct gb_call *call;
+	unsigned long flags;
+	LIST_HEAD(ending);
+
+	cancel_delayed_work_sync(&spare_work);
+	mutex_lock(&pool_lock);
+	list_for_each_entry(w, &workers, node)
+		w->ending = true;
+	list_splice_init(&workers, &ending);
+	INIT_LIST_HEAD(&idle_workers);
+	idle_count = 0;
+	mutex_unlock(&pool_lock);
+	spin_lock_irqsave(&gb_calls_lock, flags);
+	list_for_each_entry(call, &gb_calls, node) {
+		WRITE_ONCE(call->aborted, true);
+		smp_mb(); /* before the worker looks again */
+		wake_up_process(call->worker);
+	}
+	spin_unlock_irqrestore(&gb_calls_lock, flags);
+	list_for_each_entry_safe(w, next, &ending, node)
+		end_worker(w);
+	cancel_delayed_work_sync(&spare_work);
+}
+
+/* ---- Calls ---- */
+
+void gb_call_start(struct gb_call *call)
+{
+	struct worker *w = get_worker();
+	unsigned long flags;
+
+	call->worker = w->task;
+	spin_lock_irqsave(&gb_calls_lock, flags);
+	list_add_tail(&call->node, &gb_calls);
+	WRITE_ONCE(w->call, call);
+	spin_unlock_irqrestore(&gb_calls_lock, flags);
+	complete(&w->wake);
+}
+
+void gb_call_thread_ended(struct gb_call *call)
+{
+	unsigned long flags;
+
+	WRITE_ONCE(call->gone, true);
+	smp_mb(); /* before the worker looks again */
+	spin_lock_irqsave(&gb_calls_lock, flags);
+	if (!list_empty(&call->node))
+		wake_up_process(call->worker);
+	spin_unlock_irqrestore(&gb_calls_lock, flags);
+}
+
+static void forget_call(struct gb_call *call)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_calls_lock, flags);
+	list_del_init(&call->node);
+	spin_unlock_irqrestore(&gb_calls_lock, flags);
+}
+
+struct gb_call *gb_call_current(void)
+{
+	const struct worker *w = current_worker();
+
+	return w ? READ_ONCE(w->call) : NULL;
+}
+
+bool gb_call_is_aborted(void)
+{
+	const struct gb_call *call = gb_call_current();
+
+	return call && READ_ONCE(call->aborted);
+}
+
+bool gb_call_thread_is_gone(void)
+{
+	const struct gb_call *call = gb_call_current();
+
+	return call && (READ_ONCE(call->aborted) || READ_ONCE(call->gone) || call->cleanup);
+}
+
+bool gb_call_user_wait_is_over(void)
+{
+	struct gb_call *call = gb_call_current();
+
+	if (!call || (!READ_ONCE(call->aborted) && !READ_ONCE(call->gone)))
+		return false;
+	WRITE_ONCE(call->ended_waits, call->ended_waits + 1);
+	return true;
+}
+
+bool gb_call_must_end(void)
+{
+	return (current->flags & PF_KTHREAD) && (kthread_should_stop() || gb_call_is_aborted());
+}
+
+/* ---- A function that the caller waits for ---- */
+
+struct errand {
+	struct gb_call call;
+	void (*fn)(void *arg);
+	void *arg;
+	struct completion done;
+};
+
+static void run_errand(struct gb_call *call)
+{
+	struct errand *e = container_of(call, struct errand, call);
+
+	e->fn(e->arg);
+}
+
+static void errand_over(struct gb_call *call)
+{
+	complete(&container_of(call, struct errand, call)->done);
+}
+
+static void send_for(void (*fn)(void *arg), void *arg, PETHREAD thread, struct mm_struct *mm)
+{
+	struct errand e = {
+		.call = { .run = run_errand, .over = errand_over, .thread = thread, .mm = mm },
+		.fn = fn,
+		.arg = arg,
+	};
+
+	init_completion(&e.done);
+	gb_call_start(&e.call);
+	if (!wait_for_completion_state(&e.done, WAITS_FOR_CALL))
+		return;
+	/* The thread is being killed. As on Windows it ends when the driver has returned. */
+	gb_call_thread_ended(&e.call);
+	while (!wait_for_completion_timeout(&e.done, msecs_to_jiffies(LONG_CALL_MS))) {
+		if (READ_ONCE(e.call.worker->exit_state)) { /* the driver crashed */
+			forget_call(&e.call);
+			return;
+		}
+		pr_warn_ratelimited("glassbone: a thread of %s (%d) cannot end: %ps runs since long (worker %d)\n",
+				    current->comm, task_pid_nr(current), fn, task_pid_nr(e.call.worker));
+	}
+}
+
+/* The workers here and the threads that drivers made have a stack of the right size. Work queues of Linux have not. */
+static bool is_driver_thread(void)
+{
+	return (current->flags & PF_KTHREAD) && !(current->flags & PF_WQ_WORKER);
+}
+
+void gb_on_worker(void (*fn)(void *arg), void *arg)
+{
+	if (is_driver_thread() || in_atomic() || irqs_disabled())
+		fn(arg);
+	else
+		send_for(fn, arg, gb_ps_current_thread(), current->mm);
+}
+
+void gb_on_system_worker(void (*fn)(void *arg), void *arg)
+{
+	const struct gb_call *call = gb_call_current();
+
+	if (is_driver_thread() && !(call && call->thread))
+		fn(arg);
+	else
+		send_for(fn, arg, NULL, NULL);
+}
+
+struct driver_function {
+	void *fn;
+	const u64 *args;
+	u32 nargs;
+	u64 result;
+};
+
+static void call_function(void *arg)
+{
+	struct driver_function *f = arg;
+
+	f->result = gb_win64_call_varargs(f->fn, f->args, f->nargs);
+}
+
+static void call_function_uac(void *arg)
+{
+	struct driver_function *f = arg;
+
+	f->result = gb_win64_call_varargs_uac(f->fn, f->args, f->nargs);
+}
+
+u64 gb_win64_call_uac_on_worker(void *fn, const u64 *args, u32 nargs)
+{
+	struct driver_function f = { .fn = fn, .args = args, .nargs = nargs };
+
+	gb_on_worker(call_function_uac, &f);
+	return f.result;
+}
+
+u64 gb_win64_call_on_worker(void *fn, const u64 *args, u32 nargs)
+{
+	struct driver_function f = { .fn = fn, .args = args, .nargs = nargs };
+
+	gb_on_worker(call_function, &f);
+	return f.result;
+}

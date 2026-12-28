@@ -95,6 +95,39 @@ window thread, then once the process, then the exit callbacks of the drivers run
 are closed. Win32k takes the process data away first and lets GDI and `dxgkrnl` clean up after that,
 so an empty `Win32Process` does not mean that it is done.
 
+### The threads that drivers run on
+
+On Windows a driver runs on the thread of the program that called it. A thread of Linux cannot do that: its stack is too small, it
+cannot change to the memory of another program (`KeStackAttachProcess`), and it dies at once when somebody kills it. So a program's
+thread hands every call into a driver to a worker (`nt_worker.c`), which stands for it: `PsGetCurrentThread` is the thread of the
+program, and its memory is there.
+
+- The thread waits until the driver has returned, also when it is killed meanwhile. As on Windows it ends after that. Its waits for
+  the user end at once with `STATUS_USER_APC`. Waits in kernel mode and for locks are never cut short: an event for such a wait is
+  often on the driver's stack.
+- There is no limit to the number of calls. A window call can last as long as its program, because it waits for messages.
+- Each worker has a stack of 96 KB. So do the threads that drivers make themselves, and work items run on workers, too.
+- Drivers start and end on a thread of the system process. win32k's start for a new session is in the name of its first program.
+- A window call is special: win32k can call a function of the program in the middle, and the program can end there
+  (see "The end of a program with windows").
+- A driver that runs on a program's thread after all is a mistake here, and the kernel log says so once.
+
+### Locks of drivers
+
+`nt_ex_lock.c` has spin locks, fast mutexes, push locks and rundown protection, and `nt_ex_resource.c` the two kinds of resources.
+
+- Taking a lock cannot fail, because no driver checks that.
+- Everything about a lock is in the driver's own memory. There is no list of them here, so nothing is left behind when a driver
+  frees it.
+- Who waits looks again for a microsecond, then sleeps until the lock is given back.
+- A push lock uses the bits of Windows, because drivers have the short way through these functions in their own code.
+- A raised IRQL is still only a number. A spin lock does not keep Linux from giving the processor to somebody else, so the others
+  let the owner run from time to time.
+- Each thread remembers which locks its driver has. That is only for a stack that is thrown away: an exception that nobody
+  handles, or a window call that does not end 10 seconds after its program.
+- `samples/driver_locks` uses every kind from eight threads at the same time, and kills programs in the middle of that. The test
+  build `KCFLAGS=-DGB_TEST_GUARD_UNWIND` throws stacks away.
+
 ### Exceptions in drivers
 
 `__try`, `__except` and `__finally` work in drivers as on Windows (`seh.c`, `seh_entry.S`). An
@@ -103,12 +136,11 @@ exception comes from `ExRaiseStatus` and its relatives, from `ProbeForRead` and
 code at user addresses to our dispatcher. It unwinds with the driver's own `.pdata`. win32k
 depends on this, because programs end while it still writes to their memory.
 
-- An exception nobody handles ends the driver call and gives its locks back.
+- An exception nobody handles ends the driver call and gives back the locks that this call has taken.
 - A bad kernel address stays a kernel bug, as on Windows.
 - A page that is only not there yet is no exception. Linux brings it in for kernel code, but it
   does not wait when another thread changes the memory map at that moment. A probe on
-  `lock_mm_and_find_vma` (`win_fpu.c`) makes it wait during driver calls, on the workers of win32k
-  as well as on a program's own thread (`samples/driver_memory`).
+  `lock_mm_and_find_vma` (`win_fpu.c`) makes it wait during driver calls (`samples/driver_memory`).
 - Our own functions cannot be unwound. An exception does not get from a driver through the
   kernel into another driver call further out.
 - `samples/seh_drv` tests it with the code of Microsoft's compiler.

@@ -55,6 +55,7 @@
 #include <linux/sizes.h>
 
 #include "nt_devfile.h"
+#include "nt_worker.h"
 #include "nt_abi.h"
 #include "nt_syscall.h"
 #include "nt_exports.h"
@@ -307,12 +308,8 @@ void NTAPI nt_ExFreePool(PVOID ptr);
 void gb_pool_exit(void);
 
 /* nt_ex_lock.c */
-void gb_held_locks_scrub_range(const void *base, size_t size);
-void gb_held_locks_reset(void);
-void gb_eres_release_for_task(struct task_struct *task);
 void NTAPI nt_IoAcquireCancelSpinLock(KIRQL *old_irql);
 void NTAPI nt_IoReleaseCancelSpinLock(KIRQL old_irql);
-void gb_eres_forget(struct gb_loaded_driver *drv);
 
 /* nt_ke_time.c */
 void NTAPI nt_KeQuerySystemTimePrecise(PLARGE_INTEGER current_time);
@@ -458,6 +455,8 @@ extern const struct gb_export_table gb_feature_export_table;
 extern const struct gb_export_table gb_fsrtl_export_table;
 extern const struct gb_export_table gb_ex_pool_export_table;
 extern const struct gb_export_table gb_ex_lock_export_table;
+extern const struct gb_export_table gb_ex_resource_export_table;
+void gb_locks_forget_range(const void *base, size_t size);
 extern const struct gb_export_table gb_ke_time_export_table;
 extern const struct gb_export_table gb_mm_driver_export_table;
 extern const struct gb_export_table gb_ps_driver_export_table;

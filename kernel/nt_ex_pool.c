@@ -107,7 +107,7 @@ static void NTAPI nt_ExFreePoolWithTag(PVOID ptr, ULONG tag)
 	spin_unlock_irqrestore(&gb_pool_lock, flags);
 
 	if (found) {
-		gb_held_locks_scrub_range(ptr, found->size);
+		gb_locks_forget_range(ptr, found->size);
 		gb_trace_vmalloc_event("ExFreePool", ptr, (u64)found->size,
 				       tag ? tag : found->tag, __builtin_return_address(0));
 		kfree(found);

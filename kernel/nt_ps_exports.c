@@ -15,6 +15,7 @@
 #include "nt_exports.h"
 #include "nt_ps.h"
 #include "driver_host.h"
+#include "nt_worker.h"
 
 #define L gb_ps_layout
 #define F(obj, off, type) (*(type *)gb_ps_field((obj), (off)))
@@ -358,7 +359,7 @@ static NTSTATUS NTAPI ps_PsTlsAlloc(PVOID callback, ULONG flags, PULONG index)
 
 static void gb_ps_tls_run_callback(PVOID callback, PVOID value)
 {
-	gb_win64_call1(callback, (u64)(uintptr_t)value);
+	gb_win64_call_on_worker(callback, (const u64[]){ (u64)(uintptr_t)value }, 1);
 }
 
 static void NTAPI ps_PsTlsFree(ULONG index)

@@ -40,12 +40,8 @@ struct gb_w32_syscall;
 struct gb_w32_callback_return;
 int  gb_w32_syscall_ioctl(struct gb_w32_syscall *req);
 int  gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req);
-bool gb_w32_current_frame_aborted(void);
 /* The session has ended as a whole. */
 bool gb_w32_session_is_silent(u32 session);
-bool gb_w32_current_aborted(void);
-bool gb_w32_current_thread_gone(void);
-bool gb_w32_current_user_wait_over(void);
 void gb_w32_report_current_call(void);
 /* Logs every in-flight W32 frame (gb_trace_session diagnostics) */
 void gb_w32_trace_active_frames(const char *why, u32 session_id);
@@ -57,7 +53,6 @@ void gb_w32_wait_process_exit(PEPROCESS process);
 void gb_w32_window_threads_gone(PEPROCESS process);
 void gb_w32_callback_undelivered(u64 token);
 void gb_w32_register_kernel_exports(void *set_fn);
-void gb_fast_res_release_for_task(struct task_struct *task);
 /* Without an @access_state one is made, for the rights @desired and the program's descriptor @sd_ptr. */
 NTSTATUS gb_w32_parse_window_station(PVOID parse_obj, PVOID obj_type, PVOID access_state, ACCESS_MASK desired, u64 sd_ptr,
 				     KPROCESSOR_MODE access_mode, ULONG attrs,

@@ -468,9 +468,15 @@ void gb_nt_complete_irp(PIRP irp)
 	nt_IoCompleteRequest(irp, IO_NO_INCREMENT);
 }
 
+static void gb_irp_complete(void *irp)
+{
+	nt_IoCompleteRequest(irp, IO_NO_INCREMENT);
+}
+
 void gb_nt_complete_request(PIRP irp, CCHAR priority_boost)
 {
-	nt_IoCompleteRequest(irp, priority_boost);
+	(void)priority_boost;
+	gb_on_worker(gb_irp_complete, irp);
 }
 
 static PEPROCESS NTAPI nt_IoGetCurrentProcess(void)
@@ -646,9 +652,14 @@ static ULONG NTAPI nt_IoCancelIrp(PIRP irp)
 	return 1;
 }
 
-void gb_nt_cancel_irp(PIRP irp)
+static void gb_irp_cancel(void *irp)
 {
 	nt_IoCancelIrp(irp);
+}
+
+void gb_nt_cancel_irp(PIRP irp)
+{
+	gb_on_worker(gb_irp_cancel, irp);
 }
 
 void gb_nt_release_cancel_lock(KIRQL irql)
@@ -729,9 +740,25 @@ void gb_nt_free_irp(PIRP irp)
 	nt_IoFreeIrp(irp);
 }
 
+struct gb_irp_errand {
+	PDEVICE_OBJECT device;
+	PIRP irp;
+	NTSTATUS st;
+};
+
+static void gb_irp_call(void *arg)
+{
+	struct gb_irp_errand *e = arg;
+
+	e->st = nt_IofCallDriver(e->device, e->irp);
+}
+
 NTSTATUS gb_nt_call_driver(PDEVICE_OBJECT dev_obj, PIRP irp)
 {
-	return nt_IofCallDriver(dev_obj, irp);
+	struct gb_irp_errand e = { .device = dev_obj, .irp = irp };
+
+	gb_on_worker(gb_irp_call, &e);
+	return e.st;
 }
 
 static NTSTATUS NTAPI gb_fwd_sync_completion(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx)

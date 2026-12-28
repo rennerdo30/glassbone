@@ -513,7 +513,7 @@ static ULONG gb_tell_processors(PVOID fn, PVOID ctx, ULONG state, ULONG count, N
 	for (i = 0; i < count; i++) {
 		change.index = i;
 		change.number = (UCHAR)i;
-		gb_win64_call3(fn, (u64)(uintptr_t)ctx, (u64)(uintptr_t)&change, (u64)(uintptr_t)&st);
+		gb_win64_call_on_worker(fn, (const u64[]){ (u64)(uintptr_t)ctx, (u64)(uintptr_t)&change, (u64)(uintptr_t)&st }, 3);
 		if (state == GB_PROCESSOR_COMES && !NT_SUCCESS(st))
 			break;
 	}
@@ -694,9 +694,9 @@ static u64 NTAPI gb_po_cb_trampoline(u64 a1, u64 a2)
 			      (u64)(uintptr_t)c->ctx);
 }
 
-static void gb_po_setting_init_work_fn(struct work_struct *w)
+static void gb_po_setting_init_run(void *arg)
 {
-	struct gb_po_setting_reg *reg = container_of(w, struct gb_po_setting_reg, init_work);
+	struct gb_po_setting_reg *reg = arg;
 	struct gb_driver_activity *act = xchg(&reg->init_activity, NULL);
 	struct gb_driver_scope scope;
 	NTSTATUS init_st = STATUS_SUCCESS;
@@ -735,6 +735,11 @@ static void gb_po_setting_init_work_fn(struct work_struct *w)
 	}
 	if (READ_ONCE(reg->free_deferred))
 		kfree(reg);
+}
+
+static void gb_po_setting_init_work_fn(struct work_struct *w)
+{
+	gb_on_system_worker(gb_po_setting_init_run, container_of(w, struct gb_po_setting_reg, init_work));
 }
 
 void gb_po_setting_exit(void)

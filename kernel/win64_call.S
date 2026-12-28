@@ -215,6 +215,22 @@ SYM_FUNC_END(gb_win64_call_varargs_uac_raw)
 STACK_FRAME_NON_STANDARD(gb_win64_call_varargs_uac_raw)
 
 /*
+ * void gb_on_stack_raw(struct gb_stack_job *job, void *stack_top)
+ *   Runs the job on the stack that ends at stack_top.
+ */
+SYM_FUNC_START(gb_on_stack_raw)
+	pushq	%rbp
+	movq	%rsp, %rbp
+	movq	%rsi, %rsp
+	andq	$-16, %rsp
+	call	gb_stack_job_run
+	movq	%rbp, %rsp
+	popq	%rbp
+	RET
+SYM_FUNC_END(gb_on_stack_raw)
+STACK_FRAME_NON_STANDARD(gb_on_stack_raw)
+
+/*
  * void gb_win64_bugcheck_unwind_raw(const u64 save[8], u64 retval)
  */
 SYM_FUNC_START(gb_win64_bugcheck_unwind_raw)

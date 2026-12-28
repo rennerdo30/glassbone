@@ -30,6 +30,7 @@
 #include "nt_ps.h"
 #include "driver_host.h"
 #include "nt_wddm_blit.h"
+#include "nt_worker.h"
 
 /* Standard WDK IOCTL on \Device\DxgKrnl returning pfnDxgkInitialize */
 #define IOCTL_VIDEO_DDI_INITIALIZE          0x0023003FU
@@ -3976,7 +3977,7 @@ static NTSTATUS gb_wddm_send_pnp_start(PDEVICE_OBJECT top)
 	return st;
 }
 
-int gb_wddm_register_gpu(void)
+static int gb_wddm_start_gpu(void)
 {
 	PDEVICE_OBJECT dxgkrnl, top;
 	void *pfn_dxgk_init = NULL;
@@ -4253,6 +4254,19 @@ err_free:
 	gb_wddm_drv = NULL;
 	mutex_unlock(&gb_wddm_mutex);
 	return -EIO;
+}
+
+static void gb_wddm_start_gpu_run(void *rc)
+{
+	*(int *)rc = gb_wddm_start_gpu();
+}
+
+int gb_wddm_register_gpu(void)
+{
+	int rc = 0;
+
+	gb_on_system_worker(gb_wddm_start_gpu_run, &rc);
+	return rc;
 }
 
 void gb_wddm_quiesce(void)

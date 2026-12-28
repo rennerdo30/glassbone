@@ -23,6 +23,7 @@
 #include "nt_ob.h"
 #include "nt_ps.h"
 #include "nt_se.h"
+#include "nt_ex_lock.h"
 
 #define STATUS_NAME_TAKEN      ((NTSTATUS)0xC0000035L) /* STATUS_OBJECT_NAME_COLLISION */
 #define STATUS_NOTHING_THERE   ((NTSTATUS)0xC0000225L) /* STATUS_NOT_FOUND */
@@ -233,7 +234,7 @@ static BOOLEAN NTAPI net_ExAcquireRundownProtectionEx(u64 *ref, ULONG count)
 
 static void NTAPI net_ExReleaseRundownProtectionEx(u64 *ref, ULONG count)
 {
-	(void)xadd(ref, -(count * RUNDOWN_ONE));
+	gb_rundown_release((PEX_RUNDOWN_REF)ref, count);
 }
 
 static PVOID NTAPI net_ExAllocateCacheAwareRundownProtection(ULONG pool_type, ULONG tag)

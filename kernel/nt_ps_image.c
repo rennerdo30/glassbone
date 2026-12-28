@@ -149,6 +149,13 @@ bool gb_nt_process_runs_file(PEPROCESS process, const struct file *filp)
 	return same;
 }
 
+static void gb_tell_driver(PVOID routine, u64 a1, u64 a2, u64 a3)
+{
+	const u64 args[] = { a1, a2, a3 };
+
+	gb_win64_call_on_worker(routine, args, ARRAY_SIZE(args));
+}
+
 int gb_nt_register_process(struct file *owner, const struct gb_register_process *req, u64 *cookie)
 {
 	struct gb_win_proc *wp, *old;
@@ -283,12 +290,12 @@ int gb_nt_register_process(struct file *owner, const struct gb_register_process 
 						tgid, ppid, (int)snaps[i].kind,
 						snaps[i].routine, req->image_path);
 				if (snaps[i].kind == GB_NOTIFY_PROC) {
-					gb_win64_call3(snaps[i].routine,
+					gb_tell_driver(snaps[i].routine,
 						       (u64)(uintptr_t)win_ppid,
 						       (u64)(uintptr_t)win_pid,
 						       1ULL);
 				} else {
-					gb_win64_call3(snaps[i].routine,
+					gb_tell_driver(snaps[i].routine,
 						       (u64)(uintptr_t)gb_ps_current_process(),
 						       (u64)(uintptr_t)win_pid,
 						       (u64)(uintptr_t)&info);
@@ -325,7 +332,7 @@ int gb_nt_register_process(struct file *owner, const struct gb_register_process 
 						tgid, snaps[i].routine,
 						(unsigned long long)req->image_base,
 						req->image_path);
-				gb_win64_call3(snaps[i].routine,
+				gb_tell_driver(snaps[i].routine,
 					       (u64)(uintptr_t)&img_u,
 					       (u64)(uintptr_t)gb_ps_encode_cid(tgid),
 					       (u64)(uintptr_t)&image.ImageInfo);
@@ -364,12 +371,12 @@ static void gb_win_proc_exit(struct gb_win_proc *wp)
 			pr_info("glassbone[trace]: PsNotify EXIT pid=%d kind=%d fn=%px\n",
 				tgid, (int)snaps[i].kind, snaps[i].routine);
 		if (snaps[i].kind == GB_NOTIFY_PROC) {
-			gb_win64_call3(snaps[i].routine,
+			gb_tell_driver(snaps[i].routine,
 				       (u64)(uintptr_t)gb_ps_encode_cid(ppid),
 				       (u64)(uintptr_t)gb_ps_encode_cid(tgid),
 				       0ULL);
 		} else {
-			gb_win64_call3(snaps[i].routine,
+			gb_tell_driver(snaps[i].routine,
 				       (u64)(uintptr_t)wp->process,
 				       (u64)(uintptr_t)gb_ps_encode_cid(tgid),
 				       0ULL);

@@ -1,29 +1,38 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Test builds only. Compile the module with KCFLAGS=-DGB_TEST_GUARD_UNWIND.
- * The loading task holds the contended resources and lends its mm. No
- * Windows image, device or extra export is needed for this test.
+/*
+ * Test builds only: compile the module with KCFLAGS=-DGB_TEST_GUARD_UNWIND. It then checks when it is loaded that a call whose
+ * stack is thrown away gives back its locks, its attachments, its IRQL and the registers of the caller. The loading task has the
+ * locks that the call waits for, and lends its memory.
  */
 struct gb_guard_probe {
-	struct gb_w32_frame frame;
+	struct gb_call call;
 	struct completion ready, done;
 	PEPROCESS process;
 	struct mm_struct *mm;
 	ERESOURCE blocked, shared;
-	u8 fast[104] __aligned(8);
-	u8 blocked_fast[104] __aligned(8);
+	u8 fast[104] __aligned(8), blocked_fast[104] __aligned(8);
 	u8 readers[2][40] __aligned(8);
 	int round, failure;
 	void (NTAPI *attach)(PEPROCESS, PKAPC_STATE);
 	void (NTAPI *detach)(PKAPC_STATE);
-	NTSTATUS (NTAPI *init)(PERESOURCE);
-	NTSTATUS (NTAPI *destroy)(PERESOURCE);
-	BOOLEAN (NTAPI *writer)(PERESOURCE, BOOLEAN);
-	BOOLEAN (NTAPI *reader)(PERESOURCE, BOOLEAN);
-	void (NTAPI *release)(PERESOURCE);
-	ULONG (NTAPI *writer_waiters)(PERESOURCE);
-	ULONG (NTAPI *reader_waiters)(PERESOURCE);
+	NTSTATUS (NTAPI *init)(void *);
+	NTSTATUS (NTAPI *destroy)(void *);
+	ULONG (NTAPI *writer)(void *, BOOLEAN);
+	ULONG (NTAPI *reader)(void *, BOOLEAN);
+	void (NTAPI *release)(void *);
+	ULONG (NTAPI *writer_waiters)(void *);
+	ULONG (NTAPI *reader_waiters)(void *);
+	NTSTATUS (NTAPI *fast_destroy)(void *);
+	ULONG (NTAPI *fast_writer)(void *, void *, BOOLEAN);
+	ULONG (NTAPI *fast_reader)(void *, void *, BOOLEAN);
+	void (NTAPI *fast_release)(void *, void *);
+	ULONG (NTAPI *fast_contended)(void *);
+	KIRQL (NTAPI *raise)(KIRQL);
 };
 
+#define GB_PROBE_ROUNDS   3
+#define GB_PROBE_LIMIT_MS 1500U
+#define GB_PROBE_MARKER   0x54a38d9b17625ea3ULL
 #define GB_PROBE_CHECK(p, expr) do { if (!(expr)) cmpxchg(&(p)->failure, 0, __LINE__); } while (0)
 
 static u64 NTAPI gb_guard_probe_wait(struct gb_guard_probe *p, u64 unused)
@@ -36,8 +45,9 @@ static u64 NTAPI gb_guard_probe_wait(struct gb_guard_probe *p, u64 unused)
 	GB_PROBE_CHECK(p, gb_ps_current_process() == gb_ps_system_process());
 	GB_PROBE_CHECK(p, p->reader(&p->shared, false));
 	GB_PROBE_CHECK(p, p->reader(&p->shared, false));
-	GB_PROBE_CHECK(p, rt_ExAcquireFastResourceShared(p->fast, p->readers[0], false));
-	GB_PROBE_CHECK(p, rt_ExAcquireFastResourceShared(p->fast, p->readers[1], false));
+	GB_PROBE_CHECK(p, p->fast_reader(p->fast, p->readers[0], false));
+	GB_PROBE_CHECK(p, p->fast_reader(p->fast, p->readers[1], false));
+	p->raise(APC_LEVEL);
 	asm volatile("pxor %%xmm7, %%xmm7" ::: "memory");
 	complete(&p->ready);
 	switch (p->round) {
@@ -48,19 +58,17 @@ static u64 NTAPI gb_guard_probe_wait(struct gb_guard_probe *p, u64 unused)
 		p->reader(&p->blocked, true);
 		break;
 	default:
-		rt_ExAcquireFastResourceExclusive(p->blocked_fast, NULL, true);
+		p->fast_writer(p->blocked_fast, NULL, true);
 		break;
 	}
-	/* Cancellation must return to the inner guard without touching the
-	 * driver's abandoned KAPC_STATEs or this continuation.
-	 */
+	/* It must go back to the inner guard, without this function and what is on its stack. */
 	GB_PROBE_CHECK(p, false);
 	return (u32)STATUS_UNSUCCESSFUL;
 }
 
 static u64 NTAPI gb_guard_probe_inner(struct gb_guard_probe *p, u64 unused)
 {
-	/* Skip one ordinary FPU entry as well as the guarded entry. */
+	/* Skips an ordinary entry as well as the guarded one. */
 	return gb_win64_call2(gb_guard_probe_wait, (u64)(uintptr_t)p, 0);
 }
 
@@ -68,8 +76,8 @@ static u64 NTAPI gb_guard_probe_outer(struct gb_guard_probe *p, u64 unused)
 {
 	struct gb_wfpu_thread *fp = gb_ps_current_wfpu();
 	struct gb_bc_trap *guard = fp->guard;
-	u64 args[] = { (u64)(uintptr_t)p, 0 };
-	const u64 marker = 0x54a38d9b17625ea3ULL;
+	const u64 args[] = { (u64)(uintptr_t)p, 0 };
+	const u64 marker = GB_PROBE_MARKER;
 	u8 saved[16];
 	u64 observed;
 	KAPC_STATE outer;
@@ -84,6 +92,7 @@ static u64 NTAPI gb_guard_probe_outer(struct gb_guard_probe *p, u64 unused)
 	asm volatile("movdqu %0, %%xmm7" :: "m"(saved));
 	GB_PROBE_CHECK(p, st == STATUS_PROCESS_IS_TERMINATING);
 	GB_PROBE_CHECK(p, observed == marker && fp->depth == 1 && fp->guard == guard);
+	GB_PROBE_CHECK(p, !fp->locks && gb_ps_get_current_irql() == PASSIVE_LEVEL);
 	GB_PROBE_CHECK(p, !current->mm && gb_ps_current_process() == gb_ps_system_process());
 	GB_PROBE_CHECK(p, !gb_ke_attach_uac_active());
 	p->detach(&outer);
@@ -91,51 +100,63 @@ static u64 NTAPI gb_guard_probe_outer(struct gb_guard_probe *p, u64 unused)
 	return STATUS_SUCCESS;
 }
 
-static int gb_guard_probe_worker(void *data)
+static void gb_guard_probe_run(struct gb_call *call)
 {
-	struct gb_guard_probe *p = data;
+	struct gb_guard_probe *p = container_of(call, struct gb_guard_probe, call);
 	struct gb_wfpu_thread *fp = gb_ps_current_wfpu();
-	bool registered = gb_w32_register_active(current, &p->frame);
+	NTSTATUS st = (NTSTATUS)gb_win64_call2_catch(gb_guard_probe_outer, (u64)(uintptr_t)p, 0);
 
-	GB_PROBE_CHECK(p, registered && fp);
-	for (p->round = 0; p->round < 3 && !READ_ONCE(p->failure); p->round++) {
-		NTSTATUS st;
+	GB_PROBE_CHECK(p, st == STATUS_SUCCESS && !fp->guard && !fp->depth);
+	GB_PROBE_CHECK(p, p->shared.ActiveCount == 1); /* the loading task's */
+	GB_PROBE_CHECK(p, !p->writer_waiters(&p->blocked) && !p->reader_waiters(&p->blocked) && !p->fast_contended(p->blocked_fast));
+	if (p->fast_writer(p->fast, NULL, false))
+		p->fast_release(p->fast, NULL);
+	else
+		GB_PROBE_CHECK(p, false);
+}
 
-		WRITE_ONCE(p->frame.aborted, false);
-		st = (NTSTATUS)gb_win64_call2_catch(gb_guard_probe_outer, (u64)(uintptr_t)p, 0);
-		GB_PROBE_CHECK(p, st == STATUS_SUCCESS && !fp->guard && !fp->depth);
-		gb_ke_unwind_attachments(0);
-		gb_eres_abandon_current();
-		gb_fast_res_release_for_task(current);
-		GB_PROBE_CHECK(p, p->shared.ActiveCount == 1);
-		GB_PROBE_CHECK(p, !p->writer_waiters(&p->blocked) && !p->reader_waiters(&p->blocked));
-		GB_PROBE_CHECK(p, !rt_ExIsFastResourceContended(p->blocked_fast));
-		if (rt_ExAcquireFastResourceExclusive(p->fast, NULL, false))
-			rt_ExReleaseFastResource(p->fast, NULL);
-		else
-			GB_PROBE_CHECK(p, false);
-	}
-	if (registered)
-		gb_w32_unregister_active(current);
-	complete(&p->done);
-	return 0;
+static void gb_guard_probe_over(struct gb_call *call)
+{
+	complete(&container_of(call, struct gb_guard_probe, call)->done);
+}
+
+/* False when the call does not end: then its memory has to stay. */
+static bool gb_guard_probe_round(struct gb_guard_probe *p)
+{
+	unsigned long flags;
+
+	p->call = (struct gb_call){ .run = gb_guard_probe_run, .over = gb_guard_probe_over };
+	init_completion(&p->ready);
+	init_completion(&p->done);
+	gb_call_start(&p->call);
+	GB_PROBE_CHECK(p, wait_for_completion_timeout(&p->ready, msecs_to_jiffies(GB_PROBE_LIMIT_MS)));
+	WRITE_ONCE(p->call.aborted, true);
+	smp_mb(); /* before the worker looks again */
+	spin_lock_irqsave(&gb_calls_lock, flags);
+	if (!list_empty(&p->call.node))
+		wake_up_process(p->call.worker);
+	spin_unlock_irqrestore(&gb_calls_lock, flags);
+	if (wait_for_completion_timeout(&p->done, msecs_to_jiffies(GB_PROBE_LIMIT_MS)))
+		return true;
+	GB_PROBE_CHECK(p, false);
+	return false;
 }
 
 static int gb_guard_unwind_test(void)
 {
-	struct gb_guard_probe *p;
-	struct task_struct *task;
-	int i, rc = -EINVAL;
+	struct gb_guard_probe *p = kzalloc(sizeof(*p), GFP_KERNEL);
+	bool ended = true;
 	u32 refs;
-	bool timed_out = false;
 
-	p = kzalloc(sizeof(*p), GFP_KERNEL);
 	if (!p)
 		return -ENOMEM;
 #define GB_PROBE_BIND(field, name) do { \
 	p->field = gb_lookup_nt_export("ntoskrnl.exe", name); \
-	if (!p->field) \
-		goto out; \
+	if (!p->field) { \
+		pr_err("glassbone: guard unwind test: no %s\n", name); \
+		kfree(p); \
+		return -EINVAL; \
+	} \
 } while (0)
 	GB_PROBE_BIND(attach, "KeStackAttachProcess");
 	GB_PROBE_BIND(detach, "KeUnstackDetachProcess");
@@ -146,75 +167,39 @@ static int gb_guard_unwind_test(void)
 	GB_PROBE_BIND(release, "ExReleaseResourceLite");
 	GB_PROBE_BIND(writer_waiters, "ExGetExclusiveWaiterCount");
 	GB_PROBE_BIND(reader_waiters, "ExGetSharedWaiterCount");
+	GB_PROBE_BIND(fast_destroy, "ExDeleteFastResource");
+	GB_PROBE_BIND(fast_writer, "ExAcquireFastResourceExclusive");
+	GB_PROBE_BIND(fast_reader, "ExAcquireFastResourceShared");
+	GB_PROBE_BIND(fast_release, "ExReleaseFastResource");
+	GB_PROBE_BIND(fast_contended, "ExIsFastResourceContended");
+	GB_PROBE_BIND(raise, "KfRaiseIrql");
 #undef GB_PROBE_BIND
 	p->process = gb_ps_current_process();
 	p->mm = current->mm;
-	if (!p->process || !p->mm)
-		goto out;
 	refs = gb_ps_refcount(p->process);
-	init_completion(&p->ready);
-	init_completion(&p->done);
-	if (!NT_SUCCESS(p->init(&p->blocked)) || !NT_SUCCESS(p->init(&p->shared)) ||
-	    !NT_SUCCESS(rt_ExInitializeFastResource(p->fast)) ||
-	    !NT_SUCCESS(rt_ExInitializeFastResource(p->blocked_fast)))
-		goto destroy;
-	if (!p->writer(&p->blocked, false))
-		goto destroy;
-	if (!p->reader(&p->shared, false))
-		goto release_blocked;
-	if (!rt_ExAcquireFastResourceShared(p->blocked_fast, NULL, false))
-		goto release_shared;
-	task = kthread_create(gb_guard_probe_worker, p, "gb_guard_test");
-	if (IS_ERR(task))
-		goto release_fast;
-	get_task_struct(task);
-	wake_up_process(task);
-	for (i = 0; i < 3; i++) {
-		if (!wait_for_completion_timeout(&p->ready, msecs_to_jiffies(1500))) {
-			GB_PROBE_CHECK(p, false);
-			break;
-		}
-		WRITE_ONCE(p->frame.aborted, true);
-		gb_eres_wake_waiters();
-		gb_fast_res_wake_all();
-	}
-	timed_out = !wait_for_completion_timeout(&p->done, msecs_to_jiffies(1500));
-	if (timed_out) {
-		/* Never join a failed waiter while holding the locks it needs. */
-		GB_PROBE_CHECK(p, false);
-		WRITE_ONCE(p->frame.aborted, true);
-		rt_ExReleaseFastResource(p->blocked_fast, NULL);
-		p->release(&p->blocked);
-		gb_eres_wake_waiters();
-		gb_fast_res_wake_all();
-	}
-	kthread_stop(task);
-	put_task_struct(task);
-	if (timed_out)
-		goto release_shared;
-	GB_PROBE_CHECK(p, p->round == 3 && gb_ps_refcount(p->process) == refs);
+	p->init(&p->blocked);
+	p->init(&p->shared);
+	p->init(p->fast); /* both kinds begin alike */
+	p->init(p->blocked_fast);
+	GB_PROBE_CHECK(p, p->writer(&p->blocked, false) && p->reader(&p->shared, false));
+	GB_PROBE_CHECK(p, p->fast_reader(p->blocked_fast, NULL, false));
+	for (p->round = 0; p->round < GB_PROBE_ROUNDS && !READ_ONCE(p->failure) && ended; p->round++)
+		ended = gb_guard_probe_round(p);
+	GB_PROBE_CHECK(p, gb_ps_refcount(p->process) == refs);
 	GB_PROBE_CHECK(p, p->blocked.ActiveCount == 1 && p->shared.ActiveCount == 1);
-	rc = p->failure ? -EINVAL : 0;
-release_fast:
-	rt_ExReleaseFastResource(p->blocked_fast, NULL);
-release_shared:
+	p->fast_release(p->blocked_fast, NULL);
 	p->release(&p->shared);
-release_blocked:
-	if (!timed_out)
-		p->release(&p->blocked);
-destroy:
-	GB_PROBE_CHECK(p, NT_SUCCESS(rt_ExDeleteFastResource(p->fast)));
-	GB_PROBE_CHECK(p, NT_SUCCESS(rt_ExDeleteFastResource(p->blocked_fast)));
+	p->release(&p->blocked);
+	if (p->failure) {
+		pr_err("glassbone: guard unwind test failed round=%d line=%d\n", p->round, p->failure);
+		if (ended)
+			kfree(p);
+		return -EINVAL;
+	}
+	GB_PROBE_CHECK(p, NT_SUCCESS(p->fast_destroy(p->fast)) && NT_SUCCESS(p->fast_destroy(p->blocked_fast)));
 	p->destroy(&p->shared);
 	p->destroy(&p->blocked);
-out:
-	if (rc || p->failure) {
-		pr_err("glassbone: guard unwind test failed round=%d line=%d\n", p->round, p->failure);
-		rc = -EINVAL;
-	} else {
-		pr_info("glassbone: guard unwind test passed (3 cancellations)\n");
-	}
+	pr_info("glassbone: guard unwind test passed (%d calls thrown away)\n", GB_PROBE_ROUNDS);
 	kfree(p);
-	return rc;
+	return 0;
 }
-#undef GB_PROBE_CHECK

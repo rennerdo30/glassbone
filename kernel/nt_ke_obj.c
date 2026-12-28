@@ -34,6 +34,7 @@
 #include "nt_win32k_exports.h"
 #include "nt_wmi.h"
 #include "nt_caller.h"
+#include "nt_worker.h"
 
 #define GB_KE_ALERT_PARAMETER_BYTES 16 /* one parameter of NtAlertMultipleThreadByThreadId */
 
@@ -1200,7 +1201,7 @@ NTSTATUS gb_svc_NtWaitForSingleObject(const u64 *a)
 	st = ke_ref_waitable(a[0], &obj);
 	if (st)
 		return st;
-	if (gb_w32_current_aborted()) {
+	if (gb_call_must_end()) {
 		gb_ob_dereference(obj);
 		return STATUS_ALERTED;
 	}
@@ -1248,7 +1249,7 @@ NTSTATUS gb_svc_NtWaitForMultipleObjects(const u64 *a)
 		refd++;
 	}
 
-	if (gb_w32_current_aborted()) {
+	if (gb_call_must_end()) {
 		st = STATUS_ALERTED;
 		goto out_deref;
 	}
@@ -1315,7 +1316,7 @@ NTSTATUS gb_svc_NtSignalAndWaitForSingleObject(const u64 *a)
 		st = gb_ke_release_mutant((PKMUTANT)sig_obj, false, NULL);
 
 	if (!st)
-		st = gb_w32_current_aborted() ? STATUS_ALERTED :
+		st = gb_call_must_end() ? STATUS_ALERTED :
 		     gb_ke_wait(1, &signal, WaitAny, UserMode, alertable, timeout);
 
 	gb_ob_dereference(wait_obj);
@@ -1410,7 +1411,7 @@ NTSTATUS gb_svc_NtDelayExecution(const u64 *a)
 	if (!a[1] || copy_from_user(&interval, (const void __user *)(uintptr_t)a[1],
 				    sizeof(interval)))
 		return STATUS_ACCESS_VIOLATION;
-	if (gb_w32_current_aborted())
+	if (gb_call_must_end())
 		return STATUS_ALERTED;
 	return gb_ke_delay(UserMode, alertable, interval);
 }

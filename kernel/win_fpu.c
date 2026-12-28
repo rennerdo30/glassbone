@@ -34,6 +34,8 @@
 #include "driver_host.h"
 #include "nt_exports.h"
 #include "nt_ps.h"
+#include "nt_ex_lock.h"
+#include "nt_worker.h"
 
 /* XSAVE components saved for Windows code: x87, SSE, AVX */
 #define GB_WFPU_XFEATURES 0x7ULL
@@ -69,6 +71,8 @@ struct gb_bc_trap {
 	u64 save[8];
 	u64 attach_mark;
 	struct gb_driver_scope *driver_mark;
+	u32 lock_mark;
+	struct gb_ps_irql_state irql;
 	u8 *xstate;
 	bool triggered;
 	bool uac;
@@ -203,6 +207,7 @@ void gb_wfpu_enter(struct gb_wfpu_frame *frame)
 		gb_wfpu_enter_irq(frame);
 		return;
 	}
+	WARN_ONCE(!(current->flags & PF_KTHREAD), "glassbone: a driver runs on a program's thread, see nt_worker.h\n");
 	t = gb_ps_current_wfpu();
 	if (!t) {
 		/* Teardown paths (e.g. opener release after ETHREAD unregister)
@@ -287,6 +292,7 @@ void gb_wfpu_unwind_current(void)
 		return;
 	t = gb_ps_current_wfpu();
 	/* PsTerminateSystemThread exits the entire stack without returning. */
+	gb_locks_abandon(0);
 	gb_driver_scope_unwind(NULL);
 	gb_ke_unwind_attachments(0);
 	if (!t || !t->depth)
@@ -359,6 +365,8 @@ static bool gb_guard_enter(struct gb_bc_trap *guard, bool uac)
 	guard->triggered = false;
 	guard->attach_mark = gb_ke_attachment_mark();
 	guard->driver_mark = gb_driver_scope_mark();
+	guard->lock_mark = gb_locks_mark();
+	gb_ps_save_irql(&guard->irql);
 	guard->xstate = NULL;
 	if (guard->frame.prior_depth) {
 		/* A skipped Win64 epilogue cannot restore its caller's XMM6-15.
@@ -383,6 +391,8 @@ static void gb_guard_leave(struct gb_bc_trap *guard)
 	WRITE_ONCE(t->guard, guard->prev);
 	gb_uac_clear();
 	if (guard->triggered) {
+		gb_locks_abandon(guard->lock_mark);
+		gb_ps_restore_irql(&guard->irql);
 		gb_ke_unwind_attachments(guard->attach_mark);
 		if (guard->xstate)
 			gb_wfpu_restore(guard->xstate);
@@ -418,6 +428,27 @@ void gb_driver_stack_free(struct gb_wfpu_thread *t)
 	t->stack = NULL;
 }
 
+struct gb_stack_job {
+	void (*fn)(void *arg);
+	void *arg;
+};
+
+asmlinkage void gb_stack_job_run(struct gb_stack_job *job);
+asmlinkage void gb_on_stack_raw(struct gb_stack_job *job, void *stack_top);
+
+/* gb_on_stack_raw() calls it on the other stack. */
+asmlinkage __visible void gb_stack_job_run(struct gb_stack_job *job)
+{
+	job->fn(job->arg);
+}
+
+void gb_on_stack(struct gb_wfpu_thread *t, void (*fn)(void *arg), void *arg)
+{
+	struct gb_stack_job job = { .fn = fn, .arg = arg };
+
+	gb_on_stack_raw(&job, (u8 *)t->stack + GB_DRIVER_STACK_SIZE);
+}
+
 static bool gb_on_driver_stack(const struct gb_wfpu_thread *t, uintptr_t sp)
 {
 	uintptr_t low = t ? (uintptr_t)t->stack : 0;
@@ -425,12 +456,12 @@ static bool gb_on_driver_stack(const struct gb_wfpu_thread *t, uintptr_t sp)
 	return low && sp >= low && sp < low + GB_DRIVER_STACK_SIZE;
 }
 
-/* The bounds of the stack that sp is on: a worker's driver stack, or a Linux stack. After an
+/* The bounds of the stack that sp is on: a driver's stack, or a Linux stack. After an
  * overflow sp is on the unmapped page below the driver stack.
  */
 void gb_driver_stack_limits(uintptr_t sp, uintptr_t *low, uintptr_t *high)
 {
-	const struct gb_wfpu_thread *t = gb_ps_worker_wfpu();
+	const struct gb_wfpu_thread *t = gb_ps_known_wfpu();
 
 	if (gb_on_driver_stack(t, sp) || gb_on_driver_stack(t, sp + PAGE_SIZE)) {
 		*low = (uintptr_t)t->stack;
@@ -508,7 +539,6 @@ static int gb_driver_fault_lock(struct kprobe *kp, struct pt_regs *regs)
 
 	if (!fault || user_mode(fault))
 		return 0;
-	/* A window call runs on a worker, a device request on the program's own thread. */
 	t = gb_ps_known_wfpu();
 	guard = t ? READ_ONCE(t->guard) : NULL;
 	if (!(guard && guard->uac) && !((current->flags & PF_KTHREAD) && gb_ke_attach_uac_active()))

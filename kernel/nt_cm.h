@@ -13,6 +13,7 @@ struct gb_boot;
 
 int  gb_cm_init(void);
 void gb_cm_exit(void);
+void gb_cm_quiesce(void);
 /* GLASSBONE_IOC_BOOT: loads the machine hives of the installation */
 int  gb_cm_boot(struct gb_boot *req);
 const char *gb_cm_get_system_root(void);

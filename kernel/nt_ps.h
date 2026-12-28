@@ -238,6 +238,13 @@ pid_t     gb_ps_process_linux_tgid(PEPROCESS process);
 bool      gb_ps_is_system_thread(PETHREAD thread);
 KPROCESSOR_MODE gb_ps_get_previous_mode(void);
 KPROCESSOR_MODE gb_ps_set_previous_mode(KPROCESSOR_MODE mode);
+/* What a driver changes for a while on its thread, for the case that it cannot put it back */
+struct gb_ps_irql_state {
+	s16 apcs_disabled, special_apcs_disabled;
+	u8 irql;
+};
+void gb_ps_save_irql(struct gb_ps_irql_state *state);
+void gb_ps_restore_irql(const struct gb_ps_irql_state *state);
 bool gb_ps_thread_shows_hard_errors(void);
 bool gb_ps_thread_set_hard_errors(bool shown);
 
@@ -416,7 +423,6 @@ NTSTATUS gb_ps_tls_set(ULONG index, PVOID value);
 /* The calling task's FPU context for Windows code (win_fpu.c); NULL when out of memory. */
 struct gb_wfpu_thread *gb_ps_current_wfpu(void);
 /* The same for a W32 worker, NULL on any other thread. A pure lookup, safe in a fault handler. */
-struct gb_wfpu_thread *gb_ps_worker_wfpu(void);
 /* The same for a worker or an NT thread that is known already. Also a pure lookup. */
 struct gb_wfpu_thread *gb_ps_known_wfpu(void);
 
@@ -425,9 +431,6 @@ struct gb_wfpu_thread *gb_ps_known_wfpu(void);
  * win32k with the caller's PETHREAD/PEPROCESS identity while retaining its own
  * per-kthread FPU preempt-notifier context.
  */
-bool gb_ps_set_kthread_alias(struct task_struct *kthread, PETHREAD target,
-			     struct gb_wfpu_thread *wfpu);
-void gb_ps_clear_kthread_alias(struct task_struct *kthread);
 
 /* The thread's dispatcher state (nt_ke.c). */
 struct gb_ke_thread;

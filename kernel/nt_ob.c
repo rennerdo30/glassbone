@@ -46,6 +46,7 @@
 #include "nt_win32k_exports.h"
 #include "driver_host.h"
 #include "nt_caller.h"
+#include "nt_worker.h"
 
 #define GB_OB_HEADER_SIZE        0x30
 #define GB_OB_HEADER_POINTERS    0x00
@@ -619,6 +620,14 @@ u32 gb_ob_creator_level(PVOID object)
 	return gb_ob_is_ps(object) || !gb_ob_is_object(object) ? 0 : gb_ob_of(object)->creator_level;
 }
 
+/* A function that the driver of a type has for its objects */
+static u64 gb_ob_ask_owner(PVOID fn, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
+{
+	const u64 args[] = { a1, a2, a3, a4, a5, a6 };
+
+	return gb_win64_call_on_worker(fn, args, ARRAY_SIZE(args));
+}
+
 static void gb_ob_delete_now(struct gb_ob_object *o)
 {
 	struct gb_ob_type_rec *rec = gb_ob_rec(o);
@@ -636,7 +645,7 @@ static void gb_ob_delete_now(struct gb_ob_object *o)
 	if (rec->native.delete_proc)
 		rec->native.delete_proc(o->body);
 	else if (proc)
-		gb_win64_call1(proc, (u64)(uintptr_t)o->body);
+		gb_ob_ask_owner(proc, (u64)(uintptr_t)o->body, 0, 0, 0, 0, 0);
 	gb_ob_type_count_add(rec, GB_OBT_OBJECTS, GB_OBT_HW_OBJECTS, -1);
 
 	spin_lock_irqsave(&gb_ob_lock, flags);
@@ -1375,7 +1384,7 @@ NTSTATUS gb_ob_create_handle(PVOID object, ACCESS_MASK access, ULONG attributes,
 	if (open) {
 		u64 granted = access;
 
-		st = (NTSTATUS)gb_win64_call6(open, GB_OB_CREATE_HANDLE, KernelMode,
+		st = (NTSTATUS)gb_ob_ask_owner(open, GB_OB_CREATE_HANDLE, KernelMode,
 					      (u64)(uintptr_t)gb_ps_current_process(),
 					      (u64)(uintptr_t)object, (u64)(uintptr_t)&granted,
 					      (u64)handles);
@@ -1501,8 +1510,7 @@ static void gb_ob_drop_handle(PEPROCESS process, PVOID object, bool opened)
 	if (rec->native.close_proc && (opened || !left))
 		rec->native.close_proc(process, object, (ULONG)(left + 1));
 	else if (opened && close)
-		gb_win64_call4(close, (u64)(uintptr_t)process, (u64)(uintptr_t)object,
-			       (u64)(left + 1), 0);
+		gb_ob_ask_owner(close, (u64)(uintptr_t)process, (u64)(uintptr_t)object, (u64)(left + 1), 0, 0, 0);
 	if (opened)
 		gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, -1);
 	if (!left && !gb_ob_is_ps(object)) {
@@ -1573,8 +1581,7 @@ static NTSTATUS gb_ob_table_close_checked(struct gb_ob_handle_table *t, PEPROCES
 
 	rec = gb_ob_rec_any(obj);
 	okay = rec->body ? gb_ob_init_of(rec)->OkayToCloseProcedure : NULL;
-	if (okay && !(u8)gb_win64_call4(okay, (u64)(uintptr_t)process,
-					  (u64)(uintptr_t)obj, (u64)(uintptr_t)handle, mode)) {
+	if (okay && !(u8)gb_ob_ask_owner(okay, (u64)(uintptr_t)process, (u64)(uintptr_t)obj, (u64)(uintptr_t)handle, mode, 0, 0)) {
 		gb_ob_dereference(obj);
 		return STATUS_HANDLE_NOT_CLOSABLE;
 	}
@@ -1854,7 +1861,7 @@ static NTSTATUS gb_ob_publish_duplicate(struct gb_ob_handle_table *table, PEPROC
 	if (open) {
 		u64 access = granted;
 
-		st = (NTSTATUS)gb_win64_call6(open, GB_OB_DUPLICATE_HANDLE, UserMode,
+		st = (NTSTATUS)gb_ob_ask_owner(open, GB_OB_DUPLICATE_HANDLE, UserMode,
 					      (u64)(uintptr_t)target, (u64)(uintptr_t)object,
 					      (u64)(uintptr_t)&access, (u64)handles);
 		if (!NT_SUCCESS(st)) {
@@ -2088,7 +2095,7 @@ NTSTATUS gb_ob_duplicate_object(PEPROCESS src_proc, HANDLE src_h,
 	if (open) {
 		u64 acc = granted;
 
-		st = (NTSTATUS)gb_win64_call6(open, GB_OB_DUPLICATE_HANDLE,
+		st = (NTSTATUS)gb_ob_ask_owner(open, GB_OB_DUPLICATE_HANDLE,
 					      (u64)prev_mode,
 					      (u64)(uintptr_t)dst_proc,
 					      (u64)(uintptr_t)object,
@@ -2303,7 +2310,7 @@ NTSTATUS gb_ob_apply_inheritance(PEPROCESS target, struct gb_ob_inheritance *tab
 		open = rec->body ? gb_ob_init_of(rec)->OpenProcedure : NULL;
 		if (open) {
 			u64 access = entries[i].access;
-			st = (NTSTATUS)gb_win64_call6(open, GB_OB_INHERIT_HANDLE, UserMode,
+			st = (NTSTATUS)gb_ob_ask_owner(open, GB_OB_INHERIT_HANDLE, UserMode,
 						(u64)(uintptr_t)target, (u64)(uintptr_t)obj,
 						(u64)(uintptr_t)&access, atomic64_read(gb_ob_handles_any(obj)));
 			if (!NT_SUCCESS(st))

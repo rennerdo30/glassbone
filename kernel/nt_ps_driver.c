@@ -20,6 +20,7 @@ struct gb_sys_thread {
 	struct completion        done;
 	NTSTATUS                 exit_status;
 	bool                     exited;
+	u64                      way_out[8]; /* of PsTerminateSystemThread */
 };
 
 static DEFINE_SPINLOCK(gb_sthread_lock);
@@ -63,39 +64,26 @@ static void gb_sthread_put(struct gb_sys_thread *st)
 	}
 }
 
-/* Whether this is a thread made by PsCreateSystemThread. Not all of them have a known driver. */
+static int gb_sys_thread_trampoline(void *data);
+
+/* The thread made by PsCreateSystemThread that this is, or NULL */
+static struct gb_sys_thread *current_sys_thread(void)
+{
+	if (!(current->flags & PF_KTHREAD) || kthread_func(current) != gb_sys_thread_trampoline)
+		return NULL;
+	return kthread_data(current);
+}
+
 bool gb_in_system_thread(void)
 {
-	struct gb_sys_thread *st;
-	unsigned long flags;
-	bool found = false;
-
-	spin_lock_irqsave(&gb_sthread_lock, flags);
-	list_for_each_entry(st, &gb_sthreads, list) {
-		if (st->kthread == current) {
-			found = true;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&gb_sthread_lock, flags);
-	return found;
+	return current_sys_thread();
 }
 
 struct gb_loaded_driver *gb_nt_thread_driver(void)
 {
-	struct gb_sys_thread *st;
-	struct gb_loaded_driver *owner = NULL;
-	unsigned long flags;
+	const struct gb_sys_thread *st = current_sys_thread();
 
-	spin_lock_irqsave(&gb_sthread_lock, flags);
-	list_for_each_entry(st, &gb_sthreads, list) {
-		if (st->kthread == current) {
-			owner = st->owner;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&gb_sthread_lock, flags);
-	return owner;
+	return st ? st->owner : NULL;
 }
 
 static PEPROCESS NTAPI nt_PsGetCurrentProcess(void)
@@ -259,13 +247,31 @@ static void gb_sys_thread_finish(struct gb_sys_thread *st, NTSTATUS exit_status)
 	complete_all(&st->done);
 }
 
+static void gb_sys_thread_run(void *arg)
+{
+	struct gb_sys_thread *st = arg;
+	struct gb_wfpu_frame frame;
+
+	gb_wfpu_enter(&frame);
+	gb_win64_call2_catch_raw(st->start_routine, (u64)(uintptr_t)st->start_context, 0, st->way_out);
+	/* PsTerminateSystemThread comes back here and has cleaned that up. */
+	if (!READ_ONCE(st->exited))
+		gb_wfpu_leave(&frame);
+}
+
 static int gb_sys_thread_trampoline(void *data)
 {
 	struct gb_sys_thread *st = (struct gb_sys_thread *)data;
+	struct gb_wfpu_thread *t = gb_ps_current_wfpu();
 
-	gb_win64_call1(st->start_routine, (u64)(uintptr_t)st->start_context);
-
-	gb_sys_thread_finish(st, STATUS_SUCCESS);
+	if (t && gb_driver_stack_alloc(t)) {
+		gb_on_stack(t, gb_sys_thread_run, st);
+		gb_driver_stack_free(t);
+	} else {
+		gb_sys_thread_run(st);
+	}
+	if (!st->exited)
+		gb_sys_thread_finish(st, STATUS_SUCCESS);
 	gb_sthread_put(st);
 	return 0;
 }
@@ -363,24 +369,13 @@ static NTSTATUS NTAPI nt_PsCreateSystemThread(PHANDLE thread_handle,
 
 NTSTATUS NTAPI __noreturn nt_PsTerminateSystemThread(NTSTATUS exit_status)
 {
-	struct gb_sys_thread *st = NULL, *iter;
-	unsigned long flags;
-
-	spin_lock_irqsave(&gb_sthread_lock, flags);
-	list_for_each_entry(iter, &gb_sthreads, list) {
-		if (iter->kthread == current) {
-			st = iter;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&gb_sthread_lock, flags);
-
-	if (st) {
-		gb_sys_thread_finish(st, exit_status);
-		gb_sthread_put(st);
-	}
+	struct gb_sys_thread *st = current_sys_thread();
 
 	gb_wfpu_unwind_current();
+	if (st) {
+		gb_sys_thread_finish(st, exit_status);
+		gb_win64_bugcheck_unwind_raw(st->way_out, 0); /* to gb_sys_thread_run(), off the driver's stack */
+	}
 	kthread_complete_and_exit(NULL, (long)exit_status);
 }
 
@@ -830,7 +825,7 @@ static ULONG NTAPI nt_PsIsThreadTerminating(PETHREAD thread)
 		return 0U;
 	if (thread == gb_ps_current_thread())
 		return ((current->flags & PF_EXITING) || fatal_signal_pending(current) ||
-			gb_w32_current_thread_gone()) ? 1U : 0U;
+			gb_call_thread_is_gone()) ? 1U : 0U;
 	return gb_ps_signaled(thread) ? 1U : 0U;
 }
 

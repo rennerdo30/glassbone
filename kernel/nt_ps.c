@@ -61,6 +61,7 @@
 #include "nt_win32k_exports.h"
 #include "nt_exports.h"
 #include "driver_host.h"
+#include "nt_worker.h"
 
 /* ntkrnlmp.pdb, Windows 11 build 26300 */
 const struct gb_ps_layout gb_ps_layout = {
@@ -832,85 +833,12 @@ PEPROCESS gb_ps_process_of_task(struct task_struct *task)
 	return process;
 }
 
-struct gb_ps_kthread_alias {
-	struct task_struct *kthread;
-	PETHREAD target;
-	struct gb_wfpu_thread *wfpu;
-};
-
-/* One for every window call in flight, most of them waiting for messages (as gb_w32_active_tasks) */
-#define GB_PS_MAX_KTHREAD_ALIASES 256
-static struct gb_ps_kthread_alias gb_ps_kthread_aliases[GB_PS_MAX_KTHREAD_ALIASES];
-static DEFINE_SPINLOCK(gb_ps_alias_lock);
-
-bool gb_ps_set_kthread_alias(struct task_struct *kthread, PETHREAD target,
-			     struct gb_wfpu_thread *wfpu)
+/* The thread that a worker stands for, see nt_worker.h */
+static PETHREAD gb_ps_stands_for(void)
 {
-	unsigned long flags;
-	int i, empty = -1;
+	const struct gb_call *call = gb_call_current();
 
-	spin_lock_irqsave(&gb_ps_alias_lock, flags);
-	for (i = 0; i < GB_PS_MAX_KTHREAD_ALIASES; i++) {
-		if (gb_ps_kthread_aliases[i].kthread == kthread) {
-			WRITE_ONCE(gb_ps_kthread_aliases[i].target, target);
-			WRITE_ONCE(gb_ps_kthread_aliases[i].wfpu, wfpu);
-			spin_unlock_irqrestore(&gb_ps_alias_lock, flags);
-			return true;
-		}
-		if (empty < 0 && !gb_ps_kthread_aliases[i].kthread)
-			empty = i;
-	}
-	if (empty >= 0) {
-		WRITE_ONCE(gb_ps_kthread_aliases[empty].target, target);
-		WRITE_ONCE(gb_ps_kthread_aliases[empty].wfpu, wfpu);
-		smp_wmb();
-		WRITE_ONCE(gb_ps_kthread_aliases[empty].kthread, kthread);
-	}
-	spin_unlock_irqrestore(&gb_ps_alias_lock, flags);
-	return empty >= 0;
-}
-
-void gb_ps_clear_kthread_alias(struct task_struct *kthread)
-{
-	unsigned long flags;
-	int i;
-
-	spin_lock_irqsave(&gb_ps_alias_lock, flags);
-	for (i = 0; i < GB_PS_MAX_KTHREAD_ALIASES; i++) {
-		if (gb_ps_kthread_aliases[i].kthread == kthread) {
-			WRITE_ONCE(gb_ps_kthread_aliases[i].kthread, NULL);
-			WRITE_ONCE(gb_ps_kthread_aliases[i].target, NULL);
-			WRITE_ONCE(gb_ps_kthread_aliases[i].wfpu, NULL);
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&gb_ps_alias_lock, flags);
-}
-
-static inline PETHREAD gb_ps_lookup_kthread_alias(struct task_struct *kthread)
-{
-	int i;
-
-	for (i = 0; i < GB_PS_MAX_KTHREAD_ALIASES; i++) {
-		if (READ_ONCE(gb_ps_kthread_aliases[i].kthread) == kthread) {
-			smp_rmb();
-			return READ_ONCE(gb_ps_kthread_aliases[i].target);
-		}
-	}
-	return NULL;
-}
-
-static inline struct gb_wfpu_thread *gb_ps_lookup_kthread_wfpu(struct task_struct *kthread)
-{
-	int i;
-
-	for (i = 0; i < GB_PS_MAX_KTHREAD_ALIASES; i++) {
-		if (READ_ONCE(gb_ps_kthread_aliases[i].kthread) == kthread) {
-			smp_rmb();
-			return READ_ONCE(gb_ps_kthread_aliases[i].wfpu);
-		}
-	}
-	return NULL;
+	return call ? call->thread : NULL;
 }
 
 PETHREAD gb_ps_current_thread(void)
@@ -918,7 +846,7 @@ PETHREAD gb_ps_current_thread(void)
 	struct gb_ps_object *thread;
 
 	if (unlikely(current->flags & PF_KTHREAD)) {
-		PETHREAD aliased = gb_ps_lookup_kthread_alias(current);
+		PETHREAD aliased = gb_ps_stands_for();
 
 		if (aliased)
 			return aliased;
@@ -936,7 +864,7 @@ PETHREAD gb_ps_current_thread(void)
 static struct gb_ps_object *gb_ps_current_thread_obj_rcu(void)
 {
 	if (unlikely(current->flags & PF_KTHREAD)) {
-		PETHREAD aliased = gb_ps_lookup_kthread_alias(current);
+		PETHREAD aliased = gb_ps_stands_for();
 
 		if (aliased)
 			return container_of((u8 *)aliased, struct gb_ps_object, body[0]);
@@ -1004,17 +932,35 @@ void gb_ps_lower_current_irql(u8 new_irql)
 	rcu_read_unlock();
 }
 
-struct gb_wfpu_thread *gb_ps_worker_wfpu(void)
+void gb_ps_save_irql(struct gb_ps_irql_state *state)
 {
-	return (current->flags & PF_KTHREAD) ? gb_ps_lookup_kthread_wfpu(current) : NULL;
+	PETHREAD thread = gb_ps_current_thread();
+
+	*state = (struct gb_ps_irql_state){ .irql = gb_ps_get_current_irql() };
+	if (thread) {
+		state->apcs_disabled = READ_ONCE(*(s16 *)gb_ps_field(thread, gb_ps_layout.kthread_kernel_apc_disable));
+		state->special_apcs_disabled = READ_ONCE(*(s16 *)gb_ps_field(thread, gb_ps_layout.kthread_special_apc_disable));
+	}
+}
+
+void gb_ps_restore_irql(const struct gb_ps_irql_state *state)
+{
+	PETHREAD thread = gb_ps_current_thread();
+
+	gb_ps_lower_current_irql(state->irql);
+	if (thread) {
+		WRITE_ONCE(*(s16 *)gb_ps_field(thread, gb_ps_layout.kthread_kernel_apc_disable), state->apcs_disabled);
+		WRITE_ONCE(*(s16 *)gb_ps_field(thread, gb_ps_layout.kthread_special_apc_disable), state->special_apcs_disabled);
+	}
 }
 
 struct gb_wfpu_thread *gb_ps_known_wfpu(void)
 {
+	struct gb_wfpu_thread *worker = gb_worker_wfpu();
 	struct gb_ps_object *thread;
 
-	if (current->flags & PF_KTHREAD)
-		return gb_ps_worker_wfpu();
+	if (worker)
+		return worker;
 	/* The object of the running thread stays until the thread ends. */
 	rcu_read_lock();
 	thread = gb_ps_find_pid(false, task_pid(current));
@@ -1027,7 +973,7 @@ struct gb_wfpu_thread *gb_ps_current_wfpu(void)
 	PETHREAD thread;
 
 	if (unlikely(current->flags & PF_KTHREAD)) {
-		struct gb_wfpu_thread *w = gb_ps_lookup_kthread_wfpu(current);
+		struct gb_wfpu_thread *w = gb_worker_wfpu();
 
 		if (w)
 			return w;

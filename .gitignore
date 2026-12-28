@@ -22,6 +22,8 @@ samples/hello_drv/*.obj
 samples/hello_drv/*.a
 samples/device_requests/*.sys
 samples/device_requests/*.a
+samples/driver_locks/*.sys
+samples/driver_locks/*.a
 samples/kernel_sockets/*.sys
 samples/kernel_sockets/*.a
 samples/hello_app/*.exe

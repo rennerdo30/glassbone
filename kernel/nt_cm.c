@@ -1916,6 +1916,8 @@ struct gb_cm_watch {
 	PETHREAD           thread;
 	PVOID              event;
 	u64                iosb, apc_routine, apc_context;
+	IO_STATUS_BLOCK   *driver_iosb; /* a driver has these two instead */
+	struct gb_ex_work_wrapper *driver_work;
 };
 
 /* A session has thousands of these, so there is no limit besides the memory of who asks. */
@@ -2007,7 +2009,17 @@ static void gb_cm_free_watch(struct gb_cm_watch *w)
 		gb_ps_dereference(w->thread);
 	if (w->mm)
 		mmdrop(w->mm);
+	if (w->driver_work)
+		gb_ex_work_drop(w->driver_work);
 	kfree(w);
+}
+
+static void gb_cm_answer(struct gb_cm_watch *w, NTSTATUS st)
+{
+	if (w->driver_iosb)
+		*w->driver_iosb = (IO_STATUS_BLOCK){ .Status = st };
+	else
+		(void)gb_iosb_put_in(w->mm, w->iosb, st, 0);
 }
 
 /* The wait is over. The caller has taken it out of its list. */
@@ -2017,9 +2029,12 @@ static void gb_cm_end_watch(struct gb_cm_watch *w, NTSTATUS st)
 		complete(w->over);
 		return;
 	}
-	(void)gb_iosb_put_in(w->mm, w->iosb, st, 0);
+	gb_cm_answer(w, st);
 	if (w->event)
 		gb_ke_signal_object((DISPATCHER_HEADER *)w->event);
+	if (w->driver_work)
+		gb_ex_work_queue(w->driver_work);
+	w->driver_work = NULL;
 	if (w->apc_routine)
 		gb_ke_queue_user_apc(w->thread, w->apc_routine, w->apc_context, gb_iosb_address(w->iosb), 0, false);
 	gb_cm_free_watch(w);
@@ -3834,7 +3849,7 @@ static NTSTATUS gb_cm_wait_for_change(struct gb_cm_key *k, struct gb_cm_watch *w
 	}
 	if (!st)
 		st = READ_ONCE(k->watch_filter) ? STATUS_NOTIFY_ENUM_DIR : STATUS_NOTIFY_CLEANUP;
-	(void)gb_iosb_put_in(w->mm, w->iosb, st, 0);
+	gb_cm_answer(w, st);
 	gb_cm_free_watch(w);
 	return st;
 }
@@ -3866,11 +3881,18 @@ static NTSTATUS gb_cm_notify_common(const struct gb_cm_notify_args *a)
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
 	INIT_LIST_HEAD(&w->node);
-	w->iosb = a->iosb;
-	w->mm = current->mm;
-	mmgrab(w->mm);
-	w->apc_routine = a->apc_routine;
-	w->apc_context = a->apc_context;
+	if (gb_caller_mode() == KernelMode) {
+		/* Instead of an APC a driver has a work item, and the context is the queue for it. */
+		w->driver_iosb = (IO_STATUS_BLOCK *)(uintptr_t)a->iosb;
+		if (a->apc_routine)
+			w->driver_work = gb_ex_work_prepare((const WORK_QUEUE_ITEM *)(uintptr_t)a->apc_routine, NULL);
+	} else {
+		w->iosb = a->iosb;
+		w->mm = current->mm;
+		mmgrab(w->mm);
+		w->apc_routine = a->apc_routine;
+		w->apc_context = a->apc_context;
+	}
 	w->thread = gb_ps_current_thread();
 	if (w->thread && !gb_ps_reference(w->thread))
 		w->thread = NULL;
@@ -3884,7 +3906,7 @@ static NTSTATUS gb_cm_notify_common(const struct gb_cm_notify_args *a)
 	} else {
 		if (w->event)
 			gb_ke_reset_event(w->event);
-		(void)gb_iosb_put_in(w->mm, w->iosb, STATUS_PENDING, 0);
+		gb_cm_answer(w, STATUS_PENDING);
 		st = gb_cm_begin_watch(key, w, a, &waits);
 		if (waits)
 			st = STATUS_PENDING;
@@ -4511,15 +4533,21 @@ int gb_cm_init(void)
 	return rc;
 }
 
-void gb_cm_exit(void)
+void gb_cm_quiesce(void)
 {
-	unsigned int i;
 	unsigned long flags;
 
 	spin_lock_irqsave(&gb_cm_watch_lock, flags);
 	gb_cm_stopping = true;
 	spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
 	gb_cm_cancel_watches_for_key(NULL);
+}
+
+void gb_cm_exit(void)
+{
+	unsigned int i;
+
+	gb_cm_quiesce();
 	gb_tm_exit();
 
 	down_write(&gb_cm_lock);
