@@ -397,6 +397,46 @@ int gb_pe_resolve_imports(uint8_t *image_buf, uint32_t image_size,
 	return rc;
 }
 
+/* Where something of the mapped image is in the file; 0 if it is not there */
+static uint32_t offset_in_file(const struct pe_file_header *fh, const struct pe_section_header *secs, uint32_t rva)
+{
+	uint16_t i;
+
+	for (i = 0; i < fh->NumberOfSections; i++)
+		if (rva >= secs[i].VirtualAddress && rva - secs[i].VirtualAddress < secs[i].SizeOfRawData)
+			return secs[i].PointerToRawData + (rva - secs[i].VirtualAddress);
+	return 0;
+}
+
+int gb_pe_for_each_import(const uint8_t *raw, size_t raw_size, int (*each)(const char *module, void *ctx), void *ctx)
+{
+	const struct pe_section_header *secs = NULL;
+	const struct pe_file_header *fh = NULL;
+	const struct pe_optional_header64 *opt;
+	struct pe_import_descriptor desc;
+	uint32_t rva, at;
+	int rc = 0;
+
+	opt = get_opt_hdr(raw, (uint32_t)raw_size, &fh, &secs);
+	if (!opt)
+		return -ENOEXEC;
+	if (opt->NumberOfRvaAndSizes <= PE_DIR_IMPORT)
+		return 0;
+	for (rva = opt->DataDirectory[PE_DIR_IMPORT].VirtualAddress; rva && !rc; rva += sizeof(desc)) {
+		at = offset_in_file(fh, secs, rva);
+		if (!at || !range_ok(at, sizeof(desc), raw_size))
+			return -EINVAL;
+		memcpy(&desc, raw + at, sizeof(desc));
+		if (!desc.Name)
+			break;
+		at = offset_in_file(fh, secs, desc.Name);
+		if (!at || !cstr_in_bounds(raw, (uint32_t)raw_size, at, 256))
+			return -EINVAL;
+		rc = each((const char *)raw + at, ctx);
+	}
+	return rc;
+}
+
 int gb_pe_resolve_imports_ex(uint8_t *image_buf, uint32_t image_size,
 			     gb_import_resolver_fn resolver, void *ctx,
 			     gb_missing_import_fn on_missing, void *missing_ctx)

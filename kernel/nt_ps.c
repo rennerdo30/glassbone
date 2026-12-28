@@ -40,6 +40,7 @@
 #include <linux/wait.h>
 
 #include "../include/glassbone_uapi.h"
+#include "nt_net_exports.h"
 #include "nt_ps.h"
 #include "nt_pause.h"
 #include "nt_thread.h"
@@ -428,6 +429,7 @@ static void gb_ps_free_rcu(struct rcu_head *head)
 		gb_ob_dereference(obj->primary_token);
 	if (obj->impersonation_token)
 		gb_ob_dereference(obj->impersonation_token);
+	gb_free_properties(obj->thread_attrs.properties);
 	put_pid(obj->pid);
 	kfree(obj->image_path);
 	kfree(obj->thread_name);

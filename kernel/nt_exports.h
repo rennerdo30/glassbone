@@ -82,6 +82,10 @@ void *gb_resolve_nt_export(const char *module_name,
 /* The same lookup without logging; NULL when the emulated module lacks the symbol */
 void *gb_lookup_nt_export(const char *module_name, const char *symbol_name);
 
+/* A driver's own KSPIN_LOCK */
+KIRQL gb_nt_lock(KSPIN_LOCK *lock);
+void  gb_nt_unlock(KSPIN_LOCK *lock, KIRQL old);
+
 struct vm_area_struct;
 
 /* Tracked pool helpers (called by driver_host / win32k during alloc & unload cleanup) */

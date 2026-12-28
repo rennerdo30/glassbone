@@ -131,12 +131,28 @@ bound to it (`CompletionContext`) and sends its messages there. The driver hears
 - How a file announces the end of a request (`FileIoCompletionNotificationInformation`) is for every kind of file. As
   on Windows 11 modes are only ever added, and a synchronous file refuses them (`samples/null_device`).
 - `samples/device_requests` tests all this with a driver that keeps requests.
-- Not done: security descriptors of devices, and names behind the name of a device. A thread that ends leaves its
-  requests behind; Windows cancels them.
+- A driver that is asked to open its device gets the caller's token and rights (`ACCESS_STATE`) and may refuse.
+- Not done: names behind the name of a device.
+
+The end of a request, of whatever kind, is in the program's memory when the program can know of it: `NtCancelIoFile` and
+`NtClose` return after the status has been written. A thread that ends takes its requests along, except those without an
+event whose end goes to a completion port (`samples/thread_requests`). Programs free the memory right after that.
 
 A driver can bring its own packet for a completion port (`IoAllocateMiniCompletionPacket`), so that sending cannot
 fail for lack of memory. When a thread has taken the packet, the driver's routine is called and may use it again.
 The layout of the packet is fixed: `pcw.sys` writes the context for its routine into it.
+
+### Drivers on demand
+
+The service manager starts a driver with `NtLoadDriver` when a service needs one (`nt_driver_load.c`). The registry says
+where its file is. Images that it imports and that are not loaded yet are loaded first, in the order in which they depend
+on each other. The firewall gets `mpsdrv.sys` this way.
+
+- A driver that needs a function we do not have is not loaded, with `c0000263` as on Windows. The kernel log names the
+  missing functions.
+- `NtUnloadDriver` works for drivers that have an unload routine.
+- Both need the privilege to load drivers.
+- Not done: starting drivers that nobody asks for by their load order group, and checking signatures.
 
 ### Performance counters
 
@@ -439,6 +455,13 @@ apps from a package get a `CoreWindow` in the window bands of the shell.
   itself, `WIN://ISMULTISESSIONSKU`. `samples/se_services` checks the answers as measured on
   Windows.
 
+#### Security for drivers
+
+A driver's descriptors are in kernel memory. `ObGetObjectSecurity`, `ObSetSecurityObjectByPointer`, `ZwSetSecurityObject`,
+`SeAssignSecurity`, `ObAssignSecurity` and their relatives work on the same descriptors as the calls of programs. win32k
+makes those of window stations and desktops with them: a new desktop inherits from its window station.
+`SeAccessCheckFromState` takes a description of a token instead of the token, as `NETIO.SYS` keeps it with a filter.
+
 #### The security of tokens
 
 A token is an object with a security descriptor of its own (`gb_se_secure_token`, `samples/token_security`):
@@ -540,6 +563,19 @@ the moment of the question. The layouts and the refusals are measured on Windows
 - The tables of TCP connections and UDP ports have the sockets of Windows programs (`gb_afd_snapshot`), with the
   program that made them. Programs look up there who connects to them. Sockets of Linux are not in them.
 - Not done: changes to the network, multicast addresses and neighbours.
+
+#### The filter engine
+
+The Base Filtering Engine (`BFE`), the service that the firewall, IPsec and others build on, needs Windows' own filter
+engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `NDIS.SYS`, on which it depends, and
+`fwpkclnt.sys`. `gbctl` loads the three after the graphics drivers.
+
+- `tcpip.sys` does not run, because the network is Linux'. `nt_wfp.c` has its four devices and hands the requests for the
+  engine to the functions of the real drivers. There are no IPsec keys here and none can be added.
+- `nt_net_exports.c` has the kernel functions that only these drivers need. NDIS never gets a network card, so what
+  concerns cards says that it is not supported.
+- Not done: asking the engine about connections. Filters are stored, but nothing is blocked. The triggers of VPN
+  connections, and the numbers under which tcpip.sys knows tokens and connections.
 
 ### K7: sections, mapped views, and files
 

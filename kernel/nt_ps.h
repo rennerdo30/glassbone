@@ -133,6 +133,8 @@ extern POBJECT_TYPE gb_ps_job_type;
 
 struct gb_ps_job_usage;
 
+struct gb_property;
+
 struct gb_ps_job {
 	DISPATCHER_HEADER header;
 	struct list_head  members;
@@ -166,6 +168,7 @@ struct gb_ps_job {
 	u8                telemetry_id[16];
 	u64               peak_private_bytes;
 	struct gb_ps_job_usage *gone; /* what ended members had used */
+	struct gb_property *properties; /* nt_net_exports.c */
 };
 
 struct gb_ps_job_usage {
@@ -479,6 +482,7 @@ struct gb_ps_thread_attrs {
 	bool no_boost, critical, case_sensitive, reports_error, stronger_badge;
 	u8 ideal_processor;
 	u32 throttling_control, throttling_state;
+	struct gb_property *properties; /* nt_net_exports.c */
 };
 
 struct gb_ps_thread_attrs *gb_ps_thread_attrs(PETHREAD thread);

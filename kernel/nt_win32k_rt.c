@@ -50,6 +50,7 @@
 #include "nt_ke.h"
 #include "nt_iocp.h"
 #include "nt_ps.h"
+#include "nt_se.h"
 #include "nt_section.h"
 #include "nt_services.h"
 #include "driver_host.h"
@@ -252,6 +253,12 @@ static DECLARE_WAIT_QUEUE_HEAD(gb_run_once_wq);
 static unsigned long gb_w32_desktop_ready_mask;
 static unsigned long gb_w32_user_init_done_mask;
 static unsigned long gb_w32_ended_sessions; /* their csrss.exe is gone */
+static unsigned long gb_w32_silent_sessions; /* and win32k has cleaned up after it, so its threads answer nobody any more */
+
+bool gb_w32_session_is_silent(u32 session)
+{
+	return session < BITS_PER_LONG && test_bit(session, &gb_w32_silent_sessions);
+}
 static PEPROCESS gb_w32_user_init_owner[BITS_PER_LONG];
 static atomic_t gb_w32_user_init_in_progress = ATOMIC_INIT(0);
 static PEPROCESS gb_w32_user_init_proc;
@@ -261,7 +268,7 @@ bool gb_w32_current_user_wait_over(void);
 #define GB_W32_SSN_NT_USER_INITIALIZE 0x14a9U
 #define GB_W32_SSN_NT_USER_CREATE_SYSTEM_THREADS 0x13daU
 
-NTSTATUS gb_w32_parse_window_station(PVOID parse_obj, PVOID obj_type, PVOID access_state,
+NTSTATUS gb_w32_parse_window_station(PVOID parse_obj, PVOID obj_type, PVOID access_state, ACCESS_MASK desired, u64 sd_ptr,
 				     KPROCESSOR_MODE access_mode, ULONG attrs,
 				     PUNICODE_STRING complete_name,
 				     PUNICODE_STRING remaining_name,
@@ -269,7 +276,7 @@ NTSTATUS gb_w32_parse_window_station(PVOID parse_obj, PVOID obj_type, PVOID acce
 {
 	PVOID callout_fn = gb_ps_get_win32_callouts();
 	struct gb_w32_parse_params params;
-	u8 dummy_as[256];
+	struct gb_access_state own;
 	u64 cargs[3];
 	NTSTATUS st;
 
@@ -279,11 +286,15 @@ NTSTATUS gb_w32_parse_window_station(PVOID parse_obj, PVOID obj_type, PVOID acce
 	if (!callout_fn)
 		return STATUS_NOT_SUPPORTED;
 	memset(&params, 0, sizeof(params));
-	memset(dummy_as, 0, sizeof(dummy_as));
+	if (!access_state) {
+		st = gb_se_begin_access(&own, desired, sd_ptr);
+		if (!NT_SUCCESS(st))
+			return st;
+	}
 	params.state = 0; /* current session */
 	params.parse_object = parse_obj;
 	params.object_type = obj_type;
-	params.access_state = access_state ? access_state : (PVOID)dummy_as;
+	params.access_state = access_state ? access_state : (PVOID)&own;
 	params.access_mode = (u8)access_mode;
 	params.attributes = attrs;
 	params.complete_name = complete_name;
@@ -309,6 +320,8 @@ NTSTATUS gb_w32_parse_window_station(PVOID parse_obj, PVOID obj_type, PVOID acce
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: ParseWindowStation(winsta=%px type=%px) -> 0x%08x obj=%px\n",
 			parse_obj, obj_type, (u32)st, *out_obj);
+	if (!access_state)
+		gb_se_end_access(&own);
 	return st;
 }
 
@@ -708,6 +721,7 @@ static void gb_w32_user_init_leave(PEPROCESS proc, NTSTATUS st)
 
 		if (sid < BITS_PER_LONG) {
 			clear_bit(sid, &gb_w32_ended_sessions);
+			clear_bit(sid, &gb_w32_silent_sessions);
 			set_bit(sid, &gb_w32_user_init_done_mask);
 		}
 		WRITE_ONCE(gb_ps_process_attrs(proc)->window_server, true);
@@ -1991,6 +2005,10 @@ static void gb_w32_exit_fn(struct work_struct *work)
 			gb_w32_exit_callout(thread, mm, GB_W32_CALLOUT_PROCESS, process,
 					    GB_W32_PROCESS_EXIT);
 		gb_w32_end_cleanup(process);
+		if (gb_w32_is_window_server(process) && gb_ps_process_session_id(process) < BITS_PER_LONG) {
+			set_bit(gb_ps_process_session_id(process), &gb_w32_silent_sessions);
+			gb_ke_look_again();
+		}
 	}
 	list_for_each_entry_safe(y, tmp, &finished, node) {
 		list_del(&y->node);
@@ -3808,6 +3826,47 @@ static NTSTATUS NTAPI rt_PsGetPermanentSiloContext(PVOID silo, ULONG slot, PVOID
 	return STATUS_SUCCESS;
 }
 
+/* The same for a context that can be removed: whoever asks for it gets a reference. */
+static NTSTATUS NTAPI rt_PsGetSiloContext(PVOID silo, ULONG slot, PVOID *out_ctx)
+{
+	struct gb_silo_ctx *c;
+
+	(void)silo;
+	*out_ctx = NULL;
+	if (slot >= GB_SILO_MAX_SLOTS)
+		return STATUS_INVALID_PARAMETER;
+	mutex_lock(&gb_w32rt_lock);
+	c = gb_host_silo_slots[slot];
+	if (c) {
+		refcount_inc(&c->refs);
+		*out_ctx = c->body;
+	}
+	mutex_unlock(&gb_w32rt_lock);
+	return c ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+}
+
+static NTSTATUS NTAPI rt_PsRemoveSiloContext(PVOID silo, ULONG slot, PVOID *removed)
+{
+	struct gb_silo_ctx *c;
+
+	(void)silo;
+	if (removed)
+		*removed = NULL;
+	if (slot >= GB_SILO_MAX_SLOTS)
+		return STATUS_INVALID_PARAMETER;
+	mutex_lock(&gb_w32rt_lock);
+	c = gb_host_silo_slots[slot];
+	gb_host_silo_slots[slot] = NULL;
+	mutex_unlock(&gb_w32rt_lock);
+	if (!c)
+		return STATUS_NOT_FOUND;
+	if (removed) /* with the reference */
+		*removed = c->body;
+	else
+		rt_PsDereferenceSiloContext(c->body);
+	return STATUS_SUCCESS;
+}
+
 /* WDK x64 SILO_MONITOR_REGISTRATION:
  * +0x00 Version(u8), +0x01 MonitorHost(u8), +0x02 MonitorExistingSilos(u8),
  * +0x08 DriverObjectName(PUNICODE_STRING), +0x10 CreateCallback, +0x18 TerminateCallback */
@@ -5112,6 +5171,7 @@ int gb_win32k_exports_init(void)
 	gb_w32_desktop_ready_mask = 0;
 	gb_w32_user_init_done_mask = 0;
 	gb_w32_ended_sessions = 0;
+	gb_w32_silent_sessions = 0;
 	memset(gb_w32_user_init_owner, 0, sizeof(gb_w32_user_init_owner));
 	atomic_set(&gb_w32_user_init_in_progress, 0);
 	gb_w32_user_init_proc = NULL;
@@ -5217,6 +5277,7 @@ void gb_win32k_exports_exit(void)
 	gb_w32_desktop_ready_mask = 0;
 	gb_w32_user_init_done_mask = 0;
 	gb_w32_ended_sessions = 0;
+	gb_w32_silent_sessions = 0;
 	memset(gb_w32_user_init_owner, 0, sizeof(gb_w32_user_init_owner));
 	atomic_set(&gb_w32_user_init_in_progress, 0);
 	gb_w32_user_init_proc = NULL;
@@ -5289,6 +5350,9 @@ static const struct nt_export_entry gb_win32k_rt_exports[] = {
 	{ "PsInsertPermanentSiloContext",              (void *)rt_PsInsertPermanentSiloContext },
 	{ "PsGetPermanentSiloContext",                 (void *)rt_PsGetPermanentSiloContext },
 	{ "PsReferenceSiloContext",                    (void *)rt_PsReferenceSiloContext },
+	{ "PsInsertSiloContext",                       (void *)rt_PsInsertPermanentSiloContext },
+	{ "PsGetSiloContext",                          (void *)rt_PsGetSiloContext },
+	{ "PsRemoveSiloContext",                       (void *)rt_PsRemoveSiloContext },
 	{ "PsRegisterSiloMonitor",                     (void *)rt_PsRegisterSiloMonitor },
 	{ "PsStartSiloMonitor",                        (void *)rt_PsStartSiloMonitor },
 	{ "PsUnregisterSiloMonitor",                   (void *)rt_PsUnregisterSiloMonitor },

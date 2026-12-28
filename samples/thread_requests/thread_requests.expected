@@ -1,0 +1,88 @@
+the thread ends, event 0, port 0, context 0: asked 00000103
+  at once: c0000120 length 0, event 0, port none
+  after a new file: c0000120 length 0, event 0, port none
+the thread ends, event 1, port 0, context 0: asked 00000103
+  at once: c0000120 length 0, event 1, port none
+  after a new file: c0000120 length 0, event 1, port none
+the thread ends, event 0, port 1, context 0: asked 00000103
+  at once: c0000120 length 0, event 0, port empty
+  after a new file: c0000120 length 0, event 0, port empty
+the thread ends, event 1, port 1, context 0: asked 00000103
+  at once: c0000120 length 0, event 1, port empty
+  after a new file: c0000120 length 0, event 1, port empty
+the thread ends, event 0, port 0, context 1: asked 00000103
+  at once: c0000120 length 0, event 0, port none
+  after a new file: c0000120 length 0, event 0, port none
+the thread ends, event 1, port 0, context 1: asked 00000103
+  at once: c0000120 length 0, event 1, port none
+  after a new file: c0000120 length 0, event 1, port none
+the thread ends, event 0, port 1, context 1: asked 00000103
+  at once: 00000055 length 85, event 0, port empty
+  after a new file: 00000000 length 18, event 0, port: key 7 context 1234 status 00000000 length 18
+the thread ends, event 1, port 1, context 1: asked 00000103
+  at once: c0000120 length 0, event 1, port: key 7 context 1234 status c0000120 length 0
+  after a new file: c0000120 length 0, event 1, port empty
+all are cancelled, event 0, port 0, context 0: asked 00000103
+  at once: c0000120 length 0, event 0, port none
+  after a new file: c0000120 length 0, event 0, port none
+all are cancelled, event 1, port 0, context 0: asked 00000103
+  at once: c0000120 length 0, event 1, port none
+  after a new file: c0000120 length 0, event 1, port none
+all are cancelled, event 0, port 1, context 0: asked 00000103
+  at once: c0000120 length 0, event 0, port empty
+  after a new file: c0000120 length 0, event 0, port empty
+all are cancelled, event 1, port 1, context 0: asked 00000103
+  at once: c0000120 length 0, event 1, port empty
+  after a new file: c0000120 length 0, event 1, port empty
+all are cancelled, event 0, port 0, context 1: asked 00000103
+  at once: c0000120 length 0, event 0, port none
+  after a new file: c0000120 length 0, event 0, port none
+all are cancelled, event 1, port 0, context 1: asked 00000103
+  at once: c0000120 length 0, event 1, port none
+  after a new file: c0000120 length 0, event 1, port none
+all are cancelled, event 0, port 1, context 1: asked 00000103
+  at once: c0000120 length 0, event 0, port: key 7 context 1234 status c0000120 length 0
+  after a new file: c0000120 length 0, event 0, port empty
+all are cancelled, event 1, port 1, context 1: asked 00000103
+  at once: c0000120 length 0, event 1, port: key 7 context 1234 status c0000120 length 0
+  after a new file: c0000120 length 0, event 1, port empty
+this one is cancelled, event 0, port 0, context 0: asked 00000103
+  at once: c0000120 length 0, event 0, port none
+  after a new file: c0000120 length 0, event 0, port none
+this one is cancelled, event 1, port 0, context 0: asked 00000103
+  at once: c0000120 length 0, event 1, port none
+  after a new file: c0000120 length 0, event 1, port none
+this one is cancelled, event 0, port 1, context 0: asked 00000103
+  at once: c0000120 length 0, event 0, port empty
+  after a new file: c0000120 length 0, event 0, port empty
+this one is cancelled, event 1, port 1, context 0: asked 00000103
+  at once: c0000120 length 0, event 1, port empty
+  after a new file: c0000120 length 0, event 1, port empty
+this one is cancelled, event 0, port 0, context 1: asked 00000103
+  at once: c0000120 length 0, event 0, port none
+  after a new file: c0000120 length 0, event 0, port none
+this one is cancelled, event 1, port 0, context 1: asked 00000103
+  at once: c0000120 length 0, event 1, port none
+  after a new file: c0000120 length 0, event 1, port none
+this one is cancelled, event 0, port 1, context 1: asked 00000103
+  at once: c0000120 length 0, event 0, port: key 7 context 1234 status c0000120 length 0
+  after a new file: c0000120 length 0, event 0, port empty
+this one is cancelled, event 1, port 1, context 1: asked 00000103
+  at once: c0000120 length 0, event 1, port: key 7 context 1234 status c0000120 length 0
+  after a new file: c0000120 length 0, event 1, port empty
+the handle is closed, event 0, port 0, context 0: asked 00000103
+  at once: 0000010b length 0, event 0, port none
+the handle is closed, event 1, port 0, context 0: asked 00000103
+  at once: 0000010b length 0, event 1, port none
+the handle is closed, event 0, port 1, context 0: asked 00000103
+  at once: 0000010b length 0, event 0, port empty
+the handle is closed, event 1, port 1, context 0: asked 00000103
+  at once: 0000010b length 0, event 1, port empty
+the handle is closed, event 0, port 0, context 1: asked 00000103
+  at once: 0000010b length 0, event 0, port none
+the handle is closed, event 1, port 0, context 1: asked 00000103
+  at once: 0000010b length 0, event 1, port none
+the handle is closed, event 0, port 1, context 1: asked 00000103
+  at once: 0000010b length 0, event 0, port: key 7 context 1234 status 0000010b length 0
+the handle is closed, event 1, port 1, context 1: asked 00000103
+  at once: 0000010b length 0, event 1, port: key 7 context 1234 status 0000010b length 0

@@ -205,6 +205,12 @@ int gb_pe_resolve_imports_ex(uint8_t *image_buf, uint32_t image_size,
 			     gb_import_resolver_fn resolver, void *ctx,
 			     gb_missing_import_fn on_missing, void *missing_ctx);
 
+/*
+ * Calls @each with the name of every module that the file @raw imports, until it returns something else than 0; that is
+ * the result then. A file that is no image: -errno.
+ */
+int gb_pe_for_each_import(const uint8_t *raw, size_t raw_size, int (*each)(const char *module, void *ctx), void *ctx);
+
 void *gb_pe_find_export_ordinal(const uint8_t *image_buf, uint32_t image_size,
 				uint32_t ordinal);
 

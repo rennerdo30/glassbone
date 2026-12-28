@@ -38,7 +38,6 @@ struct gb_change_details {
 struct gb_folder_request {
 	struct list_head node, changes;
 	struct mm_struct *mm;
-	struct task_struct *task;
 	u64 buffer;
 	u32 room;
 	u32 used;

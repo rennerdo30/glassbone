@@ -48,6 +48,8 @@
 #include "nt_system_info.h"
 #include "nt_se.h"
 #include <linux/uaccess.h>
+#include "nt_net_exports.h"
+#include "nt_wfp.h"
 #include "nt_win32k_exports.h"
 #include "win_fpu.h"
 
@@ -4013,6 +4015,8 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 	if (gb_pnp_wq)
 		flush_workqueue(gb_pnp_wq);
 	gb_nt_flush_boot_work();
+	gb_run_late_starts();
+	gb_wfp_start();
 	kfree(sc.drvs);
 	return 0;
 
@@ -4035,6 +4039,18 @@ static NTSTATUS gb_dispatch_single_irp(struct gb_loaded_driver *drv,
 				       u32 out_len,
 				       struct gb_nt_file_object *file,
 				       ULONG_PTR *out_info, bool host_locked);
+
+bool gb_host_can_unload(const char *name)
+{
+	struct gb_loaded_driver *drv;
+	bool can;
+
+	mutex_lock(&gb_host_lock);
+	drv = find_driver_locked(name);
+	can = drv && drv->drv_obj && drv->drv_obj->DriverUnload;
+	mutex_unlock(&gb_host_lock);
+	return can;
+}
 
 int gb_host_unload_driver(const char *name)
 {
@@ -4704,6 +4720,7 @@ void gb_driver_host_exit(void)
 	 * joining threads in Phase 2, so rmmod never stalls on long-lived
 	 * session/GPU worker threads.
 	 */
+	gb_wfp_stop();
 	atomic_set(&gb_pnp_unloading, 1);
 	wake_up_all(&gb_pnp_idle_wq);
 	gb_ke_begin_unload();

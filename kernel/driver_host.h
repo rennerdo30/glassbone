@@ -113,6 +113,8 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 			   const struct gb_image_alias *aliases,
 			   char *report);
 int gb_host_unload_driver(const char *name);
+/* Windows only unloads drivers that have a routine for it. */
+bool gb_host_can_unload(const char *name);
 int gb_host_list_drivers(struct gb_list_drivers *out);
 /* `direct`: the driver has written its answer to the caller's own buffer, out_buf is unused. */
 int gb_host_device_ioctl(struct gb_nt_process *opener, struct gb_device_ioctl *req,

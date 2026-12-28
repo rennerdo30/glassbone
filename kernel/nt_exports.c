@@ -57,6 +57,8 @@
 #include "nt_abi.h"
 #include "nt_syscall.h"
 #include "nt_exports.h"
+#include "nt_driver_load.h"
+#include "nt_net_exports.h"
 #include "nt_nls.h"
 #include "nt_cmnotify.h"
 #include "nt_ke.h"
@@ -3591,6 +3593,16 @@ static void NTAPI nt_KeReleaseSpinLock(KSPIN_LOCK *lock, KIRQL old_irql)
 		__sync_lock_release(lock);
 	}
 	nt_KeLowerIrql(old_irql);
+}
+
+KIRQL gb_nt_lock(KSPIN_LOCK *lock)
+{
+	return nt_KeAcquireSpinLockRaiseToDpc(lock);
+}
+
+void gb_nt_unlock(KSPIN_LOCK *lock, KIRQL old)
+{
+	nt_KeReleaseSpinLock(lock, old);
 }
 
 static void NTAPI nt_KeAcquireSpinLockAtDpcLevel(KSPIN_LOCK *lock)
@@ -14414,7 +14426,8 @@ static NTSTATUS NTAPI nt_ObOpenObjectByName(POBJECT_ATTRIBUTES obj_attr,
 				}
 			}
 
-			st = gb_w32_parse_window_station(root_obj, obj_type, access_state,
+			st = gb_w32_parse_window_station(root_obj, obj_type, access_state, desired_access,
+							 (u64)(uintptr_t)obj_attr->SecurityDescriptor,
 							 access_mode, obj_attr->Attributes,
 							 comp_us.Length ? &comp_us : &rem_us,
 							 &rem_us, parse_ctx,
@@ -14756,6 +14769,14 @@ static PMDL NTAPI nt_MmAllocatePagesForMdl(PHYSICAL_ADDRESS low,
 					   SIZE_T total_bytes)
 {
 	return nt_MmAllocatePagesForMdlEx(low, high, skip, total_bytes, 1, 0);
+}
+
+/* Only one memory node is shown to drivers. */
+static PMDL NTAPI nt_MmAllocateNodePagesForMdlEx(LARGE_INTEGER low, LARGE_INTEGER high, LARGE_INTEGER skip, SIZE_T bytes,
+						 ULONG cache_type, ULONG node, ULONG flags)
+{
+	(void)node;
+	return nt_MmAllocatePagesForMdlEx(low, high, skip, bytes, cache_type, flags);
 }
 
 static struct {
@@ -17336,16 +17357,6 @@ static ULONG NTAPI nt_KeTryToAcquireSpinLockAtDpcLevel(PVOID lock)
 	return 1;
 }
 
-static NTSTATUS NTAPI nt_ObGetObjectSecurity(PVOID obj, PVOID *sd, PBOOLEAN mem_alloc)
-{
-	(void)obj;
-	if (sd)
-		*sd = NULL;
-	if (mem_alloc)
-		*mem_alloc = 0;
-	return STATUS_SUCCESS;
-}
-
 static void NTAPI nt_ObReleaseObjectSecurity(PVOID sd, BOOLEAN mem_alloc)
 {
 	if (mem_alloc && sd)
@@ -19593,260 +19604,6 @@ static NTSTATUS NTAPI nt_IoUnregisterPlugPlayNotification(PVOID entry)
 	return gb_pnp_unregister_notification(entry);
 }
 
-/* ---------------- RTL Dynamic Hash Table (WDK ntddk.h x64 ABI) ---------------- */
-
-struct gb_rtl_hash_entry {
-	LIST_ENTRY Linkage;
-	ULONG_PTR  Signature;
-};
-
-struct gb_rtl_hash_ctx {
-	PLIST_ENTRY ChainHead;
-	PLIST_ENTRY PrevLinkage;
-	ULONG_PTR   Signature;
-};
-
-struct gb_rtl_hash_enum {
-	struct gb_rtl_hash_entry HashEntry;
-	PLIST_ENTRY              ChainHead;
-	ULONG                    BucketIndex;
-};
-
-struct gb_rtl_hash_table {
-	ULONG Flags;
-	ULONG Shift;
-	ULONG TableSize;
-	ULONG Pivot;
-	ULONG DivisorMask;
-	ULONG NumEntries;
-	ULONG NonEmptyBuckets;
-	ULONG NumEnumerators;
-	PVOID Directory;
-};
-
-#define GB_RTL_HT_ALLOC_HEADER 0x00000001U
-#define GB_RTL_HT_DEFAULT_SIZE 128U
-
-static inline ULONG gb_rtl_ht_bucket(const struct gb_rtl_hash_table *ht, ULONG_PTR sig)
-{
-	u64 h = (u64)sig * 0x9E3779B97F4A7C15ULL;
-
-	return (ULONG)((h >> 32) ^ h) & ht->DivisorMask;
-}
-
-static ULONG NTAPI nt_RtlCreateHashTable(struct gb_rtl_hash_table **out_ht,
-					   ULONG shift, ULONG flags)
-{
-	struct gb_rtl_hash_table *ht;
-	LIST_ENTRY *buckets;
-	bool alloc_hdr = false;
-	ULONG i;
-
-	if (!out_ht)
-		return 0;
-	ht = *out_ht;
-	if (!ht) {
-		ht = gb_pool_alloc_common(sizeof(*ht), 0x74487452U, true);
-		if (!ht)
-			return 0;
-		alloc_hdr = true;
-	} else {
-		memset(ht, 0, sizeof(*ht));
-	}
-
-	buckets = gb_pool_alloc_common(GB_RTL_HT_DEFAULT_SIZE * sizeof(LIST_ENTRY),
-				       0x74487452U, true);
-	if (!buckets) {
-		if (alloc_hdr)
-			nt_ExFreePool(ht);
-		return 0;
-	}
-	for (i = 0; i < GB_RTL_HT_DEFAULT_SIZE; i++) {
-		buckets[i].Flink = &buckets[i];
-		buckets[i].Blink = &buckets[i];
-	}
-
-	ht->Flags = flags | (alloc_hdr ? GB_RTL_HT_ALLOC_HEADER : 0U);
-	ht->Shift = shift;
-	ht->TableSize = GB_RTL_HT_DEFAULT_SIZE;
-	ht->DivisorMask = GB_RTL_HT_DEFAULT_SIZE - 1U;
-	ht->Directory = buckets;
-	*out_ht = ht;
-	return 1;
-}
-
-static void NTAPI nt_RtlDeleteHashTable(struct gb_rtl_hash_table *ht)
-{
-	if (!ht)
-		return;
-	if (ht->Directory) {
-		nt_ExFreePool(ht->Directory);
-		ht->Directory = NULL;
-	}
-	if (ht->Flags & GB_RTL_HT_ALLOC_HEADER)
-		nt_ExFreePool(ht);
-}
-
-static ULONG NTAPI nt_RtlInsertEntryHashTable(struct gb_rtl_hash_table *ht,
-						struct gb_rtl_hash_entry *entry,
-						ULONG_PTR sig,
-						struct gb_rtl_hash_ctx *ctx)
-{
-	LIST_ENTRY *buckets, *head, *next;
-	ULONG idx;
-
-	if (!ht || !ht->Directory || !entry)
-		return 0;
-	buckets = (LIST_ENTRY *)ht->Directory;
-	idx = gb_rtl_ht_bucket(ht, sig);
-	head = &buckets[idx];
-	if (head->Flink == head)
-		ht->NonEmptyBuckets++;
-
-	entry->Signature = sig;
-	next = head->Flink;
-	entry->Linkage.Flink = next;
-	entry->Linkage.Blink = head;
-	next->Blink = &entry->Linkage;
-	head->Flink = &entry->Linkage;
-	ht->NumEntries++;
-
-	if (ctx) {
-		ctx->ChainHead = head;
-		ctx->PrevLinkage = head;
-		ctx->Signature = sig;
-	}
-	return 1;
-}
-
-static ULONG NTAPI nt_RtlRemoveEntryHashTable(struct gb_rtl_hash_table *ht,
-						struct gb_rtl_hash_entry *entry,
-						struct gb_rtl_hash_ctx *ctx)
-{
-	LIST_ENTRY *prev, *next;
-
-	(void)ctx;
-	if (!ht || !entry || !entry->Linkage.Flink || !entry->Linkage.Blink)
-		return 0;
-	prev = entry->Linkage.Blink;
-	next = entry->Linkage.Flink;
-	prev->Flink = next;
-	next->Blink = prev;
-	entry->Linkage.Flink = NULL;
-	entry->Linkage.Blink = NULL;
-	if (ht->NumEntries > 0)
-		ht->NumEntries--;
-	if (prev == next && ht->NonEmptyBuckets > 0)
-		ht->NonEmptyBuckets--;
-	return 1;
-}
-
-static struct gb_rtl_hash_entry *NTAPI
-nt_RtlLookupEntryHashTable(struct gb_rtl_hash_table *ht, ULONG_PTR sig,
-			   struct gb_rtl_hash_ctx *ctx)
-{
-	LIST_ENTRY *buckets, *head, *cur;
-	ULONG idx;
-
-	if (!ht || !ht->Directory)
-		return NULL;
-	buckets = (LIST_ENTRY *)ht->Directory;
-	idx = gb_rtl_ht_bucket(ht, sig);
-	head = &buckets[idx];
-	if (ctx) {
-		ctx->ChainHead = head;
-		ctx->PrevLinkage = head;
-		ctx->Signature = sig;
-	}
-	for (cur = head->Flink; cur && cur != head; cur = cur->Flink) {
-		struct gb_rtl_hash_entry *ent =
-			container_of(cur, struct gb_rtl_hash_entry, Linkage);
-		if (ent->Signature == sig) {
-			if (ctx)
-				ctx->PrevLinkage = cur->Blink;
-			return ent;
-		}
-	}
-	return NULL;
-}
-
-static struct gb_rtl_hash_entry *NTAPI
-nt_RtlGetNextEntryHashTable(struct gb_rtl_hash_table *ht,
-			    struct gb_rtl_hash_ctx *ctx)
-{
-	LIST_ENTRY *head, *cur;
-
-	(void)ht;
-	if (!ctx || !ctx->ChainHead || !ctx->PrevLinkage)
-		return NULL;
-	head = ctx->ChainHead;
-	cur = ctx->PrevLinkage->Flink;
-	if (cur && cur != head)
-		cur = cur->Flink;
-	for (; cur && cur != head; cur = cur->Flink) {
-		struct gb_rtl_hash_entry *ent =
-			container_of(cur, struct gb_rtl_hash_entry, Linkage);
-		if (ent->Signature == ctx->Signature) {
-			ctx->PrevLinkage = cur->Blink;
-			return ent;
-		}
-	}
-	return NULL;
-}
-
-static ULONG NTAPI nt_RtlInitEnumerationHashTable(struct gb_rtl_hash_table *ht,
-						    struct gb_rtl_hash_enum *en)
-{
-	LIST_ENTRY *buckets;
-
-	if (!ht || !ht->Directory || !en)
-		return 0;
-	buckets = (LIST_ENTRY *)ht->Directory;
-	memset(en, 0, sizeof(*en));
-	en->BucketIndex = 0;
-	en->ChainHead = &buckets[0];
-	en->HashEntry.Linkage.Flink = buckets[0].Flink;
-	en->HashEntry.Linkage.Blink = &buckets[0];
-	ht->NumEnumerators++;
-	return 1;
-}
-
-static struct gb_rtl_hash_entry *NTAPI
-nt_RtlEnumerateEntryHashTable(struct gb_rtl_hash_table *ht,
-			      struct gb_rtl_hash_enum *en)
-{
-	LIST_ENTRY *buckets, *cur;
-
-	if (!ht || !ht->Directory || !en)
-		return NULL;
-	buckets = (LIST_ENTRY *)ht->Directory;
-	cur = en->HashEntry.Linkage.Flink;
-	while (en->BucketIndex < ht->TableSize) {
-		LIST_ENTRY *head = &buckets[en->BucketIndex];
-
-		if (cur && cur != head) {
-			en->HashEntry.Linkage.Flink = cur->Flink;
-			return container_of(cur, struct gb_rtl_hash_entry, Linkage);
-		}
-		en->BucketIndex++;
-		if (en->BucketIndex >= ht->TableSize)
-			break;
-		en->ChainHead = &buckets[en->BucketIndex];
-		cur = en->ChainHead->Flink;
-	}
-	en->HashEntry.Linkage.Flink = NULL;
-	return NULL;
-}
-
-static void NTAPI nt_RtlEndEnumerationHashTable(struct gb_rtl_hash_table *ht,
-						struct gb_rtl_hash_enum *en)
-{
-	if (ht && ht->NumEnumerators > 0)
-		ht->NumEnumerators--;
-	if (en)
-		memset(en, 0, sizeof(*en));
-}
-
 /* ---------------- WNF / KMDF / Power / Misc Generic Exports ---------------- */
 
 static NTSTATUS NTAPI nt_ZwQueryWnfStateData(const u64 *state_name, const void *type_id,
@@ -20452,24 +20209,45 @@ static NTSTATUS NTAPI nt_RtlSetGroupSecurityDescriptor(PVOID raw_sd, PVOID group
 
 static NTSTATUS NTAPI nt_RtlCheckRegistryKey(ULONG rel_to, const WCHAR *path)
 {
-	(void)rel_to;
-	(void)path;
-	return STATUS_SUCCESS;
+	bool close = false;
+	HANDLE h = NULL;
+	NTSTATUS st = gb_rtl_reg_open_or_create(rel_to, path, false, &h, &close);
+
+	if (NT_SUCCESS(st) && close)
+		gb_ob_close_handle(h);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_RtlCreateRegistryKey(ULONG rel_to, const WCHAR *path)
 {
-	(void)rel_to;
-	(void)path;
-	return STATUS_SUCCESS;
+	bool close = false;
+	HANDLE h = NULL;
+	NTSTATUS st = gb_rtl_reg_open_or_create(rel_to, path, true, &h, &close);
+
+	if (NT_SUCCESS(st) && close)
+		gb_ob_close_handle(h);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_RtlDeleteRegistryValue(ULONG rel_to, const WCHAR *path, const WCHAR *val)
 {
-	(void)rel_to;
-	(void)path;
-	(void)val;
-	return STATUS_SUCCESS;
+	UNICODE_STRING name;
+	bool close = false;
+	HANDLE h = NULL;
+	NTSTATUS st;
+
+	if (!val)
+		return STATUS_INVALID_PARAMETER;
+	st = gb_rtl_reg_open_or_create(rel_to, path, false, &h, &close);
+	if (!NT_SUCCESS(st))
+		return st;
+	name.Buffer = (WCHAR *)val;
+	name.Length = (USHORT)(gb_wstr_len(val, 256) * sizeof(WCHAR));
+	name.MaximumLength = name.Length;
+	st = nt_ZwDeleteValueKey(h, &name);
+	if (close)
+		gb_ob_close_handle(h);
+	return st;
 }
 
 static ULONG NTAPI nt_RtlIsNtDdiVersionAvailable(ULONG ver)
@@ -20699,14 +20477,6 @@ static NTSTATUS NTAPI nt_ZwQueryVolumeInformationFile(HANDLE file_h, PIO_STATUS_
 	return st;
 }
 
-static NTSTATUS NTAPI nt_ZwSetSecurityObject(HANDLE handle, ULONG sec_info, PVOID sd)
-{
-	(void)handle;
-	(void)sec_info;
-	(void)sd;
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI nt_ZwSetEvent(HANDLE ev_h, PLONG prev_state)
 {
 	PVOID obj = NULL;
@@ -20825,14 +20595,18 @@ static NTSTATUS NTAPI nt_ZwSetInformationProcess(HANDLE proc_h, ULONG info_class
 	return STATUS_SUCCESS;
 }
 
+#define THREAD_IMPERSONATION_TOKEN 5U
+
 static NTSTATUS NTAPI nt_ZwSetInformationThread(HANDLE th_h, ULONG info_class,
 						PVOID info, ULONG len)
 {
-	(void)th_h;
-	(void)info_class;
-	(void)info;
-	(void)len;
-	return STATUS_SUCCESS;
+	/* What the graphics drivers set concerns saving power and has no effect here. */
+	if (info_class != THREAD_IMPERSONATION_TOKEN)
+		return STATUS_SUCCESS;
+	if ((s64)(uintptr_t)th_h != -2) /* ZwCurrentThread */
+		return STATUS_INVALID_HANDLE;
+	return len == sizeof(u64) ? gb_se_impersonate_handle(gb_ps_current_thread(), *(const u64 *)info) :
+				    STATUS_INFO_LENGTH_MISMATCH;
 }
 
 static NTSTATUS NTAPI nt_ZwGetContextThread(HANDLE th_h, PVOID ctx)
@@ -21618,31 +21392,6 @@ static void NTAPI nt_SeLockSubjectContext(PVOID subj_ctx)
 static void NTAPI nt_SeUnlockSubjectContext(PVOID subj_ctx)
 {
 	(void)subj_ctx;
-}
-
-static NTSTATUS NTAPI nt_SeAssignSecurity(PVOID parent_sd, PVOID explicit_sd, PVOID *new_sd,
-					  BOOLEAN is_dir, PVOID subj_ctx, PVOID generic_map,
-					  ULONG pool_type)
-{
-	(void)parent_sd;
-	(void)explicit_sd;
-	(void)is_dir;
-	(void)subj_ctx;
-	(void)generic_map;
-	(void)pool_type;
-	if (new_sd)
-		*new_sd = gb_pool_alloc_common(40, 0x64536553U, true);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_SeAssignSecurityEx(PVOID parent_sd, PVOID explicit_sd, PVOID *new_sd,
-					    PVOID obj_type, BOOLEAN is_dir, ULONG auto_inh,
-					    PVOID subj_ctx, PVOID generic_map, ULONG pool_type)
-{
-	(void)obj_type;
-	(void)auto_inh;
-	return nt_SeAssignSecurity(parent_sd, explicit_sd, new_sd, is_dir,
-				   subj_ctx, generic_map, pool_type);
 }
 
 static NTSTATUS NTAPI nt_SeDeassignSecurity(PVOID *sd)
@@ -23629,28 +23378,6 @@ static PVOID gb_se_ref_kernel_token_handle(HANDLE tok)
 	return tok_obj;
 }
 
-static NTSTATUS NTAPI nt_ZwDuplicateToken(HANDLE tok, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
-					  BOOLEAN eff_only, ULONG tok_type, PHANDLE new_tok)
-{
-	PVOID tok_obj;
-	ULONG attrs = GB_OBJ_KERNEL_HANDLE;
-	NTSTATUS st;
-
-	(void)eff_only;
-	(void)tok_type;
-	if (!new_tok)
-		return STATUS_INVALID_PARAMETER;
-	*new_tok = NULL;
-	tok_obj = gb_se_ref_kernel_token_handle(tok);
-	if (!tok_obj)
-		return STATUS_INVALID_HANDLE;
-	if (oa)
-		attrs |= (oa->Attributes & GB_OBJ_INHERIT);
-	st = gb_ob_create_handle(tok_obj, access ? access : GB_TOKEN_ALL_ACCESS, attrs, new_tok);
-	gb_ob_dereference(tok_obj);
-	return st;
-}
-
 static NTSTATUS NTAPI nt_ZwPrivilegeCheck(HANDLE tok, PVOID req_privs, PBOOLEAN res)
 {
 	struct gb_se_subject_context ctx;
@@ -23982,16 +23709,14 @@ static NTSTATUS NTAPI nt_ZwLoadDriver(PUNICODE_STRING drv_svc_name)
 {
 	char path_a[256];
 	const char *leaf;
-	const char *p;
+	NTSTATUS st;
 
 	if (!drv_svc_name || gb_utf16_to_ascii(drv_svc_name, path_a, sizeof(path_a)) <= 0)
 		return STATUS_INVALID_PARAMETER;
-	leaf = path_a;
-	for (p = path_a; *p; p++) {
-		if (*p == '\\' || *p == '/')
-			leaf = p + 1;
-	}
-	return gb_host_init_driver_by_name(leaf, drv_svc_name);
+	leaf = strrchr(path_a, '\\');
+	/* Drivers that were mapped to be started at run time do not need the registry. */
+	st = gb_host_init_driver_by_name(leaf ? leaf + 1 : path_a, drv_svc_name);
+	return st == STATUS_OBJECT_NAME_NOT_FOUND ? gb_load_driver(drv_svc_name) : st;
 }
 
 static NTSTATUS NTAPI nt_ZwUnloadDriver(PUNICODE_STRING drv_svc_name)
@@ -24189,19 +23914,6 @@ static NTSTATUS NTAPI nt_SeQuerySecurityDescriptorInfo(PULONG sec_info, PVOID sd
 	st = nt_ZwQuerySecurityObject(NULL, sec_info ? *sec_info : 0U, sd, *len, &needed);
 	*len = needed;
 	return st;
-}
-
-static NTSTATUS NTAPI nt_SeSetSecurityDescriptorInfo(PVOID obj, PULONG sec_info, PVOID mod_sd,
-						     PVOID *obj_sd, ULONG pool_type,
-						     PVOID generic_map)
-{
-	(void)obj;
-	(void)sec_info;
-	(void)mod_sd;
-	(void)obj_sd;
-	(void)pool_type;
-	(void)generic_map;
-	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI nt_ObSetHandleAttributes(HANDLE h, PVOID info, KPROCESSOR_MODE mode)
@@ -26598,6 +26310,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "MmFreeNonCachedMemory",              (void *)nt_MmFreeNonCachedMemory },
 	{ "MmAllocatePagesForMdl",              (void *)nt_MmAllocatePagesForMdl },
 	{ "MmAllocatePagesForMdlEx",            (void *)nt_MmAllocatePagesForMdlEx },
+	{ "MmAllocateNodePagesForMdlEx",        (void *)nt_MmAllocateNodePagesForMdlEx },
 	{ "PsPartitionType",                    (void *)&gb_ps_partition_type },
 	{ "PsIsProcessCommitRelinquished",      (void *)nt_PsIsProcessCommitRelinquished },
 	{ "ZwManagePartition",                  (void *)nt_ZwManagePartition },
@@ -26790,7 +26503,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ExInterlockedPopEntrySList",         (void *)nt_ExpInterlockedPopEntrySList },
 	{ "ExInterlockedPushEntrySList",        (void *)nt_ExpInterlockedPushEntrySList },
 	{ "ExInterlockedFlushSList",            (void *)nt_ExpInterlockedFlushSList },
-	{ "ObGetObjectSecurity",                (void *)nt_ObGetObjectSecurity },
+	{ "ObGetObjectSecurity",                (void *)gb_se_object_sd_for_driver },
 	{ "ObReleaseObjectSecurity",            (void *)nt_ObReleaseObjectSecurity },
 	{ "ObReferenceObjectSafe",              (void *)nt_ObReferenceObjectSafe },
 	{ "PsGetCurrentThreadProcess",          (void *)nt_PsGetCurrentProcess },
@@ -26814,15 +26527,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "IoOpenDeviceRegistryKey",            (void *)nt_IoOpenDeviceRegistryKey },
 	{ "IoRegisterPlugPlayNotification",     (void *)nt_IoRegisterPlugPlayNotification },
 	{ "IoUnregisterPlugPlayNotification",   (void *)nt_IoUnregisterPlugPlayNotification },
-	{ "RtlCreateHashTable",                 (void *)nt_RtlCreateHashTable },
-	{ "RtlDeleteHashTable",                 (void *)nt_RtlDeleteHashTable },
-	{ "RtlInsertEntryHashTable",            (void *)nt_RtlInsertEntryHashTable },
-	{ "RtlRemoveEntryHashTable",            (void *)nt_RtlRemoveEntryHashTable },
-	{ "RtlLookupEntryHashTable",            (void *)nt_RtlLookupEntryHashTable },
-	{ "RtlGetNextEntryHashTable",           (void *)nt_RtlGetNextEntryHashTable },
-	{ "RtlInitEnumerationHashTable",        (void *)nt_RtlInitEnumerationHashTable },
-	{ "RtlEnumerateEntryHashTable",         (void *)nt_RtlEnumerateEntryHashTable },
-	{ "RtlEndEnumerationHashTable",         (void *)nt_RtlEndEnumerationHashTable },
 	{ "ZwQueryWnfStateData",                (void *)nt_ZwQueryWnfStateData },
 	{ "NtQueryWnfStateData",                (void *)nt_ZwQueryWnfStateData },
 	{ "PoSetSystemState",                   (void *)nt_PoSetSystemState },
@@ -26886,7 +26590,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "RtlIpv4StringToAddressA",            (void *)nt_RtlIpv4StringToAddressA },
 	{ "RtlIpv4StringToAddressW",            (void *)nt_RtlIpv4StringToAddressW },
 	{ "ZwQueryVolumeInformationFile",       (void *)nt_ZwQueryVolumeInformationFile },
-	{ "ZwSetSecurityObject",                (void *)nt_ZwSetSecurityObject },
+	{ "ZwSetSecurityObject",                (void *)gb_se_set_handle_sd_for_driver },
 	{ "NtCreateFile",                       (void *)nt_ZwCreateFile },
 	{ "NtOpenFile",                         (void *)nt_ZwOpenFile },
 	{ "NtReadFile",                         (void *)nt_ZwReadFile },
@@ -26990,8 +26694,8 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "SeAccessCheck",                      (void *)nt_SeAccessCheck },
 	{ "SeLockSubjectContext",               (void *)nt_SeLockSubjectContext },
 	{ "SeUnlockSubjectContext",             (void *)nt_SeUnlockSubjectContext },
-	{ "SeAssignSecurity",                   (void *)nt_SeAssignSecurity },
-	{ "SeAssignSecurityEx",                 (void *)nt_SeAssignSecurityEx },
+	{ "SeAssignSecurity",                   (void *)gb_se_assign_for_driver },
+	{ "SeAssignSecurityEx",                 (void *)gb_se_assign_ex_for_driver },
 	{ "SeDeassignSecurity",                 (void *)nt_SeDeassignSecurity },
 	{ "RtlUnwind",                          (void *)gb_seh_unwind },
 	{ "RtlUnwindEx",                        (void *)gb_seh_unwind_ex },
@@ -27146,7 +26850,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ZwCancelTimer",                      (void *)nt_ZwCancelTimer },
 	{ "ZwAllocateLocallyUniqueId",          (void *)nt_ZwAllocateLocallyUniqueId },
 	{ "ZwAdjustPrivilegesToken",            (void *)nt_ZwAdjustPrivilegesToken },
-	{ "ZwDuplicateToken",                   (void *)nt_ZwDuplicateToken },
+	{ "ZwDuplicateToken",                   (void *)gb_se_duplicate_for_driver },
 	{ "ZwPrivilegeCheck",                   (void *)nt_ZwPrivilegeCheck },
 	{ "ZwSystemDebugControl",               (void *)nt_ZwSystemDebugControl },
 	{ "HalGetBusData",                      (void *)nt_HalGetBusData },
@@ -27191,7 +26895,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ZwSetSystemEnvironmentValueEx",      (void *)nt_ZwSetSystemEnvironmentValueEx },
 	{ "ZwCreateSectionEx",                  (void *)nt_ZwCreateSectionEx },
 	{ "NtQuerySecurityObject",              (void *)nt_ZwQuerySecurityObject },
-	{ "NtSetSecurityObject",                (void *)nt_ZwSetSecurityObject },
+	{ "NtSetSecurityObject",                (void *)gb_se_set_handle_sd_for_driver },
 	{ "NtOpenDirectoryObject",              (void *)nt_ZwOpenDirectoryObject },
 	{ "NtQueryDirectoryObject",             (void *)nt_ZwQueryDirectoryObject },
 	{ "NtOpenSymbolicLinkObject",           (void *)nt_ZwOpenSymbolicLinkObject },
@@ -27202,7 +26906,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "NtCancelIoFileEx",                   (void *)nt_ZwCancelIoFileEx },
 	{ "NtAllocateLocallyUniqueId",          (void *)nt_ZwAllocateLocallyUniqueId },
 	{ "NtAdjustPrivilegesToken",            (void *)nt_ZwAdjustPrivilegesToken },
-	{ "NtDuplicateToken",                   (void *)nt_ZwDuplicateToken },
+	{ "NtDuplicateToken",                   (void *)gb_se_duplicate_for_driver },
 	{ "NtPrivilegeCheck",                   (void *)nt_ZwPrivilegeCheck },
 	{ "NtCreateMutant",                     (void *)nt_ZwCreateMutant },
 	{ "NtOpenMutant",                       (void *)nt_ZwOpenMutant },
@@ -27231,7 +26935,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "RtlFindLeastSignificantBit",         (void *)nt_RtlFindLeastSignificantBit },
 	{ "SeAuditHardLinkCreation",            (void *)nt_SeAuditHardLinkCreation },
 	{ "SeQuerySecurityDescriptorInfo",      (void *)nt_SeQuerySecurityDescriptorInfo },
-	{ "SeSetSecurityDescriptorInfo",        (void *)nt_SeSetSecurityDescriptorInfo },
+	{ "SeSetSecurityDescriptorInfo",        (void *)gb_se_change_sd_for_driver },
 	{ "ObSetHandleAttributes",              (void *)nt_ObSetHandleAttributes },
 	{ "ObFindHandleForObject",              (void *)nt_ObFindHandleForObject },
 	{ "ObQueryTypeName",                    (void *)nt_ObQueryTypeName },
@@ -27468,6 +27172,8 @@ static const struct gb_export_table *const gb_ntoskrnl_extra_tables[] = {
 	&gb_cm_export_table,
 	&gb_win32k_rt_export_table,
 	&gb_win32k_export_table,
+	&gb_net_export_table,
+	&gb_hash_export_table,
 };
 
 /* The subsystem tables come first: they replace the older implementations in this file. */

@@ -15,19 +15,14 @@ use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use glassbone_uapi::{
-    GB_SCMD_MAGIC, GB_SCMD_OP_DEVICE_IOCTL, GB_SCMD_OP_LOAD_DRIVER, GB_SCMD_OP_UNLOAD_DRIVER,
-    GB_SCMD_VERSION, GB_STD_ERROR_HANDLE, GB_STD_INPUT_HANDLE, GB_STD_OUTPUT_HANDLE,
-    GLASSBONE_IOC_LOAD_DRIVER, GLASSBONE_IOC_UNLOAD_DRIVER, GLASSBONE_MAX_IOCTL_BUF,
-    GLASSBONE_MAX_NAME, GLASSBONE_SCMD_SOCK_PATH, GbLoadDriver, GbScmdReqHeader, GbScmdRespHeader,
-    GbUnloadDriver, NT_SSN_DELAY_EXECUTION, NT_SSN_QUERY_PERFORMANCE_COUNTER,
-    STATUS_INSUFFICIENT_RESOURCES, copy_str_to_fixed, fixed_bytes_to_str,
+    GB_STD_ERROR_HANDLE, GB_STD_INPUT_HANDLE, GB_STD_OUTPUT_HANDLE, NT_SSN_DELAY_EXECUTION,
+    NT_SSN_QUERY_PERFORMANCE_COUNTER, STATUS_INSUFFICIENT_RESOURCES, copy_str_to_fixed,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -8729,7 +8724,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         | "NtSetSystemEnvironmentValueEx"
         | "NtEnumerateSystemEnvironmentValuesEx"
         | "NtDisplayString"
-        | "NtDrawText" => match crate::runtime::kernel_service(name) {
+        | "NtDrawText"
+        | "NtLoadDriver"
+        | "NtUnloadDriver" => match crate::runtime::kernel_service(name) {
             Some(id) => crate::runtime::kernel_service_call(id, args),
             None => STATUS_NOT_IMPLEMENTED,
         },
@@ -8804,14 +8801,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 }
             }
             STATUS_OBJECT_NAME_NOT_FOUND
-        }
-        "NtLoadDriver" => {
-            let svc_path = read_unicode_string(args[0] as *const UnicodeString).unwrap_or_default();
-            load_driver_by_service_path(&svc_path)
-        }
-        "NtUnloadDriver" => {
-            let svc_path = read_unicode_string(args[0] as *const UnicodeString).unwrap_or_default();
-            unload_driver_by_service_path(&svc_path)
         }
         "NtCreateTimer" => {
             let out_h = args[0] as *mut u64;
@@ -9145,21 +9134,6 @@ fn decode_utf16le_bytes(data: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-fn normalize_service_reg_key(raw_path: &str) -> (String, String) {
-    let trimmed = raw_path.trim().trim_end_matches('\\');
-    let svc_name = trimmed.rsplit('\\').next().unwrap_or(trimmed).to_string();
-    let lower = trimmed.to_ascii_lowercase();
-    let key = if lower.starts_with("\\registry\\") {
-        lower.replace("\\controlset001\\", "\\currentcontrolset\\")
-    } else {
-        format!(
-            "\\registry\\machine\\system\\currentcontrolset\\services\\{}",
-            svc_name.to_ascii_lowercase()
-        )
-    };
-    (key, svc_name)
-}
-
 fn read_reg_value_raw(key_lower: &str, val_lower: &str) -> Option<(u32, Vec<u8>)> {
     with_nt(|st| {
         sync_persisted_user_reg(st);
@@ -9209,268 +9183,6 @@ fn default_locale_id(user: bool) -> u32 {
     };
     raw.and_then(|s| u32::from_str_radix(s.trim(), 16).ok())
         .unwrap_or(u32::from(FALLBACK_LANGID))
-}
-
-fn expand_driver_image_path(image_path: &str, svc_name: &str) -> PathBuf {
-    let mut s = image_path.trim().trim_matches('"').to_string();
-    // Expand %SystemRoot% / %windir% case-insensitively
-    let lower = s.to_ascii_lowercase();
-    if let Some(idx) = lower.find("%systemroot%") {
-        s.replace_range(idx..idx + 12, "C:\\Windows");
-    } else if let Some(idx) = lower.find("%windir%") {
-        s.replace_range(idx..idx + 8, "C:\\Windows");
-    }
-    let low2 = s.to_ascii_lowercase();
-    if low2.starts_with("system32\\") || low2.starts_with("system32/") {
-        s = format!("C:\\Windows\\{s}");
-    }
-    let cand = nt_path_to_linux(0, &s);
-    if cand.is_file() {
-        return cand;
-    }
-    if let Some(wr) = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone()) {
-        let fallback = resolve_ci_path(&wr, &format!("System32\\drivers\\{svc_name}.sys"));
-        if fallback.is_file() {
-            return fallback;
-        }
-    }
-    cand
-}
-
-fn scmd_rpc_at(
-    sock_path: &str,
-    op: u16,
-    flags: u32,
-    name: &str,
-    payload: &[u8],
-    ioctl_code: u32,
-    out_len: u32,
-) -> Option<(GbScmdRespHeader, String, Vec<u8>)> {
-    let mut stream = UnixStream::connect(sock_path).ok()?;
-    if op != GB_SCMD_OP_DEVICE_IOCTL {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    }
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    let hdr = GbScmdReqHeader {
-        magic: GB_SCMD_MAGIC,
-        version: GB_SCMD_VERSION,
-        op,
-        flags,
-        name_len: name.len() as u32,
-        payload_len: payload.len() as u32,
-        ioctl_code,
-        out_len,
-    };
-    stream.write_all(&hdr.to_le_bytes()).ok()?;
-    if !name.is_empty() {
-        stream.write_all(name.as_bytes()).ok()?;
-    }
-    if !payload.is_empty() {
-        stream.write_all(payload).ok()?;
-    }
-    stream.flush().ok()?;
-
-    let mut rbuf = [0u8; GbScmdRespHeader::SIZE];
-    stream.read_exact(&mut rbuf).ok()?;
-    let resp = GbScmdRespHeader::from_le_bytes(&rbuf);
-    if resp.magic != GB_SCMD_MAGIC {
-        return None;
-    }
-    let dev_len = (resp.dev_name_len as usize).min(GLASSBONE_MAX_NAME);
-    let mut dev_bytes = vec![0u8; dev_len];
-    if dev_len > 0 {
-        stream.read_exact(&mut dev_bytes).ok()?;
-    }
-    let out_bytes_len = (resp.out_bytes as usize).min(GLASSBONE_MAX_IOCTL_BUF);
-    let mut out_bytes = vec![0u8; out_bytes_len];
-    if out_bytes_len > 0 {
-        stream.read_exact(&mut out_bytes).ok()?;
-    }
-    let dev_name = String::from_utf8_lossy(&dev_bytes).into_owned();
-    Some((resp, dev_name, out_bytes))
-}
-
-fn scmd_rpc_flags(
-    op: u16,
-    flags: u32,
-    name: &str,
-    payload: &[u8],
-    ioctl_code: u32,
-    out_len: u32,
-) -> Option<(GbScmdRespHeader, String, Vec<u8>)> {
-    let sock = std::env::var("GLASSBONE_SCMD_SOCK")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| GLASSBONE_SCMD_SOCK_PATH.to_string());
-    scmd_rpc_at(&sock, op, flags, name, payload, ioctl_code, out_len)
-}
-
-fn scmd_rpc(
-    op: u16,
-    name: &str,
-    payload: &[u8],
-    ioctl_code: u32,
-    out_len: u32,
-) -> Option<(GbScmdRespHeader, String, Vec<u8>)> {
-    scmd_rpc_flags(op, 0, name, payload, ioctl_code, out_len)
-}
-
-fn map_load_driver_errno(errno: i32, nt_status: i32) -> i32 {
-    const STATUS_PRIVILEGE_NOT_HELD: i32 = 0xC000_0061u32 as i32;
-    const STATUS_INVALID_IMAGE_FORMAT: i32 = 0xC000_007Bu32 as i32;
-    const STATUS_IMAGE_ALREADY_LOADED: i32 = 0xC000_010Eu32 as i32;
-    match errno {
-        17 /* EEXIST */ => STATUS_IMAGE_ALREADY_LOADED,
-        1 /* EPERM */ | 13 /* EACCES */ => STATUS_PRIVILEGE_NOT_HELD,
-        8 /* ENOEXEC */ | 22 /* EINVAL */ => STATUS_INVALID_IMAGE_FORMAT,
-        5 /* EIO */ if nt_status != 0 => nt_status,
-        _ => STATUS_UNSUCCESSFUL,
-    }
-}
-
-fn load_driver_by_service_path(service_reg_path: &str) -> i32 {
-    const STATUS_INVALID_IMAGE_FORMAT: i32 = 0xC000_007Bu32 as i32;
-
-    if service_reg_path.is_empty() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let (key_lower, svc_name) = normalize_service_reg_key(service_reg_path);
-    if svc_name.is_empty() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let image_path = read_reg_string(&key_lower, "imagepath")
-        .unwrap_or_else(|| format!("\\SystemRoot\\System32\\drivers\\{svc_name}.sys"));
-    let linux_path = expand_driver_image_path(&image_path, &svc_name);
-    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-        let _ = writeln!(
-            std::io::stderr(),
-            "[gbexec-drv] NtLoadDriver('{service_reg_path}' -> svc='{svc_name}', image='{image_path}' -> '{}')",
-            linux_path.display()
-        );
-    }
-    let Ok(raw) = std::fs::read(&linux_path) else {
-        return STATUS_OBJECT_NAME_NOT_FOUND;
-    };
-    if raw.is_empty() || raw.len() > glassbone_uapi::GLASSBONE_MAX_IMAGE_SZ {
-        return STATUS_INVALID_IMAGE_FORMAT;
-    }
-    let fd = GB_FD.load(Ordering::Acquire);
-    let (direct_errno, direct_nt_status) = if fd >= 0 {
-        let mut req = GbLoadDriver {
-            name: [0u8; GLASSBONE_MAX_NAME],
-            image_ptr: raw.as_ptr() as u64,
-            image_size: raw.len() as u32,
-            flags: 0,
-            nt_status: 0,
-            driver_id: 0,
-            device_name: [0u8; GLASSBONE_MAX_NAME],
-        };
-        copy_str_to_fixed(&mut req.name, &svc_name);
-        let rc = unsafe { ioctl(fd, GLASSBONE_IOC_LOAD_DRIVER, &mut req) };
-        if rc == 0 {
-            let dev = fixed_bytes_to_str(&req.device_name);
-            let _ = writeln!(
-                std::io::stderr(),
-                "[gbexec-drv] loaded PE64 driver '{svc_name}' into glassbone.ko (id={}, device='{dev}', status={:#x})",
-                req.driver_id,
-                req.nt_status as u32
-            );
-            return req.nt_status;
-        }
-        (
-            std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
-            req.nt_status,
-        )
-    } else {
-        (1 /* EPERM */, 0)
-    };
-
-    // Unprivileged callers delegate to the privileged SCM driver-loader daemon (gbscmd),
-    // mirroring Windows' services.exe (NT AUTHORITY\SYSTEM) boundary.
-    if matches!(direct_errno, 1 | 13)
-        && let Ok(abs_path) = fs_canonical_or_abs(&linux_path)
-        && let Some((resp, dev, _)) =
-            scmd_rpc(GB_SCMD_OP_LOAD_DRIVER, &svc_name, abs_path.as_bytes(), 0, 0)
-    {
-        if resp.errno == 0 {
-            let _ = writeln!(
-                std::io::stderr(),
-                "[gbexec-drv] loaded PE64 driver '{svc_name}' via gbscmd (id={}, device='{dev}', status={:#x})",
-                resp.driver_id,
-                resp.nt_status as u32
-            );
-            return resp.nt_status;
-        }
-        let _ = writeln!(
-            std::io::stderr(),
-            "[gbexec-drv] gbscmd LOAD_DRIVER('{svc_name}', {}B from '{}') failed errno={} nt_status={:#x}",
-            raw.len(),
-            linux_path.display(),
-            resp.errno,
-            resp.nt_status as u32
-        );
-        return map_load_driver_errno(resp.errno, resp.nt_status);
-    }
-
-    let _ = writeln!(
-        std::io::stderr(),
-        "[gbexec-drv] GLASSBONE_IOC_LOAD_DRIVER('{svc_name}', {}B from '{}') failed errno={direct_errno} nt_status={:#x}",
-        raw.len(),
-        linux_path.display(),
-        direct_nt_status as u32
-    );
-    map_load_driver_errno(direct_errno, direct_nt_status)
-}
-
-fn fs_canonical_or_abs(p: &Path) -> std::io::Result<String> {
-    if p.is_absolute() {
-        Ok(p.to_string_lossy().into_owned())
-    } else {
-        Ok(std::env::current_dir()?
-            .join(p)
-            .to_string_lossy()
-            .into_owned())
-    }
-}
-
-fn unload_driver_by_service_path(service_reg_path: &str) -> i32 {
-    const STATUS_PRIVILEGE_NOT_HELD: i32 = 0xC000_0061u32 as i32;
-    if service_reg_path.is_empty() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let (_, svc_name) = normalize_service_reg_key(service_reg_path);
-    if svc_name.is_empty() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let fd = GB_FD.load(Ordering::Acquire);
-    let direct_errno = if fd >= 0 {
-        let mut req = GbUnloadDriver {
-            name: [0u8; GLASSBONE_MAX_NAME],
-        };
-        copy_str_to_fixed(&mut req.name, &svc_name);
-        let rc = unsafe { ioctl(fd, GLASSBONE_IOC_UNLOAD_DRIVER, &req) };
-        if rc == 0 {
-            return STATUS_SUCCESS;
-        }
-        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-    } else {
-        1 /* EPERM */
-    };
-    if matches!(direct_errno, 1 | 13)
-        && let Some((resp, _, _)) = scmd_rpc(GB_SCMD_OP_UNLOAD_DRIVER, &svc_name, &[], 0, 0)
-    {
-        return match resp.errno {
-            0 => STATUS_SUCCESS,
-            2 /* ENOENT */ => STATUS_OBJECT_NAME_NOT_FOUND,
-            1 | 13 => STATUS_PRIVILEGE_NOT_HELD,
-            _ => STATUS_UNSUCCESSFUL,
-        };
-    }
-    match direct_errno {
-        2 /* ENOENT */ => STATUS_OBJECT_NAME_NOT_FOUND,
-        1 | 13 => STATUS_PRIVILEGE_NOT_HELD,
-        _ => STATUS_UNSUCCESSFUL,
-    }
 }
 
 fn extract_nt_device_leaf(raw_name: &str) -> Option<&str> {
@@ -9527,18 +9239,6 @@ mod nt_core_tests {
         assert_eq!(
             extract_nt_device_leaf("\\Device\\HarddiskVolume1\\Windows\\System32\\ntdll.dll"),
             None
-        );
-    }
-
-    #[test]
-    fn service_reg_key_normalizes_controlset() {
-        let (k, name) = normalize_service_reg_key(
-            "\\Registry\\Machine\\System\\ControlSet001\\Services\\BEDaisy",
-        );
-        assert_eq!(name, "BEDaisy");
-        assert_eq!(
-            k,
-            "\\registry\\machine\\system\\currentcontrolset\\services\\bedaisy"
         );
     }
 
@@ -9997,88 +9697,6 @@ mod nt_core_tests {
             STATUS_SUCCESS
         );
         assert_eq!(query(h), (STATUS_SUCCESS, [0, 0], 2));
-    }
-
-    #[test]
-    fn scmd_rpc_delegates_load_ioctl_and_unload() {
-        let sock_path = std::env::temp_dir().join(format!(
-            "gbexec_scmd_client_test_{}.sock",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&sock_path);
-        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
-        let srv = std::thread::spawn(move || {
-            for expected_op in [
-                GB_SCMD_OP_LOAD_DRIVER,
-                GB_SCMD_OP_DEVICE_IOCTL,
-                GB_SCMD_OP_UNLOAD_DRIVER,
-            ] {
-                let (mut s, _) = listener.accept().unwrap();
-                let mut hb = [0u8; GbScmdReqHeader::SIZE];
-                s.read_exact(&mut hb).unwrap();
-                let req = GbScmdReqHeader::from_le_bytes(&hb);
-                assert_eq!(req.magic, GB_SCMD_MAGIC);
-                assert_eq!(req.version, GB_SCMD_VERSION);
-                assert_eq!(req.op, expected_op);
-                let mut name = vec![0u8; req.name_len as usize];
-                s.read_exact(&mut name).unwrap();
-                let mut payload = vec![0u8; req.payload_len as usize];
-                if !payload.is_empty() {
-                    s.read_exact(&mut payload).unwrap();
-                }
-                let (dev, out): (&str, Vec<u8>) = match expected_op {
-                    GB_SCMD_OP_LOAD_DRIVER => ("\\Device\\MockDrv", Vec::new()),
-                    GB_SCMD_OP_DEVICE_IOCTL => ("", payload),
-                    _ => ("", Vec::new()),
-                };
-                let resp = GbScmdRespHeader {
-                    magic: GB_SCMD_MAGIC,
-                    errno: 0,
-                    nt_status: STATUS_SUCCESS,
-                    driver_id: 7,
-                    dev_name_len: dev.len() as u32,
-                    out_bytes: out.len() as u32,
-                };
-                s.write_all(&resp.to_le_bytes()).unwrap();
-                s.write_all(dev.as_bytes()).unwrap();
-                s.write_all(&out).unwrap();
-            }
-        });
-
-        let sock_s = sock_path.to_string_lossy().into_owned();
-        let (r1, dev, _) = scmd_rpc_at(
-            &sock_s,
-            GB_SCMD_OP_LOAD_DRIVER,
-            0,
-            "MockDrv",
-            b"/tmp/mock.sys",
-            0,
-            0,
-        )
-        .unwrap();
-        assert_eq!(r1.errno, 0);
-        assert_eq!(r1.driver_id, 7);
-        assert_eq!(dev, "\\Device\\MockDrv");
-
-        let (r2, _, out) = scmd_rpc_at(
-            &sock_s,
-            GB_SCMD_OP_DEVICE_IOCTL,
-            glassbone_uapi::gb_irp_pack_flags(glassbone_uapi::GB_IRP_OP_IOCTL, 3),
-            "MockDrv",
-            b"HELLO",
-            0x22_2004,
-            16,
-        )
-        .unwrap();
-        assert_eq!(r2.errno, 0);
-        assert_eq!(out, b"HELLO");
-
-        let (r3, _, _) =
-            scmd_rpc_at(&sock_s, GB_SCMD_OP_UNLOAD_DRIVER, 0, "MockDrv", &[], 0, 0).unwrap();
-        assert_eq!(r3.errno, 0);
-
-        srv.join().unwrap();
-        let _ = std::fs::remove_file(&sock_path);
     }
 
     #[test]

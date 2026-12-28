@@ -31,6 +31,10 @@ const u64 *gb_file_own_iosb(const struct gb_service_call *req, u64 *own);
 
 int gb_file_init(void);
 void gb_file_exit(void);
+/* Opens a file to read, or tells the error as a pointer. */
+struct file *gb_file_open_for_kernel(const char *nt_path);
+/* Ends the requests that belong to the calling thread, which is about to end. */
+void gb_file_thread_ends(PETHREAD thread);
 
 /* Returns a referenced Linux struct file* for a kernel File handle (for nt_section.c). */
 struct file *gb_file_ref_filp(HANDLE file_h, bool *out_is_dir);

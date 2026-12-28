@@ -95,6 +95,9 @@
 /* Security descriptor control bits beyond nt_abi.h */
 #define GB_SE_OWNER_DEFAULTED       0x0001U
 #define GB_SE_GROUP_DEFAULTED       0x0002U
+#define STATUS_INVALID_SECURITY_DESCR ((NTSTATUS)0xC0000079L)
+#define STATUS_NO_SECURITY_ON_OBJECT  ((NTSTATUS)0xC00000D7L)
+#define GB_SD_POOL_TAG              0x64536553U /* SeSd */
 #define GB_SE_SACL_PRESENT          0x0010U
 #define GB_SE_SACL_DEFAULTED        0x0020U
 #define GB_SE_DACL_AUTO_INHERITED   0x0400U
@@ -3296,6 +3299,10 @@ static void gb_se_trace_kernel_access_denied(struct gb_se_token *tok,
 		ace_cnt, aces_s);
 }
 
+static BOOLEAN gb_se_check_token(struct gb_se_token *tok, PVOID sd, u32 desired_access, u32 previously_granted,
+				 const struct gb_generic_mapping *mapping, u8 access_mode, u32 *granted_access,
+				 NTSTATUS *access_status);
+
 BOOLEAN gb_se_access_check_kernel(PVOID sd, struct gb_se_subject_context *ctx,
 				  BOOLEAN subject_locked, u32 desired_access,
 				  u32 previously_granted, PVOID *privileges_out,
@@ -3304,13 +3311,6 @@ BOOLEAN gb_se_access_check_kernel(PVOID sd, struct gb_se_subject_context *ctx,
 				  NTSTATUS *access_status)
 {
 	struct gb_se_token *tok;
-	bool dacl_present = false;
-	const u8 *dacl = NULL;
-	u32 dacl_len = 0;
-	struct gb_se_sid owner_sid;
-	bool has_owner = false;
-	u32 mapped_desired, rem_desired, granted = 0;
-	NTSTATUS st = STATUS_SUCCESS;
 
 	(void)subject_locked;
 	if (privileges_out)
@@ -3339,6 +3339,20 @@ BOOLEAN gb_se_access_check_kernel(PVOID sd, struct gb_se_subject_context *ctx,
 							 STATUS_ACCESS_DENIED, false, NULL, 0);
 		return 0;
 	}
+	return gb_se_check_token(tok, sd, desired_access, previously_granted, mapping, access_mode, granted_access, access_status);
+}
+
+static BOOLEAN gb_se_check_token(struct gb_se_token *tok, PVOID sd, u32 desired_access, u32 previously_granted,
+				 const struct gb_generic_mapping *mapping, u8 access_mode, u32 *granted_access,
+				 NTSTATUS *access_status)
+{
+	bool dacl_present = false;
+	const u8 *dacl = NULL;
+	u32 dacl_len = 0;
+	struct gb_se_sid owner_sid;
+	bool has_owner = false;
+	u32 mapped_desired, rem_desired, granted = 0;
+	NTSTATUS st = STATUS_SUCCESS;
 
 	if (sd) {
 		const struct gb_sd_relative_u *rel = sd;
@@ -3387,6 +3401,159 @@ BOOLEAN gb_se_access_check_kernel(PVOID sd, struct gb_se_subject_context *ctx,
 	*granted_access = 0;
 	*access_status = st;
 	return 0;
+}
+
+/*
+ * TOKEN_ACCESS_INFORMATION: what a check needs to know of a token. Drivers keep it instead of the token, and the filter
+ * engine asks with it who a connection belongs to.
+ */
+struct gb_sid_hash {
+	u32 count, pad;
+	const struct gb_sid_and_attrs_u *rows;
+	u64 hash[32];
+};
+
+struct gb_token_info {
+	const struct gb_sid_hash *sids, *restricted; /* the first of the sids is the user */
+	const u8 *privileges;                        /* a count, then gb_luid_and_attrs_u */
+	u64 auth_id;
+	u32 type, level, policy, flags, container_number, pad;
+	const u8 *container;
+	const struct gb_sid_hash *capabilities;
+	const u8 *trust;
+	const void *attributes;
+};
+
+#define GB_GROUP_IS_LEVEL 0x20U /* SE_GROUP_INTEGRITY */
+
+static const u8 *gb_se_at(u64 address)
+{
+	return (const u8 *)(uintptr_t)address;
+}
+
+static struct gb_se_group *gb_se_groups_of(const struct gb_sid_hash *from, u32 skip, u32 *count)
+{
+	const u32 n = from && from->count > skip ? from->count - skip : 0;
+	struct gb_se_group *groups = n ? kcalloc(n, sizeof(*groups), GFP_ATOMIC) : NULL;
+	u32 i;
+
+	*count = 0;
+	for (i = 0; groups && i < n; i++) {
+		if (!gb_se_sid_from_buf(gb_se_at(from->rows[skip + i].sid), GB_SE_MAX_SID_LEN, &groups[*count].sid))
+			continue;
+		groups[(*count)++].attributes = from->rows[skip + i].attributes;
+	}
+	return groups;
+}
+
+static void gb_se_forget_token_of(struct gb_se_token *tok)
+{
+	if (!tok)
+		return;
+	kfree(tok->groups);
+	kfree(tok->restricted_sids);
+	kfree(tok->capabilities);
+	kfree(tok->privileges);
+	kfree(tok);
+}
+
+/* A token for one check, at any level. NULL without memory or a user */
+static struct gb_se_token *gb_se_token_of(const struct gb_token_info *info)
+{
+	struct gb_se_token *tok = info ? kzalloc(sizeof(*tok), GFP_ATOMIC) : NULL;
+	u32 i, privileges = 0;
+
+	if (!tok)
+		return NULL;
+	init_rwsem(&tok->lock);
+	if (!info->sids || !info->sids->count ||
+	    !gb_se_sid_from_buf(gb_se_at(info->sids->rows[0].sid), GB_SE_MAX_SID_LEN, &tok->user)) {
+		kfree(tok);
+		return NULL;
+	}
+	tok->user_attributes = info->sids->rows[0].attributes & GB_SE_GROUP_USE_FOR_DENY_ONLY;
+	tok->owner = tok->user;
+	tok->auth_id = info->auth_id;
+	tok->token_type = info->type;
+	tok->impersonation_level = info->level;
+	tok->mandatory_policy = info->policy;
+	tok->app_container_number = info->container_number;
+	tok->groups = gb_se_groups_of(info->sids, 1, &tok->group_count);
+	for (i = 0; i < tok->group_count; i++)
+		if (tok->groups[i].attributes & GB_GROUP_IS_LEVEL)
+			tok->integrity = tok->groups[i].sid;
+	tok->restricted_sids = gb_se_groups_of(info->restricted, 0, &tok->restricted_sid_count);
+	tok->is_restricted = tok->restricted_sid_count != 0;
+	tok->capabilities = gb_se_groups_of(info->capabilities, 0, &tok->capability_count);
+	tok->is_app_container = info->container && gb_se_sid_from_buf(info->container, GB_SE_MAX_SID_LEN, &tok->app_container_sid);
+	if (info->trust)
+		(void)gb_se_sid_from_buf(info->trust, GB_SE_MAX_SID_LEN, &tok->trust_level_sid);
+	if (info->privileges)
+		memcpy(&privileges, info->privileges, sizeof(privileges));
+	tok->privileges = privileges ? kcalloc(privileges, sizeof(*tok->privileges), GFP_ATOMIC) : NULL;
+	for (i = 0; tok->privileges && i < privileges; i++) {
+		const struct gb_luid_and_attrs_u *row = (const void *)(info->privileges + sizeof(u32) + i * sizeof(*row));
+
+		tok->privileges[tok->privilege_count++] = (struct gb_se_priv){ .luid = row->luid, .attributes = row->attributes };
+	}
+	return tok;
+}
+
+/* What a driver has instead of a token: it gives the memory, and the description has to stay */
+struct gb_token_stand_in {
+	u64 mark;
+	const struct gb_token_info *info;
+};
+
+#define GB_STAND_IN_MARK 0x6E496B6F54734262ULL
+
+NTSTATUS NTAPI gb_se_token_from_info(const struct gb_token_info *info, struct gb_token_stand_in *token, ULONG size, PULONG needed)
+{
+	if (size < sizeof(*token)) {
+		*needed = sizeof(*token);
+		return STATUS_BUFFER_TOO_SMALL;
+	}
+	if (!info || !token)
+		return STATUS_INVALID_PARAMETER;
+	*token = (struct gb_token_stand_in){ .mark = GB_STAND_IN_MARK, .info = info };
+	return STATUS_SUCCESS;
+}
+
+BOOLEAN NTAPI gb_se_check_info(PVOID sd, const struct gb_token_info *primary, const struct gb_token_info *client, u32 desired,
+			       u32 had, PVOID *privileges, const struct gb_generic_mapping *mapping, u8 mode, u32 *granted,
+			       NTSTATUS *status)
+{
+	struct gb_se_token *tok;
+	BOOLEAN ok;
+
+	if (privileges)
+		*privileges = NULL;
+	tok = gb_se_token_of(client ? client : primary);
+	if (!tok) {
+		*granted = 0;
+		*status = STATUS_ACCESS_DENIED;
+		return 0;
+	}
+	ok = gb_se_check_token(tok, sd, desired, had, mapping, mode, granted, status);
+	gb_se_forget_token_of(tok);
+	return ok;
+}
+
+BOOLEAN NTAPI gb_se_check_tokens(PVOID sd, PVOID primary, PVOID client, u32 desired, u32 had, PVOID *privileges,
+				 const struct gb_generic_mapping *mapping, u8 mode, u32 *granted, NTSTATUS *status)
+{
+	struct gb_token_stand_in *token = client ? client : primary;
+
+	if (token && token->mark == GB_STAND_IN_MARK)
+		return gb_se_check_info(sd, token->info, NULL, desired, had, privileges, mapping, mode, granted, status);
+	if (privileges)
+		*privileges = NULL;
+	if (!token || gb_ob_type_of(token) != gb_se_token_type) {
+		*granted = 0;
+		*status = STATUS_ACCESS_DENIED;
+		return 0;
+	}
+	return gb_se_check_token((struct gb_se_token *)token, sd, desired, had, mapping, mode, granted, status);
 }
 
 /* Assignment and duplication reject query-only token pseudo-handles. Resolve a
@@ -3893,6 +4060,49 @@ static NTSTATUS gb_se_read_oa_sqos(u64 oa_ptr, ULONG *handle_attrs,
 	return STATUS_SUCCESS;
 }
 
+/* A token cannot be used for more than the one it was made from. */
+static NTSTATUS gb_se_new_duplicate(struct gb_se_token *src, u32 type, u32 level, bool effective_only, struct gb_se_token **dst)
+{
+	const u32 most = src->impersonation_level;
+
+	if (src->token_type == GB_TOKEN_IMPERSONATION &&
+	    (type == GB_TOKEN_IMPERSONATION ? level > most : most < GB_SEC_IMPERSONATION))
+		return STATUS_BAD_IMPERSONATION_LEVEL;
+	return gb_se_duplicate_token_obj(src, type, level, effective_only, false, dst);
+}
+
+/* ZwDuplicateToken */
+NTSTATUS NTAPI gb_se_duplicate_for_driver(HANDLE from, ACCESS_MASK access, POBJECT_ATTRIBUTES oa, BOOLEAN effective_only, ULONG type,
+					  PHANDLE out)
+{
+	const struct gb_sqos_u *sqos = oa ? oa->SecurityQualityOfService : NULL;
+	const u32 level = sqos ? sqos->impersonation_level : GB_SEC_IMPERSONATION;
+	struct gb_se_token *src, *dst = NULL;
+	NTSTATUS st;
+
+	*out = NULL;
+	if (type != GB_TOKEN_PRIMARY && type != GB_TOKEN_IMPERSONATION)
+		return STATUS_INVALID_PARAMETER;
+	if (level > GB_SEC_DELEGATION)
+		return STATUS_BAD_IMPERSONATION_LEVEL;
+	st = gb_se_ref_token_handle(from, &src, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_se_new_duplicate(src, type, level, effective_only || (sqos && sqos->effective_only), &dst);
+	gb_ob_dereference(src);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_se_secure_token(dst, NULL, 0);
+	if (NT_SUCCESS(st) && oa && oa->SecurityDescriptor)
+		st = gb_se_set_object_sd_for_driver(dst, GB_OWNER_SECURITY_INFORMATION | GB_GROUP_SECURITY_INFORMATION |
+							 GB_DACL_SECURITY_INFORMATION, oa->SecurityDescriptor);
+	if (NT_SUCCESS(st))
+		st = gb_ob_create_handle(dst, access && !(access & GB_MAXIMUM_ALLOWED) ? access : GB_TOKEN_ALL_ACCESS,
+					 oa ? oa->Attributes & (GB_OBJ_KERNEL_HANDLE | GB_OBJ_INHERIT) : 0, out);
+	gb_ob_dereference(dst);
+	return st;
+}
+
 NTSTATUS gb_svc_NtDuplicateToken(const u64 *a)
 {
 	HANDLE existing_h = (HANDLE)(uintptr_t)a[0];
@@ -3930,21 +4140,7 @@ NTSTATUS gb_svc_NtDuplicateToken(const u64 *a)
 	st = gb_se_reference_user_token(existing_h, GB_TOKEN_DUPLICATE, &src, &granted);
 	if (!NT_SUCCESS(st))
 		return st;
-
-	if (src->token_type == GB_TOKEN_IMPERSONATION &&
-	    new_type == GB_TOKEN_IMPERSONATION &&
-	    new_level > src->impersonation_level) {
-		gb_ob_dereference(src);
-		return STATUS_BAD_IMPERSONATION_LEVEL;
-	}
-	if (src->token_type == GB_TOKEN_IMPERSONATION &&
-	    new_type == GB_TOKEN_PRIMARY &&
-	    src->impersonation_level < GB_SEC_IMPERSONATION) {
-		gb_ob_dereference(src);
-		return STATUS_BAD_IMPERSONATION_LEVEL;
-	}
-
-	st = gb_se_duplicate_token_obj(src, new_type, new_level, effective_only, false, &dst);
+	st = gb_se_new_duplicate(src, new_type, new_level, effective_only, &dst);
 	gb_ob_dereference(src);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -6764,8 +6960,6 @@ NTSTATUS gb_svc_NtQuerySecurityAttributesToken(const u64 *a)
 NTSTATUS gb_se_set_thread_impersonation_token(PETHREAD thread, u64 info_ptr, u32 len)
 {
 	u64 tok_h_val = 0;
-	struct gb_se_token *tok = NULL;
-	NTSTATUS st;
 
 	if (!thread)
 		return STATUS_INVALID_HANDLE;
@@ -6774,6 +6968,14 @@ NTSTATUS gb_se_set_thread_impersonation_token(PETHREAD thread, u64 info_ptr, u32
 
 	if (copy_from_user(&tok_h_val, (const void __user *)(uintptr_t)info_ptr, sizeof(tok_h_val)))
 		return STATUS_ACCESS_VIOLATION;
+	return gb_se_impersonate_handle(thread, tok_h_val);
+}
+
+/* Without a handle the thread acts for its own program again. */
+NTSTATUS gb_se_impersonate_handle(PETHREAD thread, u64 tok_h_val)
+{
+	struct gb_se_token *tok = NULL;
+	NTSTATUS st;
 
 	if (tok_h_val == 0) {
 		gb_ps_set_impersonation_token(thread, NULL, 0, 0, 0);
@@ -7958,6 +8160,173 @@ static void gb_se_map_acl(u8 *acl_bytes, u32 len, const struct gb_generic_mappin
 	}
 }
 
+/* What a driver was refused, for the trace of a session */
+static NTSTATUS gb_se_note(const char *what, NTSTATUS st)
+{
+	if (unlikely(gb_trace_session) && !NT_SUCCESS(st))
+		pr_info("glassbone[se]: %s for a driver -> %08x (%s, %pS)\n", what, (u32)st, current->comm,
+			__builtin_return_address(0));
+	return st;
+}
+
+/* ---- The same for drivers, whose descriptors are in kernel memory ---- */
+
+struct gb_sd_parts {
+	u16 control;
+	struct gb_se_sid owner, group; /* without a length if there is none */
+	const u8 *dacl, *sacl;
+	u32 dacl_len, sacl_len;
+};
+
+static const u8 *gb_se_acl_at(const u8 *acl, u32 *len)
+{
+	*len = acl ? ((const ACL *)acl)->AclSize : 0;
+	return *len >= sizeof(ACL) ? acl : NULL;
+}
+
+/* Absolute or self-relative */
+static bool gb_se_take_apart(const void *sd, struct gb_sd_parts *parts)
+{
+	const SECURITY_DESCRIPTOR *abs = sd;
+	const struct gb_sd_relative_u *rel = sd;
+	const u8 *owner, *group, *dacl, *sacl;
+
+	memset(parts, 0, sizeof(*parts));
+	if (!sd || rel->revision != SECURITY_DESCRIPTOR_REVISION)
+		return false;
+	parts->control = rel->control;
+	if (rel->control & SE_SELF_RELATIVE) {
+		owner = rel->owner ? (const u8 *)sd + rel->owner : NULL;
+		group = rel->group ? (const u8 *)sd + rel->group : NULL;
+		dacl = rel->dacl ? (const u8 *)sd + rel->dacl : NULL;
+		sacl = rel->sacl ? (const u8 *)sd + rel->sacl : NULL;
+	} else {
+		owner = (const u8 *)abs->Owner;
+		group = (const u8 *)abs->Group;
+		dacl = (const u8 *)abs->Dacl;
+		sacl = (const u8 *)abs->Sacl;
+	}
+	if ((owner && !gb_se_sid_from_buf(owner, GB_SE_MAX_SID_LEN, &parts->owner)) ||
+	    (group && !gb_se_sid_from_buf(group, GB_SE_MAX_SID_LEN, &parts->group)))
+		return false;
+	if (rel->control & SE_DACL_PRESENT)
+		parts->dacl = gb_se_acl_at(dacl, &parts->dacl_len);
+	if (rel->control & GB_SE_SACL_PRESENT)
+		parts->sacl = gb_se_acl_at(sacl, &parts->sacl_len);
+	return true;
+}
+
+#define GB_DACL_CONTROL (SE_DACL_PRESENT | SE_DACL_DEFAULTED | GB_SE_DACL_AUTO_INHERITED | GB_SE_DACL_PROTECTED)
+#define GB_SACL_CONTROL (GB_SE_SACL_PRESENT | GB_SE_SACL_AUTO_INHERITED | GB_SE_SACL_PROTECTED)
+
+/* @old with the parts of @change that @info names. A new label replaces the whole audit list. */
+static u8 *gb_se_changed_sd(const void *old, u32 info, const void *change, const struct gb_generic_mapping *map, u32 *len)
+{
+	struct gb_sd_parts now, next;
+	u8 *packed;
+
+	(void)gb_se_take_apart(old, &now);
+	if (!gb_se_take_apart(change, &next))
+		return NULL;
+	if (info & GB_OWNER_SECURITY_INFORMATION)
+		now.owner = next.owner;
+	if (info & GB_GROUP_SECURITY_INFORMATION)
+		now.group = next.group;
+	if (info & GB_DACL_SECURITY_INFORMATION) {
+		now.dacl = next.dacl;
+		now.dacl_len = next.dacl_len;
+		now.control = (now.control & ~GB_DACL_CONTROL) | (next.control & GB_DACL_CONTROL);
+	}
+	if (info & (GB_SACL_SECURITY_INFORMATION | GB_LABEL_SECURITY_INFORMATION)) {
+		now.sacl = next.sacl;
+		now.sacl_len = next.sacl_len;
+		now.control = (now.control & ~GB_SACL_CONTROL) | (next.control & GB_SACL_CONTROL);
+	}
+	packed = gb_se_pack_sd(now.control | SE_SELF_RELATIVE, &now.owner, &now.group, now.dacl, now.dacl_len, now.sacl,
+			       now.sacl_len, len);
+	if (packed && map && (info & GB_DACL_SECURITY_INFORMATION) && now.dacl)
+		gb_se_map_acl(packed + ((const struct gb_sd_relative_u *)packed)->dacl, now.dacl_len, map);
+	return packed;
+}
+
+/* A copy in pool memory, which the caller gives back with ObReleaseObjectSecurity */
+NTSTATUS NTAPI gb_se_object_sd_for_driver(PVOID object, PVOID *sd, BOOLEAN *allocated)
+{
+	u8 *own = NULL;
+	u32 len = 0;
+	NTSTATUS st = gb_se_load_sd(object, &own, &len);
+
+	*sd = NULL;
+	*allocated = 0;
+	if (!NT_SUCCESS(st))
+		return gb_se_note("ObGetObjectSecurity", st);
+	if (!own)
+		own = gb_se_build_default_object_sd(&len);
+	*sd = own ? gb_nt_pool_alloc(len, GB_SD_POOL_TAG, false) : NULL;
+	if (*sd)
+		memcpy(*sd, own, len);
+	kfree(own);
+	*allocated = *sd != NULL;
+	return gb_se_note("ObGetObjectSecurity", *sd ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES);
+}
+
+NTSTATUS NTAPI gb_se_set_object_sd_for_driver(PVOID object, ULONG info, const void *sd)
+{
+	struct gb_sd_parts parts;
+	u8 *own = NULL, *next;
+	u32 len = 0;
+	NTSTATUS st = gb_se_load_sd(object, &own, &len);
+
+	if (!NT_SUCCESS(st))
+		return gb_se_note("ObSetSecurityObjectByPointer", st);
+	if (!own)
+		own = gb_se_build_default_object_sd(&len);
+	next = gb_se_changed_sd(own, info, sd, NULL, &len);
+	st = next && gb_se_take_apart(next, &parts) ?
+		gb_se_store_sd(object, parts.control, &parts.owner, &parts.group, parts.dacl, parts.dacl_len, parts.sacl,
+			       parts.sacl_len) : STATUS_INVALID_SECURITY_DESCR;
+	kfree(next);
+	kfree(own);
+	return gb_se_note("ObSetSecurityObjectByPointer", st);
+}
+
+NTSTATUS NTAPI gb_se_set_handle_sd_for_driver(HANDLE h, ULONG info, const void *sd)
+{
+	ACCESS_MASK granted;
+	PVOID object;
+	NTSTATUS st = gb_ob_reference_by_handle(h, NULL, &object, &granted);
+
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_se_set_object_sd_for_driver(object, info, sd);
+	gb_ob_dereference(object);
+	return st;
+}
+
+/* Gives the driver a new descriptor for its object. The old one stays the caller's. */
+NTSTATUS NTAPI gb_se_change_sd_for_driver(PVOID object, const ULONG *info, const void *change, PVOID *sd, ULONG pool_type,
+					  const struct gb_generic_mapping *map)
+{
+	u32 len = 0;
+	u8 *next;
+	PVOID copy;
+
+	(void)object;
+	(void)pool_type;
+	if (!*sd)
+		return gb_se_note("SeSetSecurityDescriptorInfo", STATUS_NO_SECURITY_ON_OBJECT);
+	next = gb_se_changed_sd(*sd, *info, change, map, &len);
+	if (!next)
+		return gb_se_note("SeSetSecurityDescriptorInfo", STATUS_INVALID_SECURITY_DESCR);
+	copy = gb_nt_pool_alloc(len, GB_SD_POOL_TAG, false);
+	if (copy) {
+		memcpy(copy, next, len);
+		*sd = copy;
+	}
+	kfree(next);
+	return gb_se_note("SeSetSecurityDescriptorInfo", copy ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES);
+}
+
 /* NtSetSecurityObject(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR) */
 NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 {
@@ -8390,12 +8759,12 @@ static u32 gb_se_put_ace(u8 *acl, u32 at, const u8 *ace, u8 flags, u32 mask, boo
 }
 
 /*
- * The entries of a parent's list that a new container gets, NULL if there are none. They keep their
+ * The entries of a parent's list that a new object gets, NULL if there are none. In a container they keep their
  * inheritance flags and are not marked as inherited (measured on Windows 11). An entry that means
  * something else for the new object itself than for what comes below it (CREATOR OWNER, generic
- * rights) becomes two.
+ * rights) becomes two there.
  */
-static u8 *gb_se_inherit_acl(const u8 *parent, u32 len, const struct gb_se_creator *c,
+static u8 *gb_se_inherit_acl(const u8 *parent, u32 len, const struct gb_se_creator *c, bool container,
 			     const struct gb_generic_mapping *map, u32 *out_len)
 {
 	const u8 below = GB_OBJECT_INHERIT_ACE | GB_CONTAINER_INHERIT_ACE |
@@ -8423,9 +8792,9 @@ static u8 *gb_se_inherit_acl(const u8 *parent, u32 len, const struct gb_se_creat
 			break;
 		off += h->AceSize;
 		memcpy(&mask, ace + sizeof(*h), sizeof(mask));
-		if (!(flags & GB_CONTAINER_INHERIT_ACE)) {
+		if (!(flags & (container ? GB_CONTAINER_INHERIT_ACE : GB_OBJECT_INHERIT_ACE))) {
 			/* Only for leaves further down */
-			if ((flags & GB_OBJECT_INHERIT_ACE) && !(flags & GB_NO_PROPAGATE_INHERIT_ACE))
+			if (container && (flags & GB_OBJECT_INHERIT_ACE) && !(flags & GB_NO_PROPAGATE_INHERIT_ACE))
 				used = gb_se_put_ace(acl, used, ace, flags | GB_INHERIT_ONLY_ACE,
 						     mask, has_mask, NULL);
 			continue;
@@ -8440,7 +8809,7 @@ static u8 *gb_se_inherit_acl(const u8 *parent, u32 len, const struct gb_se_creat
 					 sizeof(gb_sid_creator_group)))
 				sid = &c->group;
 		}
-		if (flags & GB_NO_PROPAGATE_INHERIT_ACE) {
+		if (!container || (flags & GB_NO_PROPAGATE_INHERIT_ACE)) {
 			used = gb_se_put_ace(acl, used, ace, flags & ~below, own, has_mask, sid);
 		} else if (own == mask && !sid) {
 			used = gb_se_put_ace(acl, used, ace, flags & ~GB_INHERIT_ONLY_ACE, own,
@@ -8460,8 +8829,8 @@ static u8 *gb_se_inherit_acl(const u8 *parent, u32 len, const struct gb_se_creat
 	return acl;
 }
 
-u8 *gb_se_new_container_sd(const u8 *parent, u32 parent_len, const struct gb_se_creator *c,
-			   const struct gb_generic_mapping *map, u32 *len)
+static u8 *gb_se_new_object_sd(const u8 *parent, u32 parent_len, const struct gb_se_creator *c, bool container,
+			       const struct gb_generic_mapping *map, u32 *len)
 {
 	const u8 *dacl = c->dacl, *sacl = c->sacl;
 	u32 dacl_len = c->dacl_len, sacl_len = c->sacl_len;
@@ -8474,7 +8843,7 @@ u8 *gb_se_new_container_sd(const u8 *parent, u32 parent_len, const struct gb_se_
 	if (c->has_dacl) {
 		ctrl |= c->control & GB_SE_DACL_PROTECTED;
 	} else {
-		own_dacl = gb_se_inherit_acl(v.dacl, v.dacl_len, c, map, &dacl_len);
+		own_dacl = gb_se_inherit_acl(v.dacl, v.dacl_len, c, container, map, &dacl_len);
 		dacl = own_dacl;
 		if (!dacl) {
 			dacl = c->default_dacl;
@@ -8484,7 +8853,7 @@ u8 *gb_se_new_container_sd(const u8 *parent, u32 parent_len, const struct gb_se_
 	if (c->has_sacl) {
 		ctrl |= GB_SE_SACL_PRESENT | (c->control & GB_SE_SACL_PROTECTED);
 	} else {
-		own_sacl = gb_se_inherit_acl(v.sacl, v.sacl_len, c, map, &sacl_len);
+		own_sacl = gb_se_inherit_acl(v.sacl, v.sacl_len, c, container, map, &sacl_len);
 		sacl = own_sacl;
 		if (sacl)
 			ctrl |= GB_SE_SACL_PRESENT;
@@ -8495,6 +8864,152 @@ u8 *gb_se_new_container_sd(const u8 *parent, u32 parent_len, const struct gb_se_
 	if (sd && gb_se_parse_rel_sd(sd, *len, &v) && v.dacl)
 		gb_se_map_acl((u8 *)v.dacl, v.dacl_len, map);
 	return sd;
+}
+
+u8 *gb_se_new_container_sd(const u8 *parent, u32 parent_len, const struct gb_se_creator *c,
+			   const struct gb_generic_mapping *map, u32 *len)
+{
+	return gb_se_new_object_sd(parent, parent_len, c, true, map, len);
+}
+
+/* ---- Descriptors for new objects of drivers ---- */
+
+/* From the one that was asked for, the parent's and the defaults of who makes the object */
+static u8 *gb_se_new_sd_for_driver(const void *parent, const void *wanted, bool container, struct gb_se_token *tok,
+				   const struct gb_generic_mapping *map, u32 *len)
+{
+	struct gb_se_creator *c;
+	struct gb_sd_parts p;
+	u8 *above = NULL, *sd = NULL;
+	u32 above_len = 0;
+
+	if (!NT_SUCCESS(gb_se_capture_creator_token(tok, 0, &c)))
+		return NULL;
+	if (gb_se_take_apart(wanted, &p)) {
+		c->has_sd = true;
+		c->control = p.control;
+		c->has_owner = p.owner.len != 0;
+		if (c->has_owner)
+			c->owner = p.owner;
+		c->has_group = p.group.len != 0;
+		if (c->has_group)
+			c->group = p.group;
+		c->has_dacl = (p.control & SE_DACL_PRESENT) != 0;
+		c->dacl = p.dacl ? kmemdup(p.dacl, p.dacl_len, GFP_KERNEL) : NULL;
+		c->dacl_len = p.dacl_len;
+		c->has_sacl = (p.control & GB_SE_SACL_PRESENT) != 0;
+		c->sacl = p.sacl ? kmemdup(p.sacl, p.sacl_len, GFP_KERNEL) : NULL;
+		c->sacl_len = p.sacl_len;
+		if ((p.dacl && !c->dacl) || (p.sacl && !c->sacl))
+			goto out;
+	}
+	if (gb_se_take_apart(parent, &p)) {
+		above = gb_se_pack_sd(p.control | SE_SELF_RELATIVE, &p.owner, &p.group, p.dacl, p.dacl_len, p.sacl, p.sacl_len,
+				      &above_len);
+		if (!above)
+			goto out;
+	}
+	sd = gb_se_new_object_sd(above, above_len, c, container, map, len);
+out:
+	kfree(above);
+	gb_se_free_creator(c);
+	return sd;
+}
+
+NTSTATUS NTAPI gb_se_assign_for_driver(PVOID parent, PVOID wanted, PVOID *sd, BOOLEAN container, struct gb_se_subject_context *who,
+				       const struct gb_generic_mapping *map, ULONG pool_type)
+{
+	struct gb_se_token *tok = who ? (who->client_token ? who->client_token : who->primary_token) : NULL;
+	u32 len = 0;
+	u8 *made;
+
+	(void)pool_type;
+	*sd = NULL;
+	if (!tok || !gb_ob_is_object(tok) || !map)
+		return gb_se_note("SeAssignSecurity", STATUS_NO_TOKEN);
+	made = gb_se_new_sd_for_driver(parent, wanted, container, tok, map, &len);
+	*sd = made ? gb_nt_pool_alloc(len, GB_SD_POOL_TAG, false) : NULL;
+	if (*sd)
+		memcpy(*sd, made, len);
+	kfree(made);
+	return gb_se_note("SeAssignSecurity", *sd ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES);
+}
+
+NTSTATUS NTAPI gb_se_assign_ex_for_driver(PVOID parent, PVOID wanted, PVOID *sd, PVOID type_guid, BOOLEAN container, ULONG inherit_flags,
+					  struct gb_se_subject_context *who, const struct gb_generic_mapping *map, ULONG pool_type)
+{
+	(void)type_guid;
+	(void)inherit_flags;
+	return gb_se_assign_for_driver(parent, wanted, sd, container, who, map, pool_type);
+}
+
+/* The new object, a leaf, gets its descriptor. */
+NTSTATUS NTAPI gb_se_assign_to_object(struct gb_access_state *state, PVOID parent, PVOID object, POBJECT_TYPE type)
+{
+	struct gb_se_subject_context *who = &state->subject_ctx;
+	struct gb_se_token *tok = who->client_token ? who->client_token : who->primary_token;
+	struct gb_generic_mapping map;
+	u32 len = 0;
+	NTSTATUS st;
+	u8 *sd;
+
+	(void)type;
+	if (!tok || !gb_ob_is_object(tok) || !gb_ob_generic_mapping(object, &map))
+		return gb_se_note("ObAssignSecurity", STATUS_NO_TOKEN);
+	sd = gb_se_new_sd_for_driver(parent, state->security_descriptor, false, tok, &map, &len);
+	st = sd ? gb_ob_set_security_desc(object, sd, len) : STATUS_INSUFFICIENT_RESOURCES;
+	kfree(sd);
+	return gb_se_note("ObAssignSecurity", st);
+}
+
+/* Who asks for a new object, which rights, and the descriptor at @sd_ptr in the program's memory, 0 for none */
+NTSTATUS gb_se_begin_access(struct gb_access_state *state, ACCESS_MASK desired, u64 sd_ptr)
+{
+	struct gb_se_sid owner = { 0 }, group = { 0 };
+	bool has_owner = false, has_group = false, has_dacl = false, has_sacl = false;
+	u8 *dacl = NULL, *sacl = NULL;
+	u32 dacl_len = 0, sacl_len = 0, len;
+	u16 control = 0;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	memset(state, 0, sizeof(*state));
+	state->original_desired_access = state->remaining_desired_access = desired;
+	if (sd_ptr)
+		st = gb_se_parse_user_sd_set(sd_ptr,
+					     GB_OWNER_SECURITY_INFORMATION | GB_GROUP_SECURITY_INFORMATION |
+					     GB_DACL_SECURITY_INFORMATION | GB_SACL_SECURITY_INFORMATION,
+					     &control, &owner, &has_owner, &group, &has_group, &has_dacl, &dacl, &dacl_len,
+					     &has_sacl, &sacl, &sacl_len);
+	if (NT_SUCCESS(st) && sd_ptr) {
+		control = (control & (GB_SE_DACL_PROTECTED | GB_SE_SACL_PROTECTED)) | SE_SELF_RELATIVE |
+			  (has_dacl ? SE_DACL_PRESENT : 0) | (has_sacl ? GB_SE_SACL_PRESENT : 0);
+		state->security_descriptor = gb_se_pack_sd(control, has_owner ? &owner : NULL, has_group ? &group : NULL, dacl,
+							   dacl_len, sacl, sacl_len, &len);
+		if (!state->security_descriptor)
+			st = STATUS_NO_MEMORY;
+	}
+	kfree(dacl);
+	kfree(sacl);
+	if (NT_SUCCESS(st))
+		gb_se_capture_subject_context(&state->subject_ctx);
+	return st;
+}
+
+void gb_se_end_access(struct gb_access_state *state)
+{
+	gb_se_release_subject_context(&state->subject_ctx);
+	kfree(state->security_descriptor);
+	state->security_descriptor = NULL;
+}
+
+/* Drivers pass the place in the object's header where Windows has the descriptor. Here the object manager keeps it. */
+NTSTATUS NTAPI gb_se_set_info_of_object(PVOID object, const ULONG *info, const void *sd, PVOID *place, ULONG pool_type,
+					const struct gb_generic_mapping *map)
+{
+	(void)place;
+	(void)pool_type;
+	(void)map;
+	return gb_se_set_object_sd_for_driver(object, *info, sd);
 }
 
 /* Whether a list lets administrators look at a token */

@@ -695,13 +695,15 @@ fn describe_registers(regs: &[i64]) -> String {
     out
 }
 
-/// `GLASSBONE_BT_EXCEPTION=<hex code>`: the exception code whose dispatch gets a stack scan.
-fn bt_exception_code() -> Option<u32> {
-    static CODE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *CODE.get_or_init(|| {
+/// `GLASSBONE_BT_EXCEPTION=<hex code>,...`: the exceptions that get a stack scan when a program sees them.
+fn bt_exception_codes() -> &'static [u32] {
+    static CODES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    CODES.get_or_init(|| {
         env::var("GLASSBONE_BT_EXCEPTION")
-            .ok()
-            .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .collect()
     })
 }
 
@@ -1564,7 +1566,7 @@ unsafe extern "C" fn gb_crash_handler(
                     "[gbexec-exc] dispatch sig={sig} code=0x{exc_code:08x} rip=0x{exc_addr:x} ({mod_str}) cr2=0x{cr2:x} err=0x{err:x} -> KiUserExceptionDispatcher"
                 );
             }
-            if bt_exception_code() == Some(exc_code) {
+            if bt_exception_codes().contains(&exc_code) {
                 let at = nt_syscalls::find_image_for_addr(exc_addr)
                     .map(|(n, b, _)| format!("{n}+0x{:x}", exc_addr - b))
                     .unwrap_or_else(|| format!("{exc_addr:#x}"));
@@ -2463,10 +2465,10 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                 }
             }
             eprintln!("{bt}");
-            // GLASSBONE_BT_EXCEPTION=<code>: find EXCEPTION_RECORDs with that code on the stack
+            // GLASSBONE_BT_EXCEPTION=<codes>: find EXCEPTION_RECORDs with these codes on the stack
             // and print their ExceptionAddress (who raised it; stack scans are noisy).
             const EXCEPTION_RECORD_ADDRESS_OFF: usize = 0x10;
-            if let Some(code) = bt_exception_code() {
+            for &code in bt_exception_codes() {
                 for k in 0..scan * 2 {
                     let at = cur_rsp + k * 4;
                     if unsafe { *(at as *const u32) } != code || !at.is_multiple_of(8) {

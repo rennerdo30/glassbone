@@ -328,10 +328,26 @@ int gb_ke_init(void)
 
 void gb_ke_begin_unload(void)
 {
+	atomic_set(&gb_ke_unloading, 1);
+	gb_ke_look_again();
+}
+
+/*
+ * A driver's worker that is attached to a program of a session that is gone. dxgkrnl waits like this until a thread of
+ * csrss.exe has switched the display. On a PC csrss.exe ends with the system.
+ */
+static bool ke_nobody_answers(PETHREAD thread)
+{
+	PEPROCESS process = thread && (current->flags & PF_KTHREAD) ? gb_ps_thread_apc_process(thread) : NULL;
+
+	return process && process != gb_ps_system_process() && gb_w32_session_is_silent(gb_ps_process_session_id(process));
+}
+
+void gb_ke_look_again(void)
+{
 	struct gb_ke_waiter *w;
 	unsigned long flags;
 
-	atomic_set(&gb_ke_unloading, 1);
 	spin_lock_irqsave(&gb_ke_lock, flags);
 	list_for_each_entry(w, &gb_ke_active_waiters, active_node) {
 		if (w->mode == KernelMode && w->task)
@@ -832,7 +848,7 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 		if ((mode == KernelMode || (current->flags & PF_KTHREAD)) &&
 		    (atomic_read(&gb_ke_unloading) ||
 		     ((current->flags & PF_KTHREAD) && kthread_should_stop()) ||
-		     gb_w32_current_frame_aborted())) {
+		     gb_w32_current_frame_aborted() || (!has_timeout && ke_nobody_answers(cur_thread)))) {
 			status = STATUS_ALERTED;
 			break;
 		}

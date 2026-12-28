@@ -233,7 +233,16 @@ const BOOT_DRIVERS: &[(&str, &[&str])] = &[
     ("monitor.sys", &[]),
     ("BasicDisplay.sys", &[]),
     ("BasicRender.sys", &[]),
+    // Network interfaces and, in NETIO.SYS, the engine that filters connections
+    ("NDIS.SYS", &["fwpkclnt.sys"]),
 ];
+
+/// Libraries for tcpip.sys, whose place glassbone.ko has: nothing else that is loaded here imports them.
+const LIBRARIES: &[&str] = &["fwpkclnt.sys"];
+
+fn is_library(name: &str) -> bool {
+    LIBRARIES.iter().any(|l| l.eq_ignore_ascii_case(name))
+}
 
 pub fn driver_state(d: &GbDriverInfo) -> &'static str {
     if d.flags & GB_DRIVER_INIT_FAILED != 0 {
@@ -410,7 +419,7 @@ fn load_group(
                 // DllInitialize, as MmLoadSystemImage does; run-time loaded ones nothing.
                 flags: if name.eq_ignore_ascii_case(&root) {
                     GB_IMAGE_CALL_DRIVER_ENTRY
-                } else if runtime_loaded.contains(&name.to_ascii_lowercase()) {
+                } else if runtime_loaded.contains(&name.to_ascii_lowercase()) && !is_library(name) {
                     0
                 } else {
                     GB_IMAGE_CALL_DLL_INITIALIZE

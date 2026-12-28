@@ -8,6 +8,7 @@
 #include <linux/kernel.h>
 #include <linux/string.h>
 
+#include "nt_driver_load.h"
 #include "nt_services.h"
 #include "nt_cm.h"
 #include "nt_file.h"
@@ -275,6 +276,8 @@ static const struct gb_service gb_services[] = {
 	{ "NtSetSystemEnvironmentValueEx", gb_svc_NtSetSystemEnvironmentValueEx },
 	{ "NtEnumerateSystemEnvironmentValuesEx", gb_svc_NtEnumerateSystemEnvironmentValuesEx },
 	{ "NtDisplayString", gb_svc_NtDisplayString },
+	{ "NtLoadDriver",               gb_svc_NtLoadDriver },
+	{ "NtUnloadDriver",             gb_svc_NtUnloadDriver },
 	{ "NtDrawText", gb_svc_NtDisplayString },
 	{ "NtNotifyChangeDirectoryFile", gb_svc_NtNotifyChangeDirectoryFile, .file_io = true },
 	{ "NtNotifyChangeDirectoryFileEx", gb_svc_NtNotifyChangeDirectoryFileEx, .file_io = true },

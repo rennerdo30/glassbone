@@ -281,6 +281,7 @@ struct gb_file {
 	PDEVICE_OBJECT held_device;       /* independent of the driver-visible FILE_OBJECT */
 	struct hlist_node driver_pin;     /* spans CREATE, all File references and final CLOSE */
 	IO_SECURITY_CONTEXT device_security;
+	struct gb_access_state *device_access; /* who opened it, for the driver's own checks */
 	ULONG create_options;
 	USHORT create_attributes, create_share;
 	atomic_t cleanup_started;
@@ -2133,6 +2134,17 @@ static bool gb_file_nt_to_linux(HANDLE root_h, const char *nt_path,
 	return out[0] == '/';
 }
 
+struct file *gb_file_open_for_kernel(const char *nt_path)
+{
+	char *linux_path = kmalloc(PATH_MAX, GFP_KERNEL);
+	struct file *f = ERR_PTR(linux_path ? -ENOENT : -ENOMEM);
+
+	if (linux_path && gb_file_nt_to_linux(NULL, nt_path, false, false, linux_path, PATH_MAX, NULL, 0))
+		f = filp_open(linux_path, O_RDONLY | O_LARGEFILE, 0);
+	kfree(linux_path);
+	return f;
+}
+
 /* A trailing backslash asks for a folder: "file.txt\" is STATUS_NOT_A_DIRECTORY on Windows 11. */
 static bool gb_file_names_directory(const char *nt_path)
 {
@@ -2765,6 +2777,11 @@ static void gb_file_delete(PVOID obj)
 		filp_close(f->filp, NULL);
 		f->filp = NULL;
 	}
+	if (f->device_access) {
+		gb_se_end_access(f->device_access);
+		kfree(f->device_access);
+		f->device_access = NULL;
+	}
 	kfree(f->linux_path);
 	kfree(f->nt_name);
 	kfree(f->nt_name_w);
@@ -2839,6 +2856,15 @@ NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, ACCESS_MASK
 	f->fo.type = 5;
 	f->fo.size = sizeof(f->fo);
 	f->granted_access = gb_ob_map_object_access(obj, access);
+	f->device_access = kzalloc(sizeof(*f->device_access), GFP_KERNEL);
+	st = f->device_access ? gb_se_begin_access(f->device_access, f->granted_access, 0) : STATUS_INSUFFICIENT_RESOURCES;
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(obj);
+		return st;
+	}
+	f->device_access->previously_granted_access = f->granted_access;
+	f->device_access->remaining_desired_access = 0;
+	f->device_security.AccessState = f->device_access;
 	f->device_security.DesiredAccess = f->granted_access;
 	f->device_security.FullCreateOptions = options;
 	f->create_options = (disposition << 24) | (options & 0xffffffU);
@@ -9480,6 +9506,8 @@ struct gb_io_request {
 	u64 info;
 	u64 handle;
 	struct list_head parked; /* gb_parked_requests */
+	struct hlist_node of_thread; /* gb_thread_requests */
+	bool thread_gone;
 	unsigned int (*cancel)(PVOID file, gb_lock_match_fn match, void *arg);
 	/* What the end of the wait has to tell, and to whom */
 	struct mm_struct *mm;
@@ -9502,8 +9530,16 @@ struct gb_io_request {
 static LIST_HEAD(gb_parked_requests);
 static DEFINE_SPINLOCK(gb_parked_lock);
 
+/* The requests that end with their thread, by its object */
+static DEFINE_HASHTABLE(gb_thread_requests, 8);
+static DEFINE_SPINLOCK(gb_thread_requests_lock);
+
 static void gb_io_request_free(struct gb_io_request *r)
 {
+	spin_lock(&gb_thread_requests_lock);
+	if (!hlist_unhashed(&r->of_thread))
+		hash_del(&r->of_thread);
+	spin_unlock(&gb_thread_requests_lock);
 	if (r->socket)
 		gb_afd_release_request(&r->afd);
 	if (r->event)
@@ -9638,6 +9674,38 @@ static unsigned int gb_file_cancel_locks(struct gb_file *f, PETHREAD thread, u64
 	return gb_lock_cancel(f, gb_io_request_matches, &arg);
 }
 
+/*
+ * A thread that ends takes its requests along: they are cancelled, and their status is written while it is still there.
+ * Those without an event whose end goes to a completion port are not the thread's. Any thread of a pool can send them.
+ */
+void gb_file_thread_ends(PETHREAD thread)
+{
+	struct gb_io_cancel_arg arg = { .thread = thread };
+	struct gb_io_request *r, *next;
+	unsigned int (*cancel)(PVOID file, gb_lock_match_fn match, void *arg);
+	PVOID file;
+
+	do {
+		file = NULL;
+		spin_lock(&gb_thread_requests_lock);
+		hash_for_each_possible(gb_thread_requests, r, of_thread, (unsigned long)thread) {
+			if (r->thread != thread || r->thread_gone)
+				continue;
+			file = r->file;
+			cancel = r->cancel;
+			gb_ob_reference(file);
+			hash_for_each_possible(gb_thread_requests, next, of_thread, (unsigned long)thread)
+				next->thread_gone |= next->thread == thread && next->file == file;
+			break;
+		}
+		spin_unlock(&gb_thread_requests_lock);
+		if (file) {
+			cancel(file, gb_io_request_matches, &arg);
+			gb_ob_dereference(file);
+		}
+	} while (file);
+}
+
 /* A thread that ended does not come back for its request. */
 static void gb_parked_requests_sweep(void)
 {
@@ -9747,6 +9815,11 @@ static NTSTATUS gb_waiting_request(struct gb_file *f, const u64 *a,
 	}
 	gb_ke_reset_event(&f->fo.event);
 	r->to_port = !r->synchronous && a[3] && !(a[1] & 1ULL);
+	if (r->thread && !r->synchronous && !(r->to_port && READ_ONCE(f->iocp_obj) && !r->event)) {
+		spin_lock(&gb_thread_requests_lock);
+		hash_add(gb_thread_requests, &r->of_thread, (unsigned long)r->thread);
+		spin_unlock(&gb_thread_requests_lock);
+	}
 	*out = r;
 	return STATUS_SUCCESS;
 }
@@ -9935,7 +10008,7 @@ static NTSTATUS gb_file_watch_folder(const u64 *a, u32 form)
 	sync = f->sync_io;
 	st = gb_waiting_request(f, a, gb_folder_request_cancel, &r);
 	if (NT_SUCCESS(st)) {
-		r->folder = (struct gb_folder_request){ .mm = r->mm, .task = r->task, .buffer = a[5], .room = room,
+		r->folder = (struct gb_folder_request){ .mm = r->mm, .buffer = a[5], .room = room,
 							.form = form, .done = gb_io_request_folder_done };
 		st = gb_folder_watch_ask(&f->watch, &folder, filter, (u8)a[8] != 0, &r->folder);
 		if (st == STATUS_PENDING)

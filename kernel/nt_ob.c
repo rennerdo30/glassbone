@@ -4010,6 +4010,30 @@ static NTSTATUS gb_ob_query_types(u8 __user *ubuf, u32 ulen, u32 __user *uret)
 	return st;
 }
 
+/*
+ * A buffer that has no room for the name. For a file the name comes from its driver, which gives what fits, but not less
+ * than the device. A program that asks for the size this way counts on the other status.
+ */
+static NTSTATUS gb_ob_cut_name(PVOID object, const WCHAR *name, u32 bytes, u8 __user *to, u32 room)
+{
+	UNICODE_STRING cut = { 0 };
+	u32 device = 0, parts = 0;
+
+	if (gb_ob_type_of(object) != gb_io_file_object_type || room < sizeof(cut))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	/* \Device\<name>, then the path on it */
+	while (device < bytes / sizeof(WCHAR) && (name[device] != '\\' || ++parts < 3))
+		device++;
+	device *= sizeof(WCHAR);
+	if (room < sizeof(cut) + sizeof(WCHAR) + device || device == bytes)
+		return STATUS_BUFFER_OVERFLOW;
+	cut.Length = (USHORT)round_down(room - sizeof(cut) - sizeof(WCHAR), sizeof(WCHAR));
+	cut.MaximumLength = cut.Length + sizeof(WCHAR);
+	cut.Buffer = (WCHAR __force *)(to + sizeof(cut));
+	return copy_to_user(to, &cut, sizeof(cut)) || copy_to_user(to + sizeof(cut), name, cut.Length) ||
+	       clear_user(to + sizeof(cut) + cut.Length, sizeof(WCHAR)) ? STATUS_ACCESS_VIOLATION : STATUS_BUFFER_OVERFLOW;
+}
+
 NTSTATUS gb_svc_NtQueryObject(const u64 *a)
 {
 	u32 info_class = (u32)a[1];
@@ -4082,8 +4106,8 @@ NTSTATUS gb_svc_NtQueryObject(const u64 *a)
 			break;
 		}
 		if (!ubuf || ulen < need) {
+			st = ubuf ? gb_ob_cut_name(object, kname, name_bytes, ubuf, ulen) : STATUS_INFO_LENGTH_MISMATCH;
 			kfree(kname);
-			st = STATUS_INFO_LENGTH_MISMATCH;
 			break;
 		}
 		if (name_bytes > 0) {

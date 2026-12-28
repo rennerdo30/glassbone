@@ -1,0 +1,26 @@
+a file: 00000000, a name 1, needs 2 more than it
+  0 bytes: c0000004, told 0, nothing written 1
+  1 bytes: c0000004, told 0, nothing written 1
+  15 bytes: c0000004, told 0, nothing written 1
+  16 bytes: 80000005, told 0, nothing written 1
+  17 bytes: 80000005, told 0, nothing written 1
+  18 bytes: 80000005, told 0, nothing written 1
+  24 bytes: 80000005, told 0, nothing written 1
+  needed -4 bytes: 80000005, told 0, 4 less of the name, room for 2 more, the same 1, ends 1
+  needed -3 bytes: 80000005, told 0, 4 less of the name, room for 2 more, the same 1, ends 1
+  needed -2 bytes: 80000005, told 0, 2 less of the name, room for 2 more, the same 1, ends 1
+  needed -1 bytes: 80000005, told 0, 2 less of the name, room for 2 more, the same 1, ends 1
+  needed 0 bytes: 00000000, told 0, 0 less of the name, room for 2 more, the same 1, ends 1
+an event without a name: 00000000, a name 0, needs 0 more than it
+  0 bytes: c0000004, told 0, nothing written 1
+  1 bytes: c0000004, told 0, nothing written 1
+  15 bytes: c0000004, told 0, nothing written 1
+  16 bytes: 00000000, told 0, 0 less of the name, room for 0 more, the same 1, ends 1
+  17 bytes: 00000000, told 0, 0 less of the name, room for 0 more, the same 1, ends 1
+  18 bytes: 00000000, told 0, 0 less of the name, room for 0 more, the same 1, ends 1
+  24 bytes: 00000000, told 0, 0 less of the name, room for 0 more, the same 1, ends 1
+  needed -4 bytes: c0000004, told 0, nothing written 1
+  needed -3 bytes: c0000004, told 0, nothing written 1
+  needed -2 bytes: c0000004, told 0, nothing written 1
+  needed -1 bytes: c0000004, told 0, nothing written 1
+  needed 0 bytes: 00000000, told 0, 0 less of the name, room for 0 more, the same 1, ends 1

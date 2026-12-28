@@ -953,12 +953,6 @@ static NTSTATUS NTAPI w32_ObWaitForMultipleObjects(ULONG count, HANDLE *handles,
 	return st;
 }
 
-static NTSTATUS NTAPI w32_ObAssignSecurity(PVOID access_state, PVOID parent_sd, PVOID object,
-					   POBJECT_TYPE obj_type)
-{
-	return STATUS_SUCCESS;
-}
-
 static ULONG NTAPI w32_ObCheckCreateObjectAccess(PVOID dir_obj, ACCESS_MASK create_access,
 						   PVOID access_state, PUNICODE_STRING name,
 						   BOOLEAN lock_held, KPROCESSOR_MODE mode,
@@ -976,19 +970,6 @@ static ULONG NTAPI w32_ObCheckObjectAccess(PVOID object, PVOID access_state,
 	if (access_status)
 		*access_status = STATUS_SUCCESS;
 	return 1;
-}
-
-static NTSTATUS NTAPI w32_ObSetSecurityDescriptorInfo(PVOID object, PULONG sec_info,
-						      PVOID sec_desc, PVOID *obj_sd,
-						      ULONG pool_type, PVOID generic_mapping)
-{
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI w32_ObSetSecurityObjectByPointer(PVOID object, ULONG sec_info,
-						       PVOID sec_desc)
-{
-	return STATUS_SUCCESS;
 }
 
 /* Minimal valid API_SET_NAMESPACE v6 header (0 entries) */
@@ -3322,11 +3303,11 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 
 	/* Ob / Ps / Se */
 	{ "ObWaitForMultipleObjects",            (void *)w32_ObWaitForMultipleObjects },
-	{ "ObAssignSecurity",                    (void *)w32_ObAssignSecurity },
+	{ "ObAssignSecurity",                    (void *)gb_se_assign_to_object },
 	{ "ObCheckCreateObjectAccess",           (void *)w32_ObCheckCreateObjectAccess },
 	{ "ObCheckObjectAccess",                 (void *)w32_ObCheckObjectAccess },
-	{ "ObSetSecurityDescriptorInfo",         (void *)w32_ObSetSecurityDescriptorInfo },
-	{ "ObSetSecurityObjectByPointer",        (void *)w32_ObSetSecurityObjectByPointer },
+	{ "ObSetSecurityDescriptorInfo",         (void *)gb_se_set_info_of_object },
+	{ "ObSetSecurityObjectByPointer",        (void *)gb_se_set_object_sd_for_driver },
 	{ "PsImpersonateClient",                 (void *)w32_PsImpersonateClient },
 	{ "PsQueryCurrentApiSetSchema",          (void *)w32_PsQueryCurrentApiSetSchema },
 	{ "PsQueryProcessAttributesByToken",     (void *)gb_package_token_attributes },

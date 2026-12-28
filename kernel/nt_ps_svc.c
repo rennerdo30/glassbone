@@ -1335,6 +1335,8 @@ static NTSTATUS gb_ps_self_exit(u64 *a, enum gb_ps_exit_request request)
 	u32 action = GB_TERMINATE_RETURN;
 
 	st = gb_ps_terminate_self(request, &status, &action);
+	if (NT_SUCCESS(st) && action == GB_TERMINATE_EXIT_THREAD)
+		gb_file_thread_ends(gb_ps_current_thread());
 	if (NT_SUCCESS(st)) {
 		a[GB_TERMINATE_ACTION_INDEX] = action;
 		a[GB_TERMINATE_STATUS_INDEX] = (u32)status;

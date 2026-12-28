@@ -715,7 +715,7 @@ void gb_pipe_close(struct gb_pipe_end *end)
 	if (!pipe_is_attached(end))
 		goto out;
 	/* This end reads no more: what was written to it is lost. What it wrote can still be read. */
-	pipe_end_readers(pipe_in(end), PIPE_CANCELLED, &over);
+	pipe_end_readers(pipe_in(end), PIPE_BROKEN, &over);
 	pipe_drop_all_data(pipe_in(end), PIPE_BROKEN, &over);
 	pipe_end_readers(pipe_out(end), PIPE_BROKEN, &over);
 	if (i->state == PIPE_CONNECTED)

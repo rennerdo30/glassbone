@@ -16,6 +16,7 @@
 #include <linux/uaccess.h>
 #include "nt_exports.h"
 #include "nt_job.h"
+#include "nt_net_exports.h"
 #include "nt_ke.h"
 #include "nt_ob.h"
 #include "nt_se.h"
@@ -225,6 +226,7 @@ void gb_job_init(struct gb_ps_job *job)
 
 void gb_job_exit(struct gb_ps_job *job)
 {
+	gb_free_properties(job->properties);
 	if (job->wake_channel)
 		(void)gb_wnf_delete_kernel(&job->wake_channel);
 }

@@ -171,7 +171,34 @@ BOOLEAN  gb_se_access_check_kernel(PVOID sd, struct gb_se_subject_context *ctx,
 				   const struct gb_generic_mapping *mapping,
 				   u8 access_mode, u32 *granted_access,
 				   NTSTATUS *access_status);
+/* SeAccessCheckFromState, SeAccessCheckFromStateEx and SeTokenFromAccessInformation */
+struct gb_token_info;
+struct gb_token_stand_in;
+BOOLEAN NTAPI gb_se_check_info(PVOID sd, const struct gb_token_info *primary, const struct gb_token_info *client, u32 desired,
+			       u32 had, PVOID *privileges, const struct gb_generic_mapping *mapping, u8 mode, u32 *granted,
+			       NTSTATUS *status);
+BOOLEAN NTAPI gb_se_check_tokens(PVOID sd, PVOID primary, PVOID client, u32 desired, u32 had, PVOID *privileges,
+				 const struct gb_generic_mapping *mapping, u8 mode, u32 *granted, NTSTATUS *status);
+NTSTATUS NTAPI gb_se_token_from_info(const struct gb_token_info *info, struct gb_token_stand_in *token, ULONG size, PULONG needed);
 u8      *gb_se_build_default_object_sd(u32 *out_len);
+/* ObGetObjectSecurity, ObSetSecurityObjectByPointer, ZwSetSecurityObject and SeSetSecurityDescriptorInfo */
+NTSTATUS NTAPI gb_se_object_sd_for_driver(PVOID object, PVOID *sd, BOOLEAN *allocated);
+NTSTATUS NTAPI gb_se_set_object_sd_for_driver(PVOID object, ULONG info, const void *sd);
+NTSTATUS NTAPI gb_se_set_handle_sd_for_driver(HANDLE h, ULONG info, const void *sd);
+NTSTATUS NTAPI gb_se_duplicate_for_driver(HANDLE from, ACCESS_MASK access, POBJECT_ATTRIBUTES oa, BOOLEAN effective_only, ULONG type,
+					  PHANDLE out); /* ZwDuplicateToken */
+/* SeAssignSecurity, SeAssignSecurityEx, ObAssignSecurity and ObSetSecurityDescriptorInfo */
+NTSTATUS NTAPI gb_se_assign_for_driver(PVOID parent, PVOID wanted, PVOID *sd, BOOLEAN container, struct gb_se_subject_context *who,
+				       const struct gb_generic_mapping *map, ULONG pool_type);
+NTSTATUS NTAPI gb_se_assign_ex_for_driver(PVOID parent, PVOID wanted, PVOID *sd, PVOID type_guid, BOOLEAN container, ULONG inherit_flags,
+					  struct gb_se_subject_context *who, const struct gb_generic_mapping *map, ULONG pool_type);
+NTSTATUS NTAPI gb_se_assign_to_object(struct gb_access_state *state, PVOID parent, PVOID object, POBJECT_TYPE type);
+NTSTATUS gb_se_begin_access(struct gb_access_state *state, ACCESS_MASK desired, u64 sd_ptr);
+void gb_se_end_access(struct gb_access_state *state);
+NTSTATUS NTAPI gb_se_set_info_of_object(PVOID object, const ULONG *info, const void *sd, PVOID *place, ULONG pool_type,
+					const struct gb_generic_mapping *map);
+NTSTATUS NTAPI gb_se_change_sd_for_driver(PVOID object, const ULONG *info, const void *change, PVOID *sd, ULONG pool_type,
+					  const struct gb_generic_mapping *map);
 /* The integrity level that the calling thread acts with */
 u32      gb_se_current_level(void);
 struct gb_se_attrs;
@@ -211,6 +238,7 @@ NTSTATUS gb_se_open_process_token_pid(u32 pid, ACCESS_MASK access, ULONG handle_
 NTSTATUS gb_se_set_process_token_pid(u32 pid, HANDLE token_handle);
 
 /* Thread impersonation / Process primary token setters (invoked by nt_ps_svc.c) */
+NTSTATUS gb_se_impersonate_handle(PETHREAD thread, u64 token);
 NTSTATUS gb_se_set_thread_impersonation_token(PETHREAD thread, u64 info_ptr, u32 len);
 NTSTATUS gb_se_set_process_access_token(PEPROCESS proc, u64 info_ptr, u32 len);
 

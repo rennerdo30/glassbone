@@ -69,6 +69,8 @@ struct gb_ke_thread {
 
 int  gb_ke_init(void);
 void gb_ke_begin_unload(void);
+/* Wakes the waits in kernel mode, so that they check whether they still make sense. */
+void gb_ke_look_again(void);
 bool gb_ke_is_unloading(void);
 void gb_ke_exit(void);
 int  gb_ke_obj_init(void);

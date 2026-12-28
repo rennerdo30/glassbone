@@ -234,17 +234,9 @@ static bool add_to_request(struct gb_folder_request *r, struct change *c)
 	return true;
 }
 
-/* The next one that waits. Windows ends the requests of a thread with the thread. */
 static struct gb_folder_request *next_waiting(struct gb_folder_watch *w)
 {
-	struct gb_folder_request *r, *next;
-
-	list_for_each_entry_safe(r, next, &w->waiting, node) {
-		if (!(READ_ONCE(r->task->flags) & PF_EXITING))
-			return r;
-		request_is_ready(w, r, STATUS_CANCELLED);
-	}
-	return NULL;
+	return list_first_entry_or_null(&w->waiting, struct gb_folder_request, node);
 }
 
 /* Caller holds the watch's lock. The change is taken over. */
@@ -720,6 +712,9 @@ unsigned int gb_folder_watch_cancel(struct gb_folder_watch *w, bool (*match)(str
 		count++;
 	}
 	mutex_unlock(&w->lock);
+	/* A program may free its memory now. It counts on that the status has been written there. */
+	if (count)
+		flush_work(&w->answers);
 	return count;
 }
 
