@@ -171,9 +171,8 @@ of the device's interfaces and its registry key come from it.
 - State: the configuration manager runs on the booted installation; a gbexec process
   running from the same installation sends the system calls for machine and user keys to the
   kernel (`nt_syscalls/kernel_registry.rs`, by path and by the kernel's handle table). lsass,
-  services.exe and the svchost groups run on it. gbexec still serves the root certificates it
-  publishes from the Linux trust store, and the keys of the users that programs without a
-  Windows session run as.
+  services.exe and the svchost groups run on it. gbexec still serves the keys of the users that
+  programs without a Windows session run as.
 - Users' hives and others that are loaded later (`NtLoadKey`): the real profile service loads
   them at logon. Until they are unloaded, their changes are in a log next to the file
   (`NTUSER.DAT.gblog`). Unloading writes a complete new version beside the file

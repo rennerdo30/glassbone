@@ -107,151 +107,6 @@ static NEXT_NT_HANDLE: AtomicU64 = AtomicU64::new(NT_HANDLE_BASE);
 static PEB_ADDRESS: AtomicU64 = AtomicU64::new(0);
 static PEB32_ADDRESS: AtomicU64 = AtomicU64::new(0);
 
-fn sha1_digest(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [
-        0x6745_2301,
-        0xEFCD_AB89,
-        0x98BA_DCFE,
-        0x1032_5476,
-        0xC3D2_E1F0,
-    ];
-    let bit_len = (data.len() as u64) * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    }
-    let mut out = [0u8; 20];
-    for (i, &v) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
-    }
-    out
-}
-
-fn decode_base64_pem_body(body: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(body.len() * 3 / 4);
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for b in body.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => (b - b'A') as u32,
-            b'a'..=b'z' => (b - b'a' + 26) as u32,
-            b'0'..=b'9' => (b - b'0' + 52) as u32,
-            b'+' => 62,
-            b'/' => 63,
-            _ => continue,
-        };
-        acc = (acc << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xFF) as u8);
-        }
-    }
-    out
-}
-
-fn load_linux_root_certs_into_registry(st: &mut NtState) -> usize {
-    let mut pem = String::new();
-    for path in [
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/etc/pki/tls/certs/ca-bundle.crt",
-        "/etc/ssl/cert.pem",
-    ] {
-        if let Ok(s) = std::fs::read_to_string(path)
-            && !s.is_empty()
-        {
-            pem = s;
-            break;
-        }
-    }
-    if pem.is_empty() {
-        return 0;
-    }
-    let base_key =
-        "\\registry\\machine\\software\\microsoft\\systemcertificates\\root\\certificates";
-    let mut count = 0usize;
-    let mut rest = pem.as_str();
-    while let Some(begin) = rest.find("-----BEGIN CERTIFICATE-----") {
-        let after_begin = &rest[begin + 27..];
-        let Some(end) = after_begin.find("-----END CERTIFICATE-----") else {
-            break;
-        };
-        let der = decode_base64_pem_body(&after_begin[..end]);
-        rest = &after_begin[end + 25..];
-        if der.len() < 32 {
-            continue;
-        }
-        let digest = sha1_digest(&der);
-        let mut thumb = String::with_capacity(40);
-        for b in digest {
-            let _ = core::fmt::Write::write_fmt(&mut thumb, format_args!("{b:02X}"));
-        }
-        // Windows CERT_SYSTEM_STORE serialized Blob:
-        // [prop_id=3 (SHA1), reserved=1, len=20, sha1[20]]
-        // [prop_id=32 (CERT_CERT_PROP_ID), reserved=1, len=der.len(), der[..]]
-        let mut blob = Vec::with_capacity(12 + 20 + 12 + der.len());
-        blob.extend_from_slice(&3u32.to_le_bytes());
-        blob.extend_from_slice(&1u32.to_le_bytes());
-        blob.extend_from_slice(&20u32.to_le_bytes());
-        blob.extend_from_slice(&digest);
-        blob.extend_from_slice(&32u32.to_le_bytes());
-        blob.extend_from_slice(&1u32.to_le_bytes());
-        blob.extend_from_slice(&(der.len() as u32).to_le_bytes());
-        blob.extend_from_slice(&der);
-
-        let sub_lower = format!("{base_key}\\{}", thumb.to_ascii_lowercase());
-        st.reg_values
-            .insert((sub_lower, "blob".to_string()), (3, blob)); // REG_BINARY
-        let subs = st.reg_subkeys.entry(base_key.to_string()).or_default();
-        if !subs.iter().any(|s| s.eq_ignore_ascii_case(&thumb)) {
-            subs.push(thumb);
-            count += 1;
-        }
-    }
-    count
-}
-
 /// `\Registry\Machine` (HKLM) in handle-name form.
 const MACHINE_KEY: &str = "\\registry\\machine";
 
@@ -284,7 +139,7 @@ pub fn set_windows_root(root: PathBuf) -> Result<(), String> {
     .iter()
     .filter(|&&b| b)
     .count();
-    let ca_cnt = with_nt(|st| {
+    with_nt(|st| {
         let machine = st.reg_subkeys.entry(MACHINE_KEY.to_string()).or_default();
         for (name, present) in [
             ("SAM", sam.is_some()),
@@ -301,12 +156,11 @@ pub fn set_windows_root(root: PathBuf) -> Result<(), String> {
         st.hive_default = def;
         st.hive_sam = sam;
         st.hive_security = security;
-        load_linux_root_certs_into_registry(st)
     });
     if loaded_cnt > 0 {
         let _ = writeln!(
             std::io::stderr(),
-            "[gbexec-reg] mounted {loaded_cnt} real Windows 11 registry hives (SOFTWARE/SYSTEM/DEFAULT/SAM/SECURITY) + {ca_cnt} Linux Root CAs"
+            "[gbexec-reg] mounted {loaded_cnt} real Windows 11 registry hives (SOFTWARE/SYSTEM/DEFAULT/SAM/SECURITY)"
         );
     }
     if let Ok(mut g) = WINDOWS_ROOT_DIR.lock() {

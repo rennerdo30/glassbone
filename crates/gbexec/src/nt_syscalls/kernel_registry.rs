@@ -3,9 +3,8 @@
 //! When glassbone.ko booted on the installation this process runs from, the machine's and the
 //! users' keys live in the kernel: opens and creates of those paths, and every call on a handle
 //! of the kernel's (its handle table tells), go there. A user's hives are there once the real
-//! profile service has loaded them at logon. Two areas stay with gbexec: the keys of the users
-//! that only exist for programs started without a Windows session, and the root certificates
-//! gbexec publishes from the Linux trust store.
+//! profile service has loaded them at logon. One area stays with gbexec: the keys of the users
+//! that only exist for programs started without a Windows session.
 
 use super::{ObjectAttributes, read_unicode_string};
 use crate::runtime::{kernel_boot_root, kernel_handle_kind, kernel_service, kernel_service_call};
@@ -25,9 +24,6 @@ const USERS: &str = "\\registry\\user";
 const STANDALONE_USERS: [&str; 2] = ["s-1-5-21-0-0-0-1000", "s-1-5-21-1000-1000-1000-1001"];
 /// `<sid>_Classes` holds what `HKEY_CURRENT_USER\Software\Classes` links to.
 const CLASSES_SUFFIX: &str = "_classes";
-/// Below the kernel's keys, but published by gbexec (the Linux trust store).
-const GBEXEC_EXCEPTIONS: [&str; 1] =
-    ["\\registry\\machine\\software\\microsoft\\systemcertificates\\root\\certificates"];
 
 /// A process launched from a Windows installation needs that installation's
 /// mounted machine hives. Never substitute a second, process-local registry.
@@ -79,7 +75,7 @@ fn is_kernel_path(name: &str, standalone: bool) -> bool {
             !STANDALONE_USERS.contains(&user.strip_suffix(CLASSES_SUFFIX).unwrap_or(user))
         };
     }
-    KERNEL_PREFIXES.iter().any(|k| under(p, k)) && !GBEXEC_EXCEPTIONS.iter().any(|e| under(p, e))
+    KERNEL_PREFIXES.iter().any(|k| under(p, k))
 }
 
 /// A handle to a kernel object: opened here, inherited or duplicated into this process.
@@ -294,7 +290,7 @@ mod tests {
             (r"\Registry\MachineX", false),
             (
                 r"\Registry\Machine\Software\Microsoft\SystemCertificates\Root\Certificates\1",
-                false,
+                true,
             ),
             (r"\REGISTRY\USER\.DEFAULT\Environment", true),
             (r"\Registry\User\S-1-5-18_Classes", true),
