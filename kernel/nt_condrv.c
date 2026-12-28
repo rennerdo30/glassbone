@@ -90,6 +90,8 @@ struct con_server {
 	PVOID event;              /* the server sets it while there is input */
 	u64 pid;                  /* of the process that gave it. The program that made the file is another one. */
 	bool gone;
+	u32 users;  /* references and connections. Handles for input and output do not count. */
+	bool alone; /* there were some and the last one is gone, for good */
 	struct gb_se_captured_sd *sd; /* who may attach to it by the number of a program */
 };
 
@@ -118,6 +120,7 @@ struct con_message {
 struct gb_condrv_handle {
 	enum con_kind kind;
 	struct con_server *server; /* referenced; NULL for \Input and \Output */
+	bool counted;		   /* among the users of @server */
 	/* A client's */
 	PVOID event; /* referenced: what a wait on the handle waits for */
 	enum con_type type;
@@ -231,7 +234,7 @@ static bool con_send(struct con_server *s, struct con_message *m)
 
 	m->id = atomic64_inc_return(&con_next_id);
 	mutex_lock(&s->lock);
-	if (s->gone) {
+	if (s->gone || s->alone) {
 		mutex_unlock(&s->lock);
 		return false;
 	}
@@ -392,6 +395,36 @@ static void con_server_ends(struct con_server *s)
 	}
 }
 
+static void con_count(struct gb_condrv_handle *h)
+{
+	mutex_lock(&h->server->lock);
+	h->server->users++;
+	mutex_unlock(&h->server->lock);
+	h->counted = true;
+}
+
+/* conhost.exe ends when its request for the next message says that nobody is left. Messages come first. */
+static void con_uncount(struct gb_condrv_handle *h)
+{
+	struct con_server *s = h->server;
+	struct gb_condrv_request *r, *next;
+	LIST_HEAD(readers);
+
+	if (!h->counted)
+		return;
+	h->counted = false;
+	mutex_lock(&s->lock);
+	if (!--s->users) {
+		s->alone = true;
+		list_splice_init(&s->readers, &readers);
+	}
+	mutex_unlock(&s->lock);
+	list_for_each_entry_safe(r, next, &readers, node) {
+		list_del_init(&r->node);
+		r->done(r, CON_DISCONNECTED, 0);
+	}
+}
+
 /* The event a wait on a console handle waits for, referenced */
 static PVOID con_event(struct con_server *s)
 {
@@ -497,6 +530,8 @@ static NTSTATUS con_read(struct con_server *s, u64 in, u32 in_size, u64 out, u32
 		st = con_hand_over(m, r->mm, out, out_size, info);
 		if (NT_SUCCESS(st))
 			list_move_tail(&m->node, &s->read);
+	} else if (s->alone) {
+		st = CON_DISCONNECTED;
 	} else {
 		r->user = out;
 		r->room = out_size;
@@ -801,6 +836,7 @@ static NTSTATUS con_open_connection(struct gb_condrv_handle *h, const struct gb_
 		h->server = parent->server;
 		kref_get(&h->server->refs);
 	}
+	con_count(h);
 	length = 0;
 	hello = con_attribute(ea, ea_size, "server", &length);
 	/* The one message that has the numbers of Windows for the program and its thread */
@@ -994,6 +1030,7 @@ NTSTATUS gb_condrv_open(struct gb_condrv_handle **out, struct gb_condrv_handle *
 		if (NT_SUCCESS(st)) {
 			h->server = at->server;
 			kref_get(&h->server->refs);
+			con_count(h);
 		}
 		break;
 	case CON_CONNECTION:
@@ -1038,6 +1075,8 @@ void gb_condrv_close(struct gb_condrv_handle *h)
 		h->made = false;
 		con_tell(h->server, CON_CLOSE_OBJECT, 0, h->id);
 	}
+	if (h->server)
+		con_uncount(h);
 }
 
 void gb_condrv_free(struct gb_condrv_handle *h)

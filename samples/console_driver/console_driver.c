@@ -564,6 +564,148 @@ static void signals(uint64_t output)
 	join(j.thread);
 }
 
+/* ---- The end of a console: the request for the next message stays open meanwhile. ---- */
+
+#define TIMEOUT 0x102U
+
+static struct message g_coming;
+static struct iosb g_coming_io;
+static int g_asked;
+
+static void look(const char *what)
+{
+	static const char *const names[] = { "nothing", "connect", "disconnect", "create", "close", "write", "read", "user", "flush" };
+	int64_t patience = -2000000; /* 0.2 s */
+	uint32_t st = PENDING;
+
+	if (!g_asked) {
+		memset(&g_coming, 0, sizeof(g_coming));
+		memset(&g_coming_io, 0, sizeof(g_coming_io));
+		st = CALL("NtDeviceIoControlFile", g_server, 0, 0, 0, PTR(&g_coming_io), READ_IO, g_answer.id ? PTR(&g_answer) : 0,
+			  g_answer.id ? sizeof(g_answer) : 0, PTR(&g_coming), sizeof(g_coming));
+		g_answer.id = 0;
+		g_asked = 1;
+	}
+	if (st == PENDING) {
+		if (CALL("NtWaitForSingleObject", g_server, 0, PTR(&patience)) == TIMEOUT) {
+			say("%s: the server waits", what);
+			return;
+		}
+		st = (uint32_t)g_coming_io.status;
+	}
+	g_asked = 0;
+	say("%s: server: %08x %s", what, st, st ? "" : names[g_coming.function < 9 ? g_coming.function : 0]);
+	if (!st)
+		answer(&g_coming, 0, 0, NULL, 0);
+}
+
+static uint64_t new_server(uint64_t event)
+{
+	uint64_t reference;
+
+	open_(&g_server, 0, "\\Device\\ConDrv\\Server", 0x10000000U, 0, NULL, 0);
+	ask(g_server, SET_SERVER_INFO, &event, 8, NULL, 0, NULL);
+	open_(&reference, g_server, "\\Reference", RW, SYNCHRONOUS, NULL, 0);
+	g_asked = 0;
+	g_answer.id = 0;
+	return reference;
+}
+
+static uint64_t connect_to(uint64_t reference, const char *what)
+{
+	struct job j = { .what = OPEN, .h = reference, .name = "\\Connect", .access = RW, .data = &g_hello, .size = sizeof(g_hello) };
+	const uint64_t ids[3] = { 0x77, 0x88, 0x99 };
+
+	j.thread = spawn(&j);
+	look(what);
+	if (g_answer.id) {
+		answer(&g_coming, 0, sizeof(ids), ids, sizeof(ids));
+		complete();
+	}
+	join(j.thread);
+	say("%s: %08x", what, j.st);
+	return j.st ? 0 : j.h;
+}
+
+static void ends(uint64_t event)
+{
+	uint64_t reference, first, second, output;
+
+	open_(&g_server, 0, "\\Device\\ConDrv\\Server", 0x10000000U, 0, NULL, 0);
+	look("a new server");
+	open_(&reference, g_server, "\\Reference", RW, SYNCHRONOUS, NULL, 0);
+	look("it gets a reference");
+	CALL("NtClose", reference);
+	look("and loses it");
+	CALL("NtClose", g_server);
+
+	reference = new_server(event);
+	look("a server with a reference");
+	CALL("NtClose", reference);
+	look("without it");
+	look("and again");
+	say("another reference: %08x", open_(&reference, g_server, "\\Reference", RW, SYNCHRONOUS, NULL, 0));
+	if (reference) {
+		look("with another reference");
+		first = connect_to(reference, "a connection through it");
+		if (first)
+			CALL("NtClose", first);
+		CALL("NtClose", reference);
+	}
+	CALL("NtClose", g_server);
+
+	reference = new_server(event);
+	first = connect_to(reference, "the first program");
+	CALL("NtClose", first);
+	look("it goes, the reference stays");
+	look("then");
+	second = connect_to(reference, "the second program");
+	CALL("NtClose", reference);
+	look("the reference goes");
+	CALL("NtClose", second);
+	look("the program goes, too");
+	look("nobody is left");
+	look("and again");
+	CALL("NtClose", g_server);
+
+	reference = new_server(event);
+	first = connect_to(reference, "one program");
+	second = connect_to(reference, "another program");
+	CALL("NtClose", reference);
+	*own_console() = first;
+	say("\\Output: %08x", open_(&output, 0, "\\Device\\ConDrv\\Output", RW, SYNCHRONOUS, NULL, 0));
+	*own_console() = 0;
+	CALL("NtClose", first);
+	look("one goes");
+	look("the other stays");
+	CALL("NtClose", second);
+	look("the other goes");
+	look("only \\Output is left");
+	CALL("NtClose", output);
+	look("nothing is left");
+	CALL("NtClose", g_server);
+
+	reference = new_server(event);
+	first = connect_to(reference, "a program with an object");
+	CALL("NtClose", reference);
+	{
+		struct job j = { .what = OPEN, .h = first, .name = "\\Output", .access = RW };
+
+		j.thread = spawn(&j);
+		look("it makes an object");
+		complete();
+		join(j.thread);
+		say("the object: %08x", j.st);
+		CALL("NtClose", first);
+		look("the connection goes");
+		look("the object is left");
+		CALL("NtClose", j.h);
+		look("the object goes");
+		look("nobody has it");
+	}
+	CALL("NtClose", g_server);
+}
+
 int main(int argc, char **argv)
 {
 	static const char *const objects[] = { "\\CurrentIn", "\\CurrentOut", "\\ScreenBuffer", "\\Console" };
@@ -665,6 +807,7 @@ int main(int argc, char **argv)
 	CALL("NtClose", input);
 	CALL("NtClose", output);
 	CALL("NtClose", reference);
+	ends(event);
 	CALL("NtClose", event);
 	if (!g_expected)
 		return 0;

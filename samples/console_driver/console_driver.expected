@@ -142,3 +142,41 @@ another connection: 00000000, info 0
 the last write: server: 00000000, 44 bytes: write object 333 in 4 out 0 [6c617374]
 the last write: c00000b0
 a write after it: c00000b0
+a new server: the server waits
+it gets a reference: the server waits
+and loses it: server: c00000b0 
+a server with a reference: the server waits
+without it: server: c00000b0 
+and again: server: c00000b0 
+another reference: 00000000
+with another reference: server: c00000b0 
+a connection through it: server: c00000b0 
+a connection through it: c00000b0
+the first program: server: 00000000 connect
+the first program: 00000000
+it goes, the reference stays: server: 00000000 disconnect
+then: the server waits
+the second program: server: 00000000 connect
+the second program: 00000000
+the reference goes: the server waits
+the program goes, too: server: 00000000 disconnect
+nobody is left: server: c00000b0 
+and again: server: c00000b0 
+one program: server: 00000000 connect
+one program: 00000000
+another program: server: 00000000 connect
+another program: 00000000
+\Output: 00000000
+one goes: server: 00000000 disconnect
+the other stays: the server waits
+the other goes: server: 00000000 disconnect
+only \Output is left: server: c00000b0 
+nothing is left: server: c00000b0 
+a program with an object: server: 00000000 connect
+a program with an object: 00000000
+it makes an object: the server waits
+the object: 00000000
+the connection goes: server: 00000000 disconnect
+the object is left: server: c00000b0 
+the object goes: server: c00000b0 
+nobody has it: server: c00000b0 
