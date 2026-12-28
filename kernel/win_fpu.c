@@ -36,6 +36,7 @@
 #include "nt_ps.h"
 #include "nt_ex_lock.h"
 #include "nt_worker.h"
+#include "nt_ke_dpc.h"
 
 /* XSAVE components saved for Windows code: x87, SSE, AVX */
 #define GB_WFPU_XFEATURES 0x7ULL
@@ -293,6 +294,7 @@ void gb_wfpu_unwind_current(void)
 	t = gb_ps_current_wfpu();
 	/* PsTerminateSystemThread exits the entire stack without returning. */
 	gb_locks_abandon(0);
+	gb_irql_reset();
 	gb_driver_scope_unwind(NULL);
 	gb_ke_unwind_attachments(0);
 	if (!t || !t->depth)

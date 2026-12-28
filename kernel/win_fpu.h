@@ -22,6 +22,7 @@
 
 /* Per-thread context, embedded in the thread object (nt_ps.c) */
 struct gb_bc_trap;
+struct gb_processor;
 
 /* The locks that a driver has on this thread, see nt_ex_lock.h */
 #define GB_LOCKS_INSIDE 16U /* more of them are rare and get memory of their own */
@@ -36,6 +37,10 @@ struct gb_wfpu_thread {
 	struct gb_bc_trap       *guard;  /* innermost guarded call on this Linux task */
 	unsigned int            depth;   /* nesting of Windows calls in task context */
 	void                    *stack;  /* own stack for driver calls, or NULL */
+	u8                      irql;    /* these four: nt_ke_dpc.c */
+	bool                    move_later; /* to its new processors, when it is below DISPATCH_LEVEL */
+	u64                     affinity;   /* that a driver has set, or 0 */
+	struct gb_processor     *processor; /* that it has for itself, at DISPATCH_LEVEL */
 	u32                     locks;   /* places in use, some of them empty */
 	u32                     more_room;
 	struct gb_held_lock     *more;

@@ -485,8 +485,6 @@ static ULONG NTAPI nt_IoGetRequestorProcessId(PIRP irp)
 }
 
 /* IRP Allocation, Reuse, Cancellation & Dispatch */
-DEFINE_SPINLOCK(gb_cancel_spinlock);
-
 static PIRP NTAPI nt_IoAllocateIrp(CCHAR stack_size, BOOLEAN charge_quota)
 {
 	size_t total_sz;

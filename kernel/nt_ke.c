@@ -24,19 +24,12 @@
 #include <linux/list.h>
 
 #include "nt_ke.h"
+#include "nt_ke_dpc.h"
 #include "nt_iocp.h"
 #include "nt_ps.h"
 #include "nt_win32k_exports.h"
 #include "driver_host.h"
 #include "nt_worker.h"
-
-struct gb_ke_io_apc {
-	struct list_head node;
-	PVOID            routine;
-	PVOID            ctx;
-	PIO_STATUS_BLOCK iosb;
-	struct gb_driver_activity *activity;
-};
 
 /* 100 ns intervals between 1601-01-01 (NT epoch) and 1970-01-01 (Unix epoch) */
 #define GB_KE_NT_EPOCH_BIAS_100NS 116444736000000000ULL
@@ -70,7 +63,7 @@ struct gb_ke_waiter {
 	struct gb_ke_wait_block *blocks;
 };
 
-static DEFINE_SPINLOCK(gb_ke_lock);
+DEFINE_SPINLOCK(gb_ke_lock);
 static LIST_HEAD(gb_ke_active_waiters);
 static atomic_t gb_ke_unloading = ATOMIC_INIT(0);
 
@@ -374,7 +367,8 @@ void gb_ke_thread_init(struct gb_ke_thread *kt)
 	ke_list_init(&kt->mutants);
 	kt->waiter = NULL;
 	kt->iocp_wait_task = NULL;
-	INIT_LIST_HEAD(&kt->io_apcs);
+	ke_list_init(&kt->kernel_apcs);
+	kt->normal_apc = false;
 	INIT_LIST_HEAD(&kt->user_apcs);
 	kt->apcs_closed = false;
 	kt->user_apc_pending = false;
@@ -761,8 +755,7 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 	cur_thread = gb_ps_current_thread();
 	kt = cur_thread ? gb_ps_thread_ke(cur_thread) : NULL;
 
-	if (kt && gb_ke_has_io_apcs(cur_thread))
-		gb_ke_drain_io_apcs();
+	gb_ke_apc_point();
 
 	if (count > GB_KE_INLINE_BLOCKS) {
 		blocks = kmalloc_array(count, sizeof(*blocks), GFP_KERNEL);
@@ -873,10 +866,10 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 		set_current_state(ke_wait_state(mode, alertable));
 		if (ke_cut_short_locked(cur_thread, kt, mode, alertable, !has_timeout, &status))
 			break;
-		if (kt && !list_empty(&kt->io_apcs)) {
+		if (kt && gb_ke_kernel_apc_ready_locked(kt, cur_thread) && gb_irql() < APC_LEVEL) {
 			__set_current_state(TASK_RUNNING);
 			spin_unlock_irqrestore(&gb_ke_lock, flags);
-			gb_ke_drain_io_apcs();
+			gb_ke_run_kernel_apcs();
 			spin_lock_irqsave(&gb_ke_lock, flags);
 			continue;
 		}
@@ -947,10 +940,10 @@ NTSTATUS gb_ke_delay(KPROCESSOR_MODE mode, bool alertable, s64 interval)
 		set_current_state(ke_wait_state(mode, alertable));
 		if (ke_cut_short_locked(cur_thread, kt, mode, alertable, false, &status))
 			break;
-		if (kt && !list_empty(&kt->io_apcs)) {
+		if (kt && gb_ke_kernel_apc_ready_locked(kt, cur_thread) && gb_irql() < APC_LEVEL) {
 			__set_current_state(TASK_RUNNING);
 			spin_unlock_irqrestore(&gb_ke_lock, flags);
-			gb_ke_drain_io_apcs();
+			gb_ke_run_kernel_apcs();
 			spin_lock_irqsave(&gb_ke_lock, flags);
 			continue;
 		}
@@ -1010,81 +1003,15 @@ NTSTATUS gb_ke_wait_alert_by_id(const s64 *timeout)
 	return rc ? STATUS_KERNEL_APC : STATUS_TIMEOUT;
 }
 
-bool gb_ke_insert_user_apc(PETHREAD thread, struct gb_ke_user_apc *apc, u64 arg1, u64 arg2)
+bool gb_ke_wake_for_apc_locked(struct gb_ke_thread *kt, bool user)
 {
-	struct gb_ke_thread *kt = gb_ps_thread_ke(thread);
-	unsigned long flags;
-	bool queued = false;
+	const struct gb_ke_waiter *w = kt->waiter;
 
-	if (!kt)
-		return false;
-	spin_lock_irqsave(&gb_ke_lock, flags);
-	if (!kt->apcs_closed && list_empty(&apc->node)) {
-		struct list_head *before = &kt->user_apcs;
-
-		if (apc->special) {
-			struct gb_ke_user_apc *other;
-
-			list_for_each_entry(other, &kt->user_apcs, node) {
-				if (!other->special) {
-					before = &other->node;
-					break;
-				}
-			}
-		}
-		apc->args[0] = arg1;
-		apc->args[1] = arg2;
-		list_add_tail(&apc->node, before);
-		if (kt->waiter && kt->waiter->alertable && kt->waiter->mode == UserMode)
-			wake_up_process(kt->waiter->task);
-		if (kt->iocp_wait_task)
-			wake_up_process(kt->iocp_wait_task);
-		queued = true;
-	}
-	spin_unlock_irqrestore(&gb_ke_lock, flags);
-	return queued;
-}
-
-void gb_ke_remove_user_apc(struct gb_ke_user_apc *apc)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&gb_ke_lock, flags);
-	list_del_init(&apc->node);
-	spin_unlock_irqrestore(&gb_ke_lock, flags);
-}
-
-NTSTATUS gb_ke_queue_user_apc(PETHREAD thread, u64 routine, u64 context, u64 arg1, u64 arg2,
-			      bool special)
-{
-	struct gb_ke_user_apc *apc = kmalloc(sizeof(*apc), GFP_ATOMIC);
-
-	if (!apc)
-		return STATUS_INSUFFICIENT_RESOURCES;
-	INIT_LIST_HEAD(&apc->node);
-	apc->routine = routine;
-	apc->context = context;
-	apc->special = special;
-	apc->owned = true;
-	if (!gb_ke_insert_user_apc(thread, apc, arg1, arg2)) {
-		kfree(apc);
-		return STATUS_UNSUCCESSFUL;
-	}
-	return STATUS_SUCCESS;
-}
-
-bool gb_ke_has_user_apcs(PETHREAD thread)
-{
-	struct gb_ke_thread *kt = gb_ps_thread_ke(thread);
-	unsigned long flags;
-	bool has;
-
-	if (!kt)
-		return false;
-	spin_lock_irqsave(&gb_ke_lock, flags);
-	has = !list_empty(&kt->user_apcs);
-	spin_unlock_irqrestore(&gb_ke_lock, flags);
-	return has;
+	if (w && (!user || (w->alertable && w->mode == UserMode)))
+		wake_up_process(w->task);
+	if (kt->iocp_wait_task)
+		wake_up_process(kt->iocp_wait_task);
+	return w || kt->iocp_wait_task;
 }
 
 bool gb_ke_test_alert(void)
@@ -1097,153 +1024,6 @@ bool gb_ke_test_alert(void)
 	alerted = ke_alerted_locked(kt, UserMode, true);
 	spin_unlock_irqrestore(&gb_ke_lock, flags);
 	return alerted;
-}
-
-static bool ke_user_apc_due_locked(const struct gb_ke_thread *kt)
-{
-	return !list_empty(&kt->user_apcs) &&
-	       (kt->user_apc_pending ||
-		list_first_entry(&kt->user_apcs, struct gb_ke_user_apc, node)->special);
-}
-
-bool gb_ke_user_apc_due(void)
-{
-	struct gb_ke_thread *kt = gb_ps_thread_ke(gb_ps_current_thread());
-	unsigned long flags;
-	bool due;
-
-	/* Only this thread takes its APCs, so an empty list needs no lock. */
-	if (!kt || list_empty_careful(&kt->user_apcs))
-		return false;
-	spin_lock_irqsave(&gb_ke_lock, flags);
-	due = ke_user_apc_due_locked(kt);
-	spin_unlock_irqrestore(&gb_ke_lock, flags);
-	return due;
-}
-
-bool gb_ke_take_user_apc(struct gb_ke_user_apc *out)
-{
-	struct gb_ke_thread *kt = gb_ps_thread_ke(gb_ps_current_thread());
-	struct gb_ke_user_apc *apc = NULL;
-	unsigned long flags;
-
-	if (!kt)
-		return false;
-	spin_lock_irqsave(&gb_ke_lock, flags);
-	if (ke_user_apc_due_locked(kt)) {
-		apc = list_first_entry(&kt->user_apcs, struct gb_ke_user_apc, node);
-		list_del_init(&apc->node);
-		*out = *apc;
-		if (!apc->owned)
-			apc = NULL;
-	} else {
-		out = NULL;
-	}
-	if (!out || !out->special)
-		kt->user_apc_pending = false;
-	spin_unlock_irqrestore(&gb_ke_lock, flags);
-	kfree(apc);
-	return out != NULL;
-}
-
-void gb_ke_queue_io_apc(PETHREAD thread, PVOID routine, PVOID ctx,
-			PIO_STATUS_BLOCK iosb, struct gb_driver_activity *activity)
-{
-	struct gb_ke_thread *kt;
-	struct gb_ke_io_apc *apc;
-	unsigned long flags;
-
-	if (!thread || !routine)
-		return;
-	kt = gb_ps_thread_ke(thread);
-	if (!kt)
-		return;
-	apc = kmalloc(sizeof(*apc), GFP_ATOMIC);
-	if (!apc)
-		return;
-	apc->routine = routine;
-	apc->ctx = ctx;
-	apc->iosb = iosb;
-	apc->activity = activity;
-
-	spin_lock_irqsave(&gb_ke_lock, flags);
-	if (kt->apcs_closed) {
-		spin_unlock_irqrestore(&gb_ke_lock, flags);
-		kfree(apc);
-		return;
-	}
-	gb_driver_activity_reference(activity);
-	if (!kt->io_apcs.next)
-		INIT_LIST_HEAD(&kt->io_apcs);
-	list_add_tail(&apc->node, &kt->io_apcs);
-	if (kt->waiter && kt->waiter->task)
-		wake_up_process(kt->waiter->task);
-	if (kt->iocp_wait_task)
-		wake_up_process(kt->iocp_wait_task);
-	spin_unlock_irqrestore(&gb_ke_lock, flags);
-}
-
-bool gb_ke_has_io_apcs(PETHREAD thread)
-{
-	struct gb_ke_thread *kt = thread ? gb_ps_thread_ke(thread) : NULL;
-	unsigned long flags;
-	bool has = false;
-
-	if (!kt)
-		return false;
-	spin_lock_irqsave(&gb_ke_lock, flags);
-	if (kt->io_apcs.next)
-		has = !list_empty(&kt->io_apcs);
-	spin_unlock_irqrestore(&gb_ke_lock, flags);
-	return has;
-}
-
-/* Completion already published the IOSB before signalling. The callback owns the image hold until return or guarded unwind. */
-static void ke_run_io_apc(void *arg)
-{
-	struct gb_ke_io_apc *apc = arg;
-	PVOID routine = apc->routine, ctx = apc->ctx, iosb = apc->iosb;
-	struct gb_driver_scope scope;
-	const bool entered = gb_driver_activity_enter(&scope, apc->activity);
-
-	kfree(apc);
-	if (!entered)
-		return;
-	gb_win64_call4(routine, (u64)(uintptr_t)ctx, (u64)(uintptr_t)iosb, 0, 0);
-	gb_driver_scope_leave(&scope);
-}
-
-bool gb_ke_drain_io_apcs(void)
-{
-	PETHREAD cur = gb_ps_current_thread();
-	struct gb_ke_thread *kt = cur ? gb_ps_thread_ke(cur) : NULL;
-	struct gb_ke_io_apc *apc;
-	unsigned long flags;
-	unsigned int remaining = 0;
-	bool ran = false;
-
-	if (!kt)
-		return false;
-	spin_lock_irqsave(&gb_ke_lock, flags);
-	/* Never move a batch of pinned callbacks onto an unwindable stack.
-	 * Retain the original batch limit so recursive submissions cannot
-	 * keep a wait in this loop forever.
-	 */
-	if (kt->io_apcs.next)
-		list_for_each_entry(apc, &kt->io_apcs, node)
-			remaining++;
-	while (remaining && !list_empty(&kt->io_apcs)) {
-		remaining--;
-		apc = list_first_entry(&kt->io_apcs, struct gb_ke_io_apc, node);
-		list_del(&apc->node);
-		spin_unlock_irqrestore(&gb_ke_lock, flags);
-
-		gb_on_worker(ke_run_io_apc, apc);
-		ran = true;
-		spin_lock_irqsave(&gb_ke_lock, flags);
-	}
-	spin_unlock_irqrestore(&gb_ke_lock, flags);
-	return ran;
 }
 
 void gb_ke_set_iocp_wait_task(PETHREAD thread, struct task_struct *task)
@@ -1260,31 +1040,14 @@ void gb_ke_set_iocp_wait_task(PETHREAD thread, struct task_struct *task)
 
 void gb_ke_thread_exited(PETHREAD thread)
 {
-	struct gb_ke_thread *kt;
-	LIST_HEAD(drop_apcs);
-	LIST_HEAD(drop_user_apcs);
-	struct gb_ke_io_apc *apc, *tmp;
-	struct gb_ke_user_apc *user_apc, *next;
+	struct gb_ke_thread *kt = thread ? gb_ps_thread_ke(thread) : NULL;
 	unsigned long flags;
 
-	if (!thread)
-		return;
-	kt = gb_ps_thread_ke(thread);
 	if (!kt)
 		return;
-
+	gb_ke_close_apcs(kt);
 	spin_lock_irqsave(&gb_ke_lock, flags);
 	kt->iocp_wait_task = NULL;
-	kt->apcs_closed = true;
-	if (kt->io_apcs.next && !list_empty(&kt->io_apcs))
-		list_splice_tail_init(&kt->io_apcs, &drop_apcs);
-	kt->user_apc_pending = false;
-	list_for_each_entry_safe(user_apc, next, &kt->user_apcs, node) {
-		if (user_apc->owned)
-			list_move_tail(&user_apc->node, &drop_user_apcs);
-		else
-			list_del_init(&user_apc->node);
-	}
 	while (!ke_list_empty(&kt->mutants)) {
 		LIST_ENTRY *e = kt->mutants.Flink;
 		PKMUTANT m = container_of(e, KMUTANT, MutantListEntry);
@@ -1296,12 +1059,5 @@ void gb_ke_thread_exited(PETHREAD thread)
 		ke_satisfy_waiters_locked(&m->Header);
 	}
 	spin_unlock_irqrestore(&gb_ke_lock, flags);
-
-	list_for_each_entry_safe(apc, tmp, &drop_apcs, node) {
-		list_del(&apc->node);
-		gb_driver_activity_put(apc->activity);
-		kfree(apc);
-	}
-	list_for_each_entry_safe(user_apc, next, &drop_user_apcs, node)
-		kfree(user_apc);
 }
+

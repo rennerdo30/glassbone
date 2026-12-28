@@ -18,6 +18,7 @@
 #include "nt_exports.h"
 #include "nt_ex_lock.h"
 #include "nt_ke.h"
+#include "nt_ke_dpc.h"
 #include "nt_ps.h"
 #include "nt_win32k_exports.h"
 #include "nt_worker.h"
@@ -68,6 +69,8 @@ static void run_on_driver_stack(void *arg)
 	struct gb_call *call = arg;
 
 	call->run(call);
+	if (call->thread)
+		gb_ke_apc_point(); /* before the thread goes back to its program */
 }
 
 static void run_call(struct worker *w, struct gb_call *call)
@@ -81,6 +84,8 @@ static void run_call(struct worker *w, struct gb_call *call)
 	gb_on_stack(&w->wfpu, run_on_driver_stack, call);
 	if (gb_locks_abandon(0))
 		pr_warn_ratelimited("glassbone: a driver returned from %ps with a lock\n", call->run);
+	if (gb_irql_reset())
+		pr_warn_ratelimited("glassbone: a driver returned from %ps with a raised IRQL or its own affinity\n", call->run);
 	gb_ke_unwind_attachments(0);
 	if (call->mm_used) {
 		call->mm_used = false;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Processors, interrupt levels, asynchronous calls and what the hardware offers.
+ * Processors, asynchronous calls and what the hardware offers. Interrupt levels and affinity are in nt_ke_dpc.c.
  */
 #include "nt_exports_internal.h"
 
@@ -43,21 +43,6 @@ static ULONG NTAPI nt_KeGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER proc_num)
 static ULONG NTAPI nt_KeGetCurrentProcessorNumber(void)
 {
 	return gb_nt_current_processor();
-}
-
-static KIRQL NTAPI nt_KeGetCurrentIrql(void)
-{
-	return (KIRQL)gb_ps_get_current_irql();
-}
-
-KIRQL NTAPI nt_KfRaiseIrql(KIRQL new_irql)
-{
-	return (KIRQL)gb_ps_raise_current_irql((u8)new_irql);
-}
-
-void NTAPI nt_KeLowerIrql(KIRQL new_irql)
-{
-	gb_ps_lower_current_irql((u8)new_irql);
 }
 
 static void NTAPI nt_security_check_cookie(ULONG_PTR cookie)
@@ -193,69 +178,16 @@ void gb_ke_unwind_attachments(u64 mark)
 	gb_uac_clear();
 }
 
-static ULONG_PTR NTAPI nt_KeQueryActiveProcessors(void)
-{
-	unsigned int n = num_online_cpus();
-
-	return (n >= 64) ? ~0ULL : (BIT_ULL(n) - 1ULL);
-}
-
 static USHORT NTAPI nt_KeQueryActiveGroupCount(void)
 {
 	return 1;
-}
-
-static ULONG_PTR NTAPI nt_KeQueryGroupAffinity(USHORT group_num)
-{
-	return (group_num == 0) ? nt_KeQueryActiveProcessors() : 0;
-}
-
-static ULONG_PTR NTAPI nt_KeSetSystemAffinityThreadEx(ULONG_PTR affinity)
-{
-	(void)affinity;
-	return nt_KeQueryActiveProcessors();
-}
-
-static void NTAPI nt_KeSetSystemAffinityThread(ULONG_PTR affinity)
-{
-	(void)affinity;
-}
-
-static void NTAPI nt_KeRevertToUserAffinityThreadEx(ULONG_PTR prev_affinity)
-{
-	(void)prev_affinity;
-}
-
-static void NTAPI nt_KeRevertToUserAffinityThread(void)
-{
-}
-
-typedef struct _GROUP_AFFINITY {
-	ULONG_PTR Mask;
-	USHORT    Group;
-	USHORT    Reserved[3];
-} GROUP_AFFINITY, *PGROUP_AFFINITY;
-
-static void NTAPI nt_KeSetSystemGroupAffinityThread(PGROUP_AFFINITY affinity,
-						    PGROUP_AFFINITY prev_affinity)
-{
-	(void)affinity;
-	if (prev_affinity) {
-		memset(prev_affinity, 0, sizeof(*prev_affinity));
-		prev_affinity->Mask = nt_KeQueryActiveProcessors();
-	}
-}
-
-static void NTAPI nt_KeRevertToUserGroupAffinityThread(PGROUP_AFFINITY prev_affinity)
-{
-	(void)prev_affinity;
 }
 
 static ULONG NTAPI nt_KeAreAllApcsDisabled(void)
 {
 	PETHREAD t;
 
-	if (in_atomic())
+	if (in_atomic() || gb_irql() >= APC_LEVEL)
 		return 1;
 	t = gb_ps_current_thread();
 	if (t && READ_ONCE(*(s16 *)gb_ps_field(t, gb_ps_layout.kthread_special_apc_disable)) != 0)
@@ -274,29 +206,6 @@ static ULONG NTAPI nt_KeAreApcsDisabled(void)
 		  READ_ONCE(*(s16 *)gb_ps_field(t, gb_ps_layout.kthread_special_apc_disable)) != 0))
 		return 1;
 	return 0;
-}
-
-static void NTAPI nt_KeInitializeApc(PVOID apc, PETHREAD thread, ULONG env,
-				     PVOID kern_r, PVOID rundown_r, PVOID norm_r,
-				     KPROCESSOR_MODE mode, PVOID ctx)
-{
-	(void)thread;
-	(void)env;
-	(void)kern_r;
-	(void)rundown_r;
-	(void)norm_r;
-	(void)mode;
-	(void)ctx;
-	if (apc)
-		memset(apc, 0, 88);
-}
-
-static ULONG NTAPI nt_KeInsertQueueApc(PVOID apc, PVOID a1, PVOID a2, LONG inc)
-{
-	(void)inc;
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: KeInsertQueueApc(apc=%px)\n", apc);
-	return 1;
 }
 
 struct gb_ipi_ctx {
@@ -452,17 +361,6 @@ static ULONG NTAPI nt_KeGetRecommendedSharedDataAlignment(void)
 	return 64;
 }
 
-static void NTAPI nt_KeQueryNodeActiveAffinity(USHORT node, PGROUP_AFFINITY aff, PUSHORT count)
-{
-	(void)node;
-	if (aff) {
-		memset(aff, 0, sizeof(*aff));
-		aff->Mask = nt_KeQueryActiveProcessors();
-	}
-	if (count)
-		*count = (USHORT)num_online_cpus();
-}
-
 static ULONG NTAPI nt_ExIsProcessorFeaturePresent(ULONG feat)
 {
 	u32 word;
@@ -568,9 +466,6 @@ static const struct nt_export_entry exports[] = {
 	{ "KeQueryActiveProcessorCount", (void *)nt_KeQueryActiveProcessorCount },
 	{ "KeGetCurrentProcessorNumberEx", (void *)nt_KeGetCurrentProcessorNumberEx },
 	{ "KeGetCurrentProcessorNumber", (void *)nt_KeGetCurrentProcessorNumber },
-	{ "KeGetCurrentIrql", (void *)nt_KeGetCurrentIrql },
-	{ "KfRaiseIrql", (void *)nt_KfRaiseIrql },
-	{ "KeLowerIrql", (void *)nt_KeLowerIrql },
 	{ "__security_check_cookie", (void *)nt_security_check_cookie },
 	{ "__chkstk", (void *)nt_chkstk },
 	{ "___chkstk_ms", (void *)nt_chkstk },
@@ -585,20 +480,9 @@ static const struct nt_export_entry exports[] = {
 	{ "KeGetProcessorIndexFromNumber", (void *)nt_KeGetProcessorIndexFromNumber },
 	{ "KeBugCheckEx", (void *)nt_KeBugCheckEx },
 	{ "KeBugCheck", (void *)nt_KeBugCheck },
-	{ "KfLowerIrql", (void *)nt_KeLowerIrql },
-	{ "KeQueryActiveProcessors", (void *)nt_KeQueryActiveProcessors },
 	{ "KeQueryActiveGroupCount", (void *)nt_KeQueryActiveGroupCount },
-	{ "KeQueryGroupAffinity", (void *)nt_KeQueryGroupAffinity },
-	{ "KeSetSystemAffinityThread", (void *)nt_KeSetSystemAffinityThread },
-	{ "KeSetSystemAffinityThreadEx", (void *)nt_KeSetSystemAffinityThreadEx },
-	{ "KeRevertToUserAffinityThread", (void *)nt_KeRevertToUserAffinityThread },
-	{ "KeRevertToUserAffinityThreadEx", (void *)nt_KeRevertToUserAffinityThreadEx },
-	{ "KeSetSystemGroupAffinityThread", (void *)nt_KeSetSystemGroupAffinityThread },
-	{ "KeRevertToUserGroupAffinityThread", (void *)nt_KeRevertToUserGroupAffinityThread },
 	{ "KeAreAllApcsDisabled", (void *)nt_KeAreAllApcsDisabled },
 	{ "KeAreApcsDisabled", (void *)nt_KeAreApcsDisabled },
-	{ "KeInitializeApc", (void *)nt_KeInitializeApc },
-	{ "KeInsertQueueApc", (void *)nt_KeInsertQueueApc },
 	{ "KeIpiGenericCall", (void *)nt_KeIpiGenericCall },
 	{ "RtlCaptureStackBackTrace", (void *)nt_RtlCaptureStackBackTrace },
 	{ "RtlWalkFrameChain", (void *)nt_RtlWalkFrameChain },
@@ -619,7 +503,6 @@ static const struct nt_export_entry exports[] = {
 	{ "KdEnteredDebugger", (void *)&gb_kd_entered_debugger },
 	{ "KdPitchDebugger", (void *)&gb_kd_pitch_debugger },
 	{ "KeGetRecommendedSharedDataAlignment", (void *)nt_KeGetRecommendedSharedDataAlignment },
-	{ "KeQueryNodeActiveAffinity", (void *)nt_KeQueryNodeActiveAffinity },
 	{ "ExIsProcessorFeaturePresent", (void *)nt_ExIsProcessorFeaturePresent },
 	{ "ExGetFirmwareEnvironmentVariable", (void *)nt_ExGetFirmwareEnvironmentVariable },
 	{ "ExSetFirmwareEnvironmentVariable", (void *)nt_ExSetFirmwareEnvironmentVariable },

@@ -100,6 +100,7 @@
 #include "nt_system_info.h"
 #include "nt_topology.h"
 #include "nt_win32k_exports.h"
+#include "nt_ke_dpc.h"
 #include "nt_wow64.h"
 #include "nt_wmi.h"
 #include "pe_loader.h"
@@ -108,19 +109,6 @@
 
 #ifndef CONFIG_MMU_NOTIFIER
 #error "glassbone needs CONFIG_MMU_NOTIFIER: without it nobody says when a program's image goes away"
-#endif
-
-/* Portable Linux 6.x / 7.x timer helpers */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
-#define gb_timer_delete_sync(t) timer_delete_sync(t)
-#else
-#define gb_timer_delete_sync(t) del_timer_sync(t)
-#endif
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
-#define gb_from_timer(var, cb_timer, field) timer_container_of(var, cb_timer, field)
-#else
-#define gb_from_timer(var, cb_timer, field) from_timer(var, cb_timer, field)
 #endif
 
 #define GB_MAX_PROCESSORS 64U /* one group of processors */
@@ -285,9 +273,6 @@ extern struct rw_semaphore gb_notify_exec_rwsem;
 /* nt_ke_cpu.c */
 extern u32 gb_opaque_handle_sentinel;
 
-/* nt_io_irp.c */
-extern spinlock_t gb_cancel_spinlock;
-
 /* nt_ps_image.c */
 extern spinlock_t gb_win_proc_lock;
 
@@ -306,6 +291,7 @@ PVOID gb_pool_alloc_impl(SIZE_T num_bytes, ULONG tag, bool zero_init, void *call
 PVOID gb_pool_alloc_common(SIZE_T num_bytes, ULONG tag, bool zero_init);
 void NTAPI nt_ExFreePool(PVOID ptr);
 void gb_pool_exit(void);
+bool gb_pool_is_of_driver(struct gb_loaded_driver *drv, const void *at);
 
 /* nt_ex_lock.c */
 void NTAPI nt_IoAcquireCancelSpinLock(KIRQL *old_irql);
@@ -317,10 +303,9 @@ NTSTATUS NTAPI nt_KeDelayExecutionThread(KPROCESSOR_MODE wait_mode,
 						BOOLEAN alertable,
 						PLARGE_INTEGER interval);
 void NTAPI nt_RtlTimeToTimeFields(PLARGE_INTEGER time_val, PTIME_FIELDS tf);
-void gb_timers_forget(struct gb_loaded_driver *drv);
-void gb_dpc_flush(void);
-void gb_dpc_exit(void);
-int gb_dpc_init(void);
+void gb_work_flush(void);
+void gb_work_exit(void);
+int gb_work_init(void);
 
 /* nt_mm_driver.c */
 bool gb_is_kernel_va(unsigned long addr);
@@ -383,8 +368,6 @@ void gb_excb_forget(struct gb_loaded_driver *drv);
 void gb_callbacks_exit(void);
 
 /* nt_ke_cpu.c */
-KIRQL NTAPI nt_KfRaiseIrql(KIRQL new_irql);
-void NTAPI nt_KeLowerIrql(KIRQL new_irql);
 bool gb_ke_pop_attachment(PKAPC_STATE apc_state, bool unwind, u64 mark);
 int gb_ke_init_driver_data(void);
 
@@ -458,6 +441,9 @@ extern const struct gb_export_table gb_ex_lock_export_table;
 extern const struct gb_export_table gb_ex_resource_export_table;
 void gb_locks_forget_range(const void *base, size_t size);
 extern const struct gb_export_table gb_ke_time_export_table;
+extern const struct gb_export_table gb_ke_dpc_export_table;
+extern const struct gb_export_table gb_ke_apc_export_table;
+extern const struct gb_export_table gb_ke_timer_export_table;
 extern const struct gb_export_table gb_mm_driver_export_table;
 extern const struct gb_export_table gb_mdl_export_table;
 extern const struct gb_export_table gb_ps_driver_export_table;

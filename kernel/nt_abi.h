@@ -579,6 +579,12 @@ typedef struct _PROCESSOR_NUMBER {
 	UCHAR  Reserved;
 } PROCESSOR_NUMBER, *PPROCESSOR_NUMBER;
 
+typedef struct _GROUP_AFFINITY {
+	ULONG_PTR Mask;
+	USHORT    Group;
+	USHORT    Reserved[3];
+} GROUP_AFFINITY, *PGROUP_AFFINITY;
+
 typedef struct _RTL_OSVERSIONINFOW {
 	ULONG dwOSVersionInfoSize;
 	ULONG dwMajorVersion;
@@ -690,9 +696,11 @@ typedef void (NTAPI *PKDEFERRED_ROUTINE)(
 );
 
 typedef struct _KDPC {
-	ULONG              TargetInfoAsUlong;
+	UCHAR              Type;
+	UCHAR              Importance;
+	USHORT             Number;            /* one more than the processor that the driver has chosen, or 0 */
 	ULONG              _pad0;
-	PVOID              DpcListEntry;      /* SINGLE_LIST_ENTRY (8 bytes on x64) */
+	struct _KDPC      *DpcListEntry;      /* SINGLE_LIST_ENTRY (8 bytes on x64) */
 	ULONG_PTR          ProcessorHistory;
 	PKDEFERRED_ROUTINE DeferredRoutine;
 	PVOID              DeferredContext;
@@ -985,6 +993,32 @@ typedef struct _KSEMAPHORE {
 	LONG              Limit;
 	ULONG             _pad0;
 } KSEMAPHORE, *PKSEMAPHORE;
+
+typedef struct _KAPC *PKAPC;
+typedef void (NTAPI *PKNORMAL_ROUTINE)(PVOID NormalContext, PVOID SystemArgument1, PVOID SystemArgument2);
+typedef void (NTAPI *PKKERNEL_ROUTINE)(PKAPC Apc, PKNORMAL_ROUTINE *NormalRoutine, PVOID *NormalContext, PVOID *SystemArgument1,
+				       PVOID *SystemArgument2);
+typedef void (NTAPI *PKRUNDOWN_ROUTINE)(PKAPC Apc);
+
+typedef struct _KAPC {
+	UCHAR             Type;
+	UCHAR             SpareByte0;
+	UCHAR             Size;
+	UCHAR             SpareByte1;
+	ULONG             SpareLong0;
+	PETHREAD          Thread;
+	LIST_ENTRY        ApcListEntry;
+	PKKERNEL_ROUTINE  KernelRoutine;
+	PKRUNDOWN_ROUTINE RundownRoutine;
+	PKNORMAL_ROUTINE  NormalRoutine;
+	PVOID             NormalContext;
+	PVOID             SystemArgument1;
+	PVOID             SystemArgument2;
+	CCHAR             ApcStateIndex;
+	KPROCESSOR_MODE   ApcMode;
+	BOOLEAN           Inserted;
+} KAPC;
+_Static_assert(sizeof(KAPC) == 0x58, "sizeof(KAPC) == 0x58");
 
 typedef struct _KAPC_STATE {
 	LIST_ENTRY ApcListHead[2];

@@ -197,11 +197,6 @@ PETHREAD  gb_ps_current_thread(void);
 PEPROCESS gb_ps_current_process(void);
 PEPROCESS gb_ps_system_process(void);
 
-/* Per-thread emulated NT IRQL (survives Linux PREEMPT task migrations). */
-u8   gb_ps_get_current_irql(void);
-u8   gb_ps_raise_current_irql(u8 new_irql);
-void gb_ps_lower_current_irql(u8 new_irql);
-
 /* The objects of another task, created on first use; not referenced. */
 PETHREAD  gb_ps_thread_of_task(struct task_struct *task);
 PEPROCESS gb_ps_process_of_task(struct task_struct *task);

@@ -52,6 +52,7 @@ struct gb_ke_user_apc {
 	u64              args[2];  /* SystemArgument1 and SystemArgument2 */
 	bool             special;  /* due at the next return to user mode, alertable or not */
 	bool             owned;    /* freed once it is delivered or dropped */
+	PKAPC            kapc;     /* of the driver that has queued it, or NULL */
 };
 
 /* Per-thread dispatcher state (part of the thread object, nt_ps.c) */
@@ -59,7 +60,8 @@ struct gb_ke_thread {
 	LIST_ENTRY           mutants;          /* KTHREAD.MutantListHead: owned mutants */
 	struct gb_ke_waiter *waiter;           /* the wait in progress, NULL when none */
 	struct task_struct  *iocp_wait_task;   /* task blocked in ZwRemoveIoCompletionEx */
-	struct list_head     io_apcs;          /* pending kernel I/O completion APCs */
+	LIST_ENTRY           kernel_apcs;      /* KAPCs, the special ones first */
+	bool                 normal_apc;       /* one with a normal routine runs: no other one meanwhile */
 	struct list_head     user_apcs;        /* struct gb_ke_user_apc, the special ones first */
 	bool                 apcs_closed;      /* the thread ended: neither list takes more */
 	bool                 user_apc_pending; /* KTHREAD.ApcState.UserApcPending */
@@ -165,10 +167,26 @@ bool gb_ke_user_apc_due(void);
 /* Removes that APC from the queue and copies it. */
 bool gb_ke_take_user_apc(struct gb_ke_user_apc *out);
 
-/* Kernel-mode I/O completion APCs (ZwReadFile PIO_APC_ROUTINE delivery). */
-void gb_ke_queue_io_apc(PETHREAD thread, PVOID routine, PVOID ctx,
-			PIO_STATUS_BLOCK iosb, struct gb_driver_activity *activity);
-bool gb_ke_has_io_apcs(PETHREAD thread);
+/* Kernel APCs (nt_ke_apc.c) */
+extern atomic_t gb_ke_kernel_apcs;
+extern spinlock_t gb_ke_lock; /* for the queues and all dispatcher objects */
+/* The end of a request that a driver has made with an APC routine */
+void gb_ke_queue_io_apc(PETHREAD thread, PVOID routine, PVOID context, PIO_STATUS_BLOCK iosb, struct gb_driver_activity *activity);
+/* Whether one can run on the thread now, apart from its IRQL */
+bool gb_ke_has_kernel_apcs(PETHREAD thread);
+bool gb_ke_kernel_apc_ready_locked(struct gb_ke_thread *kt, PETHREAD thread);
+/* Runs those of the calling thread that can. False when there were none. */
+bool gb_ke_run_kernel_apcs(void);
+/* The same at a place where the thread may have become able to: cheap while no thread has any */
+static inline void gb_ke_apc_point(void)
+{
+	if (unlikely(atomic_read(&gb_ke_kernel_apcs)))
+		gb_ke_run_kernel_apcs();
+}
+/* For the queues: wakes the thread if it waits. False if it does not wait here. */
+bool gb_ke_wake_for_apc_locked(struct gb_ke_thread *kt, bool user);
+/* The thread has ended. */
+void gb_ke_close_apcs(struct gb_ke_thread *kt);
 
 /*
  * The alert by thread id, on which ntdll's locks, condition variables and address waits sleep. A thread
@@ -176,7 +194,6 @@ bool gb_ke_has_io_apcs(PETHREAD thread);
  */
 void     gb_ke_alert_by_id(PETHREAD thread);
 NTSTATUS gb_ke_wait_alert_by_id(const s64 *timeout);
-bool gb_ke_drain_io_apcs(void);
 void gb_ke_set_iocp_wait_task(PETHREAD thread, struct task_struct *task);
 
 /* `thread` ended: the mutants it owns are abandoned (KiRundownThread). */

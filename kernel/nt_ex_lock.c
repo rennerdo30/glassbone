@@ -165,7 +165,7 @@ void gb_wait_for_word(u64 *word, u64 seen)
 /* ---- Spin locks ---- */
 
 /*
- * A raised IRQL is only a number here: Linux can take the processor away from the one that has the lock. So the others let it
+ * Linux can take the processor away from the one that has the lock, also at DISPATCH_LEVEL (see nt_ke_dpc.c). So the others let it
  * have the processor from time to time.
  */
 #define SPINS_BEFORE_YIELD 1024U
@@ -285,6 +285,7 @@ void NTAPI nt_KeLeaveCriticalRegion(void)
 		s16 *p = (s16 *)gb_ps_field(t, gb_ps_layout.kthread_kernel_apc_disable);
 
 		WRITE_ONCE(*p, (s16)(READ_ONCE(*p) + 1));
+		gb_ke_apc_point();
 	}
 }
 
@@ -307,6 +308,7 @@ static void NTAPI nt_KeLeaveGuardedRegion(void)
 		s16 *p = (s16 *)gb_ps_field(t, gb_ps_layout.kthread_special_apc_disable);
 
 		WRITE_ONCE(*p, (s16)(READ_ONCE(*p) + 1));
+		gb_ke_apc_point();
 	}
 }
 
@@ -735,19 +737,16 @@ static void NTAPI nt_KeReleaseGuardedMutex(PKGUARDED_MUTEX gm)
 	nt_ExReleaseFastMutex(gm);
 }
 
+static KSPIN_LOCK cancel_lock;
+
 void NTAPI nt_IoAcquireCancelSpinLock(KIRQL *old_irql)
 {
-	KIRQL prev = nt_KfRaiseIrql(DISPATCH_LEVEL);
-
-	spin_lock(&gb_cancel_spinlock);
-	if (old_irql)
-		*old_irql = prev;
+	*old_irql = gb_nt_lock(&cancel_lock);
 }
 
 void NTAPI nt_IoReleaseCancelSpinLock(KIRQL old_irql)
 {
-	spin_unlock(&gb_cancel_spinlock);
-	nt_KeLowerIrql(old_irql);
+	gb_nt_unlock(&cancel_lock, old_irql);
 }
 
 static ULONG NTAPI nt_KeTryToAcquireGuardedMutex(PFAST_MUTEX fm)
@@ -826,18 +825,6 @@ static ULONG NTAPI nt_KeTryToAcquireSpinLockAtDpcLevel(KSPIN_LOCK *lock)
 		return 0;
 	gb_lock_taken(lock, GB_LOCK_SPIN);
 	return 1;
-}
-
-static KIRQL NTAPI nt_KeAcquireInterruptSpinLock(PVOID interrupt)
-{
-	(void)interrupt;
-	return 0;
-}
-
-static void NTAPI nt_KeReleaseInterruptSpinLock(PVOID interrupt, KIRQL old_irql)
-{
-	(void)interrupt;
-	(void)old_irql;
 }
 
 static ULONG NTAPI nt_KeTestSpinLock(PVOID lock)
@@ -1063,8 +1050,6 @@ static const struct nt_export_entry exports[] = {
 	{ "KeTryToAcquireSpinLockAtDpcLevel", (void *)nt_KeTryToAcquireSpinLockAtDpcLevel },
 	{ "KeAcquireGuardedMutexUnsafe", (void *)nt_ExAcquireFastMutexUnsafe },
 	{ "KeReleaseGuardedMutexUnsafe", (void *)nt_ExReleaseFastMutexUnsafe },
-	{ "KeAcquireInterruptSpinLock", (void *)nt_KeAcquireInterruptSpinLock },
-	{ "KeReleaseInterruptSpinLock", (void *)nt_KeReleaseInterruptSpinLock },
 	{ "KeTestSpinLock", (void *)nt_KeTestSpinLock },
 	{ "ExTryAcquireSpinLockExclusiveAtDpcLevel", (void *)nt_ExTryAcquireSpinLockExclusiveAtDpcLevel },
 	{ "ExTryAcquireSpinLockSharedAtDpcLevel", (void *)nt_ExTryAcquireSpinLockSharedAtDpcLevel },

@@ -89,6 +89,9 @@ static const struct gb_export_table *const gb_ntoskrnl_tables[] = {
 	&gb_ex_lock_export_table,
 	&gb_ex_resource_export_table,
 	&gb_ke_time_export_table,
+	&gb_ke_dpc_export_table,
+	&gb_ke_apc_export_table,
+	&gb_ke_timer_export_table,
 	&gb_mm_driver_export_table,
 	&gb_mdl_export_table,
 	&gb_ps_driver_export_table,
@@ -246,13 +249,15 @@ static const struct {
 	{ gb_etw_init, gb_etw_exit },
 	{ gb_win32k_exports_init, gb_win32k_exports_exit },
 	{ gb_dpc_init, gb_dpc_exit },
+	{ gb_timers_init, gb_timers_exit },
+	{ gb_work_init, gb_work_exit },
 	{ gb_ps_init_driver_data, gb_ps_exit_driver_data },
 };
 
 /* The end has an order of its own: what still holds something of others goes first. */
 static void (*const gb_ends[])(void) = {
 	gb_win_procs_exit, /* first, so that no process adds work to the queues that end next */
-	gb_dpc_exit, gb_driver_requests_drain, gb_callbacks_exit, gb_pnp_exit, gb_pool_exit, gb_irp_exit, gb_ps_exit_driver_data,
+	gb_timers_exit, gb_work_exit, gb_dpc_exit, gb_driver_requests_drain, gb_callbacks_exit, gb_pnp_exit, gb_pool_exit, gb_irp_exit, gb_ps_exit_driver_data,
 	gb_feat_exit, gb_po_setting_exit, gb_boot_fb_exit, gb_win32k_exports_exit, gb_section_exit, gb_file_exit,
 	gb_power_exit, gb_alpc_exit, gb_wnf_exit, gb_etw_exit, gb_license_exit, gb_ps_exit, gb_cm_exit, gb_ke_obj_exit, gb_iocp_exit, gb_se_exit,
 	gb_ps_types_exit, gb_ob_exit, gb_ke_exit, gb_exports_drop_index,
@@ -301,6 +306,7 @@ void gb_nt_exports_quiesce_all(void)
 	gb_cm_quiesce(); /* tells drivers that wait for a change, with a work item */
 	gb_timers_forget(NULL);
 	gb_dpc_flush();
+	gb_work_flush();
 	/* Threads of drivers may sleep in one of these. */
 	gb_wnf_quiesce();
 	gb_alpc_quiesce();
@@ -313,8 +319,9 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 	if (!drv)
 		return;
 	gb_timers_forget(drv);
+	gb_dpc_flush();
 	if (drv->initialized)
-		gb_dpc_flush();
+		gb_work_flush();
 	gb_sys_threads_stop(drv);
 	gb_notify_forget(drv);
 	gb_excb_forget(drv);

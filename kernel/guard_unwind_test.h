@@ -4,6 +4,8 @@
  * stack is thrown away gives back its locks, its attachments, its IRQL and the registers of the caller. The loading task has the
  * locks that the call waits for, and lends its memory.
  */
+#include "nt_ke_dpc.h"
+
 struct gb_guard_probe {
 	struct gb_call call;
 	struct completion ready, done;
@@ -92,7 +94,7 @@ static u64 NTAPI gb_guard_probe_outer(struct gb_guard_probe *p, u64 unused)
 	asm volatile("movdqu %0, %%xmm7" :: "m"(saved));
 	GB_PROBE_CHECK(p, st == STATUS_PROCESS_IS_TERMINATING);
 	GB_PROBE_CHECK(p, observed == marker && fp->depth == 1 && fp->guard == guard);
-	GB_PROBE_CHECK(p, !fp->locks && gb_ps_get_current_irql() == PASSIVE_LEVEL);
+	GB_PROBE_CHECK(p, !fp->locks && gb_irql() == PASSIVE_LEVEL);
 	GB_PROBE_CHECK(p, !current->mm && gb_ps_current_process() == gb_ps_system_process());
 	GB_PROBE_CHECK(p, !gb_ke_attach_uac_active());
 	p->detach(&outer);

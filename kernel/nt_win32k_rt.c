@@ -2704,14 +2704,6 @@ static ULONG NTAPI rt_KeSetKernelStackSwapEnable(BOOLEAN enable)
 	return enable;
 }
 
-static ULONG NTAPI rt_KeSynchronizeExecution(PVOID interrupt, PVOID sync_routine, PVOID ctx)
-{
-	(void)interrupt;
-	if (!sync_routine)
-		return 0;
-	return (BOOLEAN)gb_win64_call1(sync_routine, (u64)(uintptr_t)ctx);
-}
-
 static NTSTATUS NTAPI rt_KeInitializeTriageDumpDataArray(PVOID arr, ULONG size)
 {
 	if (arr && size)
@@ -4518,7 +4510,6 @@ static const struct nt_export_entry gb_win32k_rt_exports[] = {
 	{ "KeIsAttachedProcess",                       (void *)rt_KeIsAttachedProcess },
 	{ "KeSetActualBasePriorityThread",             (void *)rt_KeSetActualBasePriorityThread },
 	{ "KeSetKernelStackSwapEnable",                (void *)rt_KeSetKernelStackSwapEnable },
-	{ "KeSynchronizeExecution",                    (void *)rt_KeSynchronizeExecution },
 	{ "KeInitializeTriageDumpDataArray",           (void *)rt_KeInitializeTriageDumpDataArray },
 	{ "KeAddTriageDumpDataBlock",                  (void *)rt_KeAddTriageDumpDataBlock },
 

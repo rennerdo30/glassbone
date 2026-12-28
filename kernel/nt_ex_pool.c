@@ -246,8 +246,35 @@ u32 gb_pool_count_for_driver(struct gb_loaded_driver *drv)
 	return count;
 }
 
-/* Interlocked Singly-Linked Lists (SLIST_HEADER: Alignment=depth, Region=head ptr) */
-static DEFINE_SPINLOCK(gb_slist_lock);
+/* Whether an address is in memory that the driver has allocated */
+bool gb_pool_is_of_driver(struct gb_loaded_driver *drv, const void *at)
+{
+	const struct gb_pool_alloc *rec;
+	unsigned long flags;
+	bool found = false;
+
+	spin_lock_irqsave(&gb_pool_lock, flags);
+	list_for_each_entry(rec, &drv->allocs, list) {
+		found = (uintptr_t)at - (uintptr_t)rec->ptr < rec->size;
+		if (found)
+			break;
+	}
+	spin_unlock_irqrestore(&gb_pool_lock, flags);
+	return found;
+}
+
+/*
+ * Lists that need no lock of the driver (SLIST_HEADER: Alignment has the depth, Region the first entry). A few locks for all of them,
+ * so that lists that have nothing to do with each other rarely wait.
+ */
+#define SLIST_LOCK_BITS 6
+
+static spinlock_t slist_locks[1 << SLIST_LOCK_BITS] = { [0 ... (1 << SLIST_LOCK_BITS) - 1] = __SPIN_LOCK_UNLOCKED(slist_locks) };
+
+static spinlock_t *lock_of(const SLIST_HEADER *head)
+{
+	return &slist_locks[hash_ptr(head, SLIST_LOCK_BITS)];
+}
 
 static void NTAPI nt_InitializeSListHead(PSLIST_HEADER head)
 {
@@ -265,13 +292,13 @@ static PSLIST_ENTRY NTAPI nt_ExpInterlockedPushEntrySList(PSLIST_HEADER head,
 
 	if (!head || !entry)
 		return NULL;
-	spin_lock_irqsave(&gb_slist_lock, flags);
+	spin_lock_irqsave(lock_of(head), flags);
 	prev = (PSLIST_ENTRY)(uintptr_t)head->Region;
 	entry->Next = prev;
 	head->Region = (ULONGLONG)(uintptr_t)entry;
 	head->Alignment = (head->Alignment & ~0xFFFFULL) |
 			  ((head->Alignment + 1ULL) & 0xFFFFULL);
-	spin_unlock_irqrestore(&gb_slist_lock, flags);
+	spin_unlock_irqrestore(lock_of(head), flags);
 	return prev;
 }
 
@@ -282,7 +309,7 @@ static PSLIST_ENTRY NTAPI nt_ExpInterlockedPopEntrySList(PSLIST_HEADER head)
 
 	if (!head)
 		return NULL;
-	spin_lock_irqsave(&gb_slist_lock, flags);
+	spin_lock_irqsave(lock_of(head), flags);
 	top = (PSLIST_ENTRY)(uintptr_t)head->Region;
 	if (top) {
 		head->Region = (ULONGLONG)(uintptr_t)top->Next;
@@ -290,7 +317,7 @@ static PSLIST_ENTRY NTAPI nt_ExpInterlockedPopEntrySList(PSLIST_HEADER head)
 			head->Alignment = (head->Alignment & ~0xFFFFULL) |
 					  ((head->Alignment - 1ULL) & 0xFFFFULL);
 	}
-	spin_unlock_irqrestore(&gb_slist_lock, flags);
+	spin_unlock_irqrestore(lock_of(head), flags);
 	return top;
 }
 
@@ -301,11 +328,11 @@ static PSLIST_ENTRY NTAPI nt_ExpInterlockedFlushSList(PSLIST_HEADER head)
 
 	if (!head)
 		return NULL;
-	spin_lock_irqsave(&gb_slist_lock, flags);
+	spin_lock_irqsave(lock_of(head), flags);
 	first = (PSLIST_ENTRY)(uintptr_t)head->Region;
 	head->Region = 0;
 	head->Alignment &= ~0xFFFFULL;
-	spin_unlock_irqrestore(&gb_slist_lock, flags);
+	spin_unlock_irqrestore(lock_of(head), flags);
 	return first;
 }
 

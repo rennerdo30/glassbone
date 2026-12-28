@@ -37,6 +37,7 @@ void gb_pause_in_service(bool yes);
 /* NtSuspendThread and NtResumeThread for a thread that has started. Nothing changes if @previous cannot be written. */
 NTSTATUS gb_pause_change(PETHREAD thread, bool pause, u32 __user *previous);
 u32 gb_pause_count(PETHREAD thread);
+void gb_pause_interrupt(PETHREAD thread);
 NTSTATUS gb_pause_process(PEPROCESS process, bool pause);
 /* NtTerminateThread for another thread: it ends as soon as it is out of the loader. */
 NTSTATUS gb_pause_end(PETHREAD thread, NTSTATUS status);

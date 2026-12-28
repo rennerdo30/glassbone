@@ -121,12 +121,30 @@ program, and its memory is there.
   frees it.
 - Who waits looks again for a microsecond, then sleeps until the lock is given back.
 - A push lock uses the bits of Windows, because drivers have the short way through these functions in their own code.
-- A raised IRQL is still only a number. A spin lock does not keep Linux from giving the processor to somebody else, so the others
-  let the owner run from time to time.
+- A spin lock does not keep Linux from giving the processor to somebody else, so the others let the owner run from time to time.
 - Each thread remembers which locks its driver has. That is only for a stack that is thrown away: an exception that nobody
   handles, or a window call that does not end 10 seconds after its program.
 - `samples/driver_locks` uses every kind from eight threads at the same time, and kills programs in the middle of that. The test
   build `KCFLAGS=-DGB_TEST_GUARD_UNWIND` throws stacks away.
+
+### Interrupt levels, DPCs and timers
+
+- **IRQL (`nt_ke_dpc.c`).** At `DISPATCH_LEVEL` a driver has its processor for itself: no DPC and no other driver at that level runs
+  there. Drivers have data for each processor and use it without a lock. Linux may still take the processor away for something that
+  is not a driver, because functions of the kernel may sleep. The thread stays on its processor meanwhile and has its mutex.
+- **DPCs.** Each processor has a thread for them. The queue is made of the driver's own `KDPC`s, so queueing cannot fail. A driver can
+  choose the processor and the importance, take a DPC out again, wait for all of them, or call one routine on all processors.
+- **Affinity.** `KeSetSystemAffinityThreadEx` and its relatives move the thread before they return, at `DISPATCH_LEVEL` when the level
+  is lowered.
+- **Timers (`nt_ke_timer.c`).** A timer is only the driver's `KTIMER`, in lists by the time it is due, and one high-resolution timer of
+  Linux rings for the first of them. A driver may free it as soon as it is not set any more, also in its DPC. Times of day follow
+  the clock when somebody sets it. `ExAllocateTimer` gives the same with a few fields more.
+- **APCs (`nt_ke_apc.c`).** A kernel APC runs on its thread as soon as that can: in the middle of a wait, which goes on after that,
+  when a driver lowers the IRQL or leaves a critical region, or when its program is interrupted with the signal for pauses. The
+  end of a driver's own request is such an APC. For a user APC the driver's kernel routine runs first and may change it. A driver hears
+  of those that never ran because their thread ended.
+- `samples/driver_services` tests all this.
+- Not done: interrupts of devices. `IoConnectInterruptEx` says so.
 
 ### Exceptions in drivers
 
@@ -268,7 +286,7 @@ of the device's interfaces and its registry key come from it.
 ### Functions for drivers
 
 `ntoskrnl.exe` and `hal.dll` are one set of about 1,700 functions. They are in files by topic, each with a table of its own at the end:
-`nt_ex_pool.c`, `nt_ex_lock.c`, `nt_ke_time.c`, `nt_ke_wait.c`, `nt_ke_cpu.c`, `nt_mm_driver.c`, `nt_mdl.c`, `nt_ps_driver.c`, `nt_ob_driver.c`,
+`nt_ex_pool.c`, `nt_ex_lock.c`, `nt_ke_time.c`, `nt_ke_timer.c`, `nt_ke_dpc.c`, `nt_ke_apc.c`, `nt_ke_wait.c`, `nt_ke_cpu.c`, `nt_mm_driver.c`, `nt_mdl.c`, `nt_ps_driver.c`, `nt_ob_driver.c`,
 `nt_se_driver.c`, `nt_io_irp.c`, `nt_io_pnp.c`, `nt_zw_driver.c`, `nt_callbacks.c`, `nt_rtl_text.c`, `nt_rtl_data.c`, `nt_feature.c`,
 `nt_fsrtl.c`, and those of the subsystems. `nt_exports.c` puts all tables into one index by name. The module does not start when two
 files offer the same function. What these files share is in `nt_exports_internal.h`. Each topic cleans up what a driver leaves behind
@@ -297,7 +315,7 @@ files offer the same function. What these files share is in `nt_exports_internal
   `FLTMGR.SYS` does not load yet: it needs 93 functions for file systems, and files do not pass drivers here. So drivers that filter
   files do not start.
 - `nt_not_built.c` lists what drivers can ask for and nothing stands behind. They get `STATUS_NOT_SUPPORTED`, and the log says it once.
-- Not done: APCs, thread and handle callbacks are accepted and never called. A driver that asks for the registry
+- Not done: thread and handle callbacks are accepted and never called. A driver that asks for the registry
   key of its state gets none (`IoOpenDriverRegistryKey`), because it is not documented where Windows has it.
 
 ### Languages, regions and the time zone

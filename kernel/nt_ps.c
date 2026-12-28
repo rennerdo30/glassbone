@@ -62,6 +62,7 @@
 #include "nt_exports.h"
 #include "driver_host.h"
 #include "nt_worker.h"
+#include "nt_ke_dpc.h"
 
 /* ntkrnlmp.pdb, Windows 11 build 26300 */
 const struct gb_ps_layout gb_ps_layout = {
@@ -204,7 +205,6 @@ struct gb_ps_object {
 	bool                 user_thread;
 	bool                 rundown_owner;
 	bool                 thread_exit_pending;
-	u8                   irql;     /* threads: emulated NT IRQL (0 = PASSIVE_LEVEL) */
 	NTSTATUS             thread_exit_status;
 	u64                  exec_id; /* process image generation at Ps creation */
 	bool                 w32_callout_done; /* processes: W32 ProcessCallout(create) ran */
@@ -861,82 +861,11 @@ PETHREAD gb_ps_current_thread(void)
 	return gb_ps_thread_of_task(current);
 }
 
-static struct gb_ps_object *gb_ps_current_thread_obj_rcu(void)
-{
-	if (unlikely(current->flags & PF_KTHREAD)) {
-		PETHREAD aliased = gb_ps_stands_for();
-
-		if (aliased)
-			return container_of((u8 *)aliased, struct gb_ps_object, body[0]);
-	}
-	return gb_ps_find_pid(false, task_pid(current));
-}
-
-u8 gb_ps_get_current_irql(void)
-{
-	struct gb_ps_object *obj;
-	u8 irql = 0;
-
-	if (in_hardirq() || in_nmi())
-		return 0;
-	rcu_read_lock();
-	obj = gb_ps_current_thread_obj_rcu();
-	if (obj)
-		irql = READ_ONCE(obj->irql);
-	rcu_read_unlock();
-	return irql;
-}
-
-u8 gb_ps_raise_current_irql(u8 new_irql)
-{
-	struct gb_ps_object *obj;
-	u8 old = 0;
-
-	if (in_hardirq() || in_nmi())
-		return 0;
-	rcu_read_lock();
-	obj = gb_ps_current_thread_obj_rcu();
-	if (obj) {
-		old = READ_ONCE(obj->irql);
-		if (new_irql > old)
-			WRITE_ONCE(obj->irql, new_irql);
-		rcu_read_unlock();
-		return old;
-	}
-	rcu_read_unlock();
-
-	if (!in_atomic() && !in_interrupt()) {
-		(void)gb_ps_thread_of_task(current);
-		rcu_read_lock();
-		obj = gb_ps_current_thread_obj_rcu();
-		if (obj) {
-			old = READ_ONCE(obj->irql);
-			if (new_irql > old)
-				WRITE_ONCE(obj->irql, new_irql);
-		}
-		rcu_read_unlock();
-	}
-	return old;
-}
-
-void gb_ps_lower_current_irql(u8 new_irql)
-{
-	struct gb_ps_object *obj;
-
-	if (in_hardirq() || in_nmi())
-		return;
-	rcu_read_lock();
-	obj = gb_ps_current_thread_obj_rcu();
-	if (obj)
-		WRITE_ONCE(obj->irql, new_irql);
-	rcu_read_unlock();
-}
-
 void gb_ps_save_irql(struct gb_ps_irql_state *state)
 {
 	PETHREAD thread = gb_ps_current_thread();
 
-	*state = (struct gb_ps_irql_state){ .irql = gb_ps_get_current_irql() };
+	*state = (struct gb_ps_irql_state){ .irql = gb_irql() };
 	if (thread) {
 		state->apcs_disabled = READ_ONCE(*(s16 *)gb_ps_field(thread, gb_ps_layout.kthread_kernel_apc_disable));
 		state->special_apcs_disabled = READ_ONCE(*(s16 *)gb_ps_field(thread, gb_ps_layout.kthread_special_apc_disable));
@@ -947,7 +876,7 @@ void gb_ps_restore_irql(const struct gb_ps_irql_state *state)
 {
 	PETHREAD thread = gb_ps_current_thread();
 
-	gb_ps_lower_current_irql(state->irql);
+	nt_KeLowerIrql(state->irql);
 	if (thread) {
 		WRITE_ONCE(*(s16 *)gb_ps_field(thread, gb_ps_layout.kthread_kernel_apc_disable), state->apcs_disabled);
 		WRITE_ONCE(*(s16 *)gb_ps_field(thread, gb_ps_layout.kthread_special_apc_disable), state->special_apcs_disabled);
@@ -956,11 +885,11 @@ void gb_ps_restore_irql(const struct gb_ps_irql_state *state)
 
 struct gb_wfpu_thread *gb_ps_known_wfpu(void)
 {
-	struct gb_wfpu_thread *worker = gb_worker_wfpu();
+	struct gb_wfpu_thread *own = gb_worker_wfpu() ?: gb_dpc_wfpu();
 	struct gb_ps_object *thread;
 
-	if (worker)
-		return worker;
+	if (own)
+		return own;
 	/* The object of the running thread stays until the thread ends. */
 	rcu_read_lock();
 	thread = gb_ps_find_pid(false, task_pid(current));
@@ -973,7 +902,7 @@ struct gb_wfpu_thread *gb_ps_current_wfpu(void)
 	PETHREAD thread;
 
 	if (unlikely(current->flags & PF_KTHREAD)) {
-		struct gb_wfpu_thread *w = gb_worker_wfpu();
+		struct gb_wfpu_thread *w = gb_worker_wfpu() ?: gb_dpc_wfpu();
 
 		if (w)
 			return w;

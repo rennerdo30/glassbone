@@ -846,7 +846,7 @@ static bool gb_wf_has_work(struct gb_wf_obj *wf, struct gb_iocp_obj *iocp)
 /* Whether a wait on the port has something to return to its caller for. */
 static bool gb_iocp_wait_over(struct gb_iocp_obj *iocp, PETHREAD cur, bool alertable)
 {
-	return READ_ONCE(iocp->depth) > 0 || gb_ke_has_io_apcs(cur) ||
+	return READ_ONCE(iocp->depth) > 0 || gb_ke_has_kernel_apcs(cur) ||
 	       (alertable && gb_ke_has_user_apcs(cur)) || gb_iocp_kthread_stopping();
 }
 
@@ -1013,7 +1013,7 @@ NTSTATUS gb_iocp_remove_ex_kernel(HANDLE iocp_h, PVOID entries_out, ULONG count,
 			*removed_out = 0;
 			return STATUS_ALERTED;
 		}
-		if (gb_ke_drain_io_apcs()) {
+		if (gb_ke_run_kernel_apcs()) {
 			n = gb_iocp_pop_batch(iocp, entries, count);
 			if (n > 0)
 				break;
@@ -1027,7 +1027,7 @@ NTSTATUS gb_iocp_remove_ex_kernel(HANDLE iocp_h, PVOID entries_out, ULONG count,
 			*removed_out = 0;
 			return STATUS_ALERTED;
 		}
-		if (gb_ke_drain_io_apcs())
+		if (gb_ke_run_kernel_apcs())
 			continue;
 		if (rc == -ETIMEDOUT) {
 			gb_ob_dereference(obj);
@@ -1322,7 +1322,7 @@ NTSTATUS gb_svc_NtRemoveIoCompletionEx(const u64 *a)
 			gb_ob_dereference(obj);
 			return STATUS_USER_APC;
 		}
-		if (gb_ke_drain_io_apcs()) {
+		if (gb_ke_run_kernel_apcs()) {
 			n = gb_iocp_pop_batch(iocp, entries, count);
 			if (n > 0)
 				break;
@@ -1331,7 +1331,7 @@ NTSTATUS gb_svc_NtRemoveIoCompletionEx(const u64 *a)
 		if (n > 0)
 			break;
 		rc = gb_iocp_wait_for_data(iocp, timeout, alertable);
-		if (gb_ke_drain_io_apcs())
+		if (gb_ke_run_kernel_apcs())
 			continue;
 		if (rc == -ETIMEDOUT) {
 			u32 zero = 0;

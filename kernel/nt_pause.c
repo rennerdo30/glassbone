@@ -136,6 +136,7 @@ NTSTATUS gb_pause_here(u64 frame, u32 *exit_status)
 
 	if (!p)
 		return STATUS_INVALID_PARAMETER;
+	gb_ke_apc_point();
 	if (frame) {
 		stand_still(p, frame);
 		interrupted = wait_event_interruptible(p->change, !must_stand(p) || READ_ONCE(p->ending));
@@ -176,6 +177,15 @@ static NTSTATUS call_for_attention(PETHREAD thread, struct gb_ps_pause *p)
 		send_sig(GB_PAUSE_SIGNAL, task, 1);
 	put_task_struct(task);
 	return STATUS_SUCCESS;
+}
+
+/* Its program is in the middle of something, or it waits: it looks for kernel APCs in gb_pause_here(). */
+void gb_pause_interrupt(PETHREAD thread)
+{
+	struct gb_ps_pause *p = gb_ps_pause_of(thread);
+
+	if (p)
+		call_for_attention(thread, p);
 }
 
 /* The answers are those of Windows 11, also the count of 0 when there are too many. */
