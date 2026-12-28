@@ -198,6 +198,7 @@ struct gb_worker_start {
 #define GB_PRIVATE_PROTECT     5U
 #define GB_PRIVATE_RELEASE     6U /* discard metadata before munmap */
 #define GB_PRIVATE_PLACEHOLDER 7U
+#define GB_PRIVATE_MAY_FREE    8U /* EPERM: a driver works with this memory; EBUSY: it is a view of a section */
 struct gb_private_vm {
 	__u64 base, size;
 	__u32 op, protect;

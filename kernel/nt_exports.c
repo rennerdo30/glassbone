@@ -62,6 +62,7 @@
 #include "nt_codepage.h"
 #include "nt_status_error.h"
 #include "nt_locale.h"
+#include "nt_secure.h"
 #include "nt_security_exports.h"
 #include "nt_time_zone.h"
 #include "nt_version.h"
@@ -12969,18 +12970,6 @@ static void NTAPI nt_MmFreePagesFromMdl(PMDL mdl)
 	}
 }
 
-static PVOID NTAPI nt_MmSecureVirtualMemory(PVOID addr, SIZE_T size, ULONG probe_mode)
-{
-	(void)size;
-	(void)probe_mode;
-	return addr ? addr : (PVOID)(uintptr_t)1;
-}
-
-static void NTAPI nt_MmUnsecureVirtualMemory(PVOID secure_handle)
-{
-	(void)secure_handle;
-}
-
 static NTSTATUS NTAPI nt_MmProtectMdlSystemAddress(PMDL mdl, ULONG new_protect)
 {
 	(void)mdl;
@@ -23431,8 +23420,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "PsIsProcessCommitRelinquished",      (void *)nt_PsIsProcessCommitRelinquished },
 	{ "ZwManagePartition",                  (void *)nt_ZwManagePartition },
 	{ "MmFreePagesFromMdl",                 (void *)nt_MmFreePagesFromMdl },
-	{ "MmSecureVirtualMemory",              (void *)nt_MmSecureVirtualMemory },
-	{ "MmUnsecureVirtualMemory",            (void *)nt_MmUnsecureVirtualMemory },
 	{ "MmProtectMdlSystemAddress",          (void *)nt_MmProtectMdlSystemAddress },
 	{ "MmGetPhysicalMemoryRanges",          (void *)nt_MmGetPhysicalMemoryRanges },
 	{ "MmGetPhysicalMemoryRangesEx2",       (void *)nt_MmGetPhysicalMemoryRangesEx2 },
@@ -24197,6 +24184,7 @@ static const struct gb_export_table *const gb_ntoskrnl_extra_tables[] = {
 	&gb_locale_export_table,
 	&gb_security_export_table,
 	&gb_etw_drivers_export_table,
+	&gb_secure_export_table,
 	&gb_ps_export_table,
 	&gb_ob_export_table,
 	&gb_cm_export_table,

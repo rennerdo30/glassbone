@@ -16,9 +16,9 @@ use glassbone_uapi::{
     fixed_bytes_to_str, nt_success,
 };
 use glassbone_uapi::{
-    GB_PRIVATE_ALLOCATE, GB_PRIVATE_COMMIT, GB_PRIVATE_DECOMMIT, GB_PRIVATE_PLACEHOLDER,
-    GB_PRIVATE_PROTECT, GB_PRIVATE_RELEASE, GB_PRIVATE_RESERVE, GLASSBONE_IOC_PRIVATE_VM,
-    GbPrivateVm,
+    GB_PRIVATE_ALLOCATE, GB_PRIVATE_COMMIT, GB_PRIVATE_DECOMMIT, GB_PRIVATE_MAY_FREE,
+    GB_PRIVATE_PLACEHOLDER, GB_PRIVATE_PROTECT, GB_PRIVATE_RELEASE, GB_PRIVATE_RESERVE,
+    GLASSBONE_IOC_PRIVATE_VM, GbPrivateVm,
 };
 use glassbone_uapi::{
     GB_USER_APC_COMPLETE_IO, GB_USER_APC_TAKE, GLASSBONE_IOC_USER_APC, GbUserApc,
@@ -980,6 +980,8 @@ fn report_private(op: u32, base: usize, len: usize, protect: u32) -> Result<(), 
     }
     let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
     match errno {
+        1 => Err(crate::nt_syscalls::STATUS_INVALID_PAGE_PROTECTION),
+        16 => Err(crate::nt_syscalls::STATUS_UNABLE_TO_DELETE_SECTION),
         // The native loader also protects pre-existing bootstrap, image
         // and other mappings that do not have a private allocation record.
         2 if !matches!(
@@ -1527,6 +1529,9 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
             let page_end = ((base as usize) + req_sz + 4095) & !4095;
             page_end.saturating_sub(page_base).max(4096)
         };
+        if let Err(st) = report_private(GB_PRIVATE_MAY_FREE, page_base, len, 0) {
+            return st;
+        }
         unsafe {
             if mprotect(page_base as *mut c_void, len, 0) != 0
                 || syscall(SYS_MADVISE, page_base as i64, len as i64, MADV_DONTNEED) != 0
@@ -1556,6 +1561,9 @@ pub unsafe fn handle_nt_free_vm(args: &[u64; 11]) -> i32 {
             page_base - start <= size && len <= size - (page_base - start)
         }) {
             return 0xc00000a0u32 as i32; // STATUS_MEMORY_NOT_ALLOCATED
+        }
+        if let Err(st) = report_private(GB_PRIVATE_MAY_FREE, page_base, len, 0) {
+            return st;
         }
         untrack_vm_range(page_base, len);
         unsafe {

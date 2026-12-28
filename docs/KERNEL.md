@@ -932,6 +932,12 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
   Some DLLs of Windows (`mf.dll`) have a few pieces of encrypted code, `?g_Encry`, that only the
   kernel of Microsoft decrypts. They are mapped as they are in the file; calling one fails.
 
+### Memory that a driver holds
+
+A driver can secure memory of a program (`MmSecureVirtualMemory`, `nt_secure.c`); win32k does it with the pixels of bitmaps. Until it
+lets go, the program cannot free or unmap this memory, and not make it read-only: `STATUS_INVALID_PAGE_PROTECTION`. gbexec asks the
+kernel before it frees memory of its own process. The hold ends with the process.
+
 ### Event tracing
 
 `NtTraceControl` is the kernel's (`nt_etw.c`): provider registration creates

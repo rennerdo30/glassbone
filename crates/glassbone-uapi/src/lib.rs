@@ -522,6 +522,8 @@ pub const GB_PRIVATE_DECOMMIT: u32 = 4;
 pub const GB_PRIVATE_PROTECT: u32 = 5;
 pub const GB_PRIVATE_RELEASE: u32 = 6;
 pub const GB_PRIVATE_PLACEHOLDER: u32 = 7;
+/// EPERM: a driver works with this memory; EBUSY: it is a view of a section
+pub const GB_PRIVATE_MAY_FREE: u32 = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

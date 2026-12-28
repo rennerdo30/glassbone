@@ -50,6 +50,7 @@
 #endif
 
 #include "nt_section.h"
+#include "nt_secure.h"
 #include "nt_image.h"
 #include "nt_image_pages.h"
 #include "driver_host.h"
@@ -89,6 +90,7 @@ struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 #define GB_SEC_PROCESS_QUERY         0x0400U
 #define GB_SEC_CONFLICTING_ADDRESSES ((NTSTATUS)0xC0000018L)
 #define GB_SEC_MEMORY_NOT_ALLOCATED  ((NTSTATUS)0xC00000A0L)
+#define GB_SEC_UNABLE_TO_DELETE_SECTION ((NTSTATUS)0xC000001BL)
 #define GB_SEC_NOT_COMMITTED         ((NTSTATUS)0xC000002DL)
 #define GB_SECTION_MAP_WRITE         0x02U
 #define GB_SECTION_MAP_READ          0x04U
@@ -816,6 +818,7 @@ u64 gb_section_on_process_exit(u32 tgid)
 	LIST_HEAD(dead);
 	u64 peak = 0;
 
+	gb_secured_forget(tgid);
 	mutex_lock(&gb_sec_lock);
 	hash_for_each_possible_safe(gb_sec_spaces, space, next, hash, tgid) {
 		if (space->tgid != tgid)
@@ -2512,8 +2515,16 @@ static int gb_private_update(struct mm_struct *mm, u32 tgid, struct gb_private_v
 
 	if (!req.size || !IS_ALIGNED(req.base | req.size, PAGE_SIZE) ||
 	    req.base < SZ_64K || req.base >= GB_VM_USER_END || req.size > GB_VM_USER_END - req.base ||
-	    req.op < GB_PRIVATE_RESERVE || req.op > GB_PRIVATE_PLACEHOLDER)
+	    req.op < GB_PRIVATE_RESERVE || req.op > GB_PRIVATE_MAY_FREE)
 		return -EINVAL;
+	if (req.op == GB_PRIVATE_MAY_FREE) {
+		bool is_view;
+
+		mutex_lock(&gb_sec_lock);
+		is_view = gb_sec_section_view_at(mm, tgid, req.base) != NULL;
+		mutex_unlock(&gb_sec_lock);
+		return is_view ? -EBUSY : gb_memory_is_secured(mm, req.base, req.base + req.size, 0) ? -EPERM : 0;
+	}
 	if (req.op == GB_PRIVATE_DECOMMIT || req.op == GB_PRIVATE_RELEASE) {
 		if (req.protect)
 			return -EINVAL;
@@ -2817,6 +2828,14 @@ static NTSTATUS gb_sec_existing_vm(struct mm_struct *mm, u32 tgid,
 	}
 	if (found || is_section)
 		st = STATUS_SUCCESS;
+	else if ((is_release || is_decommit) && gb_sec_section_view_at(mm, tgid, addr))
+		st = GB_SEC_UNABLE_TO_DELETE_SECTION;
+	if (found && (is_release || is_decommit) &&
+	    gb_memory_is_secured(mm, addr, addr + (is_release || !len ? found->size : len), 0)) {
+		mutex_unlock(&gb_sec_lock);
+		mutex_unlock(&gb_sec_private_vm_lock);
+		return GB_STATUS_INVALID_PAGE_PROT;
+	}
 	if (found && is_release)
 		gb_sec_unlink_locked(found);
 	else if (found && is_decommit && !len)
@@ -3422,6 +3441,8 @@ static NTSTATUS gb_sec_unmap_common(HANDLE proc_h, u64 base, u32 flags)
 	found = gb_sec_section_view_at(target_mm, target_tgid, base);
 	if (!found)
 		st = GB_STATUS_NOT_MAPPED_VIEW;
+	else if (gb_memory_is_secured(target_mm, found->base, found->base + found->size, 0))
+		st = GB_STATUS_INVALID_PAGE_PROT;
 	else if ((flags & GB_MEM_PRESERVE_PLACEHOLDER) && base != found->base)
 		st = GB_SEC_CONFLICTING_ADDRESSES;
 	else if (found->sec->image_source &&
@@ -4228,7 +4249,8 @@ NTSTATUS gb_svc_NtProtectVirtualMemory(const u64 *a)
 
 	/* Kernel-side commit, decommit and release of this range must not interleave. */
 	mutex_lock(&gb_sec_private_vm_lock);
-	st = gb_sec_check_protect_range(&target, start, end, protect, &old);
+	st = gb_memory_is_secured(target.mm, start, end, protect) ? GB_STATUS_INVALID_PAGE_PROT :
+	     gb_sec_check_protect_range(&target, start, end, protect, &old);
 	if (NT_SUCCESS(st)) {
 		gb_sec_prot_to_linux(protect, &req.prot, &flags);
 		req.mm = target.mm;

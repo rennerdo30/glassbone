@@ -31,6 +31,7 @@
 #include "nt_image.h"
 #include "nt_codepage.h"
 #include "nt_locale.h"
+#include "nt_secure.h"
 #include "nt_time_zone.h"
 #include "nt_nls.h"
 #include "nt_cm.h"
@@ -831,6 +832,7 @@ static void __exit glassbone_exit(void)
 	gb_nls_exit();
 	gb_codepage_exit();
 	gb_locale_exit();
+	gb_secured_forget(0);
 	pr_info("glassbone: unloaded cleanly\n");
 }
 

@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 
 use glassbone_pe::PeMeta;
 
+use crate::nt_syscalls::STATUS_INVALID_PAGE_PROTECTION;
 use crate::runtime::{
     GB_FD, MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, PROT_EXEC,
     PROT_READ, PROT_WRITE, ioctl, mmap, mprotect, munmap,
@@ -51,7 +52,6 @@ impl ImageLayout {
     /// the handle does not allow a view with this protection.
     pub fn of_section(section: u64, protect: u32) -> Result<Option<(Self, String)>, i32> {
         const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
-        const STATUS_INVALID_PAGE_PROTECTION: i32 = 0xC000_0045u32 as i32;
         let mut name = [0u8; glassbone_uapi::GLASSBONE_MAX_WIN_PATH];
         let layout = match Self::request(glassbone_uapi::GbImageLayout {
             file_handle: section,
