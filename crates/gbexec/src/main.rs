@@ -883,6 +883,27 @@ unsafe extern "C" fn gb_sigsys_entry(_sig: i32, _info: *mut c_void, _uctx: *mut 
     );
 }
 
+/// The software interrupts that Windows gives a meaning to
+const INT_FAST_FAIL: u8 = 0x29;
+const INT_ASSERTION: u8 = 0x2C;
+const INT_DEBUG_SERVICE: u8 = 0x2D;
+const EXCEPTION_NONCONTINUABLE: u32 = 1;
+
+/// Which of them is at `rip`. Linux reports `int N` from user mode as `#GP(N * 8 + 2)`, a
+/// `SIGSEGV` without an address.
+fn software_interrupt(rip: u64, cr2: u64, err: u64) -> Option<u8> {
+    const INT_OPCODE: u8 = 0xCD;
+    const FROM_IDT: u64 = 2;
+    let vector = [INT_FAST_FAIL, INT_ASSERTION, INT_DEBUG_SERVICE]
+        .into_iter()
+        .find(|v| err == u64::from(*v) * 8 + FROM_IDT)?;
+    if cr2 != 0 || rip <= 0x1_0000 {
+        return None;
+    }
+    let code = unsafe { [*(rip as *const u8), *((rip + 1) as *const u8)] };
+    (code == [INT_OPCODE, vector]).then_some(vector)
+}
+
 /// Detect x86/x64 Ring-0 privileged instructions that raise `#GP(0)` (`SIGSEGV` with
 /// `cr2 == 0, err == 0` on Linux), which Windows NT delivers to user-mode SEH as
 /// `STATUS_PRIVILEGED_INSTRUCTION (0xC0000096)` rather than `STATUS_ACCESS_VIOLATION`.
@@ -1048,9 +1069,29 @@ unsafe extern "C" fn gb_crash_handler(
             0
         };
         if rep < 64 {
+            let mut exc_flags = 0u32;
             let (exc_code, exc_addr, num_params, p0, p1) = match sig {
                 SIGSEGV => {
-                    if cr2 == 0 && err == 0 && unsafe { is_privileged_x86_instruction(rip, false) }
+                    let g = &uc.uc_mcontext.gregs;
+                    if let Some(vector) = software_interrupt(rip, cr2, err) {
+                        // The same three as for 64-bit code, below
+                        match vector {
+                            INT_DEBUG_SERVICE => (
+                                0x8000_0003u32,
+                                rip as u32 + 2,
+                                1u32,
+                                g[REG_RAX] as u32,
+                                0u32,
+                            ),
+                            INT_ASSERTION => (0xC000_0420u32, rip as u32 + 2, 0u32, 0u32, 0u32),
+                            _ => {
+                                exc_flags = EXCEPTION_NONCONTINUABLE;
+                                (0xC000_0409u32, rip as u32, 1u32, g[REG_RCX] as u32, 0u32)
+                            }
+                        }
+                    } else if cr2 == 0
+                        && err == 0
+                        && unsafe { is_privileged_x86_instruction(rip, false) }
                     {
                         (0xC000_0096u32, rip as u32, 0u32, 0u32, 0u32)
                     } else {
@@ -1114,7 +1155,7 @@ unsafe extern "C" fn gb_crash_handler(
                     // EXCEPTION_RECORD32 (80 bytes)
                     let er = er32_va as usize as *mut u8;
                     w32(er, 0x00, exc_code);
-                    w32(er, 0x04, 0);
+                    w32(er, 0x04, exc_flags);
                     w32(er, 0x08, 0);
                     w32(er, 0x0C, exc_addr);
                     w32(er, 0x10, num_params);
@@ -1287,31 +1328,19 @@ unsafe extern "C" fn gb_crash_handler(
         if rep < 64 {
             let (exc_code, exc_flags, exc_addr, num_params, p0, p1) = match sig {
                 SIGSEGV => {
-                    // Authentic Windows x86_64 kernel software interrupt traps:
-                    // Linux delivers #GP(vec*8+2) as SIGSEGV with cr2==0 for ring-3 `int N`.
-                    let int_op =
-                        if cr2 == 0 && rip > 0x1_0000 && matches!(err, 0x16A | 0x162 | 0x14A) {
-                            unsafe {
-                                let b0 = *(rip as *const u8);
-                                let b1 = *((rip + 1) as *const u8);
-                                if b0 == 0xCD { Some(b1) } else { None }
-                            }
-                        } else {
-                            None
-                        };
-                    match int_op {
-                        Some(0x2D) => {
+                    match software_interrupt(rip, cr2, err) {
+                        Some(INT_DEBUG_SERVICE) => {
                             // KiDebugServiceTrap (`int 0x2d`): raises STATUS_BREAKPOINT at RIP+2
                             // (hardware advances past 2-byte `cd 2d`, KiDebugServiceTrap does inc Rip,
                             // KiDispatchException does dec Rip -> Context.Rip & ExceptionAddress = RIP+2).
                             let g = &uc.uc_mcontext.gregs;
                             (0x8000_0003u32, 0u32, rip + 2, 1u32, g[REG_RAX] as u64, 0u64)
                         }
-                        Some(0x2C) => {
+                        Some(INT_ASSERTION) => {
                             // KiRaiseAssertion (`int 0x2c`): raises STATUS_ASSERTION_FAILURE
                             (0xC000_0420u32, 0u32, rip + 2, 0u32, 0u64, 0u64)
                         }
-                        Some(0x29) => {
+                        Some(INT_FAST_FAIL) => {
                             // KiRaiseSecurityCheckFailure (`int 0x29` / __fastfail)
                             let g = &uc.uc_mcontext.gregs;
                             let rcx_v = g[REG_RCX] as u64;
