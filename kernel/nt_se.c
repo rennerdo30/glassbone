@@ -1130,6 +1130,20 @@ PVOID gb_se_reference_primary_token(PEPROCESS process)
 	return fresh;
 }
 
+NTSTATUS gb_se_set_virtualization(PEPROCESS process, bool on)
+{
+	struct gb_se_token *tok = gb_se_reference_primary_token(process);
+
+	if (!tok)
+		return STATUS_NO_TOKEN;
+	down_write(&tok->lock);
+	tok->virtualization_enabled = on && tok->virtualization_allowed;
+	tok->modified_id = gb_se_alloc_luid();
+	up_write(&tok->lock);
+	gb_se_dereference_token(tok);
+	return STATUS_SUCCESS;
+}
+
 PVOID gb_se_reference_impersonation_token(PETHREAD thread, BOOLEAN *copy_on_open,
 					  BOOLEAN *effective_only, u32 *level)
 {

@@ -51,6 +51,8 @@ bool gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm
 			bool process_dead);
 void gb_w32_wait_process_exit(PEPROCESS process);
 void gb_w32_window_threads_gone(PEPROCESS process);
+/* The thread ends: its waits for the user are over. */
+void gb_w32_end_waits(PETHREAD thread);
 void gb_w32_callback_undelivered(u64 token);
 void gb_w32_register_kernel_exports(void *set_fn);
 /* Without an @access_state one is made, for the rights @desired and the program's descriptor @sd_ptr. */

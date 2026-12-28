@@ -116,6 +116,7 @@ static inline bool gb_alpc_kthread_stopping(void)
 #define GB_LPC_REPLY                 2U
 #define GB_LPC_DATAGRAM              3U
 #define GB_LPC_PORT_CLOSED           5U
+#define GB_LPC_CLIENT_DIED           6U /* data: when the thread was made */
 #define GB_LPC_ERROR_EVENT           9U
 #define GB_LPC_CONNECTION_REQUEST    10U
 #define GB_LPC_CONNECTION_REPLY      11U
@@ -7022,6 +7023,33 @@ void gb_alpc_send_process_moved(PVOID port_obj, PEPROCESS process)
 	};
 
 	gb_alpc_kernel_request_port(port_obj, &req);
+}
+
+/*
+ * A thread has ended: tells a port that it was registered with, or the exception port of its process. csrss.exe has every program and its
+ * first thread open until it hears this.
+ */
+void gb_alpc_send_client_died(PVOID port_obj, PETHREAD thread)
+{
+	struct gb_alpc_port *port = port_obj;
+	struct gb_alpc_inbox *dst = gb_alpc_target_inbox_for_port(port);
+	struct gb_alpc_msg *msg = dst ? kzalloc(sizeof(*msg), GFP_KERNEL) : NULL;
+
+	if (!msg)
+		return;
+	msg->data = kmemdup(gb_ps_field(thread, gb_ps_layout.ethread_create_time), sizeof(u64), GFP_KERNEL);
+	msg->data_len = msg->data ? sizeof(u64) : 0;
+	msg->msg_id = gb_alpc_alloc_msg_id();
+	msg->msg_type = GB_LPC_CLIENT_DIED;
+	msg->sender_pid = (u32)(uintptr_t)gb_ps_thread_process_id(thread);
+	msg->sender_tid = (u32)(uintptr_t)gb_ps_thread_id(thread);
+	if (port->conn) {
+		msg->conn_id = port->conn->id;
+		msg->conn = port->conn;
+		gb_alpc_conn_get(port->conn);
+		msg->port_context = port->kind == GB_ALPC_CLIENT_COMM ? READ_ONCE(port->conn->port_context) : 0;
+	}
+	gb_alpc_inbox_push(dst, msg);
 }
 
 /* The caller of a request gives up on the answer, or a connection attempt ends. Neither the queue

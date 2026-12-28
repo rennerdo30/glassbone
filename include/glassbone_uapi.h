@@ -295,9 +295,10 @@ struct gb_load_image_set {
  */
 #define GB_HANDLE_OP_PREPARE_INHERIT 12
 /* The calling Windows thread registers its own TEB in handle before entry.
- * Install the process-wide handler for GB_TERMINATE_SIGNAL first. No PID is
- * accepted. WAIT_RUNDOWN is only for the owner of a DRAIN_PEERS response.
- * It waits up to one second for actual peer exits (STATUS_TIMEOUT otherwise).
+ * Install the process-wide handler for GB_PAUSE_SIGNAL first: DRAIN_PEERS ends
+ * the other threads with it. No PID is accepted. WAIT_RUNDOWN is only for the
+ * owner of a DRAIN_PEERS response. It waits up to ten seconds until they have
+ * ended (STATUS_TIMEOUT otherwise).
  */
 #define GB_HANDLE_OP_REGISTER_THREAD 13
 #define GB_HANDLE_OP_WAIT_RUNDOWN 14
@@ -385,7 +386,6 @@ struct gb_handle_op {
 #define GB_TERMINATE_EXIT_THREAD  1
 #define GB_TERMINATE_EXIT_GROUP   2
 #define GB_TERMINATE_DRAIN_PEERS  3
-#define GB_TERMINATE_SIGNAL       37 /* Linux x86-64 RT signal, SI_KERNEL */
 #define GB_PAUSE_SIGNAL           38
 
 struct gb_service_lookup {

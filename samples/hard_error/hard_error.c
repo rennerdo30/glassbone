@@ -176,6 +176,19 @@ static void expect_moved(uint64_t port)
 	CHECK(word(buf + 0x28) && word(buf + 0x28) == word(buf + 8));
 }
 
+/* The exception port hears of each thread that ends (message type 6), with the time when it was made. */
+static void expect_died(uint64_t port)
+{
+	uint8_t buf[128] = { 0 };
+	uint64_t size = sizeof(buf);
+	int64_t timeout = -20000000;
+
+	CHECK(CALL("NtAlpcSendWaitReceivePort", port, 0, 0, 0, PTR(buf), PTR(&size), 0,
+		   PTR(&timeout)) == 0);
+	CHECK(size == sizeof(buf) && word(buf) == 0x00300008 && buf[4] == 6);
+	CHECK(word(buf + 8) == (uint32_t)getpid() << 2 && word(buf + 16) && word(buf + 0x2c));
+}
+
 #define MODE(set, value) CALL(set ? "NtSetInformationProcess" : "NtQueryInformationProcess", UINT64_MAX, 12, PTR(value), 4, 0)
 
 /* SetErrorMode: a program that does not want errors shown goes on at once, and so do those that it starts. */
@@ -264,6 +277,7 @@ int main(void)
 		   sizeof(process_port.port)) == 0);
 	expect_moved(port);
 	exercise(process_port.port, port, GOOD);
+	expect_died(process_port.port);
 	exercise(process_port.port, port, DROP);
 	CHECK(CALL("NtRaiseHardError", TEST_STATUS, 0, 0, 0, 1, PTR(&response)) == DISCONNECTED);
 	CHECK(response == UNWRITTEN);

@@ -589,7 +589,7 @@ static int gb_ps_listed_name(PEPROCESS proc, struct gb_ps_image_name *name)
 			     gb_ps_encode_cid(task_tgid_vnr(t)) == gb_ps_process_id(proc) &&
 			     gb_nt_registered_image(t, name->utf8, sizeof(name->utf8));
 		put_task_struct(t);
-		if (!registered || gb_ps_signaled(proc))
+		if (!registered || gb_ps_has_ended(proc))
 			return -1;
 	}
 
@@ -927,7 +927,7 @@ NTSTATUS gb_ps_reference_parent(HANDLE parent, PEPROCESS *out)
 		return STATUS_PROCESS_IS_TERMINATING;
 	if (!(granted & GB_PROCESS_CREATE_PROCESS))
 		st = STATUS_ACCESS_DENIED;
-	else if (gb_ps_signaled(*out))
+	else if (gb_ps_has_ended(*out))
 		st = STATUS_PROCESS_IS_TERMINATING;
 	if (!NT_SUCCESS(st)) {
 		gb_ps_dereference(*out);
@@ -1391,7 +1391,7 @@ NTSTATUS gb_svc_NtTerminateThread(u64 *a)
 	else if (thread == gb_ps_current_thread())
 		st = gb_ps_self_exit(a, GB_PS_EXIT_THREAD);
 	else
-		st = gb_ps_signaled(thread) ? STATUS_THREAD_IS_TERMINATING : gb_pause_end(thread, (NTSTATUS)(u32)a[1]);
+		st = gb_ps_has_ended(thread) ? STATUS_THREAD_IS_TERMINATING : gb_pause_end(thread, (NTSTATUS)(u32)a[1]);
 	if (deref)
 		gb_ps_dereference(thread);
 	return st;
@@ -1670,7 +1670,7 @@ static NTSTATUS gb_ps_query_command_line(PEPROCESS proc, ACCESS_MASK granted, bo
 	if (!(granted & (GB_PROCESS_QUERY | GB_PROCESS_QUERY_LIMITED)) ||
 	    (!need_deref && proc != gb_ps_thread_process(gb_ps_current_thread())))
 		return STATUS_ACCESS_DENIED;
-	if (gb_ps_signaled(proc))
+	if (gb_ps_has_ended(proc))
 		return STATUS_PROCESS_IS_TERMINATING;
 
 	st = gb_ps_get_vm_target(proc, &target);
@@ -1693,7 +1693,7 @@ static NTSTATUS gb_ps_query_command_line(PEPROCESS proc, ACCESS_MASK granted, bo
 	st = gb_ps_read_remote_exact(&target, params_ptr_addr,
 				     &params_addr, sizeof(params_addr));
 	if (!NT_SUCCESS(st)) {
-		if (gb_ps_signaled(proc))
+		if (gb_ps_has_ended(proc))
 			st = STATUS_PROCESS_IS_TERMINATING;
 		goto put_target;
 	}
@@ -1703,7 +1703,7 @@ static NTSTATUS gb_ps_query_command_line(PEPROCESS proc, ACCESS_MASK granted, bo
 	}
 	st = gb_ps_read_remote_exact(&target, params_addr, hdr, sizeof(hdr));
 	if (!NT_SUCCESS(st)) {
-		if (gb_ps_signaled(proc))
+		if (gb_ps_has_ended(proc))
 			st = STATUS_PROCESS_IS_TERMINATING;
 		goto put_target;
 	}
@@ -1742,14 +1742,14 @@ static NTSTATUS gb_ps_query_command_line(PEPROCESS proc, ACCESS_MASK granted, bo
 		st = gb_ps_read_remote_exact(&target, cmd_addr,
 					     out + sizeof(UNICODE_STRING), cmd.length);
 		if (!NT_SUCCESS(st)) {
-			if (gb_ps_signaled(proc))
+			if (gb_ps_has_ended(proc))
 				st = STATUS_PROCESS_IS_TERMINATING;
 			goto put_target;
 		}
 	}
 	memset(out + sizeof(UNICODE_STRING) + cmd.length, 0, sizeof(WCHAR));
 	if (!gb_ps_is_registered_target(target.task)) {
-		st = gb_ps_signaled(proc) ? STATUS_PROCESS_IS_TERMINATING : STATUS_ACCESS_DENIED;
+		st = gb_ps_has_ended(proc) ? STATUS_PROCESS_IS_TERMINATING : STATUS_ACCESS_DENIED;
 		goto put_target;
 	}
 
@@ -2029,7 +2029,7 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 	}
 	case GB_PROC_INFO_BASIC: {
 		struct gb_process_basic_info_u pbi;
-		bool exited = gb_ps_signaled(proc);
+		bool exited = gb_ps_has_ended(proc);
 
 		memset(&pbi, 0, sizeof(pbi));
 		pbi.exit_status = READ_ONCE(*(s32 *)gb_ps_field(proc, l->eprocess_exit_status));
@@ -2065,7 +2065,7 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		struct gb_kernel_user_times_u times;
 		struct gb_ps_job_usage used;
 
-		(void)gb_ps_signaled(proc);
+		(void)gb_ps_has_ended(proc);
 		memset(&times, 0, sizeof(times));
 		times.create_time =
 			(s64)READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_create_time));
@@ -2555,7 +2555,7 @@ static NTSTATUS gb_ps_set_priority_user(PEPROCESS proc, ACCESS_MASK granted,
 	    change.priority_class == GB_PS_PRIORITY_REALTIME &&
 	    !gb_se_single_privilege_check(GB_SE_INCREASE_BASE_PRIORITY, gb_caller_mode()))
 		return STATUS_PRIVILEGE_NOT_HELD;
-	if (gb_ps_signaled(proc))
+	if (gb_ps_has_ended(proc))
 		return STATUS_PROCESS_IS_TERMINATING;
 	return gb_ps_set_priority_info(proc, change.valid, change.priority_class, change.foreground);
 }
@@ -2961,7 +2961,7 @@ static NTSTATUS gb_ps_set_io_priority(PEPROCESS proc, struct gb_ps_proc_attrs *a
 	if (iop == GB_IO_PRIORITY_HIGH &&
 	    !gb_se_single_privilege_check(GB_SE_INCREASE_BASE_PRIORITY, gb_caller_mode()))
 		return STATUS_PRIVILEGE_NOT_HELD;
-	if (!attrs || gb_ps_signaled(proc))
+	if (!attrs || gb_ps_has_ended(proc))
 		return STATUS_PROCESS_IS_TERMINATING;
 	WRITE_ONCE(attrs->io_priority, iop);
 	return STATUS_SUCCESS;
@@ -2980,7 +2980,7 @@ static NTSTATUS gb_ps_set_page_priority(PEPROCESS proc, struct gb_ps_proc_attrs 
 		return STATUS_ACCESS_VIOLATION;
 	if (pp < GB_MEMORY_PRIORITY_VERY_LOW || pp > GB_MEMORY_PRIORITY_NORMAL)
 		return STATUS_INVALID_PARAMETER;
-	if (!attrs || gb_ps_signaled(proc))
+	if (!attrs || gb_ps_has_ended(proc))
 		return STATUS_PROCESS_IS_TERMINATING;
 	WRITE_ONCE(attrs->page_priority, pp);
 	return STATUS_SUCCESS;
@@ -3002,7 +3002,7 @@ static NTSTATUS gb_ps_set_execute_flags(PEPROCESS proc, struct gb_ps_proc_attrs 
 	    ((ex & (GB_MEM_EXECUTE_OPTION_DISABLE | GB_MEM_EXECUTE_OPTION_ENABLE)) ==
 	     (GB_MEM_EXECUTE_OPTION_DISABLE | GB_MEM_EXECUTE_OPTION_ENABLE)))
 		return STATUS_INVALID_PARAMETER;
-	if (!attrs || gb_ps_signaled(proc))
+	if (!attrs || gb_ps_has_ended(proc))
 		return STATUS_PROCESS_IS_TERMINATING;
 	for (;;) {
 		u32 cur = READ_ONCE(attrs->execute_flags);
@@ -3068,7 +3068,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			   copy_from_user(&dft, (const void __user *)(uintptr_t)buf_ptr,
 					  sizeof(dft)) || !dft.table) {
 			st = STATUS_ACCESS_VIOLATION;
-		} else if (!attrs || gb_ps_signaled(proc)) {
+		} else if (!attrs || gb_ps_has_ended(proc)) {
 			st = STATUS_PROCESS_IS_TERMINATING;
 		} else {
 			st = STATUS_SUCCESS;
@@ -3122,7 +3122,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			   copy_from_user(&mode, (const void __user *)(uintptr_t)buf_ptr,
 					  sizeof(mode))) {
 			st = STATUS_ACCESS_VIOLATION;
-		} else if (!attrs || gb_ps_signaled(proc)) {
+		} else if (!attrs || gb_ps_has_ended(proc)) {
 			st = STATUS_PROCESS_IS_TERMINATING;
 		} else {
 			WRITE_ONCE(attrs->default_hard_error_mode, mode);
@@ -3146,7 +3146,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			   copy_from_user(&wx, (const void __user *)(uintptr_t)buf_ptr,
 					  sizeof(wx))) {
 			st = STATUS_ACCESS_VIOLATION;
-		} else if (!attrs || gb_ps_signaled(proc)) {
+		} else if (!attrs || gb_ps_has_ended(proc)) {
 			st = STATUS_PROCESS_IS_TERMINATING;
 		} else {
 			WRITE_ONCE(attrs->wx86_flags, wx);
@@ -3165,7 +3165,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			   copy_from_user(&boost, (const void __user *)(uintptr_t)buf_ptr,
 					  sizeof(boost))) {
 			st = STATUS_ACCESS_VIOLATION;
-		} else if (!attrs || gb_ps_signaled(proc)) {
+		} else if (!attrs || gb_ps_has_ended(proc)) {
 			st = STATUS_PROCESS_IS_TERMINATING;
 		} else {
 			WRITE_ONCE(attrs->priority_boost_disabled, boost ? 1U : 0U);
@@ -3186,7 +3186,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			   copy_from_user(&brk, (const void __user *)(uintptr_t)buf_ptr,
 					  sizeof(brk))) {
 			st = STATUS_ACCESS_VIOLATION;
-		} else if (!attrs || gb_ps_signaled(proc)) {
+		} else if (!attrs || gb_ps_has_ended(proc)) {
 			st = STATUS_PROCESS_IS_TERMINATING;
 		} else {
 			WRITE_ONCE(attrs->break_on_termination, brk ? 1U : 0U);
@@ -3216,7 +3216,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			st = STATUS_ACCESS_VIOLATION;
 		} else if (!host) {
 			st = STATUS_INVALID_PARAMETER;
-		} else if (!attrs || gb_ps_signaled(proc)) {
+		} else if (!attrs || gb_ps_has_ended(proc)) {
 			st = STATUS_PROCESS_IS_TERMINATING;
 		} else {
 			WRITE_ONCE(attrs->console_host_process, host);
@@ -3242,7 +3242,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			st = STATUS_ACCESS_VIOLATION;
 			break;
 		}
-		if (!attrs || gb_ps_signaled(proc)) {
+		if (!attrs || gb_ps_has_ended(proc)) {
 			st = STATUS_PROCESS_IS_TERMINATING;
 			break;
 		}
@@ -3271,7 +3271,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 						       (const void __user *)(uintptr_t)buf_ptr,
 						       sizeof(flags)))) {
 			st = STATUS_ACCESS_VIOLATION;
-		} else if (!attrs || gb_ps_signaled(proc)) {
+		} else if (!attrs || gb_ps_has_ended(proc)) {
 			st = STATUS_PROCESS_IS_TERMINATING;
 		} else {
 			WRITE_ONCE(attrs->handle_tracing_flags, buf_len ? flags : 0U);
@@ -3296,7 +3296,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			st = STATUS_ACCESS_DENIED;
 			break;
 		}
-		if (!attrs || gb_ps_signaled(proc)) {
+		if (!attrs || gb_ps_has_ended(proc)) {
 			st = STATUS_PROCESS_IS_TERMINATING;
 			break;
 		}
@@ -3333,7 +3333,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 		} else if (!buf_ptr ||
 			   copy_from_user(fi, (const void __user *)(uintptr_t)buf_ptr, sizeof(fi))) {
 			st = STATUS_ACCESS_VIOLATION;
-		} else if (!attrs || gb_ps_signaled(proc)) {
+		} else if (!attrs || gb_ps_has_ended(proc)) {
 			st = STATUS_PROCESS_IS_TERMINATING;
 		} else {
 			WRITE_ONCE(attrs->fault_flags, fi[0]);
@@ -3354,7 +3354,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			st = STATUS_ACCESS_VIOLATION;
 		} else if (pt[0] != 1U || (pt[1] & ~0x07U) != 0U || (pt[2] & ~pt[1]) != 0U) {
 			st = STATUS_INVALID_PARAMETER;
-		} else if (!attrs || gb_ps_signaled(proc)) {
+		} else if (!attrs || gb_ps_has_ended(proc)) {
 			st = STATUS_PROCESS_IS_TERMINATING;
 		} else {
 			WRITE_ONCE(attrs->power_throttling_control, pt[1]);
@@ -3375,7 +3375,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			st = STATUS_ACCESS_VIOLATION;
 		} else if (ls[0] > 1U || ls[1] != 0U) {
 			st = STATUS_INVALID_PARAMETER;
-		} else if (!attrs || gb_ps_signaled(proc)) {
+		} else if (!attrs || gb_ps_has_ended(proc)) {
 			st = STATUS_PROCESS_IS_TERMINATING;
 		} else {
 			WRITE_ONCE(attrs->leap_second_flags, ls[0]);
@@ -3395,7 +3395,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			st = STATUS_INFO_LENGTH_MISMATCH;
 		else if (!(granted & GB_PROCESS_SET_INFORMATION))
 			st = STATUS_ACCESS_DENIED;
-		else if (!attrs || gb_ps_signaled(proc))
+		else if (!attrs || gb_ps_has_ended(proc))
 			st = STATUS_PROCESS_IS_TERMINATING;
 		else
 			st = gb_scheduler_create(proc, buf_ptr);
@@ -3596,7 +3596,7 @@ NTSTATUS gb_svc_NtQueryInformationThread(const u64 *a)
 		struct gb_thread_basic_info_u tbi;
 		const CLIENT_ID *cid = gb_ps_field(thread, l->ethread_cid);
 
-		(void)gb_ps_signaled(thread);
+		(void)gb_ps_has_ended(thread);
 		memset(&tbi, 0, sizeof(tbi));
 		tbi.exit_status = READ_ONCE(*(s32 *)gb_ps_field(thread, l->ethread_exit_status));
 		tbi.teb_base_address = READ_ONCE(*(u64 *)gb_ps_field(thread, l->kthread_teb));
@@ -3612,7 +3612,7 @@ NTSTATUS gb_svc_NtQueryInformationThread(const u64 *a)
 		struct gb_kernel_user_times_u times;
 		u64 user_ns, kernel_ns;
 
-		(void)gb_ps_signaled(thread);
+		(void)gb_ps_has_ended(thread);
 		memset(&times, 0, sizeof(times));
 		times.create_time =
 			(s64)READ_ONCE(*(u64 *)gb_ps_field(thread, l->ethread_create_time));
@@ -3640,7 +3640,7 @@ NTSTATUS gb_svc_NtQueryInformationThread(const u64 *a)
 	case GB_THRD_INFO_IS_TERMINATED: {
 		u32 terminated;
 
-		(void)gb_ps_signaled(thread);
+		(void)gb_ps_has_ended(thread);
 		terminated = (READ_ONCE(*(u32 *)gb_ps_field(thread,
 			      l->ethread_cross_thread_flags)) & GB_ETHREAD_CROSS_TERMINATED) ? 1U : 0U;
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &terminated,

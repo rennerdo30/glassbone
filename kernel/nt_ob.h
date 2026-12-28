@@ -74,6 +74,8 @@ void gb_ob_record_access_state(PVOID access_state, PVOID object, ACCESS_MASK gra
 bool     gb_ob_is_object(const void *object);
 NTSTATUS gb_ob_create_object(POBJECT_TYPE type, const UNICODE_STRING *name, ULONG attributes,
 			     HANDLE root, ULONG body_size, PVOID *out);
+/* A process or a thread more or less. False when the type is not there yet. */
+bool gb_ob_count_ps(POBJECT_TYPE type, int by);
 void     gb_ob_reference(PVOID object);
 void     gb_ob_dereference(PVOID object);
 /* Arm once on a private, unshared object. The callback still owns a live reference. */

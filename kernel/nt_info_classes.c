@@ -210,7 +210,7 @@ static NTSTATUS set_process_affinity(PEPROCESS process, u64 mask)
 		return STATUS_PROCESS_IS_TERMINATING;
 	WRITE_ONCE(attrs->affinity, mask == all_processors() ? 0 : mask);
 	WRITE_ONCE(attrs->affinity_used, true);
-	for (thread = gb_ps_next_thread(process, NULL); thread; thread = gb_ps_next_thread(process, thread)) {
+	gb_ps_for_each_thread(process, thread) {
 		struct gb_ps_thread_attrs *own = gb_ps_thread_attrs(thread);
 
 		WRITE_ONCE(own->affinity, 0);
@@ -252,7 +252,7 @@ static NTSTATUS zero_tls_cell(PETHREAD thread, u32 slot)
 		return STATUS_INVALID_PARAMETER;
 	if (slot >= TLS_SLOTS + TLS_MORE_SLOTS)
 		return STATUS_INVALID_PARAMETER;
-	for (t = gb_ps_next_thread(process, NULL); t; t = gb_ps_next_thread(process, t)) {
+	gb_ps_for_each_thread(process, t) {
 		const u64 teb = READ_ONCE(FIELD(t, gb_ps_layout.kthread_teb, u64));
 
 		if (teb)
@@ -919,9 +919,11 @@ NTSTATUS gb_info_set_process(PEPROCESS process, const struct gb_info_call *c)
 	case 45: /* ProcessAffinityUpdateMode: whether it follows when processors come and go; they do not */
 		return take(c, &value, sizeof(value));
 	case 46: /* ProcessMemoryAllocationMode: from the top down */
-	case 48: /* ProcessTokenVirtualizationEnabled */
 		st = take(c, &value, sizeof(value));
 		return NT_SUCCESS(st) && value ? STATUS_NOT_SUPPORTED : st;
+	case 48: /* ProcessTokenVirtualizationEnabled: for each new 32-bit program without a manifest */
+		st = take(c, &value, sizeof(value));
+		return NT_SUCCESS(st) ? gb_se_set_virtualization(process, value) : st;
 	case 62: /* ProcessMemoryExhaustion */
 		st = take(c, wide, 16);
 		if (NT_SUCCESS(st) && (u16)wide[0] != 1)

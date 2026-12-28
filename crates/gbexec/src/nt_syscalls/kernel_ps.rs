@@ -107,6 +107,12 @@ pub(crate) fn end_this_thread(code: u32) -> ! {
     finish_thread(code)
 }
 
+/// Nobody handles an exception. The exit status is its code.
+pub(crate) fn end_this_process(code: u32) -> ! {
+    let _ = terminate("NtTerminateProcess", CURRENT_PROCESS, code);
+    unsafe { runtime::_exit(code as i32) }
+}
+
 fn finish_thread(code: u32) -> ! {
     let tid = runtime::current_win_tid();
     let done = with_nt(|st| st.thread_sync.get(&tid).map(std::sync::Arc::clone));
@@ -158,8 +164,8 @@ fn terminate(name: &str, handle: u64, code: u32) -> i32 {
         log_ending_another(handle, code);
     }
     let mut request = [handle, u64::from(code)];
-    // A NULL process call initiates user-mode rundown. A second call is needed
-    // here only if a peer could not exit before the kernel's bounded wait.
+    // The call with NULL first ends the other threads. A second one is needed only if one of them
+    // cannot end, for example in a driver.
     for attempt in 0..2 {
         let reply = runtime::kernel_service_reply(id, &request);
         match disposition(

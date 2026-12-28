@@ -740,7 +740,7 @@ static NTSTATUS NTAPI nt_PsGetProcessExitStatus(PEPROCESS proc)
 {
 	if (!proc)
 		return STATUS_INVALID_PARAMETER;
-	gb_ps_signaled(proc);
+	gb_ps_has_ended(proc);
 	return *(NTSTATUS *)gb_ps_field(proc, gb_ps_layout.eprocess_exit_status);
 }
 
@@ -808,7 +808,7 @@ static ULONG NTAPI nt_PsIsThreadTerminating(PETHREAD thread)
 	if (thread == gb_ps_current_thread())
 		return ((current->flags & PF_EXITING) || fatal_signal_pending(current) ||
 			gb_call_thread_is_gone()) ? 1U : 0U;
-	return gb_ps_signaled(thread) ? 1U : 0U;
+	return gb_ps_has_ended(thread) ? 1U : 0U;
 }
 
 static PVOID NTAPI nt_PsGetThreadTeb(PETHREAD thread)
@@ -974,7 +974,7 @@ static NTSTATUS NTAPI nt_PsGetThreadExitStatus(PETHREAD thread)
 {
 	if (!thread)
 		return STATUS_INVALID_PARAMETER;
-	gb_ps_signaled(thread);
+	gb_ps_has_ended(thread);
 	return *(NTSTATUS *)gb_ps_field(thread, gb_ps_layout.ethread_exit_status);
 }
 
@@ -1152,7 +1152,7 @@ static NTSTATUS NTAPI nt_ZwCreateThreadEx(PHANDLE th_h, ACCESS_MASK access, POBJ
 
 static ULONG NTAPI nt_PsGetProcessExitProcessCalled(PEPROCESS proc)
 {
-	return (proc && gb_ps_signaled(proc)) ? 1 : 0;
+	return (proc && gb_ps_has_ended(proc)) ? 1 : 0;
 }
 
 static void NTAPI nt_PsReturnPoolQuota(PEPROCESS proc, ULONG pool_type, ULONG_PTR amount)

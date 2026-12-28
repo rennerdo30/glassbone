@@ -37,6 +37,7 @@ struct gb_wfpu_thread {
 	struct gb_bc_trap       *guard;  /* innermost guarded call on this Linux task */
 	unsigned int            depth;   /* nesting of Windows calls in task context */
 	void                    *stack;  /* own stack for driver calls, or NULL */
+	bool                    thrown_away; /* what was on it, since somebody looked */
 	u8                      irql;    /* these four: nt_ke_dpc.c */
 	bool                    move_later; /* to its new processors, when it is below DISPATCH_LEVEL */
 	u64                     affinity;   /* that a driver has set, or 0 */
@@ -67,6 +68,9 @@ void gb_wfpu_unwind_current(void);
 /* A stack of Windows' size for the guarded driver calls of a worker (win_fpu.c) */
 bool gb_driver_stack_alloc(struct gb_wfpu_thread *t);
 void gb_driver_stack_free(struct gb_wfpu_thread *t);
+/* Stacks that something still points into, one after the other */
+void gb_driver_stack_keep(struct gb_wfpu_thread *t, void **kept);
+void gb_driver_stacks_free(void *kept);
 /* Runs @fn on that stack */
 void gb_on_stack(struct gb_wfpu_thread *t, void (*fn)(void *arg), void *arg);
 void gb_driver_stack_limits(uintptr_t sp, uintptr_t *low, uintptr_t *high);

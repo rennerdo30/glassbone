@@ -138,6 +138,8 @@ u64 gb_se_alloc_luid(void);
 
 /* Kernel-mode process/thread token management (Ring-0 Ps* / Se* backing) */
 PVOID gb_se_reference_primary_token(PEPROCESS process);
+/* Whether a program without the rights to write somewhere shall get a place of its own instead. The token remembers it, nobody does it yet. */
+NTSTATUS gb_se_set_virtualization(PEPROCESS process, bool on);
 PVOID gb_se_reference_impersonation_token(PETHREAD thread, BOOLEAN *copy_on_open,
 					  BOOLEAN *effective_only, u32 *level);
 void  gb_se_dereference_token(PVOID token);

@@ -42,4 +42,14 @@ struct gb_handle_row { /* PROCESS_HANDLE_TABLE_ENTRY_INFO */
 /* The first `room` handles of a process; returns how many it has. */
 u32 gb_ob_process_handle_rows(PEPROCESS process, struct gb_handle_row *rows, u32 room);
 
+struct gb_handle_item { /* SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX */
+	u64 object, process, handle;
+	u32 access;
+	u16 trace, type_index;
+	u32 attributes, reserved;
+};
+
+/* The same in the form for all programs. NULL: the handles of the kernel */
+u32 gb_ob_handle_items(PEPROCESS process, struct gb_handle_item *items, u32 room);
+
 #endif /* _GLASSBONE_NT_INFO_CLASSES_H */

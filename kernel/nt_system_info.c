@@ -43,6 +43,7 @@
 
 #include "driver_host.h"
 #include "nt_system_info.h"
+#include "nt_info_classes.h"
 #include "nt_time_zone.h"
 #include "nt_cm.h"
 #include "nt_ob.h"
@@ -147,10 +148,12 @@ static atomic_t gb_sysinfo_console_state = ATOMIC_INIT(0);
 #define GB_SECURE_BOOT_POLICY_SIZE       0x18U /* publisher, version, options */
 
 /* Additional clean-room SYSTEM_INFORMATION_CLASS numbers (Windows 10/11) */
+#define GB_SYSINFO_HANDLES               0x10U
 #define GB_SYSINFO_CRASH_DUMP_STATE      0x22U
 #define GB_SYSINFO_REGISTRY_QUOTA        0x25U
 #define GB_SYSINFO_RANGE_START           0x32U
 #define GB_SYSINFO_COMPLUS_PACKAGE       0x3AU
+#define GB_SYSINFO_HANDLES_EX            0x40U
 #define GB_SYSINFO_OBJECT_SECURITY_MODE  0x46U
 #define GB_SYSINFO_FIRMWARE_TABLE        0x4CU
 #define GB_SYSINFO_SUPERFETCH            0x4FU
@@ -405,6 +408,8 @@ bool gb_sysinfo_handles_class(u32 info_class)
 	case GB_SYSINFO_DEVICES:
 	case GB_SYSINFO_MODULES:
 	case GB_SYSINFO_MODULES_EX:
+	case GB_SYSINFO_HANDLES:
+	case GB_SYSINFO_HANDLES_EX:
 	case GB_SYSINFO_TIME_ADJUSTMENT:
 	case GB_SYSINFO_REGISTRY_QUOTA:
 	case GB_SYSINFO_RANGE_START:
@@ -733,6 +738,68 @@ static NTSTATUS gb_sysinfo_modules(bool extended, const struct gb_sysinfo_dst *d
 	return st;
 }
 
+struct gb_short_handle_item { /* SYSTEM_HANDLE_TABLE_ENTRY_INFO: numbers above 65535 are cut */
+	u16 process, trace;
+	u8 type_index, attributes;
+	u16 handle;
+	u64 object;
+	u32 access, pad;
+};
+static_assert(sizeof(struct gb_short_handle_item) == 24);
+static_assert(sizeof(struct gb_handle_item) == 40);
+
+/* The handles of all programs, then those of the kernel. Returns how many there are. */
+static u32 gb_sysinfo_all_handles(struct gb_handle_item *items, u32 room)
+{
+	PEPROCESS process, next;
+	u32 count = 0;
+
+	for (process = gb_ps_next_process(NULL); process; process = next) {
+		count += gb_ob_handle_items(process, items ? items + min(count, room) : NULL, room - min(count, room));
+		next = gb_ps_next_process(process);
+		gb_ps_dereference(process);
+	}
+	return count + gb_ob_handle_items(NULL, items ? items + min(count, room) : NULL, room - min(count, room));
+}
+
+/* Only a debugger sees addresses of the kernel. */
+static NTSTATUS gb_sysinfo_handles(bool extended, const struct gb_sysinfo_dst *dst, u32 len)
+{
+	const u32 head = extended ? 2 * sizeof(u64) : sizeof(u64);
+	const u32 each = extended ? sizeof(struct gb_handle_item) : sizeof(struct gb_short_handle_item);
+	const bool show = !dst->is_user || gb_se_single_privilege_check(GB_SE_DEBUG_PRIVILEGE, gb_caller_mode());
+	const u32 room = gb_sysinfo_all_handles(NULL, 0);
+	struct gb_short_handle_item *shorts;
+	struct gb_handle_item *items;
+	u32 count, i;
+	NTSTATUS st;
+	u64 *all;
+
+	if (len < head || (len - head) / each < room)
+		return gb_sysinfo_complete_mismatch(dst, head + room * each);
+	all = kvzalloc(2 * sizeof(u64) + (size_t)room * sizeof(*items), GFP_KERNEL);
+	if (!all)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	items = (struct gb_handle_item *)(all + 2);
+	shorts = (struct gb_short_handle_item *)(all + 1);
+	count = min(gb_sysinfo_all_handles(items, room), room);
+	for (i = 0; i < count; i++) {
+		const struct gb_handle_item h = items[i];
+
+		if (!show)
+			items[i].object = 0;
+		if (!extended) /* never behind the one that it is made of */
+			shorts[i] = (struct gb_short_handle_item){
+				.process = (u16)h.process, .type_index = (u8)h.type_index, .attributes = (u8)h.attributes,
+				.handle = (u16)h.handle, .object = show ? h.object : 0, .access = h.access,
+			};
+	}
+	all[0] = count;
+	st = gb_sysinfo_complete_copy(dst, all, head + count * each);
+	kvfree(all);
+	return st;
+}
+
 static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 					const struct gb_sysinfo_dst *dst,
 					u32 len)
@@ -745,6 +812,9 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 	case GB_SYSINFO_MODULES:
 	case GB_SYSINFO_MODULES_EX:
 		return gb_sysinfo_modules(info_class == GB_SYSINFO_MODULES_EX, dst, len);
+	case GB_SYSINFO_HANDLES:
+	case GB_SYSINFO_HANDLES_EX:
+		return gb_sysinfo_handles(info_class == GB_SYSINFO_HANDLES_EX, dst, len);
 	case GB_SYSINFO_DEVICES: {
 		const struct { u32 disks, floppies, cdroms, tapes, serial_ports, parallel_ports; } devices = { .disks = 1 };
 

@@ -556,7 +556,7 @@ pub unsafe fn run(entry: usize, context: usize, ntdll: usize, stack: usize, fs: 
 pub fn leave() {
     const SYS_RT_SIGPROCMASK: i64 = 14;
     const SIG_SETMASK: i64 = 2;
-    // Nothing may interrupt the thread any more but the end of the process and its own mistakes.
+    // Nothing may interrupt the thread any more but its own mistakes.
     const ILL: u64 = 1 << 3;
     const TRAP: u64 = 1 << 4;
     const BUS: u64 = 1 << 6;
@@ -566,7 +566,7 @@ pub fn leave() {
     if to == 0 || GB_FD.load(Ordering::Acquire) < 0 {
         return;
     }
-    let blocked = !(crate::RUNDOWN_MASK | ILL | TRAP | BUS | FPE | SEGV);
+    let blocked = !(ILL | TRAP | BUS | FPE | SEGV);
     unsafe {
         syscall(
             SYS_RT_SIGPROCMASK,

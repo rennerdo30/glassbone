@@ -24,6 +24,7 @@
 #include "nt_ob.h"
 #include "nt_pause.h"
 #include "nt_ps.h"
+#include "nt_win32k_exports.h"
 #include "nt_caller.h"
 
 #define MOST_PAUSES           127
@@ -163,8 +164,12 @@ void gb_pause_in_service(bool yes)
 {
 	struct gb_ps_pause *p = gb_ps_pause_of(gb_ps_current_thread());
 
-	if (p)
-		WRITE_ONCE(p->in_service, yes);
+	if (!p)
+		return;
+	WRITE_ONCE(p->in_service, yes);
+	smp_mb(); /* pairs with gb_pause_end(): one of us sees the other */
+	if (yes && READ_ONCE(p->ending))
+		set_thread_flag(TIF_NOTIFY_SIGNAL);
 }
 
 static NTSTATUS call_for_attention(PETHREAD thread, struct gb_ps_pause *p)
@@ -215,10 +220,7 @@ NTSTATUS gb_pause_change(PETHREAD thread, bool pause, u32 __user *previous)
 	return old ? STATUS_SUCCESS : call_for_attention(thread, p);
 }
 
-/*
- * Ends the wait of a thread whose signals are blocked, as task_work does. It goes back to the loader, which asks why.
- * Window calls are left alone: win32k waits again at once.
- */
+/* Ends the wait of a thread whose signals are blocked, as task_work does. It goes back to the loader, which asks why. */
 static void end_its_wait(PETHREAD thread, const struct gb_ps_pause *p)
 {
 	struct task_struct *task = gb_ps_get_task(thread);
@@ -254,6 +256,7 @@ NTSTATUS gb_pause_end(PETHREAD thread, NTSTATUS status)
 	st = call_for_attention(thread, p);
 	wake_up_all(&p->change);
 	end_its_wait(thread, p);
+	gb_w32_end_waits(thread);
 	return st;
 }
 
@@ -266,15 +269,12 @@ u32 gb_pause_count(PETHREAD thread)
 
 NTSTATUS gb_pause_process(PEPROCESS process, bool pause)
 {
-	PETHREAD thread, next;
+	PETHREAD thread;
 
-	if (gb_ps_signaled(process))
+	if (gb_ps_has_ended(process))
 		return STATUS_PROCESS_IS_TERMINATING;
-	for (thread = gb_ps_next_thread(process, NULL); thread; thread = next) {
+	gb_ps_for_each_thread(process, thread)
 		gb_ps_adjust_suspend_count(thread, pause, NULL);
-		next = gb_ps_next_thread(process, thread);
-		gb_ps_dereference(thread);
-	}
 	return STATUS_SUCCESS;
 }
 
@@ -561,7 +561,7 @@ static NTSTATUS with_registers(PETHREAD thread, struct win_context *c, struct gb
 				break;
 			st = STATUS_SUCCESS;
 		}
-		if (gb_ps_signaled(thread))
+		if (gb_ps_has_ended(thread))
 			st = STATUS_THREAD_IS_TERMINATING;
 		else if (time_after(jiffies, deadline) || fatal_signal_pending(current))
 			st = STATUS_UNSUCCESSFUL;
@@ -734,7 +734,7 @@ NTSTATUS gb_pause_context32(PETHREAD thread, u64 user, bool write)
 
 	if (!READ_ONCE(*(u64 *)gb_ps_field(gb_ps_thread_process(thread), gb_ps_layout.eprocess_wow64_process)))
 		return STATUS_INVALID_PARAMETER;
-	if (gb_ps_signaled(thread))
+	if (gb_ps_has_ended(thread))
 		return STATUS_UNSUCCESSFUL;
 	c = kmalloc(sizeof(*c), GFP_KERNEL);
 	if (!c)

@@ -646,7 +646,7 @@ LONG gb_ke_read_state(DISPATCHER_HEADER *object)
 		return 0;
 	if ((object->Type == ProcessObject || object->Type == ThreadObject) &&
 	    READ_ONCE(object->SignalState) <= 0)
-		gb_ps_signaled(object);
+		gb_ps_has_ended(object);
 
 	spin_lock_irqsave(&gb_ke_lock, flags);
 	state = object->SignalState;
@@ -663,7 +663,7 @@ bool gb_ke_try_consume(DISPATCHER_HEADER *object)
 		return false;
 	if ((object->Type == ProcessObject || object->Type == ThreadObject) &&
 	    READ_ONCE(object->SignalState) <= 0)
-		gb_ps_signaled(object);
+		gb_ps_has_ended(object);
 
 	spin_lock_irqsave(&gb_ke_lock, flags);
 	if (object->SignalState > 0) {
@@ -749,7 +749,7 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 		}
 		if ((hdr->Type == ProcessObject || hdr->Type == ThreadObject) &&
 		    READ_ONCE(hdr->SignalState) <= 0)
-			gb_ps_signaled(hdr);
+			gb_ps_has_ended(hdr);
 	}
 
 	cur_thread = gb_ps_current_thread();

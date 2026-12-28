@@ -1432,6 +1432,12 @@ static bool gb_w32_end_calls(PETHREAD thread, bool abort)
 	return found;
 }
 
+/* The thread ends as soon as it is back in its program: the waits of its window calls are over. */
+void gb_w32_end_waits(PETHREAD thread)
+{
+	gb_w32_end_calls(thread, false);
+}
+
 /*
  * Whether win32k uses the thread for itself: csrss.exe gave it away with NtUserCreateSystemThreads, which only returns when Windows
  * ends. The input thread is one of them.
@@ -1614,7 +1620,7 @@ static enum gb_w32_exit_state gb_w32_exit_finish(const struct gb_w32_exit *x, PE
 	 */
 	window_left = gb_w32_process_has_calls(process) || gb_ps_window_threads(process) > 0;
 	/* Its end may have been reported before this entry was on the list. */
-	dead = gb_ps_signaled(process);
+	dead = gb_ps_has_ended(process);
 
 	spin_lock_irqsave(&gb_w32_exit_lock, flags);
 	list_for_each_entry(y, &gb_w32_exits, node) {

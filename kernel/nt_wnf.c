@@ -387,7 +387,7 @@ static NTSTATUS gb_wnf_user_scope(u64 name, u64 selector, struct gb_wnf_scope_ta
 			gb_wnf_scope_release(t);
 			return st;
 		}
-		if (gb_ps_signaled(target)) {
+		if (gb_ps_has_ended(target)) {
 			gb_ob_dereference(target);
 			gb_wnf_scope_release(t);
 			return STATUS_PROCESS_IS_TERMINATING;

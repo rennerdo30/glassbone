@@ -654,6 +654,15 @@ static void gb_ob_delete_now(struct gb_ob_object *o)
 	call_rcu(&o->rcu, gb_ob_free_rcu);
 }
 
+/* Processes and threads are made in nt_ps.c. */
+bool gb_ob_count_ps(POBJECT_TYPE type, int by)
+{
+	if (!type)
+		return false;
+	gb_ob_type_count_add(&gb_ob_types[*((u8 *)type + GB_OBT_INDEX)], GB_OBT_OBJECTS, GB_OBT_HW_OBJECTS, by);
+	return true;
+}
+
 static void gb_ob_delete_work(struct work_struct *work)
 {
 	gb_ob_delete_now(container_of(work, struct gb_ob_object, delete_work));
@@ -1809,7 +1818,7 @@ static NTSTATUS gb_ob_dup_process(PEPROCESS caller, u64 value, bool numeric, PEP
 		}
 		process = object;
 	}
-	if (process == gb_ps_system_process() || gb_ps_signaled(process)) {
+	if (process == gb_ps_system_process() || gb_ps_has_ended(process)) {
 		st = process == gb_ps_system_process() ? STATUS_ACCESS_DENIED :
 							STATUS_PROCESS_IS_TERMINATING;
 		gb_ps_dereference(process);
@@ -2603,6 +2612,35 @@ u32 gb_ob_process_handle_rows(PEPROCESS process, struct gb_handle_row *rows, u32
 			.pointer_count = (u64)atomic64_read((const atomic64_t *)(header + GB_OB_HEADER_POINTERS)),
 			.access = e->access,
 			.type_index = (u32)(gb_ob_rec_any(e->object) - gb_ob_types),
+			.attributes = e->attributes,
+		};
+	}
+	spin_unlock_irqrestore(&t->lock, flags);
+	return n;
+}
+
+u32 gb_ob_handle_items(PEPROCESS process, struct gb_handle_item *items, u32 room)
+{
+	struct gb_ob_handle_table *t = process ? gb_ps_process_handle_table(process, NULL) : gb_ob_kernel_table;
+	const u64 owner = process ? (u64)(uintptr_t)gb_ps_process_id(process) : GB_PS_SYSTEM_PROCESS_ID;
+	unsigned long flags;
+	size_t i;
+	u32 n = 0;
+
+	if (!t)
+		return 0;
+	spin_lock_irqsave(&t->lock, flags);
+	for (i = 0; i < t->count; i++) {
+		const struct gb_ob_handle_entry *e = &t->entries[i];
+
+		if (!e->object || n++ >= room)
+			continue;
+		items[n - 1] = (struct gb_handle_item){
+			.object = (u64)(uintptr_t)e->object,
+			.process = owner,
+			.handle = (u64)(uintptr_t)gb_ob_handle_value(i, !process),
+			.access = e->access,
+			.type_index = (u16)(gb_ob_rec_any(e->object) - gb_ob_types),
 			.attributes = e->attributes,
 		};
 	}

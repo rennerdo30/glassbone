@@ -253,7 +253,7 @@ static inline void *gb_ps_field(PVOID object, u32 offset)
 struct pid *gb_ps_linux_pid(PVOID object);
 
 /* Whether a thread or process object is signaled, i.e. has terminated. */
-bool gb_ps_signaled(PVOID object);
+bool gb_ps_has_ended(PVOID object);
 
 /* The memory of an ended thread's TEB, for a new thread of its process; 0 if there is none */
 u64 gb_ps_take_teb(void);
@@ -334,6 +334,10 @@ bool      gb_ps_capture_image_info(u64 image_base, u32 image_size, void *out_64)
 NTSTATUS  gb_ps_fill_image_info(PEPROCESS proc, void *out_64);
 PEPROCESS gb_ps_next_process(PEPROCESS prev);
 PETHREAD  gb_ps_next_thread(PEPROCESS process, PETHREAD prev);
+PETHREAD  gb_ps_after_thread(PEPROCESS process, PETHREAD prev);
+/* Each thread that has not ended. The loop holds a reference to it. Who leaves the loop early gives it back. */
+#define gb_ps_for_each_thread(process, thread) \
+	for ((thread) = gb_ps_next_thread(process, NULL); (thread); (thread) = gb_ps_after_thread(process, thread))
 void      gb_ps_set_win32_thread(PETHREAD thread, PVOID win32_thread, PVOID prev);
 int       gb_ps_window_threads(PEPROCESS process);
 bool      gb_ps_is_window_thread(PETHREAD thread);
@@ -418,6 +422,8 @@ NTSTATUS gb_ps_tls_set(ULONG index, PVOID value);
 
 /* The calling task's FPU context for Windows code (win_fpu.c); NULL when out of memory. */
 struct gb_wfpu_thread *gb_ps_current_wfpu(void);
+/* Where the stacks are kept that win32k still has lists of this thread on. They go with the thread object. */
+void **gb_ps_kept_stacks(PETHREAD thread);
 /* The same for a W32 worker, NULL on any other thread. A pure lookup, safe in a fault handler. */
 /* The same for a worker or an NT thread that is known already. Also a pure lookup. */
 struct gb_wfpu_thread *gb_ps_known_wfpu(void);

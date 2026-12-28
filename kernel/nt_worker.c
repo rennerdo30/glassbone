@@ -73,6 +73,22 @@ static void run_on_driver_stack(void *arg)
 		gb_ke_apc_point(); /* before the thread goes back to its program */
 }
 
+/*
+ * A call was thrown away. win32k has lists on its stack, of the windows that the thread has locked, and goes through them when it
+ * cleans the thread up. So the stack stays as long as the thread object, and the worker gets another one.
+ */
+static void leave_stack(struct worker *w, PETHREAD thread)
+{
+	w->wfpu.thrown_away = false;
+	if (!thread)
+		return;
+	gb_driver_stack_keep(&w->wfpu, gb_ps_kept_stacks(thread));
+	while (!gb_driver_stack_alloc(&w->wfpu)) {
+		pr_warn_ratelimited("glassbone: no memory for the stack of a driver thread\n");
+		schedule_timeout_uninterruptible(msecs_to_jiffies(RETRY_MS));
+	}
+}
+
 static void run_call(struct worker *w, struct gb_call *call)
 {
 	unsigned long flags;
@@ -87,6 +103,8 @@ static void run_call(struct worker *w, struct gb_call *call)
 	if (gb_irql_reset())
 		pr_warn_ratelimited("glassbone: a driver returned from %ps with a raised IRQL or its own affinity\n", call->run);
 	gb_ke_unwind_attachments(0);
+	if (w->wfpu.thrown_away)
+		leave_stack(w, call->thread);
 	if (call->mm_used) {
 		call->mm_used = false;
 		kthread_unuse_mm(call->mm);

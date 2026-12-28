@@ -43,7 +43,7 @@ NTSTATUS gb_thread_start(PEPROCESS process, const struct gb_thread_entry *entry,
 	list_add_tail(&start.node, &gb_thread_starts);
 	spin_unlock_irqrestore(&gb_thread_lock, flags);
 	/* A process that ends after this look finds the start on the list. */
-	if (!gb_ps_signaled(process)) {
+	if (!gb_ps_has_ended(process)) {
 		gb_iocp_wake_starter(gb_ps_linux_pid(process));
 		ended = wait_for_completion_killable(&start.over) != 0;
 	}

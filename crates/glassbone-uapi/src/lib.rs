@@ -189,7 +189,6 @@ pub const GB_TERMINATE_RETURN: u64 = 0;
 pub const GB_TERMINATE_EXIT_THREAD: u64 = 1;
 pub const GB_TERMINATE_EXIT_GROUP: u64 = 2;
 pub const GB_TERMINATE_DRAIN_PEERS: u64 = 3;
-pub const GB_TERMINATE_SIGNAL: i32 = 37;
 pub const GB_PAUSE_SIGNAL: i32 = 38;
 
 #[repr(C)]

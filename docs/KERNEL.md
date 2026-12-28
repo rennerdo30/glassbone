@@ -95,6 +95,23 @@ window thread, then once the process, then the exit callbacks of the drivers run
 are closed. Win32k takes the process data away first and lets GDI and `dxgkrnl` clean up after that,
 so an empty `Win32Process` does not mean that it is done.
 
+win32k has lists of what a thread has locked on the stack of its driver call, and goes through them when it cleans the thread up. So
+the stack of a call that was thrown away stays with the thread object, and the worker gets another one.
+
+### The end of a program
+
+- `ExitProcess` first asks the kernel to end the other threads (`NtTerminateProcess` without a handle). Each of them leaves its wait,
+  also one in a window call, goes back to the loader and ends itself there. Then `ntdll.dll` tells the DLLs. This takes about a
+  millisecond. A thread that cannot end, for example in a driver, holds it up for ten seconds, and the log names it.
+- The process is signaled last, when its windows and handles are gone. Who has waited for it can delete its files.
+- Nobody's end is a success by mistake: a crash or a kill that nobody announced gets the status that fits the signal of Linux.
+- The port that a thread was registered with, or else the exception port of its process, gets `LPC_CLIENT_DIED`. `csrss.exe` has each
+  program open until it hears that.
+- `NtQueryObject` counts the objects of each type, processes and threads as well, and `NtQuerySystemInformation` lists the handles of all
+  programs. `samples/ps_terminate` uses both to see that nothing stays behind.
+- Not done: a program without the rights to write somewhere gets an error, not a place of its own (`VirtualStore`). The token only
+  remembers that the program wants it. win32k does not learn the limits that a job sets for windows and the clipboard.
+
 ### The threads that drivers run on
 
 On Windows a driver runs on the thread of the program that called it. A thread of Linux cannot do that: its stack is too small, it
@@ -489,8 +506,8 @@ anything: a loader that did so hid that a freed TLS slot kept its value in other
 - A thread that waits in a system call counts as paused: it cannot get back to its code before the signal. Its registers
   are in the frame of the system call. New ones are kept until it comes by, because its wait may end at any moment.
 - The display driver of the loader is called without a system call. A thread that is in there stops when it comes out.
-- A thread that somebody ends stops the same way and then ends itself. Its wait in a system service is cut short. Not
-  done: a wait in a window call goes on until a message comes.
+- A thread that somebody ends stops the same way and then ends itself. Its wait in a system service or a window call is
+  cut short.
 - A thread that is created suspended waits in the kernel, whoever created it. The CONTEXT with which it will begin is in
   its memory (`GB_HANDLE_OP_FIRST_CONTEXT`), and `NtSetContextThread` changes it there.
 - `ThreadWow64Context` of a thread in 32-bit code comes from the signal frame, too (`nt_context32.c`). In 64-bit code

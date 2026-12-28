@@ -393,6 +393,7 @@ static void gb_guard_leave(struct gb_bc_trap *guard)
 	WRITE_ONCE(t->guard, guard->prev);
 	gb_uac_clear();
 	if (guard->triggered) {
+		t->thrown_away = true;
 		gb_locks_abandon(guard->lock_mark);
 		gb_ps_restore_irql(&guard->irql);
 		gb_ke_unwind_attachments(guard->attach_mark);
@@ -428,6 +429,24 @@ void gb_driver_stack_free(struct gb_wfpu_thread *t)
 {
 	vfree(t->stack);
 	t->stack = NULL;
+}
+
+/* The lowest bytes of a stack are only used right before it overflows. They have the pointer to the next one. */
+void gb_driver_stack_keep(struct gb_wfpu_thread *t, void **kept)
+{
+	*(void **)t->stack = *kept;
+	*kept = t->stack;
+	t->stack = NULL;
+}
+
+void gb_driver_stacks_free(void *kept)
+{
+	void *next;
+
+	for (; kept; kept = next) {
+		next = *(void **)kept;
+		vfree(kept);
+	}
 }
 
 struct gb_stack_job {

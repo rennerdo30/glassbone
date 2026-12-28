@@ -6477,7 +6477,12 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                     }
                 }
             }
-            std::process::exit(128)
+            let code = if er.is_null() {
+                STATUS_UNSUCCESSFUL as u32
+            } else {
+                unsafe { *(er as *const u32) }
+            };
+            kernel_ps::end_this_process(code)
         }
         "NtClose" => {
             let h = norm_nt_handle(args[0]);

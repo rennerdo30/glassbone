@@ -247,7 +247,7 @@ NTSTATUS gb_vm_process_basic(PEPROCESS proc, PVOID dst, ULONG capacity, PULONG r
 		u32 flags, padding;
 	} ext = { };
 	PROCESS_BASIC_INFORMATION *pbi = &ext.basic;
-	bool exited = gb_ps_signaled(proc);
+	bool exited = gb_ps_has_ended(proc);
 
 	BUILD_BUG_ON(sizeof(ext) != 0x40);
 	pbi->ExitStatus = READ_ONCE(*(s32 *)gb_ps_field(proc, l->eprocess_exit_status));

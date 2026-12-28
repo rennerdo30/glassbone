@@ -325,18 +325,6 @@ global_asm!(
     "  syscall",
     "  nop",
     "  nop",
-    // Only the kernel can originate positive SI_KERNEL. No Rust code, TLS
-    // or locks can be used here: a peer can be running x86 Windows code.
-    // Keep SYS_exit in the same always-allowed range as rt_sigreturn.
-    ".globl gb_rundown_entry",
-    "gb_rundown_entry:",
-    "  cmp dword ptr [rsi + 8], 128",
-    "  jne 2f",
-    "  xor edi, edi",
-    "  mov eax, 60",
-    "  syscall",
-    "  ud2",
-    "2: ret",
     // tgkill(getpid(), gettid(), GB_PAUSE_SIGNAL), when system calls belong to the Windows program again
     ".globl gb_pause_myself",
     "gb_pause_myself:",
@@ -357,25 +345,17 @@ global_asm!(
 unsafe extern "C" {
     fn gb_sigreturn_restorer();
     fn gb_sigreturn_restorer_end();
-    fn gb_rundown_entry(sig: i32, info: *mut c_void, uctx: *mut c_void);
     pub(crate) fn gb_pause_myself();
 }
 
-pub(crate) const RUNDOWN_MASK: u64 = 1 << (glassbone_uapi::GB_TERMINATE_SIGNAL - 1);
 /// What waits until a handler is done: the loader may hold a lock then.
-const HANDLER_MASK: u64 = RUNDOWN_MASK | runtime::PAUSE_MASK;
+const HANDLER_MASK: u64 = runtime::PAUSE_MASK;
 
 unsafe extern "C" fn child_exit_notice(_: i32, _: *mut c_void, _: *mut c_void) {
     nt_syscalls::creation::child_changed();
 }
 
 fn install_lifetime_signals() -> std::io::Result<()> {
-    let rundown = KernelSigAction {
-        handler: gb_rundown_entry,
-        flags: SA_SIGINFO | SA_RESTORER | SA_ONSTACK,
-        restorer: gb_sigreturn_restorer,
-        mask: !0,
-    };
     let child = KernelSigAction {
         handler: child_exit_notice,
         flags: SA_SIGINFO | SA_RESTORER | SA_ONSTACK | SA_RESTART | 1, // SA_NOCLDSTOP
@@ -388,11 +368,7 @@ fn install_lifetime_signals() -> std::io::Result<()> {
         restorer: gb_sigreturn_restorer,
         mask: 0, // no lock is held there, and a paused thread can be ended
     };
-    for (sig, action) in [
-        (glassbone_uapi::GB_TERMINATE_SIGNAL, rundown),
-        (glassbone_uapi::GB_PAUSE_SIGNAL, pause),
-        (17, child),
-    ] {
+    for (sig, action) in [(glassbone_uapi::GB_PAUSE_SIGNAL, pause), (17, child)] {
         if unsafe {
             syscall(
                 SYS_RT_SIGACTION,
@@ -1594,7 +1570,30 @@ unsafe extern "C" fn gb_crash_handler(
     );
     // The fault may have been caused by an unmapped instruction, stack
     // or data page. Never dereference those addresses for diagnostics.
-    unsafe { _exit(128 + sig) };
+    end_by_signal(sig);
+}
+
+/// The process ends with the signal itself, so that the kernel knows why and tells whoever asks for the exit status.
+fn end_by_signal(sig: i32) -> ! {
+    const SYS_RT_SIGPROCMASK: i64 = 14;
+    const SYS_TGKILL: i64 = 234;
+    const SYS_GETTID: i64 = 186;
+    const SIG_SETMASK: i64 = 2;
+    let default = [0u64; 4];
+    let nothing = 0u64;
+    unsafe {
+        syscall(SYS_RT_SIGACTION, sig, default.as_ptr(), 0usize, 8usize);
+        let tid = syscall(SYS_GETTID);
+        syscall(SYS_TGKILL, runtime::getpid(), tid, sig);
+        syscall(
+            SYS_RT_SIGPROCMASK,
+            SIG_SETMASK,
+            &nothing as *const u64,
+            0usize,
+            8usize,
+        );
+        _exit(128 + sig)
+    }
 }
 
 unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut c_void) {
