@@ -33,6 +33,7 @@
 #include <asm/tsc.h>
 
 #include "nt_cm.h"
+#include "nt_codepage.h"
 #include "nt_etw.h"
 #include "cm_hive.h"
 #include "cm_hive_write.h"
@@ -855,6 +856,7 @@ int gb_cm_boot(struct gb_boot *req)
 	up_write(&gb_cm_lock);
 	kfree(journal);
 	(void)gb_host_load_apiset_schema(req->system_root);
+	gb_codepage_load(req->system_root);
 	gb_etw_boot();
 	req->nt_status = STATUS_SUCCESS;
 	pr_info("glassbone: booted on %s: %u hives, %u journal records, %u imported\n",

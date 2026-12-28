@@ -1,0 +1,95 @@
+a mixed text, room 0: 00000000, 12 bytes:
+a mixed text, room 2: c0000023, 2 bytes: 0061
+a mixed text, room 4: c0000023, 4 bytes: 0061 00e4
+a mixed text, room 6: c0000023, 6 bytes: 0061 00e4 20ac
+a mixed text, room 8: c0000023, 8 bytes: 0061 00e4 20ac d83d
+a mixed text, room 10: c0000023, 10 bytes: 0061 00e4 20ac d83d de00
+a mixed text, room 12: 00000000, 12 bytes: 0061 00e4 20ac d83d de00 007a
+a mixed text, room 14: 00000000, 12 bytes: 0061 00e4 20ac d83d de00 007a
+cut in a character, room 20: 00000107, 4 bytes: 0061 fffd
+a byte that nothing begins with, room 20: 00000107, 6 bytes: 0061 fffd 0062
+too long a form, room 20: 00000107, 8 bytes: fffd fffd fffd fffd
+nothing, room 20: 00000000, 0 bytes:
+a mixed text, room 0: 00000000, 11 bytes:
+a mixed text, room 1: c0000023, 1 bytes: 61
+a mixed text, room 2: c0000023, 1 bytes: 61
+a mixed text, room 3: c0000023, 3 bytes: 61 c3 a4
+a mixed text, room 4: c0000023, 3 bytes: 61 c3 a4
+a mixed text, room 5: c0000023, 3 bytes: 61 c3 a4
+a mixed text, room 6: c0000023, 6 bytes: 61 c3 a4 e2 82 ac
+a mixed text, room 7: c0000023, 6 bytes: 61 c3 a4 e2 82 ac
+a mixed text, room 8: c0000023, 6 bytes: 61 c3 a4 e2 82 ac
+a mixed text, room 9: c0000023, 6 bytes: 61 c3 a4 e2 82 ac
+a mixed text, room 10: c0000023, 10 bytes: 61 c3 a4 e2 82 ac f0 9f 98 80
+a mixed text, room 11: 00000000, 11 bytes: 61 c3 a4 e2 82 ac f0 9f 98 80 7a
+a mixed text, room 12: 00000000, 11 bytes: 61 c3 a4 e2 82 ac f0 9f 98 80 7a
+half a pair, room 20: 00000107, 5 bytes: 61 ef bf bd 62
+the wrong way round, room 20: 00000107, 6 bytes: ef bf bd ef bf bd
+characters from 0: a28a18c0
+characters from 10000: 18ce0880
+characters from 20000: 192dd080
+characters from 30000: 9645ad80
+characters from 40000: 0e0fd480
+characters from 50000: 3349cc80
+characters from 60000: f70cec80
+characters from 70000: 70864880
+characters from 80000: dc3c2a80
+characters from 90000: 4e2cc680
+characters from a0000: 35ec9980
+characters from b0000: 4382f280
+characters from c0000: 7320e680
+characters from d0000: 7a2b5a80
+characters from e0000: a5494b80
+characters from f0000: 62cd9180
+characters from 100000: 78e20780
+four bytes, the last one 00: bce0324b
+four bytes, the last one 41: 6c73e8fb
+four bytes, the last one 7f: 4667c3f7
+four bytes, the last one 80: 81f943f4
+four bytes, the last one 8f: 305d1ed0
+four bytes, the last one 90: f0d4a014
+four bytes, the last one 9f: 1b82f4d0
+four bytes, the last one a0: 351e9c34
+four bytes, the last one bf: ad5cea90
+four bytes, the last one c0: 38f3e448
+four bytes, the last one c1: 38f3e448
+four bytes, the last one c2: 38f3e448
+four bytes, the last one df: 38f3e448
+four bytes, the last one e0: 38f3e448
+four bytes, the last one e1: 38f3e448
+four bytes, the last one ec: 38f3e448
+four bytes, the last one ed: 38f3e448
+four bytes, the last one ee: 38f3e448
+four bytes, the last one ef: 38f3e448
+four bytes, the last one f0: 38f3e448
+four bytes, the last one f1: 38f3e448
+four bytes, the last one f3: 38f3e448
+four bytes, the last one f4: 38f3e448
+four bytes, the last one f5: 38f3e448
+four bytes, the last one f8: 38f3e448
+four bytes, the last one ff: 38f3e448
+status 00000000: 0
+status 00000102: 1460
+status 00000103: 997
+status 80000005: 234
+status c0000001: 31
+status c0000005: 998
+status c0000008: 6
+status c000000d: 87
+status c0000022: 5
+status c0000034: 2
+status c0000035: 183
+status c000009a: 1450
+status c0070005: 5
+status 80070020: 32
+status 40070005: 317
+status c00700ff: 255
+status d0000022: 5
+status e0001234: 3758101044
+status c0ffffff: 317
+statuses from 00000000: 8a73d372
+statuses from 40000000: c48478d0
+statuses from 80000000: b5f1fd4e
+statuses from c0000000: e8499852
+statuses from d0000000: 11caa052
+statuses from e0000000: 42800000

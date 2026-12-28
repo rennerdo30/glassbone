@@ -136,11 +136,6 @@ static ULONG NTAPI srv_PsGetProcessActiveThreadCount(PEPROCESS process)
 static USHORT lead_bytes[BYTE_VALUES];
 static USHORT *lead_byte_info = lead_bytes;
 
-static ULONG NTAPI srv_RtlxUnicodeStringToAnsiSize(const UNICODE_STRING *text)
-{
-	return text->Length / sizeof(WCHAR) + 1;
-}
-
 /* Nothing is kept in these lists here (ExFreeToLookasideListEx). */
 static void NTAPI srv_ExFlushLookasideListEx(PLOOKASIDE_LIST_EX list)
 {
@@ -244,7 +239,6 @@ static const struct nt_export_entry server_exports[] = {
 	{ "NtQueryVolumeInformationFile",    (void *)srv_ZwQueryVolumeInformationFile },
 	{ "PsGetProcessActiveThreadCount",   (void *)srv_PsGetProcessActiveThreadCount },
 	{ "NlsLeadByteInfo",                 (void *)&lead_byte_info },
-	{ "RtlxUnicodeStringToAnsiSize",     (void *)srv_RtlxUnicodeStringToAnsiSize },
 	{ "ExFlushLookasideListEx",          (void *)srv_ExFlushLookasideListEx },
 	{ "SeOpenObjectAuditAlarm",          (void *)srv_SeOpenObjectAuditAlarm },
 	{ "LsaRegisterLogonProcess",         (void *)srv_LsaRegisterLogonProcess },

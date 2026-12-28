@@ -60,6 +60,8 @@
 #include "nt_driver_load.h"
 #include "nt_net_exports.h"
 #include "nt_nls.h"
+#include "nt_codepage.h"
+#include "nt_status_error.h"
 #include "nt_zw.h"
 
 #define STATUS_NO_SECURITY_ON_OBJECT ((NTSTATUS)0xC00000D7L)
@@ -1706,6 +1708,11 @@ static PVOID NTAPI nt_PsGetProcessWow64Process(PEPROCESS process)
 		pr_info("glassbone[trace]: PsGetProcessWow64Process(pid=%d) -> %#llx\n",
 			gb_process_tgid(process), (unsigned long long)peb32);
 	return (PVOID)(uintptr_t)peb32;
+}
+
+static PVOID NTAPI nt_PsGetCurrentProcessWow64Process(void)
+{
+	return nt_PsGetProcessWow64Process(gb_ps_current_process());
 }
 
 u64 gb_win_proc_peb32(PEPROCESS process)
@@ -4171,67 +4178,6 @@ static void NTAPI nt_RtlInitAnsiString(PANSI_STRING dst, const char *src)
 	dst->Length = (USHORT)len;
 	dst->MaximumLength = (USHORT)(len + 1);
 	dst->Buffer = (CHAR *)src;
-}
-
-static NTSTATUS NTAPI nt_RtlAnsiStringToUnicodeString(PUNICODE_STRING dst,
-						      const ANSI_STRING *src,
-						      BOOLEAN alloc_dst)
-{
-	USHORT i;
-	size_t needed_bytes;
-
-	if (!dst || !src)
-		return STATUS_INVALID_PARAMETER;
-
-	needed_bytes = (size_t)(src->Length + 1) * sizeof(WCHAR);
-	if (alloc_dst) {
-		dst->Buffer = gb_pool_alloc_common(needed_bytes, 0x72745355U, true);
-		if (!dst->Buffer)
-			return STATUS_INSUFFICIENT_RESOURCES;
-		dst->MaximumLength = (USHORT)needed_bytes;
-	} else {
-		if (!dst->Buffer || dst->MaximumLength < src->Length * sizeof(WCHAR))
-			return STATUS_BUFFER_OVERFLOW;
-	}
-
-	for (i = 0; i < src->Length; i++)
-		dst->Buffer[i] = (WCHAR)(unsigned char)src->Buffer[i];
-	if ((size_t)(src->Length + 1) * sizeof(WCHAR) <= dst->MaximumLength)
-		dst->Buffer[src->Length] = 0;
-	dst->Length = (USHORT)(src->Length * sizeof(WCHAR));
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_RtlUnicodeStringToAnsiString(PANSI_STRING dst,
-						      const UNICODE_STRING *src,
-						      BOOLEAN alloc_dst)
-{
-	USHORT chars;
-	USHORT i;
-
-	if (!dst || !src)
-		return STATUS_INVALID_PARAMETER;
-
-	chars = (USHORT)(src->Length / sizeof(WCHAR));
-	if (alloc_dst) {
-		dst->Buffer = gb_pool_alloc_common((size_t)chars + 1, 0x72745341U, true);
-		if (!dst->Buffer)
-			return STATUS_INSUFFICIENT_RESOURCES;
-		dst->MaximumLength = (USHORT)(chars + 1);
-	} else {
-		if (!dst->Buffer || dst->MaximumLength < chars)
-			return STATUS_BUFFER_OVERFLOW;
-	}
-
-	for (i = 0; i < chars; i++) {
-		WCHAR ch = src->Buffer[i];
-
-		dst->Buffer[i] = (ch < 0x100) ? (CHAR)ch : '?';
-	}
-	if ((size_t)chars + 1 <= dst->MaximumLength)
-		dst->Buffer[chars] = '\0';
-	dst->Length = chars;
-	return STATUS_SUCCESS;
 }
 
 static LONG NTAPI nt_RtlCompareUnicodeString(const UNICODE_STRING *s1,
@@ -12361,11 +12307,6 @@ static PVOID NTAPI nt_PsGetProcessDebugPort(PEPROCESS proc)
 	return NULL;
 }
 
-static PVOID NTAPI nt_PsGetCurrentProcessWow64Process(void)
-{
-	return NULL;
-}
-
 static NTSTATUS NTAPI nt_PsAcquireProcessExitSynchronization(PEPROCESS proc)
 {
 	(void)proc;
@@ -14476,35 +14417,6 @@ static NTSTATUS NTAPI nt_RtlUpcaseUnicodeString(PUNICODE_STRING dst, PCUNICODE_S
 	nchars = dst->Length / sizeof(WCHAR);
 	for (i = 0; i < nchars; i++)
 		dst->Buffer[i] = gb_upcase_wchar(dst->Buffer[i]);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_RtlUpcaseUnicodeStringToOemString(PANSI_STRING dst,
-							   PCUNICODE_STRING src,
-							   BOOLEAN alloc_dst)
-{
-	USHORT chars, i;
-
-	if (!dst || !src)
-		return STATUS_INVALID_PARAMETER;
-	chars = (USHORT)(src->Length / sizeof(WCHAR));
-	if (alloc_dst) {
-		dst->Buffer = gb_pool_alloc_common((size_t)chars + 1, 0x6D654F52U, true);
-		if (!dst->Buffer)
-			return STATUS_INSUFFICIENT_RESOURCES;
-		dst->MaximumLength = (USHORT)(chars + 1);
-	} else {
-		if (!dst->Buffer || dst->MaximumLength < chars)
-			return STATUS_BUFFER_OVERFLOW;
-	}
-	for (i = 0; i < chars; i++) {
-		WCHAR ch = gb_upcase_wchar(src->Buffer[i]);
-
-		dst->Buffer[i] = (ch < 0x100) ? (CHAR)ch : '?';
-	}
-	if ((size_t)chars + 1 <= dst->MaximumLength)
-		dst->Buffer[chars] = '\0';
-	dst->Length = chars;
 	return STATUS_SUCCESS;
 }
 
@@ -20260,81 +20172,6 @@ static ULONGLONG NTAPI nt_RtlGetEnabledExtendedFeatures(ULONGLONG mask)
 	return mask & 0x7ULL; /* x87 | SSE | AVX */
 }
 
-static ULONG NTAPI nt_RtlNtStatusToDosError(NTSTATUS st)
-{
-	ULONG dos = 31; /* ERROR_GEN_FAILURE */
-
-	if (st == STATUS_SUCCESS)
-		return 0;
-	if (st == STATUS_OBJECT_NAME_NOT_FOUND || st == STATUS_OBJECT_PATH_NOT_FOUND)
-		dos = 2; /* ERROR_FILE_NOT_FOUND */
-	else if (st == STATUS_ACCESS_DENIED)
-		dos = 5;
-	else if (st == STATUS_INVALID_HANDLE)
-		dos = 6;
-	else if (st == STATUS_INSUFFICIENT_RESOURCES)
-		dos = 8;
-	else if (st == STATUS_NO_MEMORY)
-		dos = 14; /* ERROR_OUTOFMEMORY */
-	else if (st == STATUS_NOT_SUPPORTED)
-		dos = 50; /* ERROR_NOT_SUPPORTED */
-	else if (st == STATUS_INVALID_PARAMETER)
-		dos = 87;
-	else if (st == STATUS_BUFFER_TOO_SMALL || st == STATUS_INFO_LENGTH_MISMATCH)
-		dos = 122;
-	else if (st == STATUS_OBJECT_NAME_INVALID)
-		dos = 123;
-	else if (st == STATUS_OBJECT_NAME_COLLISION)
-		dos = 183; /* ERROR_ALREADY_EXISTS */
-	return dos;
-}
-
-static NTSTATUS NTAPI nt_RtlMultiByteToUnicodeN(WCHAR *dst, ULONG dst_bytes, PULONG res_bytes,
-						const char *src, ULONG src_bytes)
-{
-	ULONG i, max_chars = dst_bytes / sizeof(WCHAR), n;
-
-	if (!dst || !src)
-		return STATUS_INVALID_PARAMETER;
-	n = min_t(ULONG, max_chars, src_bytes);
-	for (i = 0; i < n; i++)
-		dst[i] = (WCHAR)(unsigned char)src[i];
-	if (res_bytes)
-		*res_bytes = n * sizeof(WCHAR);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_RtlUnicodeToMultiByteN(char *dst, ULONG dst_bytes, PULONG res_bytes,
-						const WCHAR *src, ULONG src_bytes)
-{
-	ULONG i, src_chars = src_bytes / sizeof(WCHAR), n;
-
-	if (!dst || !src)
-		return STATUS_INVALID_PARAMETER;
-	n = min_t(ULONG, dst_bytes, src_chars);
-	for (i = 0; i < n; i++)
-		dst[i] = (src[i] < 128) ? (char)src[i] : '?';
-	if (res_bytes)
-		*res_bytes = n;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_RtlMultiByteToUnicodeSize(PULONG out_bytes, const char *src, ULONG src_bytes)
-{
-	(void)src;
-	if (out_bytes)
-		*out_bytes = src_bytes * sizeof(WCHAR);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_RtlUnicodeToMultiByteSize(PULONG out_bytes, const WCHAR *src, ULONG src_bytes)
-{
-	(void)src;
-	if (out_bytes)
-		*out_bytes = src_bytes / sizeof(WCHAR);
-	return STATUS_SUCCESS;
-}
-
 static ULONG NTAPI nt_RtlCreateUnicodeStringFromAsciiz(PUNICODE_STRING dst, const char *src)
 {
 	size_t n;
@@ -21480,17 +21317,6 @@ static NTSTATUS NTAPI nt_RtlAppendStringToString(ANSI_STRING *dst, const ANSI_ST
 	memcpy(dst->Buffer + dst->Length, src->Buffer, src->Length);
 	dst->Length = (USHORT)(dst->Length + src->Length);
 	return STATUS_SUCCESS;
-}
-
-static WCHAR NTAPI nt_RtlAnsiCharToUnicodeChar(PUCHAR *src_ptr)
-{
-	WCHAR c;
-
-	if (!src_ptr || !*src_ptr)
-		return 0;
-	c = (WCHAR)(**src_ptr);
-	(*src_ptr)++;
-	return c;
 }
 
 static CCHAR NTAPI nt_RtlFindMostSignificantBit(ULONGLONG set)
@@ -23491,8 +23317,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "RtlInitAnsiString",                  (void *)nt_RtlInitAnsiString },
 	{ "RtlInitString",                      (void *)nt_RtlInitAnsiString },
 	{ "RtlInitUnicodeString",               (void *)nt_RtlInitUnicodeString },
-	{ "RtlAnsiStringToUnicodeString",       (void *)nt_RtlAnsiStringToUnicodeString },
-	{ "RtlUnicodeStringToAnsiString",       (void *)nt_RtlUnicodeStringToAnsiString },
 	{ "RtlCompareUnicodeString",            (void *)nt_RtlCompareUnicodeString },
 	{ "RtlEqualUnicodeString",              (void *)nt_RtlEqualUnicodeString },
 	{ "RtlCopyUnicodeString",               (void *)nt_RtlCopyUnicodeString },
@@ -24351,14 +24175,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ExReleaseAutoExpandPushLockShared",       (void *)nt_ExReleaseAutoExpandPushLockShared },
 	{ "RtlVolumeDeviceToDosName",           (void *)nt_IoVolumeDeviceToDosName },
 	{ "RtlGetEnabledExtendedFeatures",      (void *)nt_RtlGetEnabledExtendedFeatures },
-	{ "RtlNtStatusToDosError",              (void *)nt_RtlNtStatusToDosError },
-	{ "RtlNtStatusToDosErrorNoTeb",         (void *)nt_RtlNtStatusToDosError },
-	{ "RtlUTF8ToUnicodeN",                  (void *)nt_RtlMultiByteToUnicodeN },
-	{ "RtlUnicodeToUTF8N",                  (void *)nt_RtlUnicodeToMultiByteN },
-	{ "RtlMultiByteToUnicodeN",             (void *)nt_RtlMultiByteToUnicodeN },
-	{ "RtlUnicodeToMultiByteN",             (void *)nt_RtlUnicodeToMultiByteN },
-	{ "RtlMultiByteToUnicodeSize",          (void *)nt_RtlMultiByteToUnicodeSize },
-	{ "RtlUnicodeToMultiByteSize",          (void *)nt_RtlUnicodeToMultiByteSize },
 	{ "RtlCreateUnicodeStringFromAsciiz",   (void *)nt_RtlCreateUnicodeStringFromAsciiz },
 	{ "RtlInt64ToUnicodeString",            (void *)nt_RtlInt64ToUnicodeString },
 	{ "RtlCharToInteger",                   (void *)nt_RtlCharToInteger },
@@ -24467,10 +24283,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "RtlPrefixString",                    (void *)nt_RtlPrefixString },
 	{ "RtlAppendAsciizToString",            (void *)nt_RtlAppendAsciizToString },
 	{ "RtlAppendStringToString",            (void *)nt_RtlAppendStringToString },
-	{ "RtlOemStringToUnicodeString",        (void *)nt_RtlAnsiStringToUnicodeString },
-	{ "RtlUnicodeStringToOemString",        (void *)nt_RtlUnicodeStringToAnsiString },
 	{ "RtlFreeOemString",                   (void *)nt_RtlFreeAnsiString },
-	{ "RtlAnsiCharToUnicodeChar",           (void *)nt_RtlAnsiCharToUnicodeChar },
 	{ "RtlFindMostSignificantBit",          (void *)nt_RtlFindMostSignificantBit },
 	{ "RtlFindLeastSignificantBit",         (void *)nt_RtlFindLeastSignificantBit },
 	{ "SeAuditHardLinkCreation",            (void *)nt_SeAuditHardLinkCreation },
@@ -24532,7 +24345,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "IoReportInterruptActive",            (void *)nt_IoReportInterruptActive },
 	{ "IoReportInterruptInactive",          (void *)nt_IoReportInterruptInactive },
 	{ "IoQueryFileInformation",             (void *)nt_IoQueryFileInformation },
-	{ "RtlUpcaseUnicodeStringToOemString",  (void *)nt_RtlUpcaseUnicodeStringToOemString },
 	{ "RtlIpv6AddressToStringA",            (void *)nt_RtlIpv6AddressToStringA },
 	{ "RtlIpv6AddressToStringW",            (void *)nt_RtlIpv6AddressToStringW },
 	{ "ObLogSecurityDescriptor",            (void *)nt_ObLogSecurityDescriptor },
@@ -24707,6 +24519,8 @@ static void *lookup_in_table(const struct nt_export_entry *tbl,
 /* The ntoskrnl.exe tables of the subsystem files */
 static const struct gb_export_table *const gb_ntoskrnl_extra_tables[] = {
 	&gb_zw_export_table,
+	&gb_codepage_export_table,
+	&gb_status_error_export_table,
 	&gb_ps_export_table,
 	&gb_ob_export_table,
 	&gb_cm_export_table,

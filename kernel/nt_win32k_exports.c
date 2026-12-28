@@ -60,8 +60,6 @@
  * 1. Global Data Exports & HAL Dispatch Table
  * ========================================================================= */
 
-static USHORT gb_nls_ansi_code_page = 1252;
-static USHORT gb_nls_oem_code_page = 437;
 static BOOLEAN gb_nls_mb_code_page_tag;
 static ULONG_PTR gb_ki_bugcheck_data[5];
 
@@ -2493,14 +2491,6 @@ static ULONG NTAPI w32_RtlGetCurrentServiceSessionId(void)
 	return GB_PS_SYSTEM_SESSION;
 }
 
-static void NTAPI w32_RtlGetDefaultCodePage(USHORT *ansi_cp, USHORT *oem_cp)
-{
-	if (ansi_cp)
-		*ansi_cp = gb_nls_ansi_code_page;
-	if (oem_cp)
-		*oem_cp = gb_nls_oem_code_page;
-}
-
 static NTSTATUS NTAPI w32_RtlGetMultiTimePrecise(u64 *times, ULONG mask, PULONG returned_mask)
 {
 	u64 now_ns = ktime_get_ns();
@@ -2626,32 +2616,6 @@ static NTSTATUS NTAPI w32_RtlUnicodeToCustomCPN(PVOID cp_info, char *mb_str, ULO
 	if (res_bytes)
 		*res_bytes = n;
 	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI w32_RtlUpcaseUnicodeToMultiByteN(char *mb_str, ULONG max_mb_bytes,
-						       PULONG res_bytes, const WCHAR *uni_str,
-						       ULONG uni_bytes)
-{
-	ULONG chars = uni_bytes / sizeof(WCHAR);
-	ULONG n = min(max_mb_bytes, chars);
-	ULONG i;
-
-	if (mb_str && uni_str) {
-		for (i = 0; i < n; i++) {
-			WCHAR c = gb_upcase_wchar(uni_str[i]);
-			mb_str[i] = c < 0x100 ? (char)c : '?';
-		}
-	}
-	if (res_bytes)
-		*res_bytes = n;
-	return STATUS_SUCCESS;
-}
-
-static ULONG NTAPI w32_RtlxAnsiStringToUnicodeSize(const ANSI_STRING *ansi)
-{
-	if (!ansi)
-		return sizeof(WCHAR);
-	return ((ULONG)ansi->Length + 1U) * sizeof(WCHAR);
 }
 
 static NTSTATUS NTAPI w32_RtlIntegerToChar(ULONG val, ULONG base, LONG out_len, char *buf)
@@ -2925,8 +2889,6 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "KsrGetFirmwareInformation",           (void *)w32_KsrGetFirmwareInformation },
 	{ "HalDispatchTable",                    (void *)&gb_hal_dispatch_table },
 	{ "KiBugCheckData",                      (void *)gb_ki_bugcheck_data },
-	{ "NlsAnsiCodePage",                     (void *)&gb_nls_ansi_code_page },
-	{ "NlsOemCodePage",                      (void *)&gb_nls_oem_code_page },
 	{ "NlsMbCodePageTag",                    (void *)&gb_nls_mb_code_page_tag },
 
 	/* Ordinal #2 (ZwCreateUserProcess) & Zw* / Nt* */
@@ -3111,7 +3073,6 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "RtlGetActiveConsoleId",               (void *)w32_RtlGetActiveConsoleId },
 	{ "RtlGetAppContainerSidType",           (void *)w32_RtlGetAppContainerSidType },
 	{ "RtlGetCurrentServiceSessionId",       (void *)w32_RtlGetCurrentServiceSessionId },
-	{ "RtlGetDefaultCodePage",               (void *)w32_RtlGetDefaultCodePage },
 	{ "RtlGetMultiTimePrecise",              (void *)w32_RtlGetMultiTimePrecise },
 	{ "RtlGetNtProductType",                 (void *)w32_RtlGetNtProductType },
 	{ "RtlGetNtSystemRoot",                  (void *)w32_RtlGetNtSystemRoot },
@@ -3137,8 +3098,6 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "RtlSetConsoleSessionForegroundProcessId",(void *)w32_RtlSetConsoleSessionForegroundProcessId },
 	{ "RtlSetSystemGlobalData",              (void *)w32_RtlSetSystemGlobalData },
 	{ "RtlUnicodeToCustomCPN",               (void *)w32_RtlUnicodeToCustomCPN },
-	{ "RtlUpcaseUnicodeToMultiByteN",        (void *)w32_RtlUpcaseUnicodeToMultiByteN },
-	{ "RtlxAnsiStringToUnicodeSize",         (void *)w32_RtlxAnsiStringToUnicodeSize },
 
 	/* CRT / Math */
 	{ "_local_unwind",                       (void *)gb_win64_local_unwind_raw },
