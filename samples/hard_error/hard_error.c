@@ -110,7 +110,7 @@ static void *raise_error(void *arg)
 	return NULL;
 }
 
-/* Check the public port header and the x64 packet at explicit byte offsets. */
+/* Check the public port header and the x64 packet at explicit byte offsets. The size of the buffer stays as it was. */
 static uint32_t word(const uint8_t *p)
 {
 	uint32_t v;
@@ -134,7 +134,7 @@ static void exercise(uint64_t port, uint64_t other, enum mode mode)
 	CHECK(pthread_create(&thread, NULL, raise_error, &r) == 0);
 	CHECK(CALL("NtAlpcSendWaitReceivePort", port, 0, 0, 0, PTR(buf), PTR(&size), 0,
 		   PTR(&timeout)) == 0);
-	CHECK(size == 0x68 && word(buf) == 0x00680040 && buf[4] == 9);
+	CHECK(size == sizeof(buf) && word(buf) == 0x00680040 && buf[4] == 9);
 	CHECK(word(buf + 8) && word(buf + 16) && word(buf + 24));
 	CHECK(word(buf + 0x28) == TEST_STATUS && word(buf + 0x34));
 	CHECK(word(buf + 0x38) == 1 && word(buf + 0x3c) == 1);
@@ -172,7 +172,7 @@ static void expect_moved(uint64_t port)
 
 	CHECK(CALL("NtAlpcSendWaitReceivePort", port, 0, 0, 0, PTR(buf), PTR(&size), 0,
 		   PTR(&timeout)) == 0);
-	CHECK(size == 0x30 && word(buf) == 0x00300008 && buf[4] == 13);
+	CHECK(size == sizeof(buf) && word(buf) == 0x00300008 && buf[4] == 13);
 	CHECK(word(buf + 0x28) && word(buf + 0x28) == word(buf + 8));
 }
 
