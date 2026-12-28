@@ -84,7 +84,6 @@
 #define AFD_RECEIVE_MESSAGE     0x120cfU
 #define AFD_SEND_MESSAGE        0x120d3U
 
-#define WIN_AF_INET6            23U
 #define AFD_ENDPOINT_CONN_LESS  0x00000001U
 #define AFD_NUM_POLL_EVENTS     13U
 
@@ -136,6 +135,7 @@
 #define AFD_WRONG_STATE        AFD_STATUS(0xC0000184) /* STATUS_INVALID_DEVICE_STATE */
 #define AFD_NOT_OURS           AFD_STATUS(0xC0000207) /* STATUS_INVALID_ADDRESS_COMPONENT */
 #define AFD_ALREADY_BOUND      AFD_STATUS(0xC0000238) /* STATUS_ADDRESS_ALREADY_ASSOCIATED */
+#define AFD_NO_PORT_LEFT       AFD_STATUS(0xC0000209) /* STATUS_TOO_MANY_ADDRESSES */
 #define AFD_ABORTED            AFD_STATUS(0xC0000241) /* STATUS_CONNECTION_ABORTED */
 
 enum afd_queue { AFD_Q_RECEIVE, AFD_Q_SEND, AFD_Q_ACCEPT, AFD_Q_CONNECT, AFD_Q_OTHER, AFD_QUEUES };
@@ -145,6 +145,7 @@ struct afd_option_value {
 };
 
 #define AFD_KEPT_OPTIONS 32U
+#define AFD_SYSTEM_PROCESS 4U /* the sockets of drivers belong to it */
 #define AFD_TIME_1970 116444736000000000ULL /* in hundreds of nanoseconds since 1601 */
 
 static DEFINE_SPINLOCK(afd_all_lock);
@@ -183,6 +184,7 @@ struct gb_afd {
 	NTSTATUS broken;          /* what ended the connection */
 	NTSTATUS connect_error;
 	time64_t connected_at;
+	u64 ports; /* the token of the reserved ports that it may use */
 	u32 kept;
 	struct afd_option_value option[AFD_KEPT_OPTIONS];
 };
@@ -516,19 +518,13 @@ static void afd_set_standards(struct gb_afd *ep)
 		afd_set_linux(ep, IPPROTO_IP, IP_RECVERR, &yes, sizeof(yes));
 }
 
-NTSTATUS gb_afd_open(struct gb_afd **out, bool helper, u64 ea, u32 len)
+static struct gb_afd *afd_allocate(void)
 {
-	struct socket *sock;
-	struct gb_afd *ep;
-	NTSTATUS st;
-	int i, err;
+	struct gb_afd *ep = kzalloc(sizeof(*ep), GFP_KERNEL_ACCOUNT);
+	int i;
 
-	*out = NULL;
-	if (!current->mm || !current->nsproxy || (current->flags & PF_KTHREAD))
-		return STATUS_ACCESS_DENIED;
-	ep = kzalloc(sizeof(*ep), GFP_KERNEL_ACCOUNT);
 	if (!ep)
-		return STATUS_NO_MEMORY;
+		return NULL;
 	kref_init(&ep->refs);
 	INIT_LIST_HEAD(&ep->all);
 	mutex_init(&ep->lock);
@@ -539,6 +535,31 @@ NTSTATUS gb_afd_open(struct gb_afd **out, bool helper, u64 ea, u32 len)
 	INIT_LIST_HEAD(&ep->connects);
 	INIT_WORK(&ep->work, afd_work);
 	INIT_DELAYED_WORK(&ep->connect_timer, afd_connect_late);
+	return ep;
+}
+
+static void afd_add_to_all(struct gb_afd *ep, u32 process)
+{
+	ep->process = process;
+	spin_lock(&afd_all_lock);
+	list_add_tail(&ep->all, &afd_all);
+	afd_all_count++;
+	spin_unlock(&afd_all_lock);
+}
+
+NTSTATUS gb_afd_open(struct gb_afd **out, bool helper, u64 ea, u32 len)
+{
+	struct socket *sock;
+	struct gb_afd *ep;
+	NTSTATUS st;
+	int err;
+
+	*out = NULL;
+	if (!current->mm || !current->nsproxy || (current->flags & PF_KTHREAD))
+		return STATUS_ACCESS_DENIED;
+	ep = afd_allocate();
+	if (!ep)
+		return STATUS_NO_MEMORY;
 	ep->helper = helper;
 	if (helper) {
 		*out = ep;
@@ -558,11 +579,7 @@ NTSTATUS gb_afd_open(struct gb_afd **out, bool helper, u64 ea, u32 len)
 		return afd_error(err);
 	}
 	afd_set_standards(ep);
-	ep->process = (u32)(uintptr_t)gb_ps_process_id(gb_ps_current_process());
-	spin_lock(&afd_all_lock);
-	list_add_tail(&ep->all, &afd_all);
-	afd_all_count++;
-	spin_unlock(&afd_all_lock);
+	afd_add_to_all(ep, (u32)(uintptr_t)gb_ps_process_id(gb_ps_current_process()));
 	*out = ep;
 	return STATUS_SUCCESS;
 }
@@ -1849,7 +1866,6 @@ struct afd_option {
 	u8 type;                     /* the only kind of socket that has it, or 0 */
 };
 
-#define WIN_SOL_SOCKET            0xffffU
 #define WIN_SO_REUSE_UNICASTPORT  0x3007U
 #define WIN_IP_HDRINCL            2U
 #define WIN_IP_MULTICAST_IF       9U
@@ -1880,6 +1896,9 @@ static const struct afd_option afd_options[] = {
 	{ IPPROTO_TCP, 2, 0, 0, 0, 1 }, { IPPROTO_TCP, 5, 0, 0, 0, 4 }, /* TCP_EXPEDITED_1122, TCP_MAXRT */
 	{ IPPROTO_TCP, 6, 0, 0, 1, 1 }, { IPPROTO_TCP, 7, 0, 0, 0, 1 }, /* TCP_STDURG, TCP_NOURG */
 	{ IPPROTO_TCP, WIN_TCP_TIMESTAMPS, 0, 0, 0, 1 }, { IPPROTO_TCP, 15, 0, 0, 0, 1 }, /* TCP_FASTOPEN */
+	{ IPPROTO_TCP, 9, 0, 0, 0, 1 }, { IPPROTO_TCP, 12, 0, 0, 0, 4 },  /* TCP_NOSYNRETRIES, TCP_CONGESTION_ALGORITHM */
+	{ IPPROTO_TCP, 13, 0, 0, 0, 1 }, { IPPROTO_TCP, 18, 0, 0, 0, 1 }, /* TCP_DELAY_FIN_ACK, TCP_FAIL_CONNECT_ON_ICMP_ERROR */
+	{ IPPROTO_TCP, 14, IPPROTO_TCP, TCP_USER_TIMEOUT, 0, 4 },         /* TCP_MAXRTMS: how long to send again without an answer */
 	{ IPPROTO_UDP, 1, SOL_SOCKET, SO_NO_CHECK, 0, 1 }, { IPPROTO_UDP, WIN_UDP_SEND_SIZE, IPPROTO_UDP, UDP_SEGMENT, 0, 4 },
 	{ IPPROTO_UDP, 3, 0, 0, 0, 4 },              /* UDP_RECV_MAX_COALESCED_SIZE: it may join datagrams, but need not */
 	{ IPPROTO_IP, WIN_IP_TOS, IPPROTO_IP, IP_TOS, 0, 4 }, { IPPROTO_IP, WIN_IP_TTL, IPPROTO_IP, IP_TTL, AFD_HOPS, 4 },
@@ -2153,57 +2172,113 @@ static NTSTATUS afd_wish(struct gb_afd *ep, u32 code, const u8 *data, u64 bytes)
 	return afd_error(afd_set_linux(ep, IPPROTO_TCP, TCP_SYNCNT, &n, sizeof(n)));
 }
 
+#define AFD_RESERVE_PORTS   0x98000064U /* SIO_ACQUIRE_PORT_RESERVATION */
+#define AFD_RELEASE_PORTS   0x98000065U
+#define AFD_ASSOCIATE_PORTS 0x98000066U
+
+/* The socket's lock is held. */
+static NTSTATUS afd_reserved_ports(struct gb_afd *ep, u32 code, const u8 *data, u64 bytes, struct gb_ports *out, u32 room, u32 *out_bytes)
+{
+	const bool reserve = code == AFD_RESERVE_PORTS;
+	u16 want[2], first, count;
+	NTSTATUS st;
+	u64 token;
+
+	if (bytes < (reserve ? sizeof(want) : sizeof(token)) || (reserve && room < sizeof(*out)))
+		return STATUS_BUFFER_TOO_SMALL;
+	if (reserve) {
+		memcpy(want, data, sizeof(want));
+		st = gb_ports_reserve(ep, ep->type, ntohs((__force __be16)want[0]), want[1], out);
+		*out_bytes = NT_SUCCESS(st) ? sizeof(*out) : 0;
+		return st;
+	}
+	memcpy(&token, data, sizeof(token));
+	if (code == AFD_RELEASE_PORTS)
+		return gb_ports_release(ep->type, token);
+	if (ep->bound)
+		return AFD_ALREADY_BOUND;
+	if (!gb_ports_find(ep->type, token, &first, &count))
+		return STATUS_INVALID_PARAMETER;
+	ep->ports = token;
+	return STATUS_SUCCESS;
+}
+
+/* What can come back */
+union afd_answer {
+	u32 value;
+	struct gb_ports ports;
+};
+
+/* The socket's lock is held. @data is aligned and has room for a whole word. */
+static NTSTATUS afd_ask_socket(struct gb_afd *ep, u32 type, u32 level, u32 code, u8 *data, u64 bytes, union afd_answer *answer, u64 room,
+			       u32 *value_bytes)
+{
+	u32 v[3], *value = &answer->value;
+	NTSTATUS st;
+	int n;
+
+	*value_bytes = 0;
+	if (type == GB_AFD_SET_OPTION)
+		return afd_set_option(ep, level, code, data, (u32)bytes);
+	if (type == GB_AFD_GET_OPTION)
+		return afd_get_option(ep, level, code, value, value_bytes);
+	if (type != GB_AFD_IOCTL)
+		return STATUS_NOT_SUPPORTED;
+	if (code == 0x8004667eU) { /* FIONBIO */
+		memcpy(value, data, sizeof(*value));
+		ep->nonblocking = !!*value;
+		return STATUS_SUCCESS;
+	}
+	if (code == 0x4004667fU) { /* FIONREAD */
+		*value = afd_bytes_there(ep);
+		*value_bytes = sizeof(*value);
+		return STATUS_SUCCESS;
+	}
+	if (code == AFD_RESERVE_PORTS || code == AFD_RELEASE_PORTS || code == AFD_ASSOCIATE_PORTS)
+		return afd_reserved_ports(ep, code, data, bytes, &answer->ports, (u32)min_t(u64, room, U32_MAX), value_bytes);
+	if (code != 0x98000004U || bytes < sizeof(v))
+		return afd_wish(ep, code, data, bytes);
+	/* SIO_KEEPALIVE_VALS, in milliseconds */
+	memcpy(v, data, sizeof(v));
+	n = !!v[0];
+	st = afd_error(afd_set_linux(ep, SOL_SOCKET, SO_KEEPALIVE, &n, sizeof(n)));
+	n = clamp(DIV_ROUND_UP(v[1], MSEC_PER_SEC), 1U, 32767U);
+	if (NT_SUCCESS(st) && v[0])
+		st = afd_error(afd_set_linux(ep, IPPROTO_TCP, TCP_KEEPIDLE, &n, sizeof(n)));
+	n = clamp(DIV_ROUND_UP(v[2], MSEC_PER_SEC), 1U, 32767U);
+	if (NT_SUCCESS(st) && v[0])
+		st = afd_error(afd_set_linux(ep, IPPROTO_TCP, TCP_KEEPINTVL, &n, sizeof(n)));
+	return st;
+}
+
 static NTSTATUS afd_transport(struct gb_afd *ep, const void __user *in, u32 len, void __user *out, u32 size, bool narrow,
 			      u64 *info)
 {
 	struct { u32 type, level, code; u8 endpoint, pad[3]; u64 data, bytes; } q;
 	u8 data[sizeof(struct group_req)] __aligned(__alignof__(struct group_req)) = {};
-	u32 value = 0, bytes, v[3];
+	union afd_answer answer = {};
+	u32 bytes;
 	NTSTATUS st;
-	int n;
 
 	st = afd_get(&q, sizeof(q), in, len, "ddddpp", narrow);
 	if (!NT_SUCCESS(st))
 		return st;
 	if (unlikely(gb_trace_session))
 		pr_info_ratelimited("glassbone[afd]: transport type=%u level=%x code=%x bytes=%llu\n", q.type, q.level, q.code, q.bytes);
-	if (q.type == 3 && q.code == 0xc8000019U) /* SIO_ADDRESS_LIST_SORT */
+	if (q.type == GB_AFD_IOCTL && q.code == 0xc8000019U) /* SIO_ADDRESS_LIST_SORT */
 		return ep->win_family == WIN_AF_INET6 ?
 			       gb_afd_sort_addresses(u64_to_user_ptr(q.data), q.bytes, out, size, narrow, info) :
 			       STATUS_INVALID_PARAMETER;
-	if (q.type != 2 && q.bytes) {
+	if (q.type != GB_AFD_GET_OPTION && q.bytes) {
 		if (q.bytes > sizeof(data))
 			return STATUS_NOT_SUPPORTED;
 		if (copy_from_user(data, u64_to_user_ptr(q.data), q.bytes))
 			return STATUS_ACCESS_VIOLATION;
 	}
 	mutex_lock(&ep->lock);
-	if (q.type == 1) {
-		st = afd_set_option(ep, q.level, q.code, data, q.bytes);
-	} else if (q.type == 2) {
-		st = afd_get_option(ep, q.level, q.code, &value, &bytes);
-		if (NT_SUCCESS(st))
-			st = afd_put(out, size, &value, min(size, bytes), info);
-	} else if (q.type == 3 && q.code == 0x8004667eU) { /* FIONBIO */
-		memcpy(&value, data, sizeof(value));
-		ep->nonblocking = !!value;
-		st = STATUS_SUCCESS;
-	} else if (q.type == 3 && q.code == 0x4004667fU) { /* FIONREAD */
-		value = afd_bytes_there(ep);
-		st = afd_put(out, size, &value, sizeof(value), info);
-	} else if (q.type == 3 && q.code == 0x98000004U && q.bytes >= sizeof(v)) { /* SIO_KEEPALIVE_VALS, in milliseconds */
-		memcpy(v, data, sizeof(v));
-		n = !!v[0];
-		st = afd_error(afd_set_linux(ep, SOL_SOCKET, SO_KEEPALIVE, &n, sizeof(n)));
-		n = clamp(DIV_ROUND_UP(v[1], MSEC_PER_SEC), 1U, 32767U);
-		if (NT_SUCCESS(st) && v[0])
-			st = afd_error(afd_set_linux(ep, IPPROTO_TCP, TCP_KEEPIDLE, &n, sizeof(n)));
-		n = clamp(DIV_ROUND_UP(v[2], MSEC_PER_SEC), 1U, 32767U);
-		if (NT_SUCCESS(st) && v[0])
-			st = afd_error(afd_set_linux(ep, IPPROTO_TCP, TCP_KEEPINTVL, &n, sizeof(n)));
-	} else {
-		st = q.type == 3 ? afd_wish(ep, q.code, data, q.bytes) : STATUS_NOT_SUPPORTED;
-	}
+	st = afd_ask_socket(ep, q.type, q.level, q.code, data, q.bytes, &answer, size, &bytes);
+	if (NT_SUCCESS(st) && bytes)
+		st = afd_put(out, size, &answer, q.type == GB_AFD_GET_OPTION ? min(size, bytes) : bytes, info);
 	mutex_unlock(&ep->lock);
 	return st;
 }
@@ -2318,6 +2393,27 @@ static int afd_bind_linux(struct gb_afd *ep, struct sockaddr_storage *a, int len
 	return err;
 }
 
+/* The socket's lock is held. */
+static NTSTATUS afd_bind_port(struct gb_afd *ep, struct sockaddr_storage *a, int length, bool shared)
+{
+	__be16 *port = a->ss_family == AF_INET6 ? &((struct sockaddr_in6 *)a)->sin6_port : &((struct sockaddr_in *)a)->sin_port;
+	u16 first, count, i;
+	int err;
+
+	if (*port && !gb_ports_allow(ep->type, ep->ports, ntohs(*port)))
+		return STATUS_ACCESS_DENIED;
+	if (*port || !ep->ports || !gb_ports_find(ep->type, ep->ports, &first, &count))
+		return afd_error(afd_bind_linux(ep, a, length, shared));
+	/* Any port, but it has to be one of those that are reserved */
+	for (i = 0; i < count; i++) {
+		*port = htons(first + i);
+		err = afd_bind_linux(ep, a, length, shared);
+		if (err != -EADDRINUSE)
+			return afd_error(err);
+	}
+	return AFD_NO_PORT_LEFT;
+}
+
 static NTSTATUS afd_bind(struct gb_afd *ep, const void __user *in, u32 len, void __user *out, u32 size, u64 *info)
 {
 	struct sockaddr_storage a;
@@ -2338,7 +2434,7 @@ static NTSTATUS afd_bind(struct gb_afd *ep, const void __user *in, u32 len, void
 	else if (a.ss_family != ep->linux_family)
 		st = AFD_NOT_OURS;
 	else
-		st = afd_error(afd_bind_linux(ep, &a, length, sharing == 1));
+		st = afd_bind_port(ep, &a, length, sharing == 1);
 	if (st == AFD_ADDRESS_IN_USE)
 		st = STATUS_SHARING_VIOLATION;
 	else if (st == AFD_BAD_ADDRESS)
@@ -2864,6 +2960,7 @@ void gb_afd_close(struct gb_afd *ep)
 	mutex_lock(&ep->lock);
 	ep->closed = true;
 	mutex_unlock(&ep->lock);
+	gb_ports_forget(ep);
 	gb_afd_cancel(ep, NULL, NULL);
 	afd_run_polls(ep); /* those of others that watch it */
 	mutex_lock(&ep->lock);
@@ -2889,6 +2986,139 @@ void gb_afd_free(struct gb_afd *ep)
 	if (cancel_delayed_work(&ep->connect_timer))
 		kref_put(&ep->refs, afd_release);
 	kref_put(&ep->refs, afd_release);
+}
+
+/* ---- Sockets of drivers (nt_wsk.c) ---- */
+
+NTSTATUS gb_afd_error(int err)
+{
+	return afd_error(err);
+}
+
+NTSTATUS gb_afd_new(u16 family, int type, int protocol, struct socket *accepted, struct gb_afd **out)
+{
+	struct gb_afd *ep = afd_allocate();
+	struct socket *sock = accepted;
+	int err = 0;
+
+	*out = NULL;
+	if (!ep) {
+		if (accepted)
+			sock_release(accepted);
+		return STATUS_NO_MEMORY;
+	}
+	ep->win_family = family;
+	ep->linux_family = family == WIN_AF_INET6 ? AF_INET6 : AF_INET;
+	ep->type = type;
+	ep->protocol = protocol;
+	if (!accepted)
+		err = sock_create_kern(&init_net, ep->linux_family, type, protocol, &sock);
+	if (!err)
+		err = afd_use_socket(ep, sock);
+	if (err) {
+		kfree(ep);
+		return afd_error(err);
+	}
+	if (accepted) {
+		ep->bound = true;
+		gb_afd_is_connected(ep);
+	} else {
+		afd_set_standards(ep);
+	}
+	afd_add_to_all(ep, AFD_SYSTEM_PROCESS);
+	*out = ep;
+	return STATUS_SUCCESS;
+}
+
+struct socket *gb_afd_socket(const struct gb_afd *ep)
+{
+	return ep->sock;
+}
+
+void gb_afd_is_connected(struct gb_afd *ep)
+{
+	ep->connected = true;
+	ep->connected_at = ktime_get_boottime_seconds();
+}
+
+int gb_afd_linux_address(const void *from, struct sockaddr_storage *a)
+{
+	const u16 family = *(const u16 *)from;
+
+	memset(a, 0, sizeof(*a));
+	if (family != AF_INET && family != WIN_AF_INET6)
+		return -EAFNOSUPPORT;
+	memcpy(a, from, family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6));
+	if (family == WIN_AF_INET6)
+		a->ss_family = AF_INET6;
+	else
+		memset(((struct sockaddr_in *)a)->sin_zero, 0, sizeof(((struct sockaddr_in *)a)->sin_zero));
+	return afd_address_length(a);
+}
+
+NTSTATUS gb_afd_name(struct socket *sock, bool peer, void *out)
+{
+	struct sockaddr_storage a = {};
+	const int n = peer ? kernel_getpeername(sock, (struct sockaddr *)&a) : kernel_getsockname(sock, (struct sockaddr *)&a);
+	int length;
+
+	if (n < 0)
+		return afd_error(n);
+	length = afd_address_length(&a);
+	afd_windows_address(&a);
+	memcpy(out, &a, length);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_afd_bind(struct gb_afd *ep, const void *address)
+{
+	struct sockaddr_storage a;
+	const int length = gb_afd_linux_address(address, &a);
+	NTSTATUS st;
+
+	if (length < 0 || a.ss_family != ep->linux_family)
+		return AFD_NOT_OURS;
+	mutex_lock(&ep->lock);
+	st = ep->bound ? AFD_ALREADY_BOUND : afd_bind_port(ep, &a, length, false);
+	if (NT_SUCCESS(st))
+		ep->bound = true;
+	mutex_unlock(&ep->lock);
+	return st;
+}
+
+NTSTATUS gb_afd_listen(struct gb_afd *ep)
+{
+	NTSTATUS st;
+
+	mutex_lock(&ep->lock);
+	st = !ep->bound || ep->listening ? STATUS_INVALID_PARAMETER : afd_error(kernel_listen(ep->sock, AFD_BACKLOG));
+	if (NT_SUCCESS(st))
+		ep->listening = true;
+	mutex_unlock(&ep->lock);
+	return st;
+}
+
+NTSTATUS gb_afd_ask(struct gb_afd *ep, u32 type, u32 level, u32 code, const void *in, u64 bytes, void *out, u64 room, u64 *info)
+{
+	u8 data[sizeof(struct group_req)] __aligned(__alignof__(struct group_req)) = {};
+	union afd_answer answer = {};
+	u32 answer_bytes;
+	NTSTATUS st;
+
+	*info = 0;
+	if (bytes > sizeof(data))
+		return STATUS_NOT_SUPPORTED;
+	if (bytes)
+		memcpy(data, in, bytes);
+	mutex_lock(&ep->lock);
+	st = afd_ask_socket(ep, type, level, code, data, bytes, &answer, room, &answer_bytes);
+	mutex_unlock(&ep->lock);
+	if (!NT_SUCCESS(st))
+		return st;
+	*info = min_t(u64, room, answer_bytes);
+	if (*info)
+		memcpy(out, &answer, *info);
+	return STATUS_SUCCESS;
 }
 
 int gb_afd_init(void)

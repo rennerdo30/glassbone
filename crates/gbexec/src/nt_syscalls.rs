@@ -20,9 +20,9 @@ use glassbone_uapi::{
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -2030,6 +2030,55 @@ fn nt_write_file(args: &[u64; 11]) -> i32 {
         crate::runtime::complete_io_apc(cur_tid, apc_routine, apc_ctx, iosb as u64);
     }
     st_v
+}
+
+/// The kind of device behind a standard handle of a detached program. These are files of Linux that
+/// the kernel does not know; `GetFileType` asks whether they are a file, a pipe or a terminal.
+fn std_handle_device(h: u64) -> Option<u32> {
+    const FILE_DEVICE_DISK: u32 = 0x07;
+    const FILE_DEVICE_NAMED_PIPE: u32 = 0x11;
+    const FILE_DEVICE_NULL: u32 = 0x15;
+    const FILE_DEVICE_CONSOLE: u32 = 0x50;
+    let fd = [
+        (GB_STD_INPUT_HANDLE, NT_STDIN_HANDLE),
+        (GB_STD_OUTPUT_HANDLE, NT_STDOUT_HANDLE),
+        (GB_STD_ERROR_HANDLE, NT_STDERR_HANDLE),
+    ]
+    .iter()
+    .position(|&(pseudo, own)| matches_std_handle(h, pseudo) || h == own)?;
+    let file = core::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd as i32) });
+    let kind = file.metadata().ok()?.file_type();
+    Some(if kind.is_fifo() || kind.is_socket() {
+        FILE_DEVICE_NAMED_PIPE
+    } else if kind.is_char_device() && file.is_terminal() {
+        FILE_DEVICE_CONSOLE
+    } else if kind.is_char_device() {
+        FILE_DEVICE_NULL
+    } else {
+        FILE_DEVICE_DISK
+    })
+}
+
+fn query_std_handle_device(args: &[u64; 11]) -> i32 {
+    const FILE_FS_DEVICE_INFORMATION: u32 = 4;
+    const DEVICE_INFORMATION_BYTES: usize = 8;
+    let Some(device) = std_handle_device(args[0]) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    if args[4] as u32 != FILE_FS_DEVICE_INFORMATION {
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    if ((args[3] as u32) as usize) < DEVICE_INFORMATION_BYTES {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    // The type of the device, then its characteristics
+    unsafe { ptr::write_unaligned(args[2] as *mut [u32; 2], [device, 0]) };
+    write_iosb(
+        args[1] as *mut IoStatusBlock,
+        STATUS_SUCCESS,
+        DEVICE_INFORMATION_BYTES,
+    );
+    STATUS_SUCCESS
 }
 
 fn nt_query_information_file(args: &[u64; 11]) -> i32 {
@@ -6263,6 +6312,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtQueryInformationByName" => nt_query_information_by_name(args),
         "NtQueryDirectoryFile" => nt_query_directory_file(args, false),
         "NtQueryDirectoryFileEx" => nt_query_directory_file(args, true),
+        "NtQueryVolumeInformationFile" => query_std_handle_device(args),
         "NtFlushBuffersFile" | "NtFlushBuffersFileEx" => STATUS_SUCCESS,
         // What gbexec serves itself is over when the call returns.
         "NtCancelIoFile" => {

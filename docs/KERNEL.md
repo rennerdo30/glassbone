@@ -131,7 +131,9 @@ bound to it (`CompletionContext`) and sends its messages there. The driver hears
 - How a file announces the end of a request (`FileIoCompletionNotificationInformation`) is for every kind of file. As
   on Windows 11 modes are only ever added, and a synchronous file refuses them (`samples/null_device`).
 - `samples/device_requests` tests all this with a driver that keeps requests.
-- A driver that is asked to open its device gets the caller's token and rights (`ACCESS_STATE`) and may refuse.
+- A driver that is asked to open its device gets the caller's token and rights (`ACCESS_STATE`) and may refuse. The
+  extended attributes of the open are in the request's system buffer: programs tell `http.sys` this way what they want.
+- A driver may read and write the memory of the program whose request it works on, with every kind of request.
 - Not done: names behind the name of a device.
 
 The end of a request, of whatever kind, is in the program's memory when the program can know of it: `NtCancelIoFile` and
@@ -152,11 +154,20 @@ on each other. The firewall gets `mpsdrv.sys` this way.
   missing functions.
 - `NtUnloadDriver` works for drivers that have an unload routine.
 - Both need the privilege to load drivers.
-- `http.sys` finds all its functions (`nt_server_exports.c`). How it reads addresses and host names is compared with
-  Windows 11 (`tests/test_address_text.c`, `tests/test_host_names.c`). It does not start yet, because it wants to have
-  sockets of the kernel (WSK).
-- Not done: starting drivers that nobody asks for by their load order group, checking signatures, and signing somebody in
-  from inside a driver (`LsaLogonUser`).
+- `http.sys` runs, and with it the print spooler. A program that uses it (`httpapi.dll`) answers requests of Windows and
+  of Linux. `nt_server_exports.c` has the functions that only servers in the kernel need. Its questions about signing in
+  (`LsaLogonUser` and its family) go to `ksecdd.sys`, as on Windows.
+- `KeRegisterProcessorChangeCallback` tells a driver about the processors that are already there. `http.sys` counts them
+  this way.
+- Not done: starting drivers that nobody asks for by their load order group, and checking signatures.
+
+#### Text for drivers
+
+`_vsnprintf`, `_vsnwprintf` and their family come from an old C library with its own habits: a text that fits exactly has
+no 0 at its end, `%p` has 16 big digits, `%Z` takes a text with its length, and an unknown letter stands for itself.
+Drivers count on this; the web server's date had a 0 in it with other rules. `nt_format.h` has these rules, and
+`tests/test_format.c` compares 276 cases with Windows 11. How drivers read addresses and host names is compared the same
+way (`tests/test_address_text.c`, `tests/test_host_names.c`). Not done: floating point numbers.
 
 ### Events of drivers (WMI)
 
@@ -587,7 +598,28 @@ the moment of the question. The layouts and the refusals are measured on Windows
   reached through it. The kernel remembers them until it is unloaded. Administrators, LocalService and NetworkService may
   write them. What belongs to Linux, such as the metric or the MTU, cannot be changed from here and is refused.
 - `Wcmsvc` (connections) and `iphlpsvc` (IP helper) run with this.
+- A program can reserve ports and gets a number for them (`nt_afd_ports.c`). Only a socket that shows this number can be
+  bound to them. Programs of Linux know nothing of it: if one of them has the port already it cannot be reserved, but
+  nothing keeps them away afterwards.
 - Not done: other changes to the network, multicast addresses, and paths (`GetIpPathTable`).
+
+#### Sockets for drivers
+
+Drivers with a server or a client in the kernel use Winsock Kernel (WSK), a documented interface (`wsk.h`). On Windows
+`afd.sys` offers it; here `nt_wsk.c` does, with sockets of Linux. So a web server on `http.sys` can be
+reached like any other of this computer.
+
+- A driver finds the interface through the registrar of the real `NETIO.SYS`. This one takes it only from a module whose
+  name is `afd.sys`, so the list of loaded modules has our own code for sockets under this name.
+- Each socket has one worker. It does everything that may take time and calls the driver's event functions one after the
+  other. The driver's calls only leave their request in a queue, so they work at every level.
+- Events for new connections, received data, and the end of a connection, the inspection of a connection before it is
+  taken, and the requests that ask for these things instead.
+- Received data is lent to the driver, which may keep it for a while (`STATUS_PENDING`, `WskRelease`). After 1 MB of it
+  the socket waits.
+- `samples/kernel_sockets` has a driver with two servers and a client, and talks to it with sockets of Linux.
+- Not done: datagrams, asking for names and addresses (`WskGetAddressInfo`), who may connect to a socket (security
+  descriptors), news about the list of transports, and TDI.
 
 #### The filter engine
 

@@ -139,6 +139,8 @@ static NTSTATUS prepare(struct device_io *io, PIO_STACK_LOCATION sl)
 	switch (io->major) {
 	case IRP_MJ_CREATE:
 		gb_file_prepare_create(io->file, sl);
+		sl->Parameters.Create.EaLength = q->in_len;
+		st = give_copy(io, q->in, q->in_len, q->in_len);
 		break;
 	case IRP_MJ_READ:
 	case IRP_MJ_WRITE: {
@@ -345,9 +347,9 @@ static PDEVICE_OBJECT find_device(const char *name)
 }
 
 NTSTATUS gb_devfile_open(const char *name, ACCESS_MASK access, ULONG share, ULONG options, ULONG disposition,
-			 ULONG attributes, PVOID *file, u64 *info)
+			 ULONG attributes, u64 extras, u32 extras_len, PVOID *file, u64 *info)
 {
-	const struct gb_device_question nothing = { };
+	const struct gb_device_question q = { .in = extras, .in_len = extras ? extras_len : 0 };
 	PDEVICE_OBJECT device = find_device(name), top;
 	NTSTATUS st;
 
@@ -360,7 +362,7 @@ NTSTATUS gb_devfile_open(const char *name, ACCESS_MASK access, ULONG share, ULON
 		return STATUS_NO_SUCH_DEVICE;
 	st = gb_file_new_device(top, name, access, share, options, disposition, attributes, file);
 	if (NT_SUCCESS(st)) {
-		st = send_irp(top, *file, IRP_MJ_CREATE, &nothing, NULL, info);
+		st = send_irp(top, *file, IRP_MJ_CREATE, &q, NULL, info);
 		if (NT_SUCCESS(st)) {
 			gb_file_device_opened(*file);
 		} else {

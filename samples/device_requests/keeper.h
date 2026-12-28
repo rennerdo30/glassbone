@@ -13,10 +13,16 @@
 
 #define KEEPER_ANNOUNCE    0x00222014U /* tells everybody who listens to an event about it */
 
+#define KEEPER_EXTRAS      0x00222018U /* what came with the last open */
+
 #define KEEPER_NOW_VALUE   0x600D600DU
 
 struct keeper_answer {
 	uint32_t status, value;
+};
+struct keeper_extras {
+	uint32_t length; /* of all of it */
+	uint8_t bytes[32];
 };
 struct keeper_event {
 	uint8_t guid[16];

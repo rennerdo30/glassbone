@@ -1,0 +1,6 @@
+LIBRARY NETIO.SYS
+EXPORTS
+    WskRegister
+    WskCaptureProviderNPI
+    WskReleaseProviderNPI
+    WskDeregister

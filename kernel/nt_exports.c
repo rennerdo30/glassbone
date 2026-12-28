@@ -74,6 +74,7 @@
 #include "nt_iocp.h"
 #include "nt_alpc.h"
 #include "nt_file.h"
+#include "nt_format.h"
 #include "nt_section.h"
 #include "nt_image.h"
 #include "nt_cm.h"
@@ -1028,329 +1029,71 @@ struct gb_loaded_driver *gb_nt_thread_driver(void)
 	return owner;
 }
 
-/* ---------------- MS_ABI Safe Formatter (DbgPrint / vsnprintf / sprintf) ---------------- */
+/* ---------------- Text for drivers: DbgPrint, sprintf and their families (nt_format.h) ---------------- */
 
-static void buf_append_ch(char *buf, size_t cap, size_t *pos, char c)
+#define GB_DEBUG_LINE 512U
+
+/* One message of a driver for the kernel log, which ends every line by itself */
+static void gb_debug_print(const char *prefix, const char *fmt, __builtin_ms_va_list ap)
 {
-	if (cap > 0 && *pos + 1 < cap)
-		buf[*pos] = c;
-	(*pos)++;
-}
+	char line[GB_DEBUG_LINE];
+	size_t n;
 
-static void buf_append_str(char *buf, size_t cap, size_t *pos, const char *s)
-{
-	if (!s)
-		s = "(null)";
-	while (*s)
-		buf_append_ch(buf, cap, pos, *s++);
-}
-
-static void buf_append_u64(char *buf, size_t cap, size_t *pos,
-			   u64 val, unsigned int base, bool upper,
-			   int min_width, char pad)
-{
-	static const char lo[] = "0123456789abcdef";
-	static const char hi[] = "0123456789ABCDEF";
-	const char *digits = upper ? hi : lo;
-	char tmp[32];
-	int n = 0;
-
-	if (val == 0) {
-		tmp[n++] = '0';
-	} else {
-		while (val > 0 && n < (int)sizeof(tmp)) {
-			tmp[n++] = digits[val % base];
-			val /= base;
-		}
-	}
-	while (n < min_width) {
-		buf_append_ch(buf, cap, pos, pad);
-		min_width--;
-	}
-	while (n > 0)
-		buf_append_ch(buf, cap, pos, tmp[--n]);
-}
-
-static size_t gb_format_ms_va(char *out, size_t cap, const char *fmt,
-			      __builtin_ms_va_list ap, bool strip_nl)
-{
-	size_t pos = 0;
-
-	if (!fmt) {
-		if (out && cap > 0)
-			out[0] = '\0';
-		return 0;
-	}
-
-	while (*fmt) {
-		char pad = ' ';
-		int width = 0;
-		int prec = -1;
-		int lmod = 0;
-		bool hmod = false;
-		bool wmod = false;
-
-		if (*fmt != '%') {
-			buf_append_ch(out, cap, &pos, *fmt++);
-			continue;
-		}
-		fmt++;
-		if (*fmt == '%') {
-			buf_append_ch(out, cap, &pos, *fmt++);
-			continue;
-		}
-		while (*fmt == '-' || *fmt == '+' || *fmt == ' ' || *fmt == '#' || *fmt == '0') {
-			if (*fmt == '0')
-				pad = '0';
-			fmt++;
-		}
-		if (*fmt == '*') {
-			width = __builtin_va_arg(ap, int);
-			if (width < 0)
-				width = -width;
-			fmt++;
-		} else {
-			while (*fmt >= '0' && *fmt <= '9') {
-				width = width * 10 + (*fmt - '0');
-				fmt++;
-			}
-		}
-		if (*fmt == '.') {
-			fmt++;
-			if (*fmt == '*') {
-				prec = __builtin_va_arg(ap, int);
-				if (prec < 0)
-					prec = -1;
-				fmt++;
-			} else {
-				prec = 0;
-				while (*fmt >= '0' && *fmt <= '9') {
-					prec = prec * 10 + (*fmt - '0');
-					fmt++;
-				}
-			}
-		}
-		if (*fmt == 'w' && fmt[1] == 'Z') {
-			const UNICODE_STRING *u = __builtin_va_arg(ap, const UNICODE_STRING *);
-			char tmp[GLASSBONE_MAX_NAME];
-
-			gb_utf16_to_ascii(u, tmp, sizeof(tmp));
-			buf_append_str(out, cap, &pos, tmp);
-			fmt += 2;
-			continue;
-		}
-		if (*fmt == 'Z') {
-			const ANSI_STRING *a = __builtin_va_arg(ap, const ANSI_STRING *);
-			if (a && a->Buffer && a->Length > 0) {
-				USHORT i;
-
-				for (i = 0; i < a->Length; i++)
-					buf_append_ch(out, cap, &pos, a->Buffer[i]);
-			}
-			fmt++;
-			continue;
-		}
-		if (*fmt == 'I' && fmt[1] == '6' && fmt[2] == '4') {
-			lmod = 2;
-			fmt += 3;
-		} else if (*fmt == 'I' && fmt[1] == '3' && fmt[2] == '2') {
-			lmod = 0;
-			fmt += 3;
-		} else if (*fmt == 'I' || *fmt == 'z' || *fmt == 't' || *fmt == 'j') {
-			lmod = 2;
-			fmt++;
-		} else if (*fmt == 'w') {
-			wmod = true;
-			fmt++;
-		} else {
-			while (*fmt == 'l') {
-				lmod++;
-				fmt++;
-			}
-			while (*fmt == 'h') {
-				hmod = true;
-				fmt++;
-			}
-		}
-
-		switch (*fmt++) {
-		case 's': {
-			if (wmod || (lmod == 1 && !hmod)) {
-				const WCHAR *ws = __builtin_va_arg(ap, const WCHAR *);
-
-				if (!ws) {
-					buf_append_str(out, cap, &pos, "(null)");
-				} else {
-					int rem = prec;
-
-					while (*ws && rem != 0) {
-						WCHAR ch = *ws++;
-
-						buf_append_ch(out, cap, &pos,
-							      (ch < 0x80 && ch >= 0x20) ? (char)ch : '?');
-						if (rem > 0)
-							rem--;
-					}
-				}
-			} else {
-				const char *s = __builtin_va_arg(ap, const char *);
-
-				if (!s) {
-					buf_append_str(out, cap, &pos, "(null)");
-				} else if (prec >= 0) {
-					int rem = prec;
-
-					while (*s && rem > 0) {
-						buf_append_ch(out, cap, &pos, *s++);
-						rem--;
-					}
-				} else {
-					buf_append_str(out, cap, &pos, s);
-				}
-			}
-			break;
-		}
-		case 'S': {
-			const WCHAR *ws = __builtin_va_arg(ap, const WCHAR *);
-
-			if (!ws) {
-				buf_append_str(out, cap, &pos, "(null)");
-			} else {
-				int rem = prec;
-
-				while (*ws && rem != 0) {
-					WCHAR ch = *ws++;
-
-					buf_append_ch(out, cap, &pos,
-						      (ch < 0x80 && ch >= 0x20) ? (char)ch : '?');
-					if (rem > 0)
-						rem--;
-				}
-			}
-			break;
-		}
-		case 'c': {
-			int ch = __builtin_va_arg(ap, int);
-
-			buf_append_ch(out, cap, &pos, (char)ch);
-			break;
-		}
-		case 'd':
-		case 'i': {
-			s64 v = (lmod >= 2)
-				? __builtin_va_arg(ap, s64)
-				: (s64)__builtin_va_arg(ap, s32);
-
-			if (v < 0) {
-				buf_append_ch(out, cap, &pos, '-');
-				buf_append_u64(out, cap, &pos, (u64)(-(v + 1)) + 1ULL,
-					       10, false, width, pad);
-			} else {
-				buf_append_u64(out, cap, &pos, (u64)v, 10, false, width, pad);
-			}
-			break;
-		}
-		case 'u': {
-			u64 v = (lmod >= 2)
-				? __builtin_va_arg(ap, u64)
-				: (u64)__builtin_va_arg(ap, u32);
-
-			buf_append_u64(out, cap, &pos, v, 10, false, width, pad);
-			break;
-		}
-		case 'x':
-		case 'X': {
-			bool upper = (fmt[-1] == 'X');
-			u64 v = (lmod >= 2)
-				? __builtin_va_arg(ap, u64)
-				: (u64)__builtin_va_arg(ap, u32);
-
-			buf_append_u64(out, cap, &pos, v, 16, upper, width, pad);
-			break;
-		}
-		case 'p': {
-			u64 v = (u64)(uintptr_t)__builtin_va_arg(ap, void *);
-
-			buf_append_str(out, cap, &pos, "0x");
-			buf_append_u64(out, cap, &pos, v, 16, false, 16, '0');
-			break;
-		}
-		case '\0':
-			fmt--;
-			break;
-		default:
-			buf_append_ch(out, cap, &pos, '?');
-			break;
-		}
-	}
-
-	if (out && cap > 0) {
-		size_t term = (pos < cap) ? pos : (cap - 1);
-
-		if (strip_nl) {
-			while (term > 0 && (out[term - 1] == '\n' || out[term - 1] == '\r'))
-				term--;
-		}
-		out[term] = '\0';
-	}
-	return pos;
+	if (!fmt)
+		return;
+	gb_vsnprintf_s(line, sizeof(line), GB_FORMAT_TRUNCATE, fmt, ap);
+	for (n = strlen(line); n && (line[n - 1] == '\n' || line[n - 1] == '\r'); n--)
+		line[n - 1] = '\0';
+	pr_info("glassbone[nt]: %s%s\n", prefix ? prefix : "", line);
 }
 
 static ULONG NTAPI nt_DbgPrint(const char *fmt, ...)
 {
-	char buf[512];
 	__builtin_ms_va_list ap;
 
 	__builtin_ms_va_start(ap, fmt);
-	gb_format_ms_va(buf, sizeof(buf), fmt, ap, true);
+	gb_debug_print(NULL, fmt, ap);
 	__builtin_ms_va_end(ap);
-
-	pr_info("glassbone[nt]: %s\n", buf);
 	return STATUS_SUCCESS;
 }
 
 static ULONG NTAPI nt_DbgPrintEx(ULONG component_id, ULONG level, const char *fmt, ...)
 {
-	char buf[512];
 	__builtin_ms_va_list ap;
 
 	(void)component_id;
 	(void)level;
-
 	__builtin_ms_va_start(ap, fmt);
-	gb_format_ms_va(buf, sizeof(buf), fmt, ap, true);
+	gb_debug_print(NULL, fmt, ap);
 	__builtin_ms_va_end(ap);
-
-	pr_info("glassbone[nt]: %s\n", buf);
 	return STATUS_SUCCESS;
 }
 
-static int NTAPI nt_vsnprintf(char *buf, size_t count, const char *fmt,
-			      __builtin_ms_va_list ap)
+static int NTAPI nt_vsnprintf(char *buf, size_t count, const char *fmt, __builtin_ms_va_list ap)
 {
-	return (int)gb_format_ms_va(buf, count, fmt, ap, false);
+	return gb_vsnprintf(buf, count, fmt, ap);
 }
 
 static int NTAPI nt_snprintf(char *buf, size_t count, const char *fmt, ...)
 {
 	__builtin_ms_va_list ap;
-	size_t n;
+	int n;
 
 	__builtin_ms_va_start(ap, fmt);
-	n = gb_format_ms_va(buf, count, fmt, ap, false);
+	n = gb_vsnprintf(buf, count, fmt, ap);
 	__builtin_ms_va_end(ap);
-	return (int)n;
+	return n;
 }
 
 static int NTAPI nt_sprintf(char *buf, const char *fmt, ...)
 {
 	__builtin_ms_va_list ap;
-	size_t n;
+	int n;
 
 	__builtin_ms_va_start(ap, fmt);
-	n = gb_format_ms_va(buf, 4096, fmt, ap, false);
+	n = gb_vsnprintf(buf, GB_FORMAT_UNLIMITED, fmt, ap);
 	__builtin_ms_va_end(ap);
-	return (int)n;
+	return n;
 }
 
 /* ---------------- Pool Memory Allocator & Lookaside Lists ---------------- */
@@ -3279,6 +3022,11 @@ PMDL gb_nt_lock_program_buffer(u64 buffer, u32 bytes, bool driver_writes)
 		return mdl;
 	nt_IoFreeMdl(mdl);
 	return NULL;
+}
+
+PMDL gb_nt_describe_memory(void *memory, u32 bytes)
+{
+	return nt_IoAllocateMdl(memory, bytes, 0, 0, NULL); /* kernel memory is mapped already */
 }
 
 void gb_nt_free_mdl(PMDL mdl)
@@ -5901,6 +5649,8 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 	case 11: /* SystemModuleInformation */
 		return gb_host_query_modules((PRTL_PROCESS_MODULES)sys_info,
 					     sys_info_len, ret_len);
+	case 77: /* SystemModuleInformationEx */
+		return gb_host_query_modules_ex(sys_info, sys_info_len, ret_len);
 	case 76: /* SystemFirmwareTableInformation (e.g. ACPI BGRT query) */
 		return STATUS_NOT_FOUND;
 	case 90: /* SystemBootEnvironmentInformation */
@@ -8537,302 +8287,31 @@ static int NTAPI nt_purecall(void)
 
 /* ---------------- Wide-Char MS_ABI Formatter & Extended Kernel CRT ---------------- */
 
-static void wbuf_append_ch(WCHAR *buf, size_t cap, size_t *pos, WCHAR c)
+static int NTAPI nt_vsnwprintf(WCHAR *buf, size_t count, const WCHAR *fmt, __builtin_ms_va_list ap)
 {
-	if (buf && cap > 0 && *pos + 1 < cap)
-		buf[*pos] = c;
-	(*pos)++;
-}
-
-static void wbuf_append_astr(WCHAR *buf, size_t cap, size_t *pos, const char *s)
-{
-	if (!s)
-		s = "(null)";
-	while (*s)
-		wbuf_append_ch(buf, cap, pos, (WCHAR)(unsigned char)*s++);
-}
-
-static void wbuf_append_wstr(WCHAR *buf, size_t cap, size_t *pos, const WCHAR *ws)
-{
-	if (!ws) {
-		wbuf_append_astr(buf, cap, pos, "(null)");
-		return;
-	}
-	while (*ws)
-		wbuf_append_ch(buf, cap, pos, *ws++);
-}
-
-static void wbuf_append_u64(WCHAR *buf, size_t cap, size_t *pos,
-			    u64 val, unsigned int base, bool upper,
-			    int min_width, WCHAR pad)
-{
-	static const char lo[] = "0123456789abcdef";
-	static const char hi[] = "0123456789ABCDEF";
-	const char *digits = upper ? hi : lo;
-	char tmp[32];
-	int n = 0;
-
-	if (val == 0) {
-		tmp[n++] = '0';
-	} else {
-		while (val > 0 && n < (int)sizeof(tmp)) {
-			tmp[n++] = digits[val % base];
-			val /= base;
-		}
-	}
-	while (n < min_width) {
-		wbuf_append_ch(buf, cap, pos, pad);
-		min_width--;
-	}
-	while (n > 0)
-		wbuf_append_ch(buf, cap, pos, (WCHAR)(unsigned char)tmp[--n]);
-}
-
-static size_t gb_format_ms_va_w(WCHAR *out, size_t cap, const WCHAR *fmt,
-				__builtin_ms_va_list ap)
-{
-	size_t pos = 0;
-
-	if (!fmt) {
-		if (out && cap > 0)
-			out[0] = 0;
-		return 0;
-	}
-
-	while (*fmt) {
-		WCHAR pad = ' ';
-		int width = 0;
-		int prec = -1;
-		int lmod = 0;
-		bool hmod = false;
-
-		if (*fmt != '%') {
-			wbuf_append_ch(out, cap, &pos, *fmt++);
-			continue;
-		}
-		fmt++;
-		if (*fmt == '%') {
-			wbuf_append_ch(out, cap, &pos, *fmt++);
-			continue;
-		}
-		while (*fmt == '-' || *fmt == '+' || *fmt == ' ' || *fmt == '#' || *fmt == '0') {
-			if (*fmt == '0')
-				pad = '0';
-			fmt++;
-		}
-		if (*fmt == '*') {
-			width = __builtin_va_arg(ap, int);
-			if (width < 0)
-				width = -width;
-			fmt++;
-		} else {
-			while (*fmt >= '0' && *fmt <= '9') {
-				width = width * 10 + (*fmt - '0');
-				fmt++;
-			}
-		}
-		if (*fmt == '.') {
-			fmt++;
-			if (*fmt == '*') {
-				prec = __builtin_va_arg(ap, int);
-				if (prec < 0)
-					prec = -1;
-				fmt++;
-			} else {
-				prec = 0;
-				while (*fmt >= '0' && *fmt <= '9') {
-					prec = prec * 10 + (*fmt - '0');
-					fmt++;
-				}
-			}
-		}
-		if (*fmt == 'w' && fmt[1] == 'Z') {
-			const UNICODE_STRING *u = __builtin_va_arg(ap, const UNICODE_STRING *);
-
-			if (u && u->Buffer && u->Length > 0) {
-				USHORT i, n = u->Length / sizeof(WCHAR);
-
-				for (i = 0; i < n; i++)
-					wbuf_append_ch(out, cap, &pos, u->Buffer[i]);
-			}
-			fmt += 2;
-			continue;
-		}
-		if (*fmt == 'Z') {
-			const ANSI_STRING *a = __builtin_va_arg(ap, const ANSI_STRING *);
-
-			if (a && a->Buffer && a->Length > 0) {
-				USHORT i;
-
-				for (i = 0; i < a->Length; i++)
-					wbuf_append_ch(out, cap, &pos, (WCHAR)(unsigned char)a->Buffer[i]);
-			}
-			fmt++;
-			continue;
-		}
-		if (*fmt == 'I' && fmt[1] == '6' && fmt[2] == '4') {
-			lmod = 2;
-			fmt += 3;
-		} else if (*fmt == 'I' && fmt[1] == '3' && fmt[2] == '2') {
-			lmod = 0;
-			fmt += 3;
-		} else if (*fmt == 'I' || *fmt == 'z' || *fmt == 't' || *fmt == 'j') {
-			lmod = 2;
-			fmt++;
-		} else if (*fmt == 'w') {
-			fmt++;
-		} else {
-			while (*fmt == 'l') {
-				lmod++;
-				fmt++;
-			}
-			while (*fmt == 'h') {
-				hmod = true;
-				fmt++;
-			}
-		}
-
-		switch (*fmt++) {
-		case 's': {
-			if (hmod) {
-				const char *s = __builtin_va_arg(ap, const char *);
-
-				if (!s) {
-					wbuf_append_astr(out, cap, &pos, "(null)");
-				} else if (prec >= 0) {
-					int rem = prec;
-
-					while (*s && rem > 0) {
-						wbuf_append_ch(out, cap, &pos, (WCHAR)(unsigned char)*s++);
-						rem--;
-					}
-				} else {
-					wbuf_append_astr(out, cap, &pos, s);
-				}
-			} else {
-				const WCHAR *ws = __builtin_va_arg(ap, const WCHAR *);
-
-				if (!ws) {
-					wbuf_append_astr(out, cap, &pos, "(null)");
-				} else if (prec >= 0) {
-					int rem = prec;
-
-					while (*ws && rem > 0) {
-						wbuf_append_ch(out, cap, &pos, *ws++);
-						rem--;
-					}
-				} else {
-					wbuf_append_wstr(out, cap, &pos, ws);
-				}
-			}
-			break;
-		}
-		case 'S': {
-			const char *s = __builtin_va_arg(ap, const char *);
-
-			if (!s) {
-				wbuf_append_astr(out, cap, &pos, "(null)");
-			} else if (prec >= 0) {
-				int rem = prec;
-
-				while (*s && rem > 0) {
-					wbuf_append_ch(out, cap, &pos, (WCHAR)(unsigned char)*s++);
-					rem--;
-				}
-			} else {
-				wbuf_append_astr(out, cap, &pos, s);
-			}
-			break;
-		}
-		case 'c': {
-			int ch = __builtin_va_arg(ap, int);
-
-			wbuf_append_ch(out, cap, &pos, (WCHAR)ch);
-			break;
-		}
-		case 'd':
-		case 'i': {
-			s64 v = (lmod >= 2)
-				? __builtin_va_arg(ap, s64)
-				: (s64)__builtin_va_arg(ap, s32);
-
-			if (v < 0) {
-				wbuf_append_ch(out, cap, &pos, '-');
-				wbuf_append_u64(out, cap, &pos, (u64)(-(v + 1)) + 1ULL,
-						10, false, width, pad);
-			} else {
-				wbuf_append_u64(out, cap, &pos, (u64)v, 10, false, width, pad);
-			}
-			break;
-		}
-		case 'u': {
-			u64 v = (lmod >= 2)
-				? __builtin_va_arg(ap, u64)
-				: (u64)__builtin_va_arg(ap, u32);
-
-			wbuf_append_u64(out, cap, &pos, v, 10, false, width, pad);
-			break;
-		}
-		case 'x':
-		case 'X': {
-			bool upper = (fmt[-1] == 'X');
-			u64 v = (lmod >= 2)
-				? __builtin_va_arg(ap, u64)
-				: (u64)__builtin_va_arg(ap, u32);
-
-			wbuf_append_u64(out, cap, &pos, v, 16, upper, width, pad);
-			break;
-		}
-		case 'p': {
-			u64 v = (u64)(uintptr_t)__builtin_va_arg(ap, void *);
-
-			wbuf_append_astr(out, cap, &pos, "0x");
-			wbuf_append_u64(out, cap, &pos, v, 16, false, 16, '0');
-			break;
-		}
-		case '\0':
-			fmt--;
-			break;
-		default:
-			wbuf_append_ch(out, cap, &pos, '?');
-			break;
-		}
-	}
-
-	if (out && cap > 0) {
-		size_t term = (pos < cap) ? pos : (cap - 1);
-
-		out[term] = 0;
-	}
-	return pos;
-}
-
-static int NTAPI nt_vsnwprintf(WCHAR *buf, size_t count, const WCHAR *fmt,
-			       __builtin_ms_va_list ap)
-{
-	return (int)gb_format_ms_va_w(buf, count, fmt, ap);
+	return gb_vsnwprintf(buf, count, fmt, ap);
 }
 
 static int NTAPI nt_snwprintf(WCHAR *buf, size_t count, const WCHAR *fmt, ...)
 {
 	__builtin_ms_va_list ap;
-	size_t n;
+	int n;
 
 	__builtin_ms_va_start(ap, fmt);
-	n = gb_format_ms_va_w(buf, count, fmt, ap);
+	n = gb_vsnwprintf(buf, count, fmt, ap);
 	__builtin_ms_va_end(ap);
-	return (int)n;
+	return n;
 }
 
 static int NTAPI nt_swprintf(WCHAR *buf, const WCHAR *fmt, ...)
 {
 	__builtin_ms_va_list ap;
-	size_t n;
+	int n;
 
 	__builtin_ms_va_start(ap, fmt);
-	n = gb_format_ms_va_w(buf, 2048, fmt, ap);
+	n = gb_vsnwprintf(buf, GB_FORMAT_UNLIMITED, fmt, ap);
 	__builtin_ms_va_end(ap);
-	return (int)n;
+	return n;
 }
 
 static int NTAPI nt_wcsnicmp(const WCHAR *s1, const WCHAR *s2, SIZE_T n)
@@ -9541,52 +9020,74 @@ static int NTAPI nt_wtoi(const WCHAR *s)
 
 static int NTAPI nt_vsprintf(char *buf, const char *fmt, __builtin_ms_va_list ap)
 {
-	return (int)gb_format_ms_va(buf, 4096, fmt, ap, false);
+	return gb_vsnprintf(buf, GB_FORMAT_UNLIMITED, fmt, ap);
 }
 
 static int NTAPI nt_vswprintf(WCHAR *buf, const WCHAR *fmt, __builtin_ms_va_list ap)
 {
-	return (int)gb_format_ms_va_w(buf, 2048, fmt, ap);
+	return gb_vsnwprintf(buf, GB_FORMAT_UNLIMITED, fmt, ap);
 }
 
-static int NTAPI nt_vsnprintf_s(char *buf, SIZE_T buf_sz, SIZE_T count,
-				const char *fmt, __builtin_ms_va_list ap)
+static int NTAPI nt_vsnprintf_s(char *buf, SIZE_T size, SIZE_T count, const char *fmt, __builtin_ms_va_list ap)
 {
-	SIZE_T lim = (count == (SIZE_T)-1 || count >= buf_sz) ? buf_sz : (count + 1);
-
-	if (!buf || buf_sz == 0)
-		return -1;
-	return (int)gb_format_ms_va(buf, lim, fmt, ap, false);
+	return gb_vsnprintf_s(buf, size, count, fmt, ap);
 }
 
-static int NTAPI nt_vsnwprintf_s(WCHAR *buf, SIZE_T buf_elems, SIZE_T count,
-				 const WCHAR *fmt, __builtin_ms_va_list ap)
+static int NTAPI nt_vsnwprintf_s(WCHAR *buf, SIZE_T size, SIZE_T count, const WCHAR *fmt, __builtin_ms_va_list ap)
 {
-	SIZE_T lim = (count == (SIZE_T)-1 || count >= buf_elems) ? buf_elems : (count + 1);
-
-	if (!buf || buf_elems == 0)
-		return -1;
-	return (int)gb_format_ms_va_w(buf, lim, fmt, ap);
+	return gb_vsnwprintf_s(buf, size, count, fmt, ap);
 }
 
-static int NTAPI nt_snprintf_s(char *buf, SIZE_T buf_sz, SIZE_T count, const char *fmt, ...)
+static int NTAPI nt_vsprintf_s(char *buf, SIZE_T size, const char *fmt, __builtin_ms_va_list ap)
+{
+	return gb_vsprintf_s(buf, size, fmt, ap);
+}
+
+static int NTAPI nt_vswprintf_s(WCHAR *buf, SIZE_T size, const WCHAR *fmt, __builtin_ms_va_list ap)
+{
+	return gb_vswprintf_s(buf, size, fmt, ap);
+}
+
+static int NTAPI nt_snprintf_s(char *buf, SIZE_T size, SIZE_T count, const char *fmt, ...)
 {
 	__builtin_ms_va_list ap;
 	int n;
 
 	__builtin_ms_va_start(ap, fmt);
-	n = nt_vsnprintf_s(buf, buf_sz, count, fmt, ap);
+	n = gb_vsnprintf_s(buf, size, count, fmt, ap);
 	__builtin_ms_va_end(ap);
 	return n;
 }
 
-static int NTAPI nt_snwprintf_s(WCHAR *buf, SIZE_T buf_elems, SIZE_T count, const WCHAR *fmt, ...)
+static int NTAPI nt_snwprintf_s(WCHAR *buf, SIZE_T size, SIZE_T count, const WCHAR *fmt, ...)
 {
 	__builtin_ms_va_list ap;
 	int n;
 
 	__builtin_ms_va_start(ap, fmt);
-	n = nt_vsnwprintf_s(buf, buf_elems, count, fmt, ap);
+	n = gb_vsnwprintf_s(buf, size, count, fmt, ap);
+	__builtin_ms_va_end(ap);
+	return n;
+}
+
+static int NTAPI nt_sprintf_s(char *buf, SIZE_T size, const char *fmt, ...)
+{
+	__builtin_ms_va_list ap;
+	int n;
+
+	__builtin_ms_va_start(ap, fmt);
+	n = gb_vsprintf_s(buf, size, fmt, ap);
+	__builtin_ms_va_end(ap);
+	return n;
+}
+
+static int NTAPI nt_swprintf_s(WCHAR *buf, SIZE_T size, const WCHAR *fmt, ...)
+{
+	__builtin_ms_va_list ap;
+	int n;
+
+	__builtin_ms_va_start(ap, fmt);
+	n = gb_vswprintf_s(buf, size, fmt, ap);
 	__builtin_ms_va_end(ap);
 	return n;
 }
@@ -9634,32 +9135,6 @@ static int NTAPI nt_swscanf_s(const WCHAR *text, const WCHAR *fmt, ...)
 		out[i] = __builtin_va_arg(ap, void *);
 	__builtin_ms_va_end(ap);
 	return sscanf(ascii, format, out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]);
-}
-
-static int NTAPI nt_sprintf_s(char *buf, SIZE_T buf_sz, const char *fmt, ...)
-{
-	__builtin_ms_va_list ap;
-	int n;
-
-	if (!buf || buf_sz == 0)
-		return -1;
-	__builtin_ms_va_start(ap, fmt);
-	n = (int)gb_format_ms_va(buf, buf_sz, fmt, ap, false);
-	__builtin_ms_va_end(ap);
-	return n;
-}
-
-static int NTAPI nt_swprintf_s(WCHAR *buf, SIZE_T buf_elems, const WCHAR *fmt, ...)
-{
-	__builtin_ms_va_list ap;
-	int n;
-
-	if (!buf || buf_elems == 0)
-		return -1;
-	__builtin_ms_va_start(ap, fmt);
-	n = (int)gb_format_ms_va_w(buf, buf_elems, fmt, ap);
-	__builtin_ms_va_end(ap);
-	return n;
 }
 
 static void *NTAPI nt_bsearch(const void *key, const void *base, SIZE_T nmemb,
@@ -11505,15 +10980,13 @@ void gb_nt_release_cancel_lock(KIRQL irql)
 }
 
 /*
- * METHOD_NEITHER from a program: the driver reads and writes the program's memory itself. Only then
- * does a wrong pointer end in the driver's exception handler. That includes a null pointer.
+ * A driver may use the memory of the program that it works for, as on Windows: METHOD_NEITHER hands it such pointers, http.sys
+ * finds more of them inside a buffer, and it looks into the TEB of the thread. A wrong pointer ends in the driver's exception
+ * handler. Requests of the kernel itself do not have this: there such a pointer is a mistake.
  */
-static bool gb_irp_has_user_memory(const IRP *irp, const IO_STACK_LOCATION *sl)
+static bool gb_irp_is_of_program(const IRP *irp)
 {
-	const uintptr_t in = (uintptr_t)sl->Parameters.DeviceIoControl.Type3InputBuffer;
-
-	return irp->RequestorMode == UserMode && sl->MajorFunction == IRP_MJ_DEVICE_CONTROL &&
-	       (sl->Parameters.DeviceIoControl.IoControlCode & 3U) == 3U && in < TASK_SIZE_MAX;
+	return irp->RequestorMode == UserMode && current->mm;
 }
 
 static NTSTATUS NTAPI nt_IofCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp)
@@ -11546,7 +11019,7 @@ static NTSTATUS NTAPI nt_IofCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp)
 
 		if (switch_mode)
 			prev_mode = gb_ps_set_previous_mode(KernelMode);
-		if (gb_irp_has_user_memory(irp, sl)) {
+		if (gb_irp_is_of_program(irp)) {
 			const u64 args[] = { (uintptr_t)dev_obj, (uintptr_t)irp };
 
 			st = (NTSTATUS)gb_win64_call_varargs_uac(fn, args, ARRAY_SIZE(args));
@@ -16910,31 +16383,20 @@ static NTSTATUS NTAPI nt_RtlQueryModuleInformation(PULONG info_len, ULONG sz_per
 	return STATUS_SUCCESS;
 }
 
-static ULONG NTAPI nt_vDbgPrintEx(ULONG comp_id, ULONG level, const char *fmt,
-				  __builtin_ms_va_list ap)
+static ULONG NTAPI nt_vDbgPrintEx(ULONG comp_id, ULONG level, const char *fmt, __builtin_ms_va_list ap)
 {
-	char buf[256];
-
 	(void)comp_id;
 	(void)level;
-	if (!fmt)
-		return STATUS_SUCCESS;
-	gb_format_ms_va(buf, sizeof(buf), fmt, ap, true);
-	pr_info("glassbone[nt]: %s\n", buf);
+	gb_debug_print(NULL, fmt, ap);
 	return STATUS_SUCCESS;
 }
 
-static ULONG NTAPI nt_vDbgPrintExWithPrefix(const char *prefix, ULONG comp_id, ULONG level,
-					    const char *fmt, __builtin_ms_va_list ap)
+static ULONG NTAPI nt_vDbgPrintExWithPrefix(const char *prefix, ULONG comp_id, ULONG level, const char *fmt,
+					    __builtin_ms_va_list ap)
 {
-	char buf[256];
-
 	(void)comp_id;
 	(void)level;
-	if (!fmt)
-		return STATUS_SUCCESS;
-	gb_format_ms_va(buf, sizeof(buf), fmt, ap, true);
-	pr_info("glassbone[nt]: %s%s\n", prefix ? prefix : "", buf);
+	gb_debug_print(prefix, fmt, ap);
 	return STATUS_SUCCESS;
 }
 
@@ -21151,11 +20613,54 @@ static ULONG NTAPI nt_KeRemoveQueueDpc(PKDPC dpc)
 	return removed;
 }
 
+/* KE_PROCESSOR_CHANGE_NOTIFY_CONTEXT */
+struct gb_processor_change {
+	ULONG state;
+	ULONG index;
+	NTSTATUS status;
+	USHORT group;
+	UCHAR number, reserved;
+};
+
+#define GB_PROCESSOR_ADD_EXISTING 1U /* flag: also for the processors that are there */
+#define GB_PROCESSOR_COMES        0U /* states */
+#define GB_PROCESSOR_IS_THERE     1U
+#define GB_PROCESSOR_FAILED       2U
+
+/* Tells a driver about the processors below @count; returns how many it takes, all or up to the first that it refuses. */
+static ULONG gb_tell_processors(PVOID fn, PVOID ctx, ULONG state, ULONG count, NTSTATUS *status)
+{
+	struct gb_processor_change change = { .state = state, .status = *status };
+	NTSTATUS st = STATUS_SUCCESS;
+	ULONG i;
+
+	for (i = 0; i < count; i++) {
+		change.index = i;
+		change.number = (UCHAR)i;
+		gb_win64_call3(fn, (u64)(uintptr_t)ctx, (u64)(uintptr_t)&change, (u64)(uintptr_t)&st);
+		if (state == GB_PROCESSOR_COMES && !NT_SUCCESS(st))
+			break;
+	}
+	*status = st;
+	return i;
+}
+
+/* Processors never come or go here. Many drivers count those that are there with this function, though. */
 static PVOID NTAPI nt_KeRegisterProcessorChangeCallback(PVOID fn, PVOID ctx, ULONG flags)
 {
-	(void)ctx;
-	(void)flags;
-	return fn ? fn : (PVOID)(uintptr_t)1;
+	const ULONG all = min_t(ULONG, num_online_cpus(), GB_SYSINFO_MAX_GROUP_CPUS);
+	NTSTATUS st = STATUS_SUCCESS;
+	ULONG taken;
+
+	if (!fn || !(flags & GB_PROCESSOR_ADD_EXISTING))
+		return fn;
+	taken = gb_tell_processors(fn, ctx, GB_PROCESSOR_COMES, all, &st);
+	if (taken < all) {
+		gb_tell_processors(fn, ctx, GB_PROCESSOR_FAILED, taken, &st);
+		return NULL;
+	}
+	gb_tell_processors(fn, ctx, GB_PROCESSOR_IS_THERE, all, &st);
+	return fn;
 }
 
 static void NTAPI nt_KeDeregisterProcessorChangeCallback(PVOID handle)
@@ -21347,12 +20852,15 @@ static NTSTATUS NTAPI nt_SeDeassignSecurity(PVOID *sd)
 	return STATUS_SUCCESS;
 }
 
-static void NTAPI nt_RtlGetCallersAddress(PVOID *caller, PVOID *callers_caller)
+/* Who called the driver's function that asks this, and who called that one */
+static noinline void NTAPI nt_RtlGetCallersAddress(PVOID *caller, PVOID *callers_caller)
 {
-	if (caller)
-		*caller = NULL;
-	if (callers_caller)
-		*callers_caller = NULL;
+	const u64 *frame = __builtin_frame_address(0); /* rbp of the driver, then where it goes on */
+	PVOID found[2] = {};
+
+	gb_seh_callers(frame[1], (u64)(uintptr_t)(frame + 2), frame[0], found, ARRAY_SIZE(found));
+	*caller = found[0];
+	*callers_caller = found[1];
 }
 
 static NTSTATUS NTAPI nt_KdDisableDebugger(void)
@@ -25990,6 +25498,8 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "_snprintf_s",                        (void *)nt_snprintf_s },
 	{ "_snwprintf_s",                       (void *)nt_snwprintf_s },
 	{ "sprintf_s",                          (void *)nt_sprintf_s },
+	{ "vsprintf_s",                         (void *)nt_vsprintf_s },
+	{ "vswprintf_s",                        (void *)nt_vswprintf_s },
 	{ "swprintf_s",                         (void *)nt_swprintf_s },
 	{ "swscanf_s",                          (void *)nt_swscanf_s },
 	{ "bsearch",                            (void *)nt_bsearch },

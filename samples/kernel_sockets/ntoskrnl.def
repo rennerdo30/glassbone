@@ -1,0 +1,21 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    RtlInitUnicodeString
+    KeInitializeEvent
+    KeSetEvent
+    KeWaitForSingleObject
+    IoCreateDevice
+    IoDeleteDevice
+    IoCompleteRequest
+    IoAllocateIrp
+    IoReuseIrp
+    IoFreeIrp
+    IoCancelIrp
+    IoAllocateWorkItem
+    IoQueueWorkItem
+    IoFreeWorkItem
+    IoAllocateMdl
+    MmBuildMdlForNonPagedPool
+    IoFreeMdl
+    ExAllocatePoolWithTag
+    ExFreePoolWithTag

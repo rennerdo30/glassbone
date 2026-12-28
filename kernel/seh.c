@@ -97,6 +97,7 @@ struct gb_win_context {
 } __aligned(16);
 
 #define GB_RSP 4
+#define GB_RBP 5
 
 struct gb_win_exception {
 	u32 code;
@@ -634,6 +635,23 @@ PVOID NTAPI gb_seh_virtual_unwind(ULONG handler_type, u64 image_base, u64 pc, PV
 	*handler_data = (PVOID)(uintptr_t)f.handler_data;
 	*frame = f.frame;
 	return (PVOID)(uintptr_t)f.handler;
+}
+
+/* Who called the Windows function that is at @pc with the stack at @sp, who called that one, and so on. How many these are */
+u32 gb_seh_callers(u64 pc, u64 sp, u64 rbp, PVOID *callers, u32 most)
+{
+	struct gb_win_context c = { .rip = pc, .gpr = { [GB_RSP] = sp, [GB_RBP] = rbp } };
+	u32 n = 0;
+
+	while (n < most) {
+		struct gb_seh_frame f = { .pc = c.rip };
+
+		f.function = gb_seh_find_function(f.pc, &f.image_base);
+		if (!f.function || !gb_seh_unwind_call(&c, 0, &f) || !c.rip)
+			break;
+		callers[n++] = (PVOID)(uintptr_t)c.rip;
+	}
+	return n;
 }
 
 PVOID NTAPI gb_seh_pc_to_file_header(PVOID pc, PVOID *image_base)

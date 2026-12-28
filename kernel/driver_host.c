@@ -51,6 +51,7 @@
 #include "nt_net_exports.h"
 #include "nt_wfp.h"
 #include "nt_wmi.h"
+#include "nt_wsk.h"
 #include "nt_win32k_exports.h"
 #include "win_fpu.h"
 
@@ -2046,7 +2047,7 @@ NTSTATUS gb_host_query_modules(PRTL_PROCESS_MODULES out,
 {
 	struct gb_loaded_driver *drv;
 	unsigned long flags;
-	ULONG count = 2; /* synthetic ntoskrnl.exe + hal.dll */
+	ULONG count = 3; /* synthetic ntoskrnl.exe + hal.dll, and afd.sys */
 	ULONG needed;
 	ULONG idx = 0;
 
@@ -2091,6 +2092,17 @@ NTSTATUS gb_host_query_modules(PRTL_PROCESS_MODULES out,
 	out->Modules[idx].OffsetToFileName = 21;
 	idx++;
 
+	/* The sockets of Windows, which are ours (nt_afd.c, nt_wsk.c). NETIO.SYS takes the interface for drivers only from here. */
+	out->Modules[idx].MappedBase = THIS_MODULE->mem[MOD_TEXT].base;
+	out->Modules[idx].ImageBase = THIS_MODULE->mem[MOD_TEXT].base;
+	out->Modules[idx].ImageSize = THIS_MODULE->mem[MOD_TEXT].size;
+	out->Modules[idx].LoadOrderIndex = (USHORT)idx;
+	out->Modules[idx].LoadCount = 1;
+	strscpy((char *)out->Modules[idx].FullPathName, "\\SystemRoot\\System32\\drivers\\afd.sys",
+		sizeof(out->Modules[idx].FullPathName));
+	out->Modules[idx].OffsetToFileName = 29;
+	idx++;
+
 	list_for_each_entry(drv, &gb_drivers, list) {
 		RTL_PROCESS_MODULE_INFORMATION *m;
 		int len;
@@ -2112,6 +2124,47 @@ NTSTATUS gb_host_query_modules(PRTL_PROCESS_MODULES out,
 	}
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
 	return STATUS_SUCCESS;
+}
+
+/* RTL_PROCESS_MODULE_INFORMATION_EX: records with the way to the next one, which end with a way of 0 */
+struct gb_module_ex {
+	USHORT next;
+	RTL_PROCESS_MODULE_INFORMATION module;
+	ULONG checksum, time;
+	PVOID default_base;
+};
+
+NTSTATUS gb_host_query_modules_ex(void *out, ULONG out_len, PULONG ret_len)
+{
+	const ULONG head = offsetof(RTL_PROCESS_MODULES, Modules);
+	PRTL_PROCESS_MODULES plain = NULL;
+	struct gb_module_ex *m = out;
+	ULONG plain_len = 0, needed, i;
+	NTSTATUS st;
+
+	BUILD_BUG_ON(sizeof(*m) != 0x140);
+	/* Others may load a driver meanwhile. */
+	while ((st = gb_host_query_modules(plain, plain_len, &plain_len)) == STATUS_INFO_LENGTH_MISMATCH) {
+		kvfree(plain);
+		plain = kvmalloc(plain_len, GFP_KERNEL);
+		if (!plain)
+			return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	needed = (plain_len - head) / sizeof(plain->Modules[0]) * sizeof(*m) + sizeof(m->next);
+	if (ret_len)
+		*ret_len = needed;
+	if (!out || out_len < needed) {
+		kvfree(plain);
+		return STATUS_INFO_LENGTH_MISMATCH;
+	}
+	memset(out, 0, needed);
+	for (i = 0; i < plain->NumberOfModules; i++, m++) {
+		m->next = sizeof(*m);
+		m->module = plain->Modules[i];
+		m->default_base = m->module.ImageBase;
+	}
+	kvfree(plain);
+	return st;
 }
 
 /* ---------------- Driver Lifecycle ---------------- */
@@ -4020,6 +4073,7 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 	gb_nt_flush_boot_work();
 	gb_run_late_starts();
 	gb_wfp_start();
+	gb_wsk_start();
 	kfree(sc.drvs);
 	return 0;
 
@@ -4799,6 +4853,7 @@ void gb_driver_host_exit(void)
 	mutex_unlock(&gb_host_lock);
 	gb_w32_workers_shutdown();
 	gb_nt_exports_quiesce_all();
+	gb_wsk_stop();
 	mutex_lock(&gb_host_lock);
 
 	/* No deferred handle cleanup may enter an image after its unload returned. */

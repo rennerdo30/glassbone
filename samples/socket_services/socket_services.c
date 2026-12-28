@@ -1764,6 +1764,12 @@ static void options(void)
 	option("TCP_NOURG", a, 6, 7, 1);
 	option("TCP_TIMESTAMPS", a, 6, 10, 1);
 	option("TCP_FASTOPEN", d, 6, 15, 1);
+	option("TCP_NOSYNRETRIES", d, 6, 9, 1);
+	option("TCP_OFFLOAD_PREFERENCE", d, 6, 11, 1);
+	option("TCP_CONGESTION_ALGORITHM", d, 6, 12, 1);
+	option("TCP_DELAY_FIN_ACK", d, 6, 13, 1);
+	option("TCP_MAXRTMS", d, 6, 14, 3000);
+	option("TCP_FAIL_CONNECT_ON_ICMP_ERROR", d, 6, 18, 1);
 	option("TCP_KEEPCNT", a, 6, 16, 5);
 	option("TCP_KEEPINTVL", a, 6, 17, 7);
 	option("IP_HDRINCL", c, 0, 2, 1);
@@ -2103,6 +2109,110 @@ static void super(void)
 		shut(i == 0 ? a : i == 1 ? b : c);
 }
 
+/* ---- Ports that a socket reserves, for itself and those it tells the token ---- */
+
+#define RESERVE         0x98000064U /* SIO_ACQUIRE_PORT_RESERVATION */
+#define RELEASE         0x98000065U
+#define ASSOCIATE       0x98000066U
+#define COMPUTER_ORDER(port) ((uint16_t)((port) << 8 | (port) >> 8))
+
+static struct reservation { /* INET_PORT_RESERVATION_INSTANCE */
+	uint16_t first, count;
+	uint32_t pad;
+	uint64_t token;
+} g_reserved;
+
+static uint32_t reserve(uint64_t h, uint16_t first, uint16_t count)
+{
+	uint16_t want[2] = { first, count };
+
+	memset(&g_reserved, 0, sizeof(g_reserved));
+	return transport(h, 3, 0, RESERVE, want, sizeof(want), &g_reserved, sizeof(g_reserved));
+}
+
+static uint32_t with_token(uint64_t h, uint32_t code, uint64_t token)
+{
+	return transport(h, 3, 0, code, &token, sizeof(token), 0, 0);
+}
+
+static uint32_t take_port(uint64_t h, uint32_t family, uint16_t port)
+{
+	struct address a = family == V6 ? loopback6(port) : loopback(port);
+
+	return bind_to(h, &a, 0);
+}
+
+/* A port that is reserved for one protocol is free for the other. The computer may have reserved some for itself: so many tries */
+#define TRIES 12
+static uint32_t other_protocol(uint32_t reserves, uint32_t binds)
+{
+	uint32_t st = 1, i;
+
+	for (i = 0; i < TRIES && st; i++) {
+		const uint64_t a = sock(V4, reserves), b = sock(V4, binds);
+
+		st = reserve(a, 0, 1);
+		if (!st)
+			st = take_port(b, V4, g_reserved.first);
+		shut(a);
+		shut(b);
+	}
+	return st;
+}
+
+static void reservations(void)
+{
+	uint64_t a = sock(V4, STREAM), b = sock(V4, STREAM), c = sock(V4, STREAM), d = sock(V6, STREAM), token;
+	uint32_t st = reserve(a, 0, 1);
+	uint16_t port = g_reserved.first, one[2] = { 0, 1 };
+
+	say("reserve any port: %08x, %x bytes, count %u, port %s, token %s", st, (uint32_t)g_requests[6].io.info, g_reserved.count,
+	    port ? "yes" : "no", g_reserved.token && !(g_reserved.token >> 32) ? "yes" : "no");
+	token = g_reserved.token;
+	say("bind to it: others %08x, the owner %08x, IPv6 %08x", take_port(b, V4, port), take_port(a, V4, port), take_port(d, V6, port));
+	say("reserve it again: %08x", reserve(b, port, 1));
+	say("associate: a wrong token %08x", with_token(b, ASSOCIATE, token + 12345));
+	st = with_token(b, ASSOCIATE, token);
+	say("associate: %08x, then bind %08x", st, take_port(b, V4, port));
+	st = with_token(d, ASSOCIATE, token);
+	say("associate IPv6: %08x, then bind %08x", st, take_port(d, V6, port));
+	st = with_token(c, ASSOCIATE, token);
+	say("associate one more: %08x, then bind to any port %08x", st, take_port(c, V4, 0));
+	say("associate a bound socket: %08x", with_token(b, ASSOCIATE, token));
+	st = with_token(c, RELEASE, token);
+	say("release from another socket: %08x, again %08x", st, with_token(c, RELEASE, token));
+	shut(b);
+	shut(c);
+	shut(d);
+	b = sock(V4, STREAM);
+	st = take_port(b, V4, port);
+	say("bind after the release: %08x, reserve what is in use %08x", st, reserve(a, port, 1));
+	shut(b);
+
+	st = reserve(a, 0, 20);
+	port = g_reserved.first;
+	token = g_reserved.token;
+	b = sock(V4, STREAM);
+	say("reserve twenty: %08x, count %u, bind to the last %08x", st, g_reserved.count,
+	    take_port(b, V4, COMPUTER_ORDER((uint16_t)(COMPUTER_ORDER(port) + 19))));
+	c = sock(V4, STREAM);
+	st = with_token(c, ASSOCIATE, token);
+	st |= take_port(c, V4, 0);
+	say("any of them: %08x", st);
+	shut(c);
+	shut(a);
+	say("bind when the owner is closed: %08x", take_port(b, V4, port));
+	shut(b);
+	b = sock(V4, STREAM);
+	say("release: %08x", with_token(b, RELEASE, token));
+	say("reserve none: %08x", reserve(b, 0, 0));
+	say("little room: %08x", transport(b, 3, 0, RESERVE, one, sizeof(one), &g_reserved, 8));
+	say("short questions: %08x %08x %08x", transport(b, 3, 0, RESERVE, one, 2, &g_reserved, sizeof(g_reserved)),
+	    transport(b, 3, 0, ASSOCIATE, one, 4, 0, 0), transport(b, 3, 0, RELEASE, one, 4, 0, 0));
+	shut(b);
+	say("the other protocol: %08x %08x", other_protocol(STREAM, DATAGRAM), other_protocol(DATAGRAM, STREAM));
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1) {
@@ -2135,6 +2245,7 @@ int main(int argc, char **argv)
 	sorting();
 	wishes();
 	tables();
+	reservations();
 	if (!g_expected)
 		return 0;
 	printf("socket_services: %u lines as on Windows, %u different\n", g_same, g_different);

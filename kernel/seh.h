@@ -31,6 +31,7 @@ PVOID NTAPI gb_seh_lookup_function_entry(u64 pc, u64 *image_base, PVOID history)
 PVOID NTAPI gb_seh_virtual_unwind(ULONG handler_type, u64 image_base, u64 pc, PVOID function,
 				  PVOID context, PVOID *handler_data, u64 *frame, PVOID pointers);
 PVOID NTAPI gb_seh_pc_to_file_header(PVOID pc, PVOID *image_base);
+u32 gb_seh_callers(u64 pc, u64 sp, u64 rbp, PVOID *callers, u32 most);
 void  NTAPI gb_seh_unwind_ex(PVOID frame, PVOID target, PVOID record, PVOID value, PVOID context,
 			     PVOID history);
 void  NTAPI gb_seh_unwind(PVOID frame, PVOID target, PVOID record, PVOID value);

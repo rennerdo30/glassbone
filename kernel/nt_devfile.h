@@ -24,9 +24,12 @@ struct gb_device_request {
 	void (*done)(struct gb_device_request *r, NTSTATUS st, u64 info);
 };
 
-/* STATUS_OBJECT_NAME_NOT_FOUND when no driver has a device of this name. The caller owns the File object. */
+/*
+ * STATUS_OBJECT_NAME_NOT_FOUND when no driver has a device of this name. The caller owns the File object. @extras are the
+ * extended attributes in the program's memory: for many drivers they say what the file is to be.
+ */
 NTSTATUS gb_devfile_open(const char *name, ACCESS_MASK access, ULONG share, ULONG options, ULONG disposition,
-			 ULONG attributes, PVOID *file, u64 *info);
+			 ULONG attributes, u64 extras, u32 extras_len, PVOID *file, u64 *info);
 NTSTATUS gb_devfile_control(PVOID file, ACCESS_MASK granted, const struct gb_device_question *q,
 			    struct gb_device_request *r, u64 *info);
 NTSTATUS gb_devfile_transfer(PVOID file, ACCESS_MASK granted, bool write, const struct gb_device_question *q,

@@ -4280,7 +4280,8 @@ device_fail:
 	}
 
 	if (nt_raw && !root_h && !(oa_attrs & GB_OBJ_KERNEL_HANDLE)) {
-		st = gb_devfile_open(nt_raw, desired_access, share_mode, create_opts, create_disp, file_attrs, &obj, &driver_info);
+		st = gb_devfile_open(nt_raw, desired_access, share_mode, create_opts, create_disp, file_attrs, ea, ea_len, &obj,
+				     &driver_info);
 		if (st != STATUS_OBJECT_NAME_NOT_FOUND) {
 			if (!NT_SUCCESS(st))
 				goto out_free;

@@ -75,7 +75,7 @@ static uint32_t call(const char *name, const uint64_t *a)
 	return ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &request) ? 0xC0000001U : (uint32_t)request.nt_status;
 }
 
-static uint64_t open_device(const char *name, uint32_t options)
+static uint64_t open_with(const char *name, uint32_t options, const void *extras, uint32_t extras_length)
 {
 	struct {
 		uint16_t length, room;
@@ -100,7 +100,12 @@ static uint64_t open_device(const char *name, uint32_t options)
 	oa.length = sizeof(oa);
 	oa.name = PTR(&us);
 	oa.flags = 0x40;
-	return CALL("NtCreateFile", PTR(&h), GENERIC_RW, PTR(&oa), PTR(&io), 0, 0, 3, 1, options, 0, 0) ? 0 : h;
+	return CALL("NtCreateFile", PTR(&h), GENERIC_RW, PTR(&oa), PTR(&io), 0, 0, 3, 1, options, PTR(extras), extras_length) ? 0 : h;
+}
+
+static uint64_t open_device(const char *name, uint32_t options)
+{
+	return open_with(name, options, NULL, 0);
 }
 
 static uint64_t open_keeper(uint32_t options)
@@ -350,6 +355,30 @@ static void test_buffers(uint64_t other)
 	CALL("NtClose", file);
 }
 
+/* What a program opens a device with (extended attributes) is for the driver. */
+static void test_extras(uint64_t other)
+{
+	static const struct {
+		uint32_t next;
+		uint8_t flags, name_length;
+		uint16_t value_length;
+		char name[7], value[5];
+	} extras = { 0, 0, 6, 5, "Packet", { 'h', 'e', 'l', 'l', 'o' } };
+	struct keeper_extras got = { 0 };
+	struct iosb io;
+	uint64_t file;
+	uint32_t st;
+
+	file = open_with("\\Device\\GlassboneKeeper", SYNC_NONALERT, &extras, sizeof(extras));
+	st = control(other, 0, 0, &io, KEEPER_EXTRAS, NULL, 0, &got, sizeof(got));
+	check(file && !st && got.length == sizeof(extras) && !memcmp(got.bytes, &extras, sizeof(extras)), "extended attributes", got.length);
+	CALL("NtClose", file);
+	file = open_keeper(SYNC_NONALERT);
+	st = control(other, 0, 0, &io, KEEPER_EXTRAS, NULL, 0, &got, sizeof(got));
+	check(file && !st && !got.length, "and none", got.length);
+	CALL("NtClose", file);
+}
+
 /* What a program hears of the events of drivers, through \Device\WMIDataDevice as wmiclnt.dll uses it */
 #define WMI_OPEN_EVENT  0x00224140U
 #define WMI_RECEIVE     0x00228144U
@@ -487,6 +516,7 @@ int main(void)
 	test_close(other);
 	test_synchronous(other);
 	test_buffers(other);
+	test_extras(other);
 	test_events(other);
 	CALL("NtClose", other);
 	printf("device_requests: %u passed, %u failed\n", g_passed, g_failed);

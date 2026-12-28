@@ -170,6 +170,7 @@ PVOID gb_nt_mdl_map_kernel(PMDL mdl);
 /* Direct I/O: a driver works in the program's own pages, which stay where they are until the list is freed. */
 PMDL gb_nt_lock_program_buffer(u64 buffer, u32 bytes, bool driver_writes);
 void gb_nt_free_mdl(PMDL mdl);
+PMDL gb_nt_describe_memory(void *memory, u32 bytes); /* of the kernel */
 
 /* Drain boot-queued ExQueueWorkItem / PoRegisterPowerSettingCallback / DPC work. */
 void gb_nt_flush_boot_work(void);

@@ -43,6 +43,7 @@ IMPORT NTSTATUS NTAPI IoWMIWriteEvent(PVOID event);
 
 static const WCHAR device_name[] = L"\\Device\\GlassboneKeeper";
 static struct queue queue;
+static struct keeper_extras last;
 static KSPIN_LOCK lock;
 static LIST_ENTRY kept;
 static volatile LONG count;
@@ -193,6 +194,11 @@ static NTSTATUS NTAPI control(PDEVICE_OBJECT device, PIRP irp)
 		return invert(irp);
 	case KEEPER_ANNOUNCE:
 		return announce(irp);
+	case KEEPER_EXTRAS:
+		if (place(irp)->Parameters.DeviceIoControl.OutputBufferLength < sizeof(last))
+			break;
+		*(struct keeper_extras *)buffer = last;
+		return over(irp, STATUS_SUCCESS, sizeof(last));
 	case KEEPER_COUNT:
 		if (place(irp)->Parameters.DeviceIoControl.OutputBufferLength < sizeof(*buffer))
 			break;
@@ -218,7 +224,15 @@ static NTSTATUS NTAPI keep_read(PDEVICE_OBJECT device, PIRP irp)
 
 static NTSTATUS NTAPI open_or_close(PDEVICE_OBJECT device, PIRP irp)
 {
+	const unsigned char *extras = irp->AssociatedIrp.SystemBuffer;
+	ULONG i;
+
 	(void)device;
+	if (place(irp)->MajorFunction == IRP_MJ_CREATE) {
+		last.length = place(irp)->Parameters.Create.EaLength;
+		for (i = 0; i < sizeof(last.bytes); i++)
+			last.bytes[i] = i < last.length && extras ? extras[i] : 0;
+	}
 	return over(irp, STATUS_SUCCESS, 0);
 }
 

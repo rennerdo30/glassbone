@@ -5,6 +5,7 @@
 #include <linux/kernel.h>
 #include <linux/string.h>
 
+#include "driver_host.h"
 #include "nt_abi.h"
 #include "nt_address_text.h"
 #include "nt_exports.h"
@@ -13,6 +14,7 @@
 #include "nt_net_exports.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
+#include "nt_win32k_exports.h"
 
 #define BYTE_VALUES 256
 #define NARROW_MOST 128 /* characters of an address that are looked at */
@@ -163,13 +165,54 @@ static void NTAPI srv_SeOpenObjectAuditAlarm(PUNICODE_STRING type, PVOID object,
 }
 
 /*
- * Signing somebody in from inside the kernel, with a name and a password or a certificate that came with a web request.
- * Not done: this asks lsass over a port of its own.
+ * Signing somebody in from inside the kernel, for example with what came with a web request. The kernel only passes this
+ * on: ksecdd.sys has registered the functions for it, and that one asks lsass.
  */
-static NTSTATUS NTAPI srv_no_logon(void)
+#define LOGON_EXTENSION         2U /* what ksecdd.sys registers with ExRegisterExtension */
+#define LOGON_EXTENSION_VERSION 1U
+
+enum logon_function { LOGON_CALL_PACKAGE, LOGON_DEREGISTER, LOGON_FREE, LOGON_USER, LOGON_LOOKUP_PACKAGE, LOGON_REGISTER, LOGON_FUNCTIONS };
+
+static NTSTATUS ask_logon(enum logon_function which, const u64 *arguments, u32 count)
 {
-	pr_info_ratelimited("glassbone: a driver wants to sign somebody in, which is not done\n");
-	return STATUS_NOT_SUPPORTED;
+	PVOID *functions = gb_ext_table(LOGON_EXTENSION, LOGON_EXTENSION_VERSION, LOGON_FUNCTIONS);
+
+	return functions ? (NTSTATUS)gb_win64_call_varargs(functions[which], arguments, count) : STATUS_NOT_IMPLEMENTED;
+}
+
+#define ASK_LOGON(which, ...) ask_logon(which, (u64[]){ __VA_ARGS__ }, sizeof((u64[]){ __VA_ARGS__ }) / sizeof(u64))
+
+static NTSTATUS NTAPI srv_LsaRegisterLogonProcess(u64 name, u64 handle, u64 mode)
+{
+	return ASK_LOGON(LOGON_REGISTER, name, handle, mode);
+}
+
+static NTSTATUS NTAPI srv_LsaLookupAuthenticationPackage(u64 handle, u64 name, u64 package)
+{
+	return ASK_LOGON(LOGON_LOOKUP_PACKAGE, handle, name, package);
+}
+
+static NTSTATUS NTAPI srv_LsaCallAuthenticationPackage(u64 handle, u64 package, u64 submit, u64 submit_length, u64 back, u64 back_length,
+						       u64 status)
+{
+	return ASK_LOGON(LOGON_CALL_PACKAGE, handle, package, submit, submit_length, back, back_length, status);
+}
+
+static NTSTATUS NTAPI srv_LsaLogonUser(u64 handle, u64 origin, u64 kind, u64 package, u64 information, u64 information_length, u64 groups,
+				       u64 source, u64 profile, u64 profile_length, u64 id, u64 token, u64 quotas, u64 sub_status)
+{
+	return ASK_LOGON(LOGON_USER, handle, origin, kind, package, information, information_length, groups, source, profile, profile_length,
+			 id, token, quotas, sub_status);
+}
+
+static NTSTATUS NTAPI srv_LsaFreeReturnBuffer(u64 buffer)
+{
+	return ASK_LOGON(LOGON_FREE, buffer);
+}
+
+static NTSTATUS NTAPI srv_LsaDeregisterLogonProcess(u64 handle)
+{
+	return ASK_LOGON(LOGON_DEREGISTER, handle);
 }
 
 /* Events of drivers go nowhere yet, as with EtwWrite. */
@@ -204,11 +247,12 @@ static const struct nt_export_entry server_exports[] = {
 	{ "RtlxUnicodeStringToAnsiSize",     (void *)srv_RtlxUnicodeStringToAnsiSize },
 	{ "ExFlushLookasideListEx",          (void *)srv_ExFlushLookasideListEx },
 	{ "SeOpenObjectAuditAlarm",          (void *)srv_SeOpenObjectAuditAlarm },
-	{ "LsaRegisterLogonProcess",         (void *)srv_no_logon },
-	{ "LsaLookupAuthenticationPackage",  (void *)srv_no_logon },
-	{ "LsaLogonUser",                    (void *)srv_no_logon },
-	{ "LsaFreeReturnBuffer",             (void *)srv_no_logon },
-	{ "LsaDeregisterLogonProcess",       (void *)srv_no_logon },
+	{ "LsaRegisterLogonProcess",         (void *)srv_LsaRegisterLogonProcess },
+	{ "LsaLookupAuthenticationPackage",  (void *)srv_LsaLookupAuthenticationPackage },
+	{ "LsaCallAuthenticationPackage",    (void *)srv_LsaCallAuthenticationPackage },
+	{ "LsaLogonUser",                    (void *)srv_LsaLogonUser },
+	{ "LsaFreeReturnBuffer",             (void *)srv_LsaFreeReturnBuffer },
+	{ "LsaDeregisterLogonProcess",       (void *)srv_LsaDeregisterLogonProcess },
 	{ "EtwWriteEx",                      (void *)srv_EtwWriteEx },
 };
 

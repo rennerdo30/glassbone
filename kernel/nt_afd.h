@@ -77,8 +77,42 @@ struct gb_afd_entry {
 /* All open sockets of TCP or UDP of Windows programs. The caller frees the list (kvfree). */
 int gb_afd_snapshot(bool tcp, struct gb_afd_entry **list, u32 *count);
 
+/* nt_afd_ports.c: ports that a socket reserves, INET_PORT_RESERVATION_INSTANCE */
+struct gb_ports {
+	__be16 first;
+	u16 count;
+	u32 pad;
+	u64 token;
+};
+NTSTATUS gb_ports_reserve(const void *owner, int type, u16 first, u16 count, struct gb_ports *out);
+NTSTATUS gb_ports_release(int type, u64 token);
+void gb_ports_forget(const void *owner);
+bool gb_ports_find(int type, u64 token, u16 *first, u16 *count);
+bool gb_ports_allow(int type, u64 token, u16 port);
+
 /* nt_afd_sort.c */
+/*
+ * Sockets of drivers (nt_wsk.c), in the first network of Linux, as those of the process System. gb_afd_close and gb_afd_free
+ * end them. The addresses are SOCKADDRs of Windows.
+ */
+struct socket;
 struct sockaddr_storage;
+/* A new socket, or one for a connection that Linux has accepted, which it takes over in any case */
+NTSTATUS gb_afd_new(u16 family, int type, int protocol, struct socket *accepted, struct gb_afd **out);
+struct socket *gb_afd_socket(const struct gb_afd *ep);
+void gb_afd_is_connected(struct gb_afd *ep);
+NTSTATUS gb_afd_bind(struct gb_afd *ep, const void *address);
+NTSTATUS gb_afd_listen(struct gb_afd *ep);
+NTSTATUS gb_afd_name(struct socket *sock, bool peer, void *out);
+int gb_afd_linux_address(const void *from, struct sockaddr_storage *a); /* its length or an error of Linux */
+NTSTATUS gb_afd_error(int err);
+#define GB_AFD_SET_OPTION 1U
+#define GB_AFD_GET_OPTION 2U
+#define GB_AFD_IOCTL      3U
+#define WIN_SOL_SOCKET    0xffffU
+#define WIN_AF_INET6      23U
+NTSTATUS gb_afd_ask(struct gb_afd *ep, u32 type, u32 level, u32 code, const void *in, u64 bytes, void *out, u64 room, u64 *info);
+
 int gb_afd_source_address(struct sockaddr_storage *a, int length);
 NTSTATUS gb_afd_sort_addresses(const void __user *in, u64 len, void __user *out, u32 size, bool narrow, u64 *info);
 

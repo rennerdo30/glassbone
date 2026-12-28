@@ -161,6 +161,7 @@ NTSTATUS gb_host_create_driver(PUNICODE_STRING drv_name,
 			       PDRIVER_INITIALIZE init_fn);
 NTSTATUS gb_host_register_shutdown(PDEVICE_OBJECT dev_obj);
 void     gb_host_unregister_shutdown(PDEVICE_OBJECT dev_obj);
+NTSTATUS gb_host_query_modules_ex(void *out, ULONG out_len, PULONG ret_len);
 NTSTATUS gb_host_query_modules(PRTL_PROCESS_MODULES out,
 			       ULONG out_len,
 			       PULONG ret_len);

@@ -304,6 +304,12 @@ TCP_STDURG: get 00000000 77777701 length 1, set 1 00000000, then 77777701
 TCP_NOURG: get 00000000 77777700 length 1, set 1 00000000, then 77777701
 TCP_TIMESTAMPS: get 00000000 77777700 length 1, set 1 c0000184, then 77777700
 TCP_FASTOPEN: get 00000000 77777700 length 1, set 1 00000000, then 77777701
+TCP_NOSYNRETRIES: get 00000000 77777700 length 1, set 1 00000000, then 77777701
+TCP_OFFLOAD_PREFERENCE: get c00000bb 77777777 length 5555, set 1 c00000bb, then 77777777
+TCP_CONGESTION_ALGORITHM: get 00000000 0 length 4, set 1 00000000, then 1
+TCP_DELAY_FIN_ACK: get 00000000 77777700 length 1, set 1 00000000, then 77777701
+TCP_MAXRTMS: get 00000000 0 length 4, set bb8 00000000, then bb8
+TCP_FAIL_CONNECT_ON_ICMP_ERROR: get 00000000 77777700 length 1, set 1 00000000, then 77777701
 TCP_KEEPCNT: get 00000000 a length 4, set 5 00000000, then 5
 TCP_KEEPINTVL: get 00000000 1 length 4, set 7 00000000, then 7
 IP_HDRINCL: get c000000d 77777777 length 5555, set 1 c000000d, then 77777777
@@ -471,3 +477,21 @@ after the end: 00000000
 small parts: c0000023 c0000023
 large parts: 00000000
 a wrong key: c000000d
+reserve any port: 00000000, 10 bytes, count 1, port yes, token yes
+bind to it: others c0000022, the owner c0000022, IPv6 c0000022
+reserve it again: c0000043
+associate: a wrong token c000000d
+associate: 00000000, then bind 00000000
+associate IPv6: 00000000, then bind 00000000
+associate one more: 00000000, then bind to any port c0000209
+associate a bound socket: c0000238
+release from another socket: 00000000, again c000000d
+bind after the release: 00000000, reserve what is in use c0000043
+reserve twenty: 00000000, count 20, bind to the last c0000022
+any of them: 00000000
+bind when the owner is closed: 00000000
+release: c000000d
+reserve none: c000000d
+little room: c0000023
+short questions: c0000023 c0000023 c0000023
+the other protocol: 00000000 00000000
