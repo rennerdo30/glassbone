@@ -119,52 +119,45 @@ pub fn preset_windows_root(root: PathBuf) {
 pub fn set_windows_root(root: PathBuf) -> Result<(), String> {
     kernel_registry::init(&root)?;
     kernel_security::init().map_err(|status| format!("kernel token setup failed ({status:#x})"))?;
-    let cfg = root.join("System32").join("config");
-    let sw = crate::regf::RegfHive::open(&resolve_ci_path(&cfg, "SOFTWARE"));
-    let sys = crate::regf::RegfHive::open(&resolve_ci_path(&cfg, "SYSTEM"));
-    let def = crate::regf::RegfHive::open(&resolve_ci_path(&cfg, "DEFAULT"));
-    // The kernel's configuration manager also mounts the SAM and SECURITY hives under
-    // \Registry\Machine at boot (LSA's policy database and the account database).
-    let sam = crate::regf::RegfHive::open(&resolve_ci_path(&cfg, "SAM"));
-    let security = crate::regf::RegfHive::open(&resolve_ci_path(&cfg, "SECURITY"));
-    let loaded_cnt = [
-        sw.is_some(),
-        sys.is_some(),
-        def.is_some(),
-        sam.is_some(),
-        security.is_some(),
-    ]
-    .iter()
-    .filter(|&&b| b)
-    .count();
     with_nt(|st| {
         let machine = st.reg_subkeys.entry(MACHINE_KEY.to_string()).or_default();
-        for (name, present) in [
-            ("SAM", sam.is_some()),
-            ("SECURITY", security.is_some()),
-            ("SOFTWARE", sw.is_some()),
-            ("SYSTEM", sys.is_some()),
-        ] {
-            if present && !machine.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+        for name in ["SAM", "SECURITY", "SOFTWARE", "SYSTEM"] {
+            if !machine.iter().any(|s| s.eq_ignore_ascii_case(name)) {
                 machine.push(name.to_string());
             }
         }
-        st.hive_software = sw;
-        st.hive_system = sys;
-        st.hive_default = def;
-        st.hive_sam = sam;
-        st.hive_security = security;
     });
-    if loaded_cnt > 0 {
-        let _ = writeln!(
-            std::io::stderr(),
-            "[gbexec-reg] mounted {loaded_cnt} real Windows 11 registry hives (SOFTWARE/SYSTEM/DEFAULT/SAM/SECURITY)"
-        );
-    }
     if let Ok(mut g) = WINDOWS_ROOT_DIR.lock() {
         *g = Some(root);
     }
     Ok(())
+}
+
+/// The hives as files, for the few keys that the kernel does not have. Hardly any program needs them.
+struct Hives {
+    software: Option<crate::regf::RegfHive>,
+    system: Option<crate::regf::RegfHive>,
+    default: Option<crate::regf::RegfHive>,
+    sam: Option<crate::regf::RegfHive>,
+    security: Option<crate::regf::RegfHive>,
+}
+
+fn hives() -> &'static Hives {
+    static HIVES: std::sync::OnceLock<Hives> = std::sync::OnceLock::new();
+    HIVES.get_or_init(|| {
+        let root = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone());
+        let open = |name: &str| {
+            let config = root.as_ref()?.join("System32").join("config");
+            crate::regf::RegfHive::open(&resolve_ci_path(&config, name))
+        };
+        Hives {
+            software: open("SOFTWARE"),
+            system: open("SYSTEM"),
+            default: open("DEFAULT"),
+            sam: open("SAM"),
+            security: open("SECURITY"),
+        }
+    })
 }
 
 pub fn set_peb_address(peb: u64) {
@@ -763,11 +756,6 @@ struct NtState {
     // Only SEC_IMAGE mappings of this installation's PE32 runtime can
     // supply WDDM callbacks. Keep exact executable section bounds.
     wow64_d3d9_code: Vec<(usize, std::ops::Range<usize>)>,
-    hive_software: Option<crate::regf::RegfHive>,
-    hive_system: Option<crate::regf::RegfHive>,
-    hive_default: Option<crate::regf::RegfHive>,
-    hive_sam: Option<crate::regf::RegfHive>,
-    hive_security: Option<crate::regf::RegfHive>,
     reg_values: HashMap<(String, String), (u32, Vec<u8>)>,
     persisted_reg: RegOverlay,
     /// Registry journal read position: (inode, bytes consumed, records consumed).
@@ -898,11 +886,6 @@ impl NtState {
             image_cookies: HashMap::new(),
             image_ranges: Vec::new(),
             wow64_d3d9_code: Vec::new(),
-            hive_software: None,
-            hive_system: None,
-            hive_default: None,
-            hive_sam: None,
-            hive_security: None,
             reg_values,
             persisted_reg: RegOverlay::default(),
             persisted_reg_pos: None,
@@ -3711,8 +3694,8 @@ fn resolve_hive_key<'a>(
         return None; // deleted by NtDeleteKey
     }
     for (prefix, hive) in [
-        ("\\registry\\machine\\sam", st.hive_sam.as_ref()),
-        ("\\registry\\machine\\security", st.hive_security.as_ref()),
+        ("\\registry\\machine\\sam", hives().sam.as_ref()),
+        ("\\registry\\machine\\security", hives().security.as_ref()),
     ] {
         if let Some(rest) = p.strip_prefix(prefix)
             && (rest.is_empty() || rest.starts_with('\\'))
@@ -3722,12 +3705,12 @@ fn resolve_hive_key<'a>(
         }
     }
     if let Some(rest) = p.strip_prefix("\\registry\\machine\\software") {
-        let hive = st.hive_software.as_ref()?;
+        let hive = hives().software.as_ref()?;
         let rel = rest.trim_start_matches('\\');
         return Some((hive, hive.find_key(rel)?));
     }
     if let Some(rest) = p.strip_prefix("\\registry\\machine\\system") {
-        let hive = st.hive_system.as_ref()?;
+        let hive = hives().system.as_ref()?;
         let rel = rest.trim_start_matches('\\');
         let mapped = if let Some(after) = rel.strip_prefix("currentcontrolset") {
             format!("controlset001{after}")
@@ -3737,7 +3720,7 @@ fn resolve_hive_key<'a>(
         return Some((hive, hive.find_key(&mapped)?));
     }
     if let Some(rest) = p.strip_prefix("\\registry\\user\\") {
-        let hive = st.hive_default.as_ref()?;
+        let hive = hives().default.as_ref()?;
         // Strip SID or ".default" first segment
         let rel = match rest.find('\\') {
             Some(pos) => &rest[pos + 1..],
@@ -8623,67 +8606,50 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         "NtInitializeNlsFiles" => {
             let out_base = args[0] as *mut u64;
             let out_lcid = args[1] as *mut u32;
-            let wr = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone());
-            let path = wr.map(|r| resolve_ci_path(&r.join("System32"), "locale.nls"));
-            if let Some(p) = path
-                && let Ok(data) = std::fs::read(&p)
-                && !data.is_empty()
-            {
-                let aligned = (data.len() + 4095) & !4095;
-                let mem = crate::runtime::alloc_low32_pages(aligned, 0, PROT_READ | PROT_WRITE)
-                    .map(|p| p as *mut c_void)
-                    .unwrap_or(MAP_FAILED);
-                if mem != MAP_FAILED {
-                    unsafe {
-                        ptr::copy_nonoverlapping(data.as_ptr(), mem as *mut u8, data.len());
-                        crate::runtime::mprotect(mem, aligned, PROT_READ);
-                        if !out_base.is_null() {
-                            *out_base = mem as u64;
-                        }
-                        if !out_lcid.is_null() {
-                            *out_lcid = system_locale();
-                        }
-                    }
-                    return STATUS_SUCCESS;
+            let Some((at, _)) =
+                crate::runtime::map_system_data(glassbone_uapi::GB_SYSTEM_DATA_LOCALE, 0)
+            else {
+                return STATUS_OBJECT_NAME_NOT_FOUND;
+            };
+            unsafe {
+                if !out_base.is_null() {
+                    *out_base = at;
+                }
+                if !out_lcid.is_null() {
+                    *out_lcid = system_locale();
                 }
             }
-            STATUS_OBJECT_NAME_NOT_FOUND
+            STATUS_SUCCESS
         }
         "NtGetNlsSectionPtr" => {
-            let sec_type = args[0] as u32;
-            let cp = args[1] as u32;
+            const CASE_MAP: u32 = 10;
+            const CODE_PAGE: u32 = 11;
+            const NORMALIZE: u32 = 12;
             let out_ptr = args[3] as *mut u64;
-            let out_sz = args[4] as *mut u32;
-            let fname = if sec_type == 11 {
-                format!("c_{cp}.nls")
-            } else {
-                "l_intl.nls".to_string()
+            let out_size = args[4] as *mut u32;
+            let kind = match args[0] as u32 {
+                CASE_MAP => glassbone_uapi::GB_SYSTEM_DATA_CASE,
+                CODE_PAGE => glassbone_uapi::GB_SYSTEM_DATA_CODE_PAGE,
+                NORMALIZE => glassbone_uapi::GB_SYSTEM_DATA_NORMAL_FORM,
+                _ => return STATUS_INVALID_PARAMETER,
             };
-            let wr = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone());
-            let path = wr.map(|r| resolve_ci_path(&r.join("System32"), &fname));
-            if let Some(p) = path
-                && let Ok(data) = std::fs::read(&p)
-                && !data.is_empty()
-            {
-                let aligned = (data.len() + 4095) & !4095;
-                let mem = crate::runtime::alloc_low32_pages(aligned, 0, PROT_READ | PROT_WRITE)
-                    .map(|p| p as *mut c_void)
-                    .unwrap_or(MAP_FAILED);
-                if mem != MAP_FAILED {
-                    unsafe {
-                        ptr::copy_nonoverlapping(data.as_ptr(), mem as *mut u8, data.len());
-                        crate::runtime::mprotect(mem, aligned, PROT_READ);
-                        if !out_ptr.is_null() {
-                            *out_ptr = mem as u64;
-                        }
-                        if !out_sz.is_null() {
-                            *out_sz = data.len() as u32;
-                        }
-                    }
-                    return STATUS_SUCCESS;
+            let number = if kind == glassbone_uapi::GB_SYSTEM_DATA_CASE {
+                0
+            } else {
+                args[1] as u32
+            };
+            let Some((at, size)) = crate::runtime::map_system_data(kind, number) else {
+                return STATUS_OBJECT_NAME_NOT_FOUND;
+            };
+            unsafe {
+                if !out_ptr.is_null() {
+                    *out_ptr = at;
+                }
+                if !out_size.is_null() {
+                    *out_size = size as u32;
                 }
             }
-            STATUS_OBJECT_NAME_NOT_FOUND
+            STATUS_SUCCESS
         }
         "NtCreateTimer" => {
             let out_h = args[0] as *mut u64;

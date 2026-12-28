@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -204,6 +205,65 @@ static void zones(void)
 	CHECK(st == STATUS_SUCCESS, "the zone of the installation stays away: %08x", (uint32_t)st);
 }
 
+/* ---- The tables that all programs share ---- */
+
+static int table(uint32_t kind, uint32_t number, uint32_t *size)
+{
+	struct gb_system_data d = { .kind = kind, .number = number, .fd = -1 };
+
+	if (ioctl(device, GLASSBONE_IOC_SYSTEM_DATA, &d))
+		return -1;
+	*size = d.size;
+	return d.fd;
+}
+
+static void tables(void)
+{
+	static const struct {
+		uint32_t kind, number, word, value; /* the 16-bit word at this place of the table */
+		const char *name;
+	} known[] = {
+		{ GB_SYSTEM_DATA_CODE_PAGE, 1252, 1, 1252, "code page 1252" },
+		{ GB_SYSTEM_DATA_CODE_PAGE, 932, 1, 932, "code page 932" },
+		{ GB_SYSTEM_DATA_CASE, 0, 0, 1, "upper and lower case" },
+		{ GB_SYSTEM_DATA_API_SET, 0, 0, 6, "API set" },
+		{ GB_SYSTEM_DATA_NTDLL, 0, 0, 0x5A4D, "ntdll.dll" },
+		{ GB_SYSTEM_DATA_NTDLL32, 0, 0, 0x5A4D, "ntdll.dll for 32 bit" },
+	};
+	uint32_t size = 0, again = 0;
+	struct stat a, b;
+	size_t i;
+	int fd, second;
+
+	for (i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+		const uint16_t *t = MAP_FAILED;
+
+		fd = table(known[i].kind, known[i].number, &size);
+		if (fd >= 0)
+			t = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+		CHECK(t != MAP_FAILED && t[known[i].word] == known[i].value, "%s: %d", known[i].name, t != MAP_FAILED ? t[known[i].word] : -1);
+		second = table(known[i].kind, known[i].number, &again);
+		CHECK(!fstat(fd, &a) && !fstat(second, &b) && a.st_ino == b.st_ino && size == again && (uint64_t)a.st_size == size,
+		      "%s: everybody gets the same one", known[i].name);
+		CHECK(write(fd, "x", 1) < 0, "%s: nobody writes to it", known[i].name);
+		if (t != MAP_FAILED)
+			munmap((void *)(uintptr_t)t, size);
+		close(fd);
+		close(second);
+	}
+	fd = table(GB_SYSTEM_DATA_ANSI, 0, &size);
+	second = table(GB_SYSTEM_DATA_CODE_PAGE, 1252, &again);
+	CHECK(fd >= 0 && second >= 0 && size == again, "the code page of the installation");
+	close(fd);
+	close(second);
+	fd = table(GB_SYSTEM_DATA_LOCALE, 0, &size);
+	CHECK(fd >= 0 && size > 100000, "locales");
+	CHECK(ftruncate(fd, 0) < 0 && mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED, "read only");
+	close(fd);
+	CHECK(table(GB_SYSTEM_DATA_CODE_PAGE, 4711, &size) < 0, "no such code page");
+	CHECK(table(99, 0, &size) < 0, "no such table");
+}
+
 int main(void)
 {
 	device = open("/dev/glassbone", O_RDWR | O_CLOEXEC);
@@ -219,6 +279,7 @@ int main(void)
 	}
 	languages();
 	zones();
+	tables();
 	printf("locale_time: %d good, %d bad\n", good, bad);
 	return bad ? 1 : 0;
 }

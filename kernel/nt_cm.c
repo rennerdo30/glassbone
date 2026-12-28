@@ -213,6 +213,7 @@ struct gb_cm_key {
 
 static DECLARE_RWSEM(gb_cm_lock);
 static char gb_cm_system_root[GLASSBONE_MAX_WIN_PATH];
+static u32 gb_cm_booted; /* hives of the boot, once all of it is there */
 static struct gb_cm_mount gb_cm_mounts[GB_CM_MAX_MOUNTS];
 static unsigned int gb_cm_mount_count;
 static POBJECT_TYPE gb_cm_key_type;
@@ -796,6 +797,12 @@ int gb_cm_boot(struct gb_boot *req)
 	req->system_root[GLASSBONE_MAX_WIN_PATH - 1] = '\0';
 	req->import_journal[GLASSBONE_MAX_WIN_PATH - 1] = '\0';
 	req->hives_loaded = req->records_replayed = req->records_imported = 0;
+	if (!req->system_root[0] && smp_load_acquire(&gb_cm_booted)) {
+		strscpy(req->system_root, gb_cm_system_root, sizeof(req->system_root));
+		req->hives_loaded = gb_cm_booted;
+		req->nt_status = STATUS_OBJECT_NAME_COLLISION;
+		return 0;
+	}
 	journal = kmalloc(GB_CM_LINUX_PATH, GFP_KERNEL);
 	if (!journal)
 		return -ENOMEM;
@@ -859,6 +866,7 @@ int gb_cm_boot(struct gb_boot *req)
 	gb_codepage_load(req->system_root);
 	gb_time_zone_changed();
 	gb_etw_boot();
+	smp_store_release(&gb_cm_booted, req->hives_loaded);
 	req->nt_status = STATUS_SUCCESS;
 	pr_info("glassbone: booted on %s: %u hives, %u journal records, %u imported\n",
 		req->system_root, req->hives_loaded, req->records_replayed,

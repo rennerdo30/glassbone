@@ -329,6 +329,10 @@ struct gb_load_image_set {
  * may open the child even if it is protected.
  */
 #define GB_HANDLE_OP_FINISH_CHILD 19
+/* Waits until the thread 'handle' of a child is ready to run, held at its
+ * start. STATUS_THREAD_IS_TERMINATING if it ended before.
+ */
+#define GB_HANDLE_OP_AWAIT_START 20
 struct gb_child_handles {
 	__u32 process_access;
 	__u32 thread_access;
@@ -400,6 +404,27 @@ struct gb_service_call {
 	__u64 args[GB_SERVICE_MAX_ARGS];
 	__u32 user_apc;  /* out: a user APC is due before the thread returns to its program */
 	__u32 reserved;
+};
+
+/*
+ * What all programs get from the system: tables in memory that nobody can
+ * change, and ntdll.dll. The answer is a descriptor to map.
+ */
+#define GB_SYSTEM_DATA_ANSI        1U /* the code page of the installation */
+#define GB_SYSTEM_DATA_OEM         2U
+#define GB_SYSTEM_DATA_CODE_PAGE   3U /* the one with this number */
+#define GB_SYSTEM_DATA_CASE        4U /* upper and lower case */
+#define GB_SYSTEM_DATA_LOCALE      5U
+#define GB_SYSTEM_DATA_NORMAL_FORM 6U /* the number is the NORM_FORM */
+#define GB_SYSTEM_DATA_API_SET     7U
+#define GB_SYSTEM_DATA_NTDLL       8U
+#define GB_SYSTEM_DATA_NTDLL32     9U
+
+struct gb_system_data {
+	__u32 kind;   /* in */
+	__u32 number; /* in */
+	__s32 fd;     /* out */
+	__u32 size;   /* out, in bytes */
 };
 
 /*
@@ -580,5 +605,6 @@ struct gb_image_layout {
 #define GLASSBONE_IOC_WORKER_START        _IOWR(GLASSBONE_IOC_MAGIC, 20, struct gb_worker_start)
 #define GLASSBONE_IOC_USER_APC            _IOWR(GLASSBONE_IOC_MAGIC, 22, struct gb_user_apc)
 #define GLASSBONE_IOC_IMAGE_LAYOUT        _IOWR(GLASSBONE_IOC_MAGIC, 23, struct gb_image_layout)
+#define GLASSBONE_IOC_SYSTEM_DATA         _IOWR(GLASSBONE_IOC_MAGIC, 24, struct gb_system_data)
 
 #endif /* _GLASSBONE_UAPI_H */

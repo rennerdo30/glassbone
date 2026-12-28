@@ -29,8 +29,8 @@ const F_GET_SEALS: i32 = 1034;
 const ALL_SEALS: i32 = 15; // WRITE | GROW | SHRINK | SEAL
 const ENV_LIMIT: usize = 65532;
 const INVALID_IMAGE: i32 = 0xc000_007bu32 as i32;
+const THREAD_IS_TERMINATING: i32 = 0xC000_004Bu32 as i32;
 const ACCESS_VIOLATION: i32 = 0xc000_0005u32 as i32;
-const IO_TIMEOUT: i32 = 0xc000_00b5u32 as i32;
 
 pub(super) fn handle_op(op: &mut GbHandleOp) -> Result<(), i32> {
     let fd = GB_FD.load(Ordering::Acquire);
@@ -744,32 +744,6 @@ impl Drop for PendingChild {
     }
 }
 
-/// Windows waits for a new process as long as it takes. This limit only ends the wait for a
-/// child that hangs; a busy machine can need well over 15 seconds to load one.
-const CHILD_START_LIMIT: Duration = Duration::from_secs(300);
-
-fn await_registration(child: &mut Child, thread: u64) -> Result<(), i32> {
-    let deadline = Instant::now() + CHILD_START_LIMIT;
-    loop {
-        if !matches!(child.try_wait(), Ok(None)) {
-            return Err(INVALID_IMAGE);
-        }
-        let mut count = 0u32;
-        call(
-            "NtQueryInformationThread",
-            &[thread, 35, &mut count as *mut u32 as u64, 4, 0],
-        )?;
-        if count != 0 {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            eprintln!("[gbexec-proc] child {} did not start", child.id());
-            return Err(IO_TIMEOUT);
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-}
-
 /// The name of the file that is opened when a program asks for `path`
 fn file_name_behind_links(path: &str) -> Option<String> {
     let file = open_image(path, 0x0012_0089).ok()?;
@@ -1218,7 +1192,14 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     // Hold private, minimal grants while the child is unpublished. The handles
     // that the creator gets come from the kernel when the child is complete.
     let thread = PendingHandle::open("NtOpenThread", &mut [0, 0x42, 0, cid_ptr])?;
-    await_registration(pending.0.as_mut().unwrap(), thread.0)?;
+    match crate::runtime::kernel_await_start(thread.0) {
+        STATUS_SUCCESS => {}
+        THREAD_IS_TERMINATING => return Err(INVALID_IMAGE),
+        status => {
+            eprintln!("[gbexec-proc] child {pid} did not start ({status:#x})");
+            return Err(status);
+        }
+    }
     let process = PendingHandle::open("NtOpenProcess", &mut [0, 0x610, 0, cid_ptr])?;
     if !attr.jobs.is_empty() {
         // PROCESS_SET_QUOTA | PROCESS_TERMINATE

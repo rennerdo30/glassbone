@@ -168,6 +168,7 @@ pub const GB_HANDLE_OP_FIRST_CONTEXT: u32 = 18;
 /// Ends the making of the child `target_pid` and gives its creator the handles; `handle` is the address of a
 /// [`GbChildHandles`].
 pub const GB_HANDLE_OP_FINISH_CHILD: u32 = 19;
+pub const GB_HANDLE_OP_AWAIT_START: u32 = 20;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -484,6 +485,33 @@ pub const GLASSBONE_IOC_IMAGE_LAYOUT: u64 = ioc(
     b'G',
     23,
     core::mem::size_of::<GbImageLayout>(),
+);
+
+pub const GB_SYSTEM_DATA_ANSI: u32 = 1;
+pub const GB_SYSTEM_DATA_OEM: u32 = 2;
+pub const GB_SYSTEM_DATA_CODE_PAGE: u32 = 3;
+pub const GB_SYSTEM_DATA_CASE: u32 = 4;
+pub const GB_SYSTEM_DATA_LOCALE: u32 = 5;
+pub const GB_SYSTEM_DATA_NORMAL_FORM: u32 = 6;
+pub const GB_SYSTEM_DATA_API_SET: u32 = 7;
+pub const GB_SYSTEM_DATA_NTDLL: u32 = 8;
+pub const GB_SYSTEM_DATA_NTDLL32: u32 = 9;
+
+/// Tables and files that all programs share; the kernel answers with a descriptor to map.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GbSystemData {
+    pub kind: u32,
+    pub number: u32,
+    pub fd: i32,
+    pub size: u32,
+}
+
+pub const GLASSBONE_IOC_SYSTEM_DATA: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    24,
+    core::mem::size_of::<GbSystemData>(),
 );
 
 pub const GLASSBONE_IOC_WORKER_START: u64 = ioc(
@@ -906,6 +934,7 @@ mod tests {
         assert_eq!(GLASSBONE_IOC_PRIVATE_VM, 0x40184713);
         assert_eq!(core::mem::size_of::<GbImageLayout>(), 56);
         assert_eq!(GLASSBONE_IOC_IMAGE_LAYOUT, 0xc0384717);
+        assert_eq!(GLASSBONE_IOC_SYSTEM_DATA, 0xc0104718);
         assert_eq!(core::mem::size_of::<GbWorkerStart>(), 48);
         assert_eq!(GLASSBONE_IOC_WORKER_START, 0xc0304714);
         assert_eq!(core::mem::size_of::<GbRegisterStart>(), 1072);

@@ -36,6 +36,7 @@ glassbone-y += nt_rename.o
 glassbone-y += nt_folder_watch.o
 glassbone-y += nt_info_classes.o
 glassbone-y += nt_firmware.o
+glassbone-y += nt_system_data.o
 glassbone-y += nt_net_exports.o
 glassbone-y += nt_server_exports.o
 glassbone-y += nt_hash_table.o

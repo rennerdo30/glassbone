@@ -30,6 +30,7 @@
 #include "nt_section.h"
 #include "nt_image.h"
 #include "nt_codepage.h"
+#include "nt_system_data.h"
 #include "nt_locale.h"
 #include "nt_secure.h"
 #include "nt_time_zone.h"
@@ -522,6 +523,9 @@ static long gb_ioctl_handle(struct file *filp, unsigned long arg)
 	} else if (op.op == GB_HANDLE_OP_FIRST_CONTEXT) {
 		op.nt_status = gb_pause_first_context(op.handle);
 		rc = 0;
+	} else if (op.op == GB_HANDLE_OP_AWAIT_START) {
+		op.nt_status = gb_ps_await_start((HANDLE)(uintptr_t)op.handle);
+		rc = 0;
 	} else if (op.op == GB_HANDLE_OP_TAKE_TEB) {
 		op.handle = gb_ps_take_teb();
 		op.nt_status = STATUS_SUCCESS;
@@ -719,6 +723,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_load_image_set(arg);
 	case GLASSBONE_IOC_WORKER_START:
 		return gb_iocp_worker_start(arg);
+	case GLASSBONE_IOC_SYSTEM_DATA:
+		return gb_system_data_ioctl(arg);
 	case GLASSBONE_IOC_IMAGE_LAYOUT:
 		return gb_image_layout_ioctl(arg);
 	case GLASSBONE_IOC_PRIVATE_VM:
@@ -829,6 +835,7 @@ static void __exit glassbone_exit(void)
 	gb_driver_host_exit();
 	gb_wddm_exit();
 	gb_wfpu_exit_module();
+	gb_system_data_exit();
 	gb_nls_exit();
 	gb_codepage_exit();
 	gb_locale_exit();

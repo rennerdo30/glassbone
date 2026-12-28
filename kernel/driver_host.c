@@ -2996,6 +2996,11 @@ int gb_host_load_apiset_schema(const char *system_root)
 	return 0;
 }
 
+u32 gb_host_apiset_schema_bytes(void)
+{
+	return READ_ONCE(gb_apiset_schema_len);
+}
+
 const void *gb_host_get_apiset_schema(void)
 {
 	return READ_ONCE(gb_apiset_schema);

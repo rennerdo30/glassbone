@@ -272,6 +272,7 @@ int gb_host_load_apiset_schema(const char *system_root);
 
 /* Returns the loaded .apiset v6 section buffer, or NULL if not yet loaded. */
 const void *gb_host_get_apiset_schema(void);
+u32 gb_host_apiset_schema_bytes(void);
 
 /* Returns true when an API-set contract resolves to a host in apisetschema.dll or loaded drivers. */
 bool gb_host_is_apiset_implemented(const char *contract);

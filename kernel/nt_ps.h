@@ -265,6 +265,7 @@ void gb_ps_thread_terminated(PETHREAD thread, NTSTATUS status);
 
 /* Callers hold a thread reference through arm/wait and all count operations. */
 NTSTATUS gb_ps_arm_start_suspended(PETHREAD thread);
+NTSTATUS  gb_ps_await_start(HANDLE handle);
 /* The same for a thread that another process created (nt_thread.c). */
 NTSTATUS gb_ps_hold_start(PETHREAD thread);
 /* A held thread never starts. */

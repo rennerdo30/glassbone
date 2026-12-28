@@ -29,9 +29,8 @@ use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use glassbone_pe::{
     ExportTarget, ImportSymbol, PE_SCN_MEM_EXECUTE, PE_SCN_MEM_WRITE, PeMeta, apply_relocations,
-    find_export, find_export_by_ordinal, find_section_by_name, for_each_apiset_v6, for_each_export,
-    for_each_section, map_sections, parse_ntdll_syscall_stub, parse_tls_directory, resolve_imports,
-    validate, validate_any,
+    find_export, find_export_by_ordinal, for_each_export, for_each_section, map_sections,
+    parse_ntdll_syscall_stub, parse_tls_directory, resolve_imports, validate, validate_any,
 };
 use glassbone_uapi::{
     GB_STD_ERROR_HANDLE, GB_STD_INPUT_HANDLE, GB_STD_OUTPUT_HANDLE, GLASSBONE_DEVICE_PATH,
@@ -2680,31 +2679,13 @@ fn backtrace_requested_for(nt_name: &str) -> bool {
         .any(|n| n == nt_name)
 }
 
-fn find_in_dir_ci(dir: &std::path::Path, dll_name: &str) -> Option<PathBuf> {
-    for entry in fs::read_dir(dir).ok()?.flatten() {
-        if let Some(fname) = entry.file_name().to_str()
-            && fname.eq_ignore_ascii_case(dll_name)
-        {
-            return Some(entry.path());
-        }
-    }
-    None
-}
-
-fn find_in_sysroot(dll_name: &str) -> Option<PathBuf> {
-    let root = LOADER.lock().ok()?.sysroot.clone()?;
-    find_in_dir_ci(&root, dll_name)
-}
-
-fn decode_utf16le_lossy(bytes: &[u8]) -> String {
-    let mut units = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.as_chunks::<2>().0 {
-        units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-    }
-    String::from_utf16_lossy(&units)
-}
-
+/// The API set, the code pages and the table of upper and lower case, in the PEB as from the kernel of Windows
 fn load_apiset_and_nls(peb: *mut u8) -> Result<(), String> {
+    const API_SET_COUNT: usize = 12; // in its header
+    const PEB_API_SET_MAP: usize = 0x68;
+    const PEB_ANSI_CODE_PAGE: usize = 0xA0;
+    const PEB_OEM_CODE_PAGE: usize = 0xA8;
+    const PEB_CASE_TABLE: usize = 0xB0;
     let Some(sysroot) = LOADER.lock().ok().and_then(|s| s.sysroot.clone()) else {
         return Ok(());
     };
@@ -2719,102 +2700,34 @@ fn load_apiset_and_nls(peb: *mut u8) -> Result<(), String> {
         nt_syscalls::set_windows_root(sysroot.clone())?;
     }
 
-    let has_ntdll = find_in_dir_ci(&sysroot, "ntdll.dll").is_some();
-    let has_kbase = find_in_dir_ci(&sysroot, "kernelbase.dll").is_some();
-    let apiset_path = find_in_dir_ci(&sysroot, "apisetschema.dll");
-
-    if let Some(p) = apiset_path
-        && let Ok(raw) = fs::read(&p)
-        && let Ok(meta) = validate(&raw)
-    {
-        let aligned = ((meta.size_of_image as usize) + 4095) & !4095;
-        let mem = alloc_low32_pages(aligned, 0, PROT_READ | PROT_WRITE)
-            .map(|p| p as *mut c_void)
-            .unwrap_or(MAP_FAILED);
-        if mem != MAP_FAILED {
-            let slice = unsafe {
-                core::slice::from_raw_parts_mut(mem as *mut u8, meta.size_of_image as usize)
-            };
-            if map_sections(&raw, &meta, slice).is_ok()
-                && let Ok(Some(sec)) = find_section_by_name(slice, &meta, b".apiset")
-            {
-                let sec_start = sec.virtual_address as usize;
-                let sec_len = (if sec.virtual_size != 0 {
-                    sec.virtual_size
-                } else {
-                    sec.raw_size
-                }) as usize;
-                if let Some(sec_bytes) = slice.get(sec_start..sec_start.saturating_add(sec_len)) {
-                    let mut map = std::collections::HashMap::new();
-                    let _ = for_each_apiset_v6(sec_bytes, |name_b, hashed_len, host_b| {
-                        let key = decode_utf16le_lossy(&name_b[..hashed_len]).to_ascii_lowercase();
-                        let host = decode_utf16le_lossy(host_b).to_ascii_lowercase();
-                        if !key.is_empty() && !host.is_empty() {
-                            map.insert(key, host);
-                        }
-                    });
-                    let count = map.len();
-                    let apiset_ptr = unsafe { (mem as *mut u8).add(sec_start) as u64 };
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            apiset_ptr.to_le_bytes().as_ptr(),
-                            peb.add(0x68),
-                            8,
-                        );
-                    }
-                    if has_ntdll && has_kbase && count > 0 {
-                        FULL_WINDOWS_MODE.store(1, Ordering::Release);
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "[gbexec] Full Windows OS mode active: parsed {count} API-set mappings from apisetschema.dll"
-                        );
-                    }
-                }
-            }
+    let table = |kind: u32| runtime::map_system_data(kind, 0).map_or(0, |(at, _)| at);
+    let api_set = table(glassbone_uapi::GB_SYSTEM_DATA_API_SET);
+    let ansi = table(glassbone_uapi::GB_SYSTEM_DATA_ANSI);
+    let oem = table(glassbone_uapi::GB_SYSTEM_DATA_OEM);
+    for (field, value) in [
+        (PEB_API_SET_MAP, api_set),
+        (PEB_ANSI_CODE_PAGE, ansi),
+        (PEB_OEM_CODE_PAGE, if oem != 0 { oem } else { ansi }),
+        (PEB_CASE_TABLE, table(glassbone_uapi::GB_SYSTEM_DATA_CASE)),
+    ] {
+        if value != 0 {
+            unsafe { ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), peb.add(field), 8) };
         }
     }
-
-    // Map real Windows NLS tables (c_1252.nls, l_intl.nls) into PEB for real ntdll/kernelbase
-    let map_ro_file = |fname: &str| -> u64 {
-        let Some(p) = find_in_dir_ci(&sysroot, fname) else {
-            return 0;
-        };
-        let Ok(data) = fs::read(&p) else {
-            return 0;
-        };
-        if data.is_empty() {
-            return 0;
-        }
-        let aligned = (data.len() + 4095) & !4095;
-        let mem = alloc_low32_pages(aligned, 0, PROT_READ | PROT_WRITE)
-            .map(|p| p as *mut c_void)
-            .unwrap_or(MAP_FAILED);
-        if mem == MAP_FAILED {
-            return 0;
-        }
-        unsafe {
-            ptr::copy_nonoverlapping(data.as_ptr(), mem as *mut u8, data.len());
-            mprotect(mem, aligned, PROT_READ);
-        }
-        mem as u64
-    };
-    let cp_ansi = map_ro_file("c_1252.nls");
-    let cp_oem = map_ro_file("c_437.nls");
-    let intl = map_ro_file("l_intl.nls");
-    unsafe {
-        if cp_ansi != 0 {
-            ptr::copy_nonoverlapping(cp_ansi.to_le_bytes().as_ptr(), peb.add(0xA0), 8);
-        }
-        if cp_oem != 0 {
-            ptr::copy_nonoverlapping(cp_oem.to_le_bytes().as_ptr(), peb.add(0xA8), 8);
-        } else if cp_ansi != 0 {
-            ptr::copy_nonoverlapping(cp_ansi.to_le_bytes().as_ptr(), peb.add(0xA8), 8);
-        }
-        if intl != 0 {
-            ptr::copy_nonoverlapping(intl.to_le_bytes().as_ptr(), peb.add(0xB0), 8);
-        }
+    if api_set != 0
+        && unsafe { ptr::read_unaligned((api_set as usize + API_SET_COUNT) as *const u32) } != 0
+    {
+        FULL_WINDOWS_MODE.store(1, Ordering::Release);
     }
     Ok(())
+}
+
+/// A file from the kernel under the name that it has for this process, and what keeps it open
+fn system_file(kind: u32) -> Option<(fs::File, String)> {
+    use std::os::fd::AsRawFd;
+    let (file, _) = runtime::system_data(kind, 0)?;
+    let name = format!("/proc/self/fd/{}", file.as_raw_fd());
+    Some((file, name))
 }
 
 fn link_module_into_peb_ldr(mod_name: &str, base: *mut u8, meta: &PeMeta) {
@@ -4202,8 +4115,7 @@ fn main() -> ExitCode {
     // map the target PE image + unmodified Microsoft ntdll.dll, leave PEB->Ldr
     // and PEB->ProcessHeap NULL, and hand control to ntdll!LdrInitializeThunk.
     if FULL_WINDOWS_MODE.load(Ordering::Acquire) != 0
-        && let Some(ntdll_p) = find_in_sysroot("ntdll.dll")
-        && let Some(ntdll_str) = ntdll_p.to_str()
+        && let Some((_ntdll, ntdll_path)) = system_file(glassbone_uapi::GB_SYSTEM_DATA_NTDLL)
     {
         let map_raw_pe = |p: &str, name: &str| -> Result<(*mut u8, PeMeta), String> {
             let shared = fs::File::open(p)
@@ -4260,7 +4172,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let (nt_base, _) = match map_raw_pe(ntdll_str, "ntdll.dll") {
+        let (nt_base, _) = match map_raw_pe(&ntdll_path, "ntdll.dll") {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("gbexec: {e}");
@@ -4519,11 +4431,8 @@ fn main() -> ExitCode {
                 wow64_bridge::ensure_trampolines();
                 // Map genuine 32-bit SysWOW64\ntdll.dll below 2GB and populate 64-bit
                 // ntdll!LdrSystemDllInitBlock.Wow64SharedInformation[] (just like ntoskrnl).
-                if let Some(sysroot_dir) = LOADER.lock().ok().and_then(|s| s.sysroot.clone())
-                    && let Some(win_dir) = sysroot_dir.parent()
-                    && let Some(nt32_path) = find_in_dir_ci(&win_dir.join("SysWOW64"), "ntdll.dll")
-                    && let Some(nt32_str) = nt32_path.to_str()
-                    && let Ok((nt32_base, nt32_meta)) = map_raw_pe(nt32_str, "ntdll32.dll")
+                if let Some((_ntdll32, path)) = system_file(glassbone_uapi::GB_SYSTEM_DATA_NTDLL32)
+                    && let Ok((nt32_base, nt32_meta)) = map_raw_pe(&path, "ntdll32.dll")
                 {
                     let nt32_slice = unsafe {
                         core::slice::from_raw_parts(nt32_base, nt32_meta.size_of_image as usize)

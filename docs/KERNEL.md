@@ -335,6 +335,17 @@ files offer the same function. What these files share is in `nt_exports_internal
 - Not done: thread and handle callbacks are accepted and never called. A driver that asks for the registry
   key of its state gets none (`IoOpenDriverRegistryKey`), because it is not documented where Windows has it.
 
+### What every program gets from the system
+
+Windows makes sections of the API set, the code pages, the table of upper and lower case and `ntdll.dll` once and shows them to each
+program. Here the kernel has a file for each (`nt_system_data.c`): the tables in memory, sealed, so that nobody can change them for the
+others. `gbexec` gets a descriptor and maps it, also for `NtGetNlsSectionPtr` and `NtInitializeNlsFiles`.
+
+- The code pages are those of the installation (`Control\Nls\CodePage`).
+- Nobody lists `System32` for this any more. That took most of the time of a program start, because it has thousands of names.
+- The creator of a program sleeps until the first thread is held at its start (`GB_HANDLE_OP_AWAIT_START`).
+- `samples/locale_time` reads the tables.
+
 ### Languages, regions and the time zone
 
 - The kernel has the languages and regions for programs and drivers (`nt_locale.c`): those of the system from `Control\Nls`, and for

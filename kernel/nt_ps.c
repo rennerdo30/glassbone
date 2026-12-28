@@ -601,7 +601,7 @@ static void gb_ps_mark_thread_exited(struct gb_ps_object *thread, NTSTATUS statu
 {
 	DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)thread->body;
 
-	if (atomic_xchg(&thread->start_count, GB_START_TERMINATED) > 0)
+	if (atomic_xchg(&thread->start_count, GB_START_TERMINATED) != GB_START_TERMINATED)
 		wake_up_all(&thread->start_wait);
 	*(s32 *)gb_ps_at(thread, L.ethread_exit_status) = status;
 	*(u64 *)gb_ps_at(thread, L.ethread_exit_time) = gb_ps_nt_time_now();
@@ -1304,7 +1304,33 @@ NTSTATUS gb_ps_arm_start_suspended(PETHREAD thread)
 	old = atomic_cmpxchg(&obj->start_count, GB_START_UNARMED, 1);
 	if (old == GB_START_TERMINATED)
 		return STATUS_THREAD_IS_TERMINATING;
-	return old == GB_START_UNARMED ? STATUS_SUCCESS : STATUS_ALREADY_REGISTERED;
+	if (old != GB_START_UNARMED)
+		return STATUS_ALREADY_REGISTERED;
+	wake_up_all(&obj->start_wait); /* gb_ps_await_start() */
+	return STATUS_SUCCESS;
+}
+
+#define STATUS_IO_TIMEOUT ((NTSTATUS)0xC00000B5L)
+#define GB_PS_START_LIMIT (300 * HZ) /* a busy machine can need well over 15 seconds to load a program */
+
+/* For the creator of a program: until the first thread is held at its start, or has ended */
+NTSTATUS gb_ps_await_start(HANDLE handle)
+{
+	struct gb_ps_object *obj;
+	PVOID thread;
+	NTSTATUS st = gb_ob_reference_by_handle(handle, gb_ps_thread_type, &thread, NULL);
+	long left;
+
+	if (!NT_SUCCESS(st))
+		return st;
+	obj = container_of((u8 *)thread, struct gb_ps_object, body[0]);
+	left = wait_event_killable_timeout(obj->start_wait, atomic_read_acquire(&obj->start_count) != GB_START_UNARMED, GB_PS_START_LIMIT);
+	if (left <= 0)
+		st = left ? STATUS_THREAD_IS_TERMINATING : STATUS_IO_TIMEOUT;
+	else if (atomic_read(&obj->start_count) == GB_START_TERMINATED)
+		st = STATUS_THREAD_IS_TERMINATING;
+	gb_ob_dereference(thread);
+	return st;
 }
 
 NTSTATUS gb_ps_hold_start(PETHREAD thread)

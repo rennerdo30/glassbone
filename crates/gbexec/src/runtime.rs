@@ -915,6 +915,50 @@ pub fn kernel_register_thread(teb: u64) -> Result<(), i32> {
     }
 }
 
+/// Waits until the first thread of a new program is held at its start.
+pub fn kernel_await_start(thread: u64) -> i32 {
+    thread_operation(glassbone_uapi::GB_HANDLE_OP_AWAIT_START, thread)
+}
+
+/// A table or file that all programs share (`GB_SYSTEM_DATA_*`), and its size
+pub fn system_data(kind: u32, number: u32) -> Option<(std::fs::File, usize)> {
+    use std::os::fd::FromRawFd;
+    let mut request = glassbone_uapi::GbSystemData {
+        kind,
+        number,
+        fd: -1,
+        size: 0,
+    };
+    let fd = GB_FD.load(Ordering::Acquire);
+    if fd < 0
+        || unsafe { ioctl(fd, glassbone_uapi::GLASSBONE_IOC_SYSTEM_DATA, &mut request) } != 0
+        || request.fd < 0
+    {
+        return None;
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(request.fd) };
+    Some((file, request.size as usize))
+}
+
+/// The same, mapped where 32-bit code can reach it: its address and size
+pub fn map_system_data(kind: u32, number: u32) -> Option<(u64, usize)> {
+    use std::os::fd::AsRawFd;
+    const MAP_SHARED: i32 = 0x01;
+    let (file, size) = system_data(kind, number)?;
+    let at = alloc_low32_pages(size, 0, PROT_READ)?;
+    let mapped = unsafe {
+        mmap(
+            at as *mut c_void,
+            size,
+            PROT_READ,
+            MAP_SHARED | MAP_FIXED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    (mapped != MAP_FAILED).then_some((mapped as u64, size))
+}
+
 /// The TEB of an ended thread, for a new one. It still has the old contents.
 pub fn kernel_take_teb() -> Option<*mut u8> {
     let mut op = GbHandleOp {
