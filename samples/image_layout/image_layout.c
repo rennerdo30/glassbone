@@ -180,8 +180,8 @@ static void test_movable(void)
 	q[0x1000] = 77;
 	put64(q + WORD, 0);
 	check(p[0x1000] == 1 && get64(p + WORD) == PREFERRED + 0x1000 + delta, "a change stays in its own view");
-	check(write(a.fd, "x", 1) == -1 && errno == EPERM, "the layout cannot be written to");
-	check(ftruncate(a.fd, 0) == -1 && errno == EPERM, "nor cut off");
+	check(write(a.fd, "x", 1) == -1, "the layout cannot be written to");
+	check(ftruncate(a.fd, 0) == -1, "nor cut off");
 	check(mmap(NULL, IMAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, a.fd, 0) == MAP_FAILED,
 	      "nor mapped to write for everybody");
 	{

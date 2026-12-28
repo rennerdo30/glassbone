@@ -4,10 +4,10 @@
 //! Anonymous and named pagefile-backed sections live as real `Section` Object
 //! Manager objects in `glassbone.ko` (`GB_HANDLE_KIND_KERNEL`), backed by
 //! kernel shmem (`shmem_file_setup`) with zero `/dev/shm/gb_ntsec_*` files and
-//! automatic unlink when the last handle closes. Image sections of 64-bit
+//! automatic unlink when the last handle closes. Image sections of
 //! programs are kernel objects as well, but `gbexec` maps them itself, from the
-//! layout that all programs share. 32-bit images, the display drivers it
-//! generates and the WoW64 sections (`KnownDlls32`) are still its own.
+//! layout that all programs share. The display drivers it generates are still
+//! its own.
 
 use super::{
     NtObject, ObjectAttributes, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS,
@@ -75,11 +75,17 @@ fn call_with_resolved_oa(name: &str, args: &[u64; 11], oa_idx: usize) -> Option<
     call_kernel(name, &patched)
 }
 
-/// Makes an image section in the kernel, so that the program can pass it on to others.
-pub fn create_image(args: &[u64; 11]) -> Option<i32> {
+/// Makes an image section in the kernel, so that the program can pass it on to others. A `low` one
+/// is where a 32-bit pointer reaches it.
+pub fn create_image(args: &[u64; 11], low: bool) -> Option<i32> {
+    /// What smss.exe asks for when it makes the section of `wow64cpu.dll`.
+    const LOW_IMAGE: u64 = 0x10_0000;
     let mut plain = [0u64; 11];
     plain[..7].copy_from_slice(&args[..7]);
-    call_kernel("NtCreateSection", &plain).filter(|st| *st != STATUS_NOT_SUPPORTED)
+    if low {
+        plain[5] |= LOW_IMAGE;
+    }
+    call_with_resolved_oa("NtCreateSection", &plain, 2).filter(|st| *st != STATUS_NOT_SUPPORTED)
 }
 
 /// Dispatches Stage K7a Section system calls to `glassbone.ko`.
@@ -126,18 +132,6 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         }
         "NtOpenSection" => {
             let oa_ptr = args[2] as *const ObjectAttributes;
-            if !oa_ptr.is_null() {
-                let (root_h, raw) = read_obj_attr_path(oa_ptr);
-                let lower = raw.to_ascii_lowercase();
-                let root_lower = with_nt(|st| match st.handles.get(&root_h) {
-                    Some(NtObject::NamedDirectory(s)) => s.to_ascii_lowercase(),
-                    _ => String::new(),
-                });
-                // Pre-boot/WoW64 special sections handled in gbexec until real smss/csrss.
-                if root_lower.contains("knowndlls32") || lower.starts_with("\\knowndlls32\\") {
-                    return None;
-                }
-            }
             let st = call_with_resolved_oa(name, args, 2)?;
             if crate::runtime::TRACE_SYSCALLS.load(core::sync::atomic::Ordering::Relaxed) != 0 {
                 let (root_h, raw) = if !oa_ptr.is_null() {

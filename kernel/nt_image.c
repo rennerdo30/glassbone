@@ -2,25 +2,24 @@
 /*
  * Program images in memory (docs/KERNEL.md, stage K7a).
  *
- * Lays an image file out the way its section table wants it, in a memory file. A layout is
+ * Finds out how an image file has to be in memory; nt_image_pages.c makes the pages. A layout is
  * shared: every program that loads the same file maps the same pages copy on write, and DLLs
  * are relocated once, to an address that is the same in all programs.
  */
 #include <linux/kernel.h>
+#include <linux/bitmap.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/list.h>
 #include <linux/string.h>
 #include <linux/mm.h>
-#include <linux/highmem.h>
-#include <linux/pagemap.h>
 #include <linux/fs.h>
 #include <linux/file.h>
 #include <linux/fcntl.h>
 #include <linux/stat.h>
 #include <linux/jiffies.h>
-#include <linux/shmem_fs.h>
 #include <linux/random.h>
+#include <linux/sort.h>
 #include <linux/version.h>
 #include <linux/uaccess.h>
 #include <linux/sizes.h>
@@ -31,6 +30,7 @@
 #endif
 
 #include "nt_image.h"
+#include "nt_image_pages.h"
 #include "nt_section.h"
 #include "nt_ob.h"
 #include "nt_file.h"
@@ -47,6 +47,10 @@
 /* Far below the stack and the area where Linux places mappings, which grows down to here. */
 #define GB_IMAGE_AREA_START          0x7c0000000000ULL
 #define GB_IMAGE_AREA_END            0x7d0000000000ULL
+/* 32-bit DLLs are here on Windows, too. gbexec keeps other memory of a program out as long as it can. */
+#define GB_IMAGE_LOW_START           0x50000000ULL
+#define GB_IMAGE_LOW_END             0x78000000ULL
+#define GB_IMAGE_LOW_UNITS           ((u32)((GB_IMAGE_LOW_END - GB_IMAGE_LOW_START) / GB_IMAGE_ALIGNMENT))
 #define GB_IMAGE_KEEP                (60 * HZ)
 
 #define GB_IMAGE_RELOCS_STRIPPED     0x0001U
@@ -54,10 +58,13 @@
 #define GB_IMAGE_DYNAMIC_BASE        0x0040U
 #define GB_PE64_IMAGE_BASE           24U /* offsets in the optional header */
 #define GB_PE64_DIRECTORIES          112U
+#define GB_PE32_IMAGE_BASE           28U
+#define GB_PE32_DIRECTORIES          96U
 #define GB_RELOC_BLOCK_HEADER        8U
 
 static DEFINE_MUTEX(gb_image_area_lock);
 static u64 gb_image_area_next;
+static DECLARE_BITMAP(gb_image_low_used, GB_IMAGE_LOW_UNITS); /* from the end down */
 
 /* User images need a different mapping policy from driver loading. Reuse the
  * clean-room COFF fields, but accept PE32 and PE32+, and do not resolve
@@ -71,19 +78,6 @@ static NTSTATUS gb_image_read(struct file *source, loff_t off, u8 *dst, u32 byte
 		if (n <= 0)
 			return n ? STATUS_FILE_INVALID : GB_STATUS_INVALID_IMAGE;
 		dst += n;
-		bytes -= n;
-	}
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS gb_image_write(struct file *dst, loff_t off, const u8 *src, u32 bytes)
-{
-	while (bytes) {
-		ssize_t n = kernel_write(dst, src, bytes, &off);
-
-		if (n <= 0)
-			return STATUS_INSUFFICIENT_RESOURCES;
-		src += n;
 		bytes -= n;
 	}
 	return STATUS_SUCCESS;
@@ -191,87 +185,41 @@ static NTSTATUS gb_image_validate(struct gb_image *out, const u8 *headers, u32 h
 	return STATUS_SUCCESS;
 }
 
-/* Relocations change single words all over the image. Keep the page they are in at
- * hand: they come sorted by page. The page lock keeps reclaim away from it meanwhile.
+static int gb_image_compare_blocks(const void *a, const void *b)
+{
+	const struct gb_image_block *x = a, *y = b;
+
+	return x->page < y->page ? -1 : x->page > y->page;
+}
+
+/*
+ * Where the relocations of each page are in the file. All of them are looked at now, because an image with a kind
+ * that we do not know is refused, and pages are made when it is too late for that.
  */
-struct gb_image_page {
-	struct file *file;
-	struct page *page;
-	pgoff_t index;
-};
-
-static void gb_image_page_put(struct gb_image_page *at)
+static NTSTATUS gb_image_plan_relocations(struct gb_image_plan *plan, u32 dir_rva, u32 dir_size)
 {
-	if (!at->page)
-		return;
-	set_page_dirty(at->page);
-	unlock_page(at->page);
-	put_page(at->page);
-	at->page = NULL;
-}
-
-static NTSTATUS gb_image_page_get(struct gb_image_page *at, pgoff_t index)
-{
-	struct page *page;
-
-	if (at->page && at->index == index)
-		return STATUS_SUCCESS;
-	gb_image_page_put(at);
-	page = shmem_read_mapping_page(at->file->f_mapping, index);
-	if (IS_ERR(page))
-		return STATUS_NO_MEMORY;
-	lock_page(page);
-	at->page = page;
-	at->index = index;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS gb_image_add(struct gb_image_page *at, u32 rva, u64 delta, u32 width)
-{
-	__le64 word = 0;
-	NTSTATUS st;
-	u8 *va;
-
-	if (offset_in_page(rva) + width > PAGE_SIZE) {
-		/* A word across two pages is rare. The page must not stay locked for it. */
-		gb_image_page_put(at);
-		st = gb_image_read(at->file, rva, (u8 *)&word, width);
-		if (!NT_SUCCESS(st))
-			return st;
-		word = cpu_to_le64(le64_to_cpu(word) + delta);
-		return gb_image_write(at->file, rva, (const u8 *)&word, width);
-	}
-	st = gb_image_page_get(at, rva >> PAGE_SHIFT);
-	if (!NT_SUCCESS(st))
-		return st;
-	va = kmap_local_page(at->page);
-	if (width == sizeof(u64))
-		put_unaligned_le64(get_unaligned_le64(va + offset_in_page(rva)) + delta,
-				   va + offset_in_page(rva));
-	else
-		put_unaligned_le32(get_unaligned_le32(va + offset_in_page(rva)) + (u32)delta,
-				   va + offset_in_page(rva));
-	kunmap_local(va);
-	return STATUS_SUCCESS;
-}
-
-/* Applies the base relocations of a finished layout, read from the layout itself. */
-static NTSTATUS gb_image_relocate(struct file *image, u32 size, u32 dir_rva, u32 dir_size, u64 delta)
-{
-	struct gb_image_page at = { .file = image };
+	const struct gb_image_part *part = NULL;
 	NTSTATUS st = STATUS_SUCCESS;
-	u32 pos = 0;
+	u32 pos, i, count = 0, last = 0;
+	bool sorted = true;
 	u8 *dir;
 
-	if (!dir_size)
+	for (i = 0; i < plan->part_count; i++)
+		if (dir_rva >= plan->parts[i].rva && dir_rva - plan->parts[i].rva < plan->parts[i].bytes)
+			part = &plan->parts[i];
+	if (!dir_size || !part)
 		return STATUS_SUCCESS;
+	dir_size = min(dir_size, part->bytes - (dir_rva - part->rva)); /* zeros behind it end the list */
 	dir = kvmalloc(dir_size, GFP_KERNEL_ACCOUNT);
-	if (!dir)
-		return STATUS_NO_MEMORY;
-	st = gb_image_read(image, dir_rva, dir, dir_size);
-	while (NT_SUCCESS(st) && dir_size - pos >= GB_RELOC_BLOCK_HEADER) {
-		u32 page = get_unaligned_le32(dir + pos);
-		u32 bytes = get_unaligned_le32(dir + pos + 4), i;
+	/* As many as there can be: a block has a head and at least one page of its own */
+	plan->blocks = kvmalloc_array(dir_size / GB_RELOC_BLOCK_HEADER, sizeof(*plan->blocks), GFP_KERNEL_ACCOUNT);
+	if (!dir || !plan->blocks) {
+		st = STATUS_NO_MEMORY;
+		goto out;
+	}
+	st = gb_image_read(plan->source, part->raw + (dir_rva - part->rva), dir, dir_size);
+	for (pos = 0; NT_SUCCESS(st) && dir_size - pos >= GB_RELOC_BLOCK_HEADER;) {
+		const u32 page = get_unaligned_le32(dir + pos), bytes = get_unaligned_le32(dir + pos + 4);
 
 		if (!bytes)
 			break;
@@ -280,9 +228,8 @@ static NTSTATUS gb_image_relocate(struct file *image, u32 size, u32 dir_rva, u32
 			break;
 		}
 		for (i = GB_RELOC_BLOCK_HEADER; i + sizeof(u16) <= bytes; i += sizeof(u16)) {
-			u16 entry = get_unaligned_le16(dir + pos + i);
-			u32 type = entry >> 12, width;
-			u64 rva = (u64)page + (entry & 0xfff);
+			const u16 entry = get_unaligned_le16(dir + pos + i);
+			const u32 type = entry >> 12;
 
 			if (type == PE_REL_BASED_ABSOLUTE)
 				continue;
@@ -290,19 +237,26 @@ static NTSTATUS gb_image_relocate(struct file *image, u32 size, u32 dir_rva, u32
 				st = STATUS_NOT_SUPPORTED;
 				break;
 			}
-			width = type == PE_REL_BASED_DIR64 ? sizeof(u64) : sizeof(u32);
-			if (rva + width > size) {
+			if ((u64)page + (entry & 0xfff) + (type == PE_REL_BASED_DIR64 ? sizeof(u64) : sizeof(u32)) >
+			    plan->size) {
 				st = GB_STATUS_INVALID_IMAGE;
 				break;
 			}
-			st = gb_image_add(&at, (u32)rva, delta, width);
-			if (!NT_SUCCESS(st))
-				break;
 		}
+		sorted = sorted && page >= last;
+		last = page;
+		plan->blocks[count++] = (struct gb_image_block){
+			.page = page,
+			.raw = part->raw + (dir_rva - part->rva) + pos + GB_RELOC_BLOCK_HEADER,
+			.bytes = round_down(bytes - GB_RELOC_BLOCK_HEADER, sizeof(u16)),
+		};
 		pos += bytes;
 		cond_resched();
 	}
-	gb_image_page_put(&at);
+	plan->block_count = count;
+	if (!sorted)
+		sort(plan->blocks, count, sizeof(*plan->blocks), gb_image_compare_blocks, NULL);
+out:
 	kvfree(dir);
 	return st;
 }
@@ -328,52 +282,87 @@ static u64 gb_image_next_base(u64 size)
 	return base;
 }
 
-/* As Windows, relocate a DLL once for all programs instead of once in each of them. */
-static NTSTATUS gb_image_move(struct gb_image *out, const u8 *headers, u32 nt)
+/*
+ * The same for 32-bit DLLs, in the area where Windows has them, from its end down. It is small, so an address is free
+ * again when nobody has the image any more. When there is no room every program relocates its own view.
+ */
+static u32 gb_image_low_units(u64 size)
 {
-	const struct pe_file_header *fh = (const void *)(headers + nt + 4);
-	const u8 *opt = (const u8 *)(fh + 1);
+	return ALIGN(size, GB_IMAGE_ALIGNMENT) / GB_IMAGE_ALIGNMENT;
+}
+
+static u64 gb_image_next_low_base(u64 size)
+{
+	const u32 units = gb_image_low_units(size);
+	unsigned long at;
+
+	mutex_lock(&gb_image_area_lock);
+	at = bitmap_find_next_zero_area(gb_image_low_used, GB_IMAGE_LOW_UNITS, 0, units, 0);
+	if (at < GB_IMAGE_LOW_UNITS)
+		bitmap_set(gb_image_low_used, at, units);
+	mutex_unlock(&gb_image_area_lock);
+	return at < GB_IMAGE_LOW_UNITS ? GB_IMAGE_LOW_END - (at + units) * GB_IMAGE_ALIGNMENT : 0;
+}
+
+static void gb_image_free_low_base(u64 base, u64 size)
+{
+	const u32 units = gb_image_low_units(size);
+
+	if (base < GB_IMAGE_LOW_START || base >= GB_IMAGE_LOW_END)
+		return;
+	mutex_lock(&gb_image_area_lock);
+	bitmap_clear(gb_image_low_used, (GB_IMAGE_LOW_END - base) / GB_IMAGE_ALIGNMENT - units, units);
+	mutex_unlock(&gb_image_area_lock);
+}
+
+/* As Windows, relocate a DLL once for all programs instead of once in each of them. */
+static NTSTATUS gb_image_move(struct gb_image *out, struct gb_image_plan *plan, u32 nt, bool low)
+{
+	const struct pe_file_header *fh = (const void *)(plan->headers + nt + 4);
+	const bool pe32 = out->info.machine != PE_MACHINE_AMD64;
+	const u32 directories = pe32 ? GB_PE32_DIRECTORIES : GB_PE64_DIRECTORIES;
+	u8 *opt = (u8 *)(fh + 1);
 	u32 dirs, rva = 0, bytes = 0;
-	__le64 field;
 	NTSTATUS st;
 	u64 base;
 
-	if (out->info.machine != PE_MACHINE_AMD64 || !(fh->Characteristics & GB_IMAGE_FILE_DLL) ||
-	    (fh->Characteristics & GB_IMAGE_RELOCS_STRIPPED) ||
+	if (!(fh->Characteristics & GB_IMAGE_FILE_DLL) || (fh->Characteristics & GB_IMAGE_RELOCS_STRIPPED) ||
 	    !(out->info.dll_characteristics & GB_IMAGE_DYNAMIC_BASE))
 		return STATUS_SUCCESS;
-	base = gb_image_next_base(out->size);
-	if (!base)
-		return STATUS_SUCCESS;
-	dirs = get_unaligned_le32(opt + GB_PE64_DIRECTORIES - 4);
+	dirs = get_unaligned_le32(opt + directories - 4);
 	if (dirs > PE_DIR_BASERELOC) {
-		rva = get_unaligned_le32(opt + GB_PE64_DIRECTORIES + 8 * PE_DIR_BASERELOC);
-		bytes = get_unaligned_le32(opt + GB_PE64_DIRECTORIES + 8 * PE_DIR_BASERELOC + 4);
+		rva = get_unaligned_le32(opt + directories + 8 * PE_DIR_BASERELOC);
+		bytes = get_unaligned_le32(opt + directories + 8 * PE_DIR_BASERELOC + 4);
 	}
-	st = gb_image_relocate(out->file, out->size, rva, bytes, base - out->base);
+	st = gb_image_plan_relocations(plan, rva, bytes);
 	if (!NT_SUCCESS(st))
 		return st;
-	field = cpu_to_le64(base);
-	st = gb_image_write(out->file, opt + GB_PE64_IMAGE_BASE - headers, (const u8 *)&field,
-			    sizeof(field));
-	if (!NT_SUCCESS(st))
-		return st;
+	base = pe32 || low ? gb_image_next_low_base(out->size) : gb_image_next_base(out->size);
+	if (!base) {
+		plan->block_count = 0;
+		return STATUS_SUCCESS;
+	}
+	plan->delta = base - out->base;
+	if (pe32)
+		put_unaligned_le32((u32)base, opt + GB_PE32_IMAGE_BASE);
+	else
+		put_unaligned_le64(base, opt + GB_PE64_IMAGE_BASE);
 	if (out->info.transfer_address)
-		out->info.transfer_address += base - out->base;
+		out->info.transfer_address += plan->delta;
 	out->base = base;
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS gb_image_build(struct file *source, bool movable, struct gb_image *out)
+static NTSTATUS gb_image_build(struct file *source, enum gb_image_place place, struct gb_image *out)
 {
 	const struct pe_section_header *table;
+	struct gb_image_plan plan = { };
 	struct pe_dos_header dos;
 	loff_t size = i_size_read(file_inode(source));
 	u32 nt, hdr_size;
 	u16 count;
 	unsigned int i;
 	struct file *image;
-	u8 *headers, *scratch;
 	NTSTATUS st;
 
 	memset(out, 0, sizeof(*out));
@@ -399,50 +388,47 @@ static NTSTATUS gb_image_build(struct file *source, bool movable, struct gb_imag
 	/* Parse and expose the very same header bytes. Recheck the size and NT
 	 * offset in that copy, since the two sizing reads above can race a writer.
 	 */
-	headers = kvmalloc(hdr_size + SZ_64K, GFP_KERNEL_ACCOUNT);
-	if (!headers)
+	plan.headers = kvmalloc(hdr_size, GFP_KERNEL_ACCOUNT);
+	if (!plan.headers)
 		return STATUS_NO_MEMORY;
-	scratch = headers + hdr_size;
-	st = gb_image_read(source, 0, headers, hdr_size);
+	plan.header_bytes = hdr_size;
+	plan.source = get_file(source);
+	st = gb_image_read(source, 0, plan.headers, hdr_size);
 	if (!NT_SUCCESS(st))
-		goto out;
-	st = gb_image_validate(out, headers, hdr_size, nt, size, &table, &count);
+		goto failed;
+	st = gb_image_validate(out, plan.headers, hdr_size, nt, size, &table, &count);
 	if (!NT_SUCCESS(st))
-		goto out;
-	image = gb_sec_shmem_setup("gb_image", out->size);
-	if (IS_ERR(image)) {
+		goto failed;
+	plan.size = out->size;
+	plan.parts = kvmalloc_array(count, sizeof(*plan.parts), GFP_KERNEL_ACCOUNT);
+	if (!plan.parts) {
 		st = STATUS_NO_MEMORY;
-		goto out;
+		goto failed;
+	}
+	/* What no part covers is zero: virtual tails, BSS and gaps. */
+	for (i = 0; i < count; i++) {
+		const struct pe_section_header *s = &table[i];
+
+		if (s->SizeOfRawData)
+			plan.parts[plan.part_count++] = (struct gb_image_part){
+				.rva = s->VirtualAddress,
+				.raw = s->PointerToRawData,
+				.bytes = min(s->SizeOfRawData, s->VirtualSize ?: s->SizeOfRawData),
+			};
+	}
+	if (place != GB_IMAGE_AS_ASKED)
+		st = gb_image_move(out, &plan, nt, place == GB_IMAGE_LOW);
+	if (!NT_SUCCESS(st))
+		goto failed;
+	image = gb_image_pages_create(&plan);
+	if (IS_ERR(image)) {
+		gb_image_free_low_base(out->base != out->preferred ? out->base : 0, out->size);
+		return STATUS_NO_MEMORY;
 	}
 	out->file = image;
-	st = gb_image_write(image, 0, headers, hdr_size);
-	/* shmem holes supply the zero-filled virtual tails, BSS and RVA gaps. */
-	for (i = 0; NT_SUCCESS(st) && i < count; i++) {
-		const struct pe_section_header *s = &table[i];
-		u32 raw = s->SizeOfRawData, copy = min(raw, s->VirtualSize ?: raw);
-		u32 done = 0;
-
-		while (done < copy) {
-			u32 n = min_t(u32, copy - done, SZ_64K);
-
-			st = gb_image_read(source, s->PointerToRawData + done, scratch, n);
-			if (!NT_SUCCESS(st))
-				break;
-			st = gb_image_write(image, s->VirtualAddress + done, scratch, n);
-			if (!NT_SUCCESS(st))
-				break;
-			done += n;
-			cond_resched();
-		}
-	}
-	if (NT_SUCCESS(st) && movable)
-		st = gb_image_move(out, headers, nt);
-	if (!NT_SUCCESS(st)) {
-		fput(image);
-		out->file = NULL;
-	}
-out:
-	kvfree(headers);
+	return STATUS_SUCCESS;
+failed:
+	gb_image_plan_free(&plan);
 	return st;
 }
 
@@ -455,17 +441,17 @@ struct gb_image_entry {
 	struct list_head node;
 	struct gb_image image;
 	struct kstat source;
-	bool movable;
+	const struct inode *file; /* the image keeps it open */
+	enum gb_image_place place;
 	unsigned long used;
 };
 
 static DEFINE_MUTEX(gb_images_lock);
 static LIST_HEAD(gb_images);
-static const char gb_image_mark; /* its address marks the files of shared layouts */
 
 bool gb_image_is_shared(const struct file *file)
 {
-	return file && file->private_data == &gb_image_mark;
+	return gb_image_is_pages(file);
 }
 
 static bool gb_image_same_file(const struct kstat *a, const struct kstat *b)
@@ -474,22 +460,28 @@ static bool gb_image_same_file(const struct kstat *a, const struct kstat *b)
 	       timespec64_equal(&a->mtime, &b->mtime) && timespec64_equal(&a->ctime, &b->ctime);
 }
 
-/* Caller holds gb_images_lock. Views and descriptors hold the file, so one reference is ours. */
+static void gb_image_forget(struct gb_image_entry *e)
+{
+	list_del(&e->node);
+	gb_image_free_low_base(e->image.base != e->image.preferred ? e->image.base : 0, e->image.size);
+	__fput_sync(e->image.file); /* at once: the module may be on its way out */
+	kfree(e);
+}
+
+/* Caller holds gb_images_lock. Views and descriptors have files of their own. */
 static void gb_image_trim(bool all)
 {
 	struct gb_image_entry *e, *tmp;
 
 	list_for_each_entry_safe(e, tmp, &gb_images, node) {
-		if (!all && (file_count(e->image.file) > 1 ||
+		if (!all && (gb_image_pages_used(e->image.file) ||
 			     time_before(jiffies, e->used + GB_IMAGE_KEEP)))
 			continue;
-		list_del(&e->node);
-		fput(e->image.file);
-		kfree(e);
+		gb_image_forget(e);
 	}
 }
 
-NTSTATUS gb_image_shared(struct file *source, bool movable, struct gb_image *out)
+NTSTATUS gb_image_shared(struct file *source, enum gb_image_place place, struct gb_image *out)
 {
 	struct gb_image_entry *e;
 	struct kstat now;
@@ -500,7 +492,7 @@ NTSTATUS gb_image_shared(struct file *source, bool movable, struct gb_image *out
 	if (mutex_lock_killable(&gb_images_lock))
 		return STATUS_NO_MEMORY;
 	list_for_each_entry(e, &gb_images, node) {
-		if (e->movable == movable && gb_image_same_file(&e->source, &now)) {
+		if (e->place == place && gb_image_same_file(&e->source, &now)) {
 			st = STATUS_SUCCESS;
 			goto found;
 		}
@@ -510,25 +502,44 @@ NTSTATUS gb_image_shared(struct file *source, bool movable, struct gb_image *out
 	e = kzalloc(sizeof(*e), GFP_KERNEL_ACCOUNT);
 	if (!e)
 		goto out;
-	st = gb_image_build(source, movable, &e->image);
+	st = gb_image_build(source, place, &e->image);
 	if (!NT_SUCCESS(st)) {
 		kfree(e);
 		goto out;
 	}
-	/* Nobody may write to what everybody runs. Private views still copy on write. */
-	SHMEM_I(file_inode(e->image.file))->seals = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW |
-						    F_SEAL_WRITE;
-	e->image.file->private_data = (void *)&gb_image_mark;
 	e->source = now;
-	e->movable = movable;
+	e->file = file_inode(source);
+	e->place = place;
 	list_add(&e->node, &gb_images);
 found:
 	e->used = jiffies;
 	*out = e->image;
-	get_file(out->file);
+	out->file = gb_image_pages_open(e->image.file);
+	if (IS_ERR(out->file)) {
+		out->file = NULL;
+		st = STATUS_NO_MEMORY;
+	}
 out:
 	mutex_unlock(&gb_images_lock);
 	return st;
+}
+
+bool gb_image_runs(const struct inode *inode)
+{
+	struct gb_image_entry *e, *next;
+	bool runs = false;
+
+	mutex_lock(&gb_images_lock);
+	list_for_each_entry_safe(e, next, &gb_images, node) {
+		if (e->file != inode)
+			continue;
+		if (gb_image_pages_used(e->image.file))
+			runs = true;
+		else /* its pages would not be those of the file any more */
+			gb_image_forget(e);
+	}
+	mutex_unlock(&gb_images_lock);
+	return runs;
 }
 
 static NTSTATUS gb_image_open_source(const struct gb_image_layout *req, struct file **out)
@@ -597,7 +608,8 @@ long gb_image_layout_ioctl(unsigned long arg)
 	if (source) {
 		req.status = req.flags & GB_IMAGE_LAYOUT_FILE ?
 				     gb_image_reopen(source, &image) :
-				     gb_image_shared(source, !(req.flags & GB_IMAGE_LAYOUT_PREFERRED), &image);
+				     gb_image_shared(source, req.flags & GB_IMAGE_LAYOUT_PREFERRED ? GB_IMAGE_AS_ASKED :
+										     GB_IMAGE_SHARED, &image);
 		fput(source);
 	}
 	if (NT_SUCCESS(req.status)) {
@@ -628,4 +640,5 @@ void gb_image_exit(void)
 	mutex_lock(&gb_images_lock);
 	gb_image_trim(true);
 	mutex_unlock(&gb_images_lock);
+	gb_image_pages_exit();
 }

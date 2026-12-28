@@ -40,6 +40,7 @@
 
 #include "nt_devfile.h"
 #include "nt_file.h"
+#include "nt_image.h"
 #include "nt_lock.h"
 #include "nt_nls.h"
 #include "nt_pagefile.h"
@@ -134,6 +135,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_STATUS_WRITE_PROTECTED     ((NTSTATUS)0xC00000A2L)
 #define GB_STATUS_NO_SUCH_RESERVE     ((NTSTATUS)0xC00004AEL)
 #define GB_STATUS_NOT_SAME_DEVICE     ((NTSTATUS)0xC00000D4L)
+#define GB_STATUS_USER_MAPPED_FILE    ((NTSTATUS)0xC0000243L)
 #define GB_STATUS_EA_LIST_INCONSISTENT ((NTSTATUS)0x80000014L)
 
 #define GB_FILE_DEV_NONE              0U
@@ -2440,6 +2442,7 @@ static void gb_file_free_dir_cache(struct gb_file *f)
 
 #define GB_ACCESS_READS    0xA0000021U /* GENERIC_READ, GENERIC_EXECUTE, READ_DATA, EXECUTE */
 #define GB_ACCESS_WRITES   0x40000006U /* GENERIC_WRITE, WRITE_DATA, APPEND_DATA */
+#define GB_ACCESS_WRITES_DATA 0x40000002U /* the same without APPEND_DATA */
 #define GB_ACCESS_DELETES  0x00010000U
 #define GB_ACCESS_ALL      0x10000000U
 #define GB_ACCESS_MAXIMUM  0x02000000U
@@ -2580,6 +2583,23 @@ static void gb_share_leave(struct gb_file *f, bool doom, struct path *gone)
 		kfree(s);
 	}
 	mutex_unlock(&gb_share_lock);
+}
+
+/*
+ * What to say to somebody who opens a file that runs (samples/section_image). It cannot be written to, replaced or
+ * deleted. That it can be opened to append to it is so on Windows, too.
+ */
+static NTSTATUS gb_file_check_running(const struct inode *inode, ACCESS_MASK desired, ULONG disposition, ULONG options)
+{
+	const bool replace = disposition == GB_FILE_OVERWRITE || disposition == GB_FILE_OVERWRITE_IF;
+	const bool supersede = disposition == GB_FILE_SUPERSEDE, gone = options & GB_FILE_DELETE_ON_CLOSE;
+	const bool write = desired & (GB_ACCESS_WRITES_DATA | GB_ACCESS_ALL | GB_ACCESS_MAXIMUM);
+
+	if (!S_ISREG(inode->i_mode) || !(write || replace || supersede || gone) || !gb_image_runs(inode))
+		return STATUS_SUCCESS;
+	if (write || replace)
+		return STATUS_SHARING_VIOLATION;
+	return supersede ? GB_STATUS_USER_MAPPED_FILE : STATUS_CANNOT_DELETE;
 }
 
 static void gb_file_put_entry(struct path *entry)
@@ -4101,6 +4121,9 @@ device_fail:
 				 create_disp == GB_FILE_OVERWRITE ||
 				 create_disp == GB_FILE_OVERWRITE_IF ? GB_SHARE_WRITE : 0U),
 				(u8)share_mode);
+			if (!share_st && create_disp != GB_FILE_CREATE)
+				share_st = gb_file_check_running(d_inode(existing_path.dentry), desired_access, create_disp,
+								 create_opts);
 			path_put(&existing_path);
 			if (tag) {
 				if (out_info)
@@ -4930,7 +4953,7 @@ static NTSTATUS gb_rename_may_replace(const struct gb_file *f, const struct gb_n
 		return STATUS_DELETE_PENDING;
 	if (posix && is_dir != f->is_dir)
 		return is_dir ? GB_STATUS_FILE_IS_A_DIRECTORY : GB_STATUS_NOT_A_DIRECTORY;
-	if (is_dir && (!posix || n->target_in_image))
+	if (is_dir ? !posix || n->target_in_image : gb_image_runs(d_inode(n->target.dentry)))
 		return STATUS_ACCESS_DENIED;
 	gb_file_look(&n->target, n->target_in_image, &view);
 	if (!is_dir && (view.attrs & GB_FILE_ATTR_READONLY) && !(flags & GB_RENAME_IGNORE_READONLY))
@@ -5114,6 +5137,8 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, ACCESS_MASK granted, u32
 			return STATUS_CANNOT_DELETE;
 		if (buf[0] && f->is_dir && f->linux_path && gb_dir_has_entries(f->linux_path))
 			return GB_STATUS_DIRECTORY_NOT_EMPTY;
+		if (buf[0] && f->filp && gb_image_runs(file_inode(f->filp)))
+			return STATUS_CANNOT_DELETE;
 		f->delete_on_close = (buf[0] != 0);
 		f->delete_posix = false;
 		f->fo.delete_pending = f->delete_on_close ? 1 : 0;
@@ -5129,6 +5154,8 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, ACCESS_MASK granted, u32
 			return STATUS_CANNOT_DELETE;
 		if ((flags & 1U) && f->is_dir && f->linux_path && gb_dir_has_entries(f->linux_path))
 			return GB_STATUS_DIRECTORY_NOT_EMPTY;
+		if ((flags & 1U) && f->filp && gb_image_runs(file_inode(f->filp)))
+			return STATUS_CANNOT_DELETE;
 		f->delete_on_close = (flags & 1U) != 0;
 		f->delete_posix = (flags & 3U) == 3U; /* FILE_DISPOSITION_POSIX_SEMANTICS */
 		f->fo.delete_pending = f->delete_on_close ? 1 : 0;

@@ -545,9 +545,10 @@ fn is_wow64_d3d9_image(win_path: &str, raw: &[u8]) -> bool {
     let Some(root) = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone()) else {
         return false;
     };
-    // A path supplied by a process is not proof of file identity.
+    // A path supplied by a process is not proof of file identity. The name of a shared layout, which
+    // comes without the contents of the file, is from the kernel.
     let runtime = resolve_ci_path(&root, r"SysWOW64\d3d9.dll");
-    std::fs::read(runtime).is_ok_and(|bytes| bytes == raw)
+    raw.is_empty() || std::fs::read(runtime).is_ok_and(|bytes| bytes == raw)
 }
 
 pub(crate) fn is_wow64_d3d9_runtime_code(addr: u32) -> bool {
@@ -3106,8 +3107,7 @@ fn section_shm_path(canon: &str) -> String {
 }
 
 /// An image section on the layout that all programs share. `None` when this image cannot have
-/// one: a 32-bit program needs low addresses, which are too few to reserve for all programs, and
-/// a generated display driver differs from program to program.
+/// one: a generated display driver differs from program to program.
 fn create_shared_image_section(args: &[u64; 11]) -> Option<i32> {
     let out_h = args[0] as *mut u64;
     let file_h = args[6];
@@ -3118,7 +3118,7 @@ fn create_shared_image_section(args: &[u64; 11]) -> Option<i32> {
     let meta = layout.inspect(|image| glassbone_pe::validate_any(image).ok())??;
     let win_path = kernel_file::name(file_h);
     let name = win_path.rsplit('\\').next().unwrap_or_default();
-    if meta.is_pe32 || needs_low_addresses(name) || crate::d3dkmt::is_generated_driver(name) {
+    if crate::d3dkmt::is_generated_driver(name) {
         return None;
     }
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
@@ -3128,8 +3128,8 @@ fn create_shared_image_section(args: &[u64; 11]) -> Option<i32> {
             meta.size_of_image
         );
     }
-    // The kernel does not do images with a name or a size yet.
-    if let Some(status) = kernel_section::create_image(args) {
+    // The kernel does not do images with a size yet.
+    if let Some(status) = kernel_section::create_image(args, needs_low_addresses(name)) {
         return Some(status);
     }
     let h = alloc_handle(NtObject::ImageSection {
@@ -3433,7 +3433,9 @@ fn map_view(args: &[u64; 11], image: Option<(ImageLayout, String)>) -> i32 {
         let need_low32 = meta.is_pe32 || needs_low_addresses(&base_name);
         let mapped = if let Some(layout) = &layout {
             // ZeroBits: wow64.dll sets it for every view that a 32-bit program asks for.
-            let view = if args[3] != 0 && !meta.is_pe32 {
+            let view = if meta.is_pe32 || layout.is_low() {
+                layout.map_at_base().or_else(|| layout.map_low())
+            } else if args[3] != 0 {
                 layout.map_low()
             } else {
                 layout.map()
@@ -3481,8 +3483,17 @@ fn map_view(args: &[u64; 11], image: Option<(ImageLayout, String)>) -> i32 {
             }
             aligned_addr as *mut c_void
         };
-        // A shared layout is finished. Only a copy of the file still has to be laid out.
-        let own_copy: &mut [u8] = if layout.is_some() {
+        // A shared layout is finished. Only a copy of the file still has to be laid out, and a
+        // 32-bit image relocated when its address is taken in this program.
+        let moved_pe32 = meta.is_pe32 && mapped as u64 != meta.preferred_base;
+        if layout.is_some()
+            && moved_pe32
+            && unsafe { crate::runtime::mprotect(mapped, aligned, PROT_READ | PROT_WRITE) } != 0
+        {
+            unsafe { munmap(mapped, aligned) };
+            return STATUS_ACCESS_DENIED;
+        }
+        let own_copy: &mut [u8] = if layout.is_some() && !moved_pe32 {
             &mut []
         } else {
             unsafe {
@@ -3497,7 +3508,7 @@ fn map_view(args: &[u64; 11], image: Option<(ImageLayout, String)>) -> i32 {
         // OptionalHeader.ImageBase when mapped away from its preferred base, so ntdll
         // sees delta == 0 during user-mode init (only apply for PE32 DLLs here to keep
         // native x64 behavior unchanged).
-        let relocated_pe32 = if meta.is_pe32 && (mapped as u64) != meta.preferred_base {
+        let relocated_pe32 = if moved_pe32 {
             let img = &mut *own_copy;
             let _ = glassbone_pe::apply_relocations(img, &meta, mapped as u64);
             let pe_off = u32::from_le_bytes([img[0x3C], img[0x3D], img[0x3E], img[0x3F]]) as usize;
@@ -6166,37 +6177,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 );
             }
             let lower = raw.to_ascii_lowercase();
-            let root_lower = root_name.to_ascii_lowercase();
-            // Genuine Windows 11 WoW64: \KnownDlls32\<dll> resolves directly to SysWOW64\<dll> SEC_IMAGE
-            let known32_dll = if root_lower.contains("knowndlls32") {
-                Some(raw.trim_start_matches('\\'))
-            } else if lower.starts_with("\\knowndlls32\\") {
-                Some(&raw["\\knowndlls32\\".len()..])
-            } else {
-                None
-            };
-            if let Some(dll_name) = known32_dll
-                && !dll_name.is_empty()
-                && let Some(wr) = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone())
-            {
-                let p = resolve_ci_path(&wr, &format!("SysWOW64\\{dll_name}"));
-                if let Ok(file_raw) = std::fs::read(&p)
-                    && let Ok(meta) = glassbone_pe::validate_any(&file_raw)
-                {
-                    let win_path =
-                        format!("\\Device\\HarddiskVolume1\\Windows\\SysWOW64\\{dll_name}");
-                    let h = alloc_handle(NtObject::ImageSection {
-                        raw: Arc::new(file_raw),
-                        layout: None,
-                        meta,
-                        win_path,
-                    });
-                    if !out_h.is_null() {
-                        unsafe { *out_h = h };
-                    }
-                    return STATUS_SUCCESS;
-                }
-            }
             let existing = with_nt(|st| {
                 let eh = st
                     .named_sections

@@ -291,6 +291,9 @@ fn read_gs_u64(off: usize) -> u64 {
 /// Allocate 64KB-aligned memory strictly below 2GB (`< 0x7E00_0000`) for WoW64 32-bit images,
 /// PEB32, TEB32, 32-bit stacks, and `NtAllocateVirtualMemory(ZeroBits != 0)` calls.
 pub fn alloc_low32_pages(size: usize, prefer: usize, prot: i32) -> Option<*mut u8> {
+    /// 32-bit DLLs have the same address in all programs if it is free (kernel/nt_image.c). They
+    /// begin here, and other memory stays below as long as there is room.
+    const SHARED_DLLS: usize = 0x5000_0000;
     let aligned = ((size.max(4096)) + 0xFFFF) & !0xFFFF;
     let limit = 0x7E00_0000usize;
     if prefer >= 0x0001_0000 && prefer.checked_add(aligned).is_some_and(|e| e <= limit) {
@@ -314,7 +317,7 @@ pub fn alloc_low32_pages(size: usize, prefer: usize, prot: i32) -> Option<*mut u
     }
     for _ in 0..4096 {
         let cur = LOW32_CURSOR.fetch_add((aligned as u64).max(0x10000), Ordering::Relaxed) as usize;
-        if cur.checked_add(aligned).is_none_or(|e| e > limit) {
+        if cur.checked_add(aligned).is_none_or(|e| e > SHARED_DLLS) {
             LOW32_CURSOR.store(0x1800_0000, Ordering::Relaxed);
             break;
         }

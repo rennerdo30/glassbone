@@ -110,6 +110,11 @@ impl ImageLayout {
         self.size
     }
 
+    /// Whether a 32-bit pointer reaches the address that all programs use.
+    pub fn is_low(&self) -> bool {
+        self.base >> 32 == 0
+    }
+
     fn map_at(&self, address: usize, flags: i32) -> Option<*mut c_void> {
         let mapped = unsafe {
             mmap(

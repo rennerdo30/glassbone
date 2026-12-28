@@ -621,6 +621,8 @@ the moment of the question. The layouts and the refusals are measured on Windows
     has. The 32-bit `rpcrt4.dll` asks for more of them than its buffer has room for.
   - Memory that the kernel maps into such a program has to be at a low address (`gb_wow64_map_flag`).
   - `samples/wow64_requests` has all of this with the answers of Windows 11 to a 32-bit program.
+- Processes, threads, tokens and jobs always have an integrity label (`gb_se_usual_label`,
+  `samples/se_services`). Browsers look for it and do not expect that there is none.
 - A File object has an event that ends of requests set, so programs can wait for the handle itself.
 - The null device is a File object, too (`samples/null_device`).
 - `NtCreateFile` refuses rights, options, sharing and attributes that do not go together before it looks for the
@@ -653,8 +655,8 @@ the moment of the question. The layouts and the refusals are measured on Windows
   until its creator has a handle to it. csrss needs this for Ctrl+C, debuggers to break in.
 - `gbexec` routes regular filesystem file/directory syscalls (`nt_syscalls/kernel_file.rs`)
   and pagefile/file-backed section syscalls (`nt_syscalls/kernel_section.rs`) to
-  `glassbone.ko`, keeping a few virtual devices and pre-csrss/WoW64 sections (`KnownDlls32`,
-  `SharedSection`) on their specialized handlers. `lsass.exe`, `services.exe`, `sc.exe`, and
+  `glassbone.ko`, keeping a few virtual devices and pre-csrss sections (`SharedSection`) on their
+  specialized handlers. `lsass.exe`, `services.exe`, `sc.exe`, and
   all 7 running Windows 11 services run on it.
 
 - `\Device\DeviceApi\Dev\Query` (`nt_cmnotify.c`) answers `DevGetObjects`, `DevGetObjectProperties`
@@ -691,20 +693,27 @@ the moment of the question. The layouts and the refusals are measured on Windows
 - The commit limit is what is committed plus what there is to back more, because Linux promises more memory than it
   has. Task Manager warns of little memory near the limit, and that is then so.
 
-- Program images are laid out once for all programs (`nt_image.c`): a sealed memory file per image
-  file, with the sections where the section table wants them. A DLL that allows it is relocated in
-  the layout, to an address from an area that is reserved for this in every program, and its header
-  names that address, as on Windows. `gbexec` maps the layout copy on write
-  (`GLASSBONE_IOC_IMAGE_LAYOUT`), so a program only pays for the pages it changes; when the address
-  is taken it maps the layout elsewhere and answers `STATUS_IMAGE_NOT_AT_BASE`, and `ntdll` relocates
-  that view. Without this a desktop session held up to a hundred copies of every DLL. Layouts are
-  told apart by the file's identity and time stamps, so a replaced DLL gets a new one while running
-  programs keep the old one. One that nobody uses any more goes away after a minute, at the next new
-  layout. 32-bit images, `wow64cpu.dll` and the display drivers `gbexec` generates still get a copy
-  in each program. The whole image is read at once, not page by page.
-  The section is an object of the kernel (`gb_section_loader_image`), so a program can pass it on:
-  Edge opens the DLLs that its sandboxed processes may not open themselves. `gbexec` still maps it,
-  because it applies the protections and reports the module. A named image section is not done yet.
+- All programs share the pages of an image (`nt_image.c`). A DLL that allows it is relocated once, to
+  an address from an area that is reserved for this in every program, and its header names that
+  address, as on Windows. `gbexec` maps the layout copy on write (`GLASSBONE_IOC_IMAGE_LAYOUT`), so a
+  program only pays for the pages it changes; when the address is taken it maps the layout elsewhere
+  and answers `STATUS_IMAGE_NOT_AT_BASE`, and `ntdll` relocates that view.
+  - The layout is a file in a file system without a mount point (`nt_image_pages.c`). A page of it is
+    made when somebody touches it: read from the image file, put where the section table wants it,
+    relocated. Linux drops pages again that nobody uses. Of a browser's DLL most is never read.
+  - 32-bit DLLs are in the area where Windows has them, 0x50000000 to 0x78000000, and so is
+    `wow64cpu.dll`, because `smss.exe` asks for that (section attribute 0x100000). Other memory of a
+    32-bit program stays below as long as there is room. When the address is taken, `gbexec`
+    relocates the view of that program.
+  - Layouts are told apart by the file's identity and time stamps, so a replaced DLL gets a new one
+    while running programs keep the old one. One that nobody uses any more goes away after a minute,
+    at the next new layout.
+  - Nobody can write to a file that runs, replace or delete it (`gb_file_check_running`,
+    `samples/section_image`); it can get another name.
+  - The section is an object of the kernel (`gb_section_loader_image`), so a program can pass it on:
+    Edge opens the DLLs that its sandboxed processes may not open themselves. It can have a name:
+    `smss.exe` fills `\KnownDlls` and `\KnownDlls32`. `gbexec` still maps it, because it applies the
+    protections and reports the module. The display drivers `gbexec` generates are its own.
   Some DLLs of Windows (`mf.dll`) have a few pieces of encrypted code, `?g_Encry`, that only the
   kernel of Microsoft decrypts. They are mapped as they are in the file; calling one fails.
 

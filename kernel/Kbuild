@@ -15,6 +15,7 @@ glassbone-y += nt_pipe.o
 glassbone-y += nt_lrpc.o
 glassbone-y += nt_tm.o
 glassbone-y += nt_image.o
+glassbone-y += nt_image_pages.o
 glassbone-y += nt_nls.o
 glassbone-y += nt_job.o
 glassbone-y += nt_ahc.o

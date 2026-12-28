@@ -51,6 +51,7 @@
 
 #include "nt_section.h"
 #include "nt_image.h"
+#include "nt_image_pages.h"
 #include "driver_host.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
@@ -100,6 +101,7 @@ struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 #define GB_SEC_BASED                 0x00200000U
 #define GB_SEC_FILE                  0x00800000U
 #define GB_SEC_IMAGE                 0x01000000U
+#define GB_SEC_LOW                   0x00100000U /* an image below 4 GB; smss.exe wants that for wow64cpu.dll */
 #define GB_SEC_RESERVE               0x04000000U
 #define GB_SEC_COMMIT                0x08000000U
 #define GB_SEC_NOCACHE               0x10000000U
@@ -167,6 +169,7 @@ struct gb_section {
 	u64 shared_base; /* where that is at home */
 	struct gb_sec_space *payer; /* the program that made a section of the page file, and its size there */
 	u64 paid;
+	struct list_head image_link; /* in gb_sec_images, when it is one */
 };
 
 /* Windows reserve/commit and guard state need not coincide with VMA
@@ -588,10 +591,38 @@ static NTSTATUS gb_sec_write_handle_user(u64 out_ptr, HANDLE h)
 
 /* ---- Object Manager Delete procedure ---- */
 
+/* Sections of images. When the module goes, their files have to be closed first: their code is in it. */
+static LIST_HEAD(gb_sec_images);
+static DEFINE_SPINLOCK(gb_sec_images_lock);
+
+static void gb_sec_forget_image(struct gb_section *sec)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_sec_images_lock, flags);
+	list_del_init(&sec->image_link);
+	spin_unlock_irqrestore(&gb_sec_images_lock, flags);
+}
+
+static void gb_sec_close_images(void)
+{
+	struct gb_section *sec;
+
+	/* Nobody else is left. */
+	while ((sec = list_first_entry_or_null(&gb_sec_images, struct gb_section, image_link))) {
+		gb_sec_forget_image(sec);
+		__fput_sync(sec->file);
+		__fput_sync(sec->image_source);
+		sec->file = sec->image_source = NULL;
+	}
+}
+
 static void gb_sec_delete(PVOID obj)
 {
 	struct gb_section *sec = obj;
 
+	if (sec->image_source)
+		gb_sec_forget_image(sec);
 	if (sec->image_source)
 		fput(sec->image_source);
 	if (sec->file) {
@@ -921,10 +952,11 @@ NTSTATUS gb_section_loader_image(HANDLE h, u32 protect, struct gb_image *out, ch
 	return st;
 }
 
-static NTSTATUS gb_sec_build_image(struct gb_section *sec, struct file *source)
+static NTSTATUS gb_sec_build_image(struct gb_section *sec, struct file *source, bool low)
 {
 	struct gb_image image = { };
-	NTSTATUS st = gb_image_shared(source, true, &image);
+	NTSTATUS st = gb_image_shared(source, low ? GB_IMAGE_LOW : GB_IMAGE_SHARED, &image);
+	unsigned long flags;
 
 	if (!NT_SUCCESS(st))
 		return st;
@@ -934,6 +966,9 @@ static NTSTATUS gb_sec_build_image(struct gb_section *sec, struct file *source)
 	sec->preferred_base = image.preferred;
 	sec->shared_base = image.base;
 	sec->image = image.info;
+	spin_lock_irqsave(&gb_sec_images_lock, flags);
+	list_add(&sec->image_link, &gb_sec_images);
+	spin_unlock_irqrestore(&gb_sec_images_lock, flags);
 	return STATUS_SUCCESS;
 }
 
@@ -977,7 +1012,7 @@ static NTSTATUS gb_sec_alloc_object(const UNICODE_STRING *name, ULONG oa_attrs, 
 			return GB_STATUS_INVALID_FILE_SEC;
 		if (!is_power_of_2(page_prot) || page_prot > GB_PAGE_EXECUTE_WRITECOPY)
 			return GB_STATUS_INVALID_PAGE_PROT;
-		if (max_size || (alloc_attrs & ~(GB_SEC_IMAGE | GB_SEC_NOCACHE)))
+		if (max_size || (alloc_attrs & ~(GB_SEC_IMAGE | GB_SEC_NOCACHE | GB_SEC_LOW)))
 			return STATUS_NOT_SUPPORTED;
 		f = NULL;
 		sz = 0;
@@ -1021,7 +1056,7 @@ static NTSTATUS gb_sec_alloc_object(const UNICODE_STRING *name, ULONG oa_attrs, 
 	if ((alloc_attrs & GB_SEC_BASED) || (name && !backing_file))
 		sec->data_hint = gb_sec_data_hint();
 	if (alloc_attrs & GB_SEC_IMAGE) {
-		st = gb_sec_build_image(sec, backing_file);
+		st = gb_sec_build_image(sec, backing_file, alloc_attrs & GB_SEC_LOW);
 		if (!NT_SUCCESS(st)) {
 			gb_ob_dereference(obj);
 			return st;
@@ -1040,59 +1075,67 @@ NTSTATUS gb_section_create_kernel(PVOID *out_obj, u64 max_size, u32 page_prot,
 				   backing_file, out_obj);
 }
 
-/* User-mode process creation hands out an anonymous image section. Capture
- * the File object exactly once so a handle close/reuse cannot separate its
- * granted access, path, and the source read for the image.
+/* Capture the File object exactly once so a handle close/reuse cannot separate its
+ * granted access, path, and the source read for the image. smss.exe makes sections
+ * with a name of all known DLLs.
  */
 static NTSTATUS gb_sec_create_user_image(u64 out_ptr, ACCESS_MASK desired, u64 oa_ptr,
 					 u64 req_sz, u32 prot, u32 attrs, HANDLE file_h)
 {
-	OBJECT_ATTRIBUTES oa = { };
+	WCHAR *name_buf = NULL;
+	UNICODE_STRING name;
+	HANDLE root = NULL, h = NULL;
+	ULONG oa_attrs = 0;
+	bool has_name = false;
 	ACCESS_MASK granted;
 	PVOID obj, file_obj;
 	struct gb_section *sec;
 	struct file *source;
-	HANDLE h;
-	NTSTATUS st;
+	NTSTATUS st, written;
 
 	if (!file_h)
 		return GB_STATUS_INVALID_FILE_SEC;
 	if (gb_ob_is_kernel_handle(file_h))
 		return STATUS_INVALID_HANDLE;
 	if (oa_ptr) {
-		if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
-			return STATUS_ACCESS_VIOLATION;
-		if (oa.Length != sizeof(oa) || (oa.Attributes & GB_OBJ_KERNEL_HANDLE))
+		st = gb_sec_capture_user_oa(oa_ptr, &name_buf, &name, &root, &oa_attrs, &has_name);
+		if (!NT_SUCCESS(st))
+			return st;
+		if (oa_attrs & GB_OBJ_KERNEL_HANDLE) {
+			kfree(name_buf);
 			return STATUS_INVALID_PARAMETER;
-		if (oa.ObjectName || oa.RootDirectory)
-			return STATUS_NOT_SUPPORTED;
+		}
 	}
 	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &file_obj, &granted);
-	if (!NT_SUCCESS(st))
-		return st;
-	st = gb_sec_check_image_rights(prot, granted, &gb_sec_file_rights);
 	if (!NT_SUCCESS(st)) {
-		gb_ob_dereference(file_obj);
+		kfree(name_buf);
 		return st;
 	}
-	source = gb_file_ref_object_filp(file_obj, NULL);
-	st = gb_section_create_kernel(&obj, req_sz, prot, attrs, source);
-	if (source)
-		fput(source);
+	st = gb_sec_check_image_rights(prot, granted, &gb_sec_file_rights);
+	if (NT_SUCCESS(st)) {
+		source = gb_file_ref_object_filp(file_obj, NULL);
+		st = gb_sec_alloc_object(has_name ? &name : NULL, oa_attrs, root, req_sz, prot, attrs, source, &obj);
+		if (source)
+			fput(source);
+	}
+	kfree(name_buf);
 	if (NT_SUCCESS(st)) {
 		sec = obj;
 		gb_file_query_object_name(file_obj, sec->file_nt_path, sizeof(sec->file_nt_path));
 		st = oa_ptr ? gb_se_set_creator_sd(obj, oa_ptr) : STATUS_SUCCESS;
 		if (NT_SUCCESS(st))
-			st = gb_ob_create_handle(sec, desired, oa.Attributes & GB_OBJ_INHERIT, &h);
-		gb_ob_dereference(obj);
+			st = gb_ob_insert(obj, desired, 0, NULL, &h);
+		else
+			gb_ob_dereference(obj);
 	}
 	gb_ob_dereference(file_obj);
 	if (!NT_SUCCESS(st))
 		return st;
-	st = gb_sec_write_handle_user(out_ptr, h);
-	if (!NT_SUCCESS(st))
+	written = gb_sec_write_handle_user(out_ptr, h);
+	if (!NT_SUCCESS(written)) {
 		gb_ob_close_handle(h);
+		return written;
+	}
 	return st;
 }
 
@@ -1277,7 +1320,9 @@ static NTSTATUS gb_sec_map_kernel(PVOID sec_obj, PVOID *mapped_base, SIZE_T *vie
 			return STATUS_NO_MEMORY;
 		}
 		for (i = 0; i < npages; i++) {
-			struct page *pg = shmem_read_mapping_page(f->f_mapping, start_pg + (pgoff_t)i);
+			struct page *pg = sec->image_source ?
+				read_mapping_page(f->f_mapping, start_pg + (pgoff_t)i, NULL) :
+				shmem_read_mapping_page(f->f_mapping, start_pg + (pgoff_t)i);
 
 			if (IS_ERR(pg)) {
 				while (i--)
@@ -4343,12 +4388,11 @@ int gb_section_init(void)
 	init.ValidAccessMask = GB_SEC_ALL_ACCESS;
 
 	st = gb_ob_create_type(sec_name, &init, &gb_sec_procs, &gb_mm_section_object_type);
-	return NT_SUCCESS(st) ? 0 : -ENOMEM;
+	return NT_SUCCESS(st) ? gb_image_pages_init() : -ENOMEM;
 }
 
 void gb_section_exit(void)
 {
-	gb_image_exit();
 	struct gb_sec_sys_view *sv, *svtmp;
 	struct gb_sec_space *space;
 	struct hlist_node *next;
@@ -4376,6 +4420,8 @@ void gb_section_exit(void)
 		gb_sec_sys_view_flush(sv);
 		gb_sec_sys_view_put(sv);
 	}
+	gb_sec_close_images();
+	gb_image_exit();
 
 	gb_mm_section_object_type = NULL;
 }

@@ -24,6 +24,19 @@
 #define BAD_IMAGE 0xc000007bU
 #define DENIED 0xc0000022U
 #define READONLY 2U
+#define SHARING 0xc0000043U
+#define CANNOT_DELETE 0xc0000121U
+#define MAPPED 0xc0000243U
+#define SUPERSEDE 0U
+#define OPEN 1U
+#define OVERWRITE 4U
+#define OVERWRITE_IF 5U
+#define DELETE_AT_END 0x1000U
+#define FILE_READ 0x100001U /* these with the right to wait */
+#define FILE_WRITE 0x100002U
+#define FILE_APPEND 0x100004U
+#define FILE_DELETE 0x110000U
+#define FILE_AS_POSSIBLE 0x02100000U
 #define IMAGE_SIZE 0x4000U
 #define RAW_SIZE 0x600U
 
@@ -54,11 +67,11 @@ static void drop(uint64_t h)
 	CHECK(ioctl(dev, GLASSBONE_IOC_HANDLE, &op) == 0 && op.nt_status == 0);
 }
 
-static uint64_t open_nt(uint32_t access)
+static uint32_t try_open(uint32_t access, uint32_t disposition, uint32_t options, uint64_t *h)
 {
 	char name[100];
 	uint16_t wide[100];
-	uint64_t iosb[2], h = 0;
+	uint64_t iosb[2];
 	struct { uint16_t len, max; uint32_t pad; uint16_t *data; } us = { .data = wide };
 	uint64_t oa[6] = { sizeof(oa), 0, PTR(&us), 0x40, 0, 0 };
 	int n = snprintf(name, sizeof(name), "\\??\\Z:%s", path);
@@ -68,7 +81,15 @@ static uint64_t open_nt(uint32_t access)
 		wide[i] = name[i] == '/' ? '\\' : name[i];
 	us.len = 2 * n;
 	us.max = 2 * (n + 1);
-	CHECK(CALL("NtOpenFile", PTR(&h), access, PTR(oa), PTR(iosb), 7, 0x60) == 0 && h);
+	*h = 0;
+	return CALL("NtCreateFile", PTR(h), access, PTR(oa), PTR(iosb), 0, 0, 7, disposition, 0x60 | options);
+}
+
+static uint64_t open_nt(uint32_t access)
+{
+	uint64_t h;
+
+	CHECK(try_open(access, OPEN, 0, &h) == 0 && h);
 	return h;
 }
 
@@ -162,6 +183,53 @@ static void unmap(uint64_t base)
 	CHECK(CALL("NtUnmapViewOfSection", UINT64_MAX, base) == 0);
 }
 
+/* What Windows 11 says to others while a file is mapped as an image. Nothing of it changes the file. */
+static void others_while_it_runs(void)
+{
+	uint8_t gone = 1;
+	uint32_t posix = 3;
+	uint64_t h, iosb[2];
+
+	CHECK(try_open(FILE_WRITE, OPEN, 0, &h) == SHARING && !h);
+	CHECK(try_open(FILE_AS_POSSIBLE, OPEN, 0, &h) == SHARING && !h);
+	CHECK(try_open(FILE_READ, OVERWRITE, 0, &h) == SHARING && !h);
+	CHECK(try_open(FILE_READ, OVERWRITE_IF, 0, &h) == SHARING && !h);
+	CHECK(try_open(FILE_READ, SUPERSEDE, 0, &h) == MAPPED && !h);
+	CHECK(try_open(FILE_DELETE, OPEN, DELETE_AT_END, &h) == CANNOT_DELETE && !h);
+	CHECK(try_open(FILE_APPEND, OPEN, 0, &h) == 0);
+	drop(h);
+	CHECK(try_open(FILE_DELETE, OPEN, 0, &h) == 0);
+	CHECK(CALL("NtSetInformationFile", h, PTR(iosb), PTR(&gone), 1, 13) == CANNOT_DELETE);
+	CHECK(CALL("NtSetInformationFile", h, PTR(iosb), PTR(&posix), 4, 64) == CANNOT_DELETE);
+	drop(h);
+}
+
+/* smss.exe makes sections with a name of all known DLLs, and every program opens them. */
+static void named_images(void)
+{
+	static const uint16_t name[] = { '\\', 'g', 'b', '-', 'i', 'm', 'a', 'g', 'e' };
+	struct { uint16_t len, max; uint32_t pad; const uint16_t *data; } us = { sizeof(name), sizeof(name), 0, name };
+	uint64_t oa[6] = { sizeof(oa), 0, PTR(&us), 0x40, 0, 0 };
+	uint64_t file, section = 0, again = 0, base = 0, size = 0;
+	uint8_t raw[RAW_SIZE];
+	uint32_t status;
+
+	make_image(raw, 0);
+	write_image(raw, sizeof(raw));
+	file = open_nt(0x120089);
+	CHECK(CALL("NtCreateSection", PTR(&section), 0xf001f, PTR(oa), 0, READONLY, IMAGE, file) == 0 && section);
+	CHECK(CALL("NtCreateSection", PTR(&again), 0xf001f, PTR(oa), 0, READONLY, IMAGE, file) == 0xc0000035U);
+	CHECK(CALL("NtOpenSection", PTR(&again), 0xd, PTR(oa)) == 0 && again);
+	drop(section);
+	status = map(again, &base, &size, READONLY);
+	CHECK((status == 0 || status == RELOCATED) && size == IMAGE_SIZE);
+	unmap(base);
+	drop(again);
+	CHECK(CALL("NtOpenSection", PTR(&again), 0xd, PTR(oa)) == 0xc0000034U);
+	drop(file);
+	puts("PASS image sections with a name");
+}
+
 static void valid_image(int pe32)
 {
 	uint8_t raw[RAW_SIZE], info[65], mem[256];
@@ -221,7 +289,7 @@ static void valid_image(int pe32)
 	size = 0x1000;
 	CHECK(map(image, &base, &size, READONLY) == 0xc000001fU);
 	size = 0;
-	CHECK(pwrite(fixture, "OTHER", 5, 0x210) == 5);
+	others_while_it_runs();
 	status = map(image, &base, &size, READONLY);
 	CHECK((status == 0 || status == RELOCATED) && size == IMAGE_SIZE && base && !(base & 65535));
 	CHECK((base == preferred(pe32)) == (status == 0) && (!pe32 || base + size <= (1ULL << 32)));
@@ -264,7 +332,7 @@ static void valid_image(int pe32)
 	CHECK(get16(mem + get16(mem) + 16) == 0);
 	alt = alt_size = 0;
 	CHECK(map(data, &alt, &alt_size, READONLY) == 0 && alt);
-	CHECK(!memcmp((const uint8_t *)(uintptr_t)alt + 0x210, "OTHER", 5));
+	CHECK(!memcmp((const uint8_t *)(uintptr_t)alt + 0x210, "ENTRY", 5));
 	CHECK(CALL("NtQueryVirtualMemory", UINT64_MAX, alt, 7, PTR(mem), 32, PTR(&actual)) == 0);
 	CHECK(actual == 32 && get32(mem + 12) == 2);
 	CHECK(!CALL("NtQueryVirtualMemory", UINT64_MAX, alt, 6, PTR(mem), 24, PTR(&actual)));
@@ -272,8 +340,11 @@ static void valid_image(int pe32)
 	CHECK(CALL("NtQueryVirtualMemory", UINT64_MAX, alt, 14, PTR(mem), 24, 0) == 0xc0000141U);
 	CHECK(CALL("NtAreMappedFilesTheSame", base, alt) == 0);
 	unmap(alt);
+	others_while_it_runs();
 	unmap(base);
 	drop(data);
+	CHECK(try_open(FILE_WRITE, OPEN, 0, &file) == 0);
+	drop(file);
 	printf("PASS PE%s metadata, RVA layout, bounds, protection, collision, identity, lifetime\n",
 	       pe32 ? "32" : "32+");
 }
@@ -352,6 +423,7 @@ int main(void)
 	process_targets();
 	valid_image(0);
 	valid_image(1);
+	named_images();
 	rejected_images();
 	close(fixture);
 	close(dev);
