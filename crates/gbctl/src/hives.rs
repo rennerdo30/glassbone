@@ -9,12 +9,18 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const IMAGE_DRIVE: u8 = b'X';
 const SYSTEM_DRIVE: u8 = b'C';
-/// The hives whose paths Setup rewrites; the others of an image have none
-const HIVES: [&str; 3] = ["SOFTWARE", "SYSTEM", "DEFAULT"];
+/// The hives whose paths Setup rewrites, from the folder of Windows; the others of an image have none
+const HIVES: [&str; 3] = [
+    "System32/config/SOFTWARE",
+    "System32/config/SYSTEM",
+    "System32/config/DEFAULT",
+];
+/// Every new user gets a copy of this one. The desktop's picture is in it.
+const NEW_USERS_HIVE: &str = "Users/Default/NTUSER.DAT";
 
 /* The regf format: a base block, then cells. Offsets inside count from the end of the base block. */
 const BASE_BLOCK: usize = 0x1000;
@@ -207,16 +213,21 @@ impl Hive {
 
 /// Rewrites the hives of the image with the folder `windows`. Doing it again changes nothing.
 pub fn set_system_drive(windows: &Path) -> Result<usize, String> {
-    let config = windows.join("System32").join("config");
+    let mut paths: Vec<PathBuf> = HIVES.iter().map(|name| windows.join(name)).collect();
+    paths.extend(
+        windows
+            .parent()
+            .map(|drive| drive.join(NEW_USERS_HIVE))
+            .filter(|p| p.exists()),
+    );
     let mut total = 0;
-    for name in HIVES {
-        let path = config.join(name);
+    for path in paths {
         let say = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
         let mut hive = Hive::new(fs::read(&path).map_err(|e| say(&e))?).map_err(|e| say(&e))?;
         let changed = hive.change_all().map_err(|e| say(&e))?;
         if changed > 0 {
             // A new file takes the old one's place, whole or not at all. Other links keep the old.
-            let new = config.join(format!("{name}.new"));
+            let new = path.with_extension("new");
             let mut file = File::create(&new).map_err(|e| say(&e))?;
             file.write_all(&hive.bytes).map_err(|e| say(&e))?;
             file.sync_all().map_err(|e| say(&e))?;

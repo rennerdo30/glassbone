@@ -18,3 +18,12 @@ license = "GPL-2.0-only"
 opt-level = 3
 lto = "thin"
 strip = "symbols"
+
+# For the test machine: after a change the loader is ready in about a second.
+[profile.lab]
+inherits = "release"
+opt-level = 2
+lto = "off"
+incremental = true
+codegen-units = 256
+strip = "none"

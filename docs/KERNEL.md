@@ -225,6 +225,8 @@ of the device's interfaces and its registry key come from it.
 - Renaming a key (`NtRenameKey`) copies everything below it to the new name and deletes the old one, because the hives
   are never written to. The log has both as one record. Open handles follow (`gb_cm_move_objects`), and so does who waits
   for changes. The setup program of Office gives its registry the final name this way. Not done: in a transaction.
+- Most of a journal is void after a while. When it is read at the start and its state fits into half of it, it is written
+  anew, whole, and then takes the old one's place (`cm_journal.c`). A write that changes nothing is not written down.
 - Users' hives and others that are loaded later (`NtLoadKey`): the real profile service loads
   them at logon. Until they are unloaded, their changes are in a log next to the file
   (`NTUSER.DAT.gblog`). Unloading writes a complete new version beside the file
@@ -679,8 +681,10 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
   have it open stays until the last of them closes it (at once with POSIX semantics). What a mapped
   view forbids is not checked yet.
   DOS attributes and the time of creation are in `user.glassbone.attrs`, the other times in the file
-  itself. A file without this has the archive attribute, a folder none. Files of the read-only
-  image have the usual ones, too: their real attributes are not known yet. Linux cannot set the
+  itself. A file without this has the archive attribute, a folder none. `gbctl import-iso` stores
+  the attributes of the read-only image the same way, about 2,000 files that have others, and marks
+  their folders, so that the kernel need not ask for every file. A copy in the writable layer keeps
+  them. An image that is there already gets them with `gbctl import-attributes`. Linux cannot set the
   time of the last change, so that one of `FileBasicInformation` is ignored.
   An open file has two names, as in Windows: `FileNameInformation` is its place on the volume, and
   the object's name has the volume's device in front of it. Both show the case of the disk.

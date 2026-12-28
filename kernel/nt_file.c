@@ -406,6 +406,8 @@ static int gb_vfs_mkdir_one(const char *path)
 	return err;
 }
 
+static void gb_file_keep_attributes(const char *copy);
+
 static int gb_vfs_mkdir_p(const char *path)
 {
 	char *tmp;
@@ -426,10 +428,14 @@ static int gb_vfs_mkdir_p(const char *path)
 				kfree(tmp);
 				return rc;
 			}
+			if (!rc)
+				gb_file_keep_attributes(tmp);
 			*p = '/';
 		}
 	}
 	rc = gb_vfs_mkdir_one(tmp);
+	if (!rc)
+		gb_file_keep_attributes(tmp);
 	kfree(tmp);
 	return (rc == -EEXIST) ? 0 : rc;
 }
@@ -820,6 +826,8 @@ static int gb_file_copy_up_now(const char *src_path, char *dst_path)
 	filp_close(src, NULL);
 	if (rc != 0)
 		(void)gb_vfs_unlink_or_rmdir(dst_path);
+	else
+		gb_file_keep_attributes(dst_path);
 	mutex_unlock(&gb_file_copyup_lock);
 	return rc;
 }
@@ -3264,9 +3272,54 @@ static int gb_file_dos_write(const struct path *p, const struct gb_file_dos *dos
 }
 
 /*
- * The read-only Windows image has no extended attributes, and asking its file system costs a round
- * trip to the host.
+ * Nearly all files of the Windows image have the usual attributes. gbctl marks the folders with others when it imports the
+ * image: asking for every file would cost a round trip each when the image is on another computer. The image never changes, so
+ * one question for each folder is enough.
  */
+#define GB_IMAGE_MARK_XATTR "user.glassbone.unusual"
+
+static DEFINE_XARRAY(gb_image_folders); /* inode number: is it marked? */
+
+static bool gb_image_folder_is_marked(const struct path *p)
+{
+	struct dentry *folder = dget_parent(p->dentry);
+	const unsigned long number = d_inode(folder)->i_ino;
+	const void *known = xa_load(&gb_image_folders, number);
+	bool marked;
+	u8 mark;
+
+	if (known) {
+		marked = xa_to_value(known);
+	} else {
+		marked = vfs_getxattr(mnt_idmap(p->mnt), folder, GB_IMAGE_MARK_XATTR, &mark, sizeof(mark)) > 0;
+		(void)xa_err(xa_store(&gb_image_folders, number, xa_mk_value(marked), GFP_KERNEL));
+	}
+	dput(folder);
+	return marked;
+}
+
+static bool gb_image_dos_read(const struct path *p, struct gb_file_dos *dos)
+{
+	return gb_image_folder_is_marked(p) && gb_file_dos_read(p, dos);
+}
+
+/* @copy is new in the writable layer. When it stands for something in the image it has the same attributes. */
+static void gb_file_keep_attributes(const char *copy)
+{
+	char *image = kmalloc(PATH_MAX, GFP_KERNEL);
+	struct gb_file_dos dos;
+	struct path from, to;
+
+	if (image && gb_file_overlay_to_ro(copy, image, PATH_MAX) && !kern_path(image, LOOKUP_FOLLOW, &from)) {
+		if (gb_image_dos_read(&from, &dos) && !kern_path(copy, LOOKUP_FOLLOW, &to)) {
+			(void)gb_file_dos_write(&to, &dos);
+			path_put(&to);
+		}
+		path_put(&from);
+	}
+	kfree(image);
+}
+
 static void gb_file_look(const struct path *p, bool in_image, struct gb_file_view *v)
 {
 	struct inode *inode = d_inode(p->dentry);
@@ -3285,6 +3338,8 @@ static void gb_file_look(const struct path *p, bool in_image, struct gb_file_vie
 		else if (!vfs_getattr(p, &stat, STATX_BTIME, AT_STATX_DONT_SYNC) &&
 			 (stat.result_mask & STATX_BTIME))
 			v->created = gb_ts_to_filetime(stat.btime);
+	} else if (gb_image_dos_read(p, &dos) && dos.created) {
+		v->created = dos.created;
 	}
 	if (dir)
 		v->attrs = (dos.attrs & ~GB_FILE_ATTR_NORMAL) | GB_FILE_ATTR_DIRECTORY;
@@ -11193,6 +11248,7 @@ void gb_file_exit(void)
 	unsigned int i;
 
 	gb_dirindex_forget();
+	xa_destroy(&gb_image_folders);
 	gb_parked_requests_sweep();
 	gb_pipe_exit();
 	gb_echo_exit();

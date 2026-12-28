@@ -1,5 +1,6 @@
 //! `gbctl`: Rust control CLI for Glassbone (`/dev/glassbone` + `binfmt_misc`).
 
+mod attributes;
 mod display;
 mod hives;
 mod network;
@@ -35,6 +36,7 @@ fn usage(prog: &str) {
          \x20 {prog} ioctl <device-name> <hex-code> [payload]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-sysroot> [--index N] [--full]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-drive-root> --image [--index N]\n\
+         \x20 {prog} import-attributes <windows.iso|install.wim> <drive-root> [--index N]\n\
          \x20 {prog} set-system-drive <Windows-dir>\n\
          \x20 {prog} load-system-image <System32-dir> <image.sys> [--with <runtime-loaded.sys>]...\n\
          \x20 {prog} init-gpu\n\
@@ -359,76 +361,41 @@ fn cmd_import_iso(src: &str, dest: &str, extra: &[String]) -> Result<(), String>
     };
     fs::create_dir_all(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
 
-    let is_iso = src_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("iso"));
-
-    let mut mounted_dir: Option<PathBuf> = None;
-    let wim_path: PathBuf = if is_iso {
-        let mnt = PathBuf::from(format!("/tmp/gb-iso-{}", std::process::id()));
-        fs::create_dir_all(&mnt).map_err(|e| format!("create mountpoint: {e}"))?;
-        let st = Command::new("mount")
-            .args(["-o", "loop,ro", src, mnt.to_str().unwrap_or("")])
-            .status()
-            .map_err(|e| format!("mount ISO failed: {e}"))?;
-        if !st.success() {
-            let _ = fs::remove_dir(&mnt);
-            return Err("mount -o loop,ro failed (run as root)".into());
-        }
-        mounted_dir = Some(mnt.clone());
-        let candidates = [
-            mnt.join("sources/install.wim"),
-            mnt.join("sources/install.esd"),
-            mnt.join("SOURCES/INSTALL.WIM"),
-            mnt.join("SOURCES/INSTALL.ESD"),
-        ];
-        match candidates.into_iter().find(|p| p.exists()) {
-            Some(p) => p,
-            None => {
-                let _ = Command::new("umount").arg(&mnt).status();
-                let _ = fs::remove_dir(&mnt);
-                return Err("no sources/install.wim or install.esd found inside ISO".into());
-            }
-        }
-    } else {
-        src_path.to_path_buf()
-    };
-
-    let tool = if image { "wimapply" } else { "wimextract" };
-    let mut cmd = Command::new(tool);
-    cmd.arg(&wim_path).arg(&index);
-    if image {
-        // The whole image, as Windows setup lays it onto the system drive.
-        cmd.arg(&out_dir).arg("--no-acls");
-    } else {
-        if full {
-            cmd.arg("/Windows/System32/*.dll");
+    with_wim(src_path, |wim_path| {
+        let tool = if image { "wimapply" } else { "wimextract" };
+        let mut cmd = Command::new(tool);
+        cmd.arg(wim_path).arg(&index);
+        if image {
+            // The whole image, as Windows setup lays it onto the system drive.
+            cmd.arg(&out_dir).arg("--no-acls");
         } else {
-            cmd.args([
-                "/Windows/System32/ntdll.dll",
-                "/Windows/System32/kernelbase.dll",
-                "/Windows/System32/KernelBase.dll",
-                "/Windows/System32/kernel32.dll",
-                "/Windows/System32/ucrtbase.dll",
-                "/Windows/System32/msvcrt.dll",
-            ]);
+            if full {
+                cmd.arg("/Windows/System32/*.dll");
+            } else {
+                cmd.args([
+                    "/Windows/System32/ntdll.dll",
+                    "/Windows/System32/kernelbase.dll",
+                    "/Windows/System32/KernelBase.dll",
+                    "/Windows/System32/kernel32.dll",
+                    "/Windows/System32/ucrtbase.dll",
+                    "/Windows/System32/msvcrt.dll",
+                ]);
+            }
+            cmd.arg(format!("--dest-dir={}", out_dir.display()))
+                .arg("--no-acls")
+                .arg("--nullglob");
         }
-        cmd.arg(format!("--dest-dir={}", out_dir.display()))
-            .arg("--no-acls")
-            .arg("--nullglob");
-    }
-
-    let status = cmd.status();
-    if let Some(mnt) = mounted_dir {
-        let _ = Command::new("umount").arg(&mnt).status();
-        let _ = fs::remove_dir(&mnt);
-    }
-
-    let status = status.map_err(|e| format!("failed to run {tool} (install wimlib): {e}"))?;
-    if !status.success() {
-        return Err(format!("{tool} exited with {status}"));
-    }
+        let status = cmd
+            .status()
+            .map_err(|e| format!("failed to run {tool} (install wimlib): {e}"))?;
+        if !status.success() {
+            return Err(format!("{tool} exited with {status}"));
+        }
+        if image {
+            attributes::apply(wim_path, &index, &out_dir)?;
+        }
+        Ok(())
+    })?;
 
     if image {
         hives::set_system_drive(&out_dir.join("Windows"))?;
@@ -445,6 +412,59 @@ fn cmd_import_iso(src: &str, dest: &str, extra: &[String]) -> Result<(), String>
             out_sys32.display()
         );
     }
+    Ok(())
+}
+
+/// Runs `work` with the image file, which can be on an installation medium.
+fn with_wim<T>(source: &Path, work: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    let is_iso = source
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("iso"));
+    if !is_iso {
+        return work(source);
+    }
+    let mnt = PathBuf::from(format!("/tmp/gb-iso-{}", std::process::id()));
+    fs::create_dir_all(&mnt).map_err(|e| format!("create mountpoint: {e}"))?;
+    let mounted = Command::new("mount")
+        .args(["-o", "loop,ro"])
+        .arg(source)
+        .arg(&mnt)
+        .status()
+        .map_err(|e| format!("mount ISO failed: {e}"));
+    let result = match mounted {
+        Ok(status) if status.success() => {
+            let result = [
+                "sources/install.wim",
+                "sources/install.esd",
+                "SOURCES/INSTALL.WIM",
+                "SOURCES/INSTALL.ESD",
+            ]
+            .iter()
+            .map(|name| mnt.join(name))
+            .find(|p| p.exists())
+            .ok_or_else(|| "no sources/install.wim or install.esd found inside ISO".to_string())
+            .and_then(|wim| work(&wim));
+            let _ = Command::new("umount").arg(&mnt).status();
+            result
+        }
+        Ok(_) => Err("mount -o loop,ro failed (run as root)".into()),
+        Err(e) => Err(e),
+    };
+    let _ = fs::remove_dir(&mnt);
+    result
+}
+
+/// The attributes of the files in an image that was applied without `import-iso --image`. The module must not run yet.
+fn cmd_import_attributes(src: &str, root: &str, extra: &[String]) -> Result<(), String> {
+    let index = match extra {
+        [option, n, ..] if option == "--index" => n.as_str(),
+        _ => "1",
+    };
+    let found = with_wim(Path::new(src), |wim| {
+        attributes::apply(wim, index, Path::new(root))
+    })?;
+    println!("{found} files and folders have their attributes");
     Ok(())
 }
 
@@ -509,6 +529,9 @@ fn main() -> ExitCode {
             cmd_ioctl(&args[2], &args[3], args.get(4).map(String::as_str))
         }
         "import-iso" if args.len() >= 4 => cmd_import_iso(&args[2], &args[3], &args[4..]),
+        "import-attributes" if args.len() >= 4 => {
+            cmd_import_attributes(&args[2], &args[3], &args[4..])
+        }
         "load-system-image" if args.len() >= 4 => {
             sysimage::cmd_load_system_image(&args[2], &args[3], &args[4..])
         }
