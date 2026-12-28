@@ -210,21 +210,6 @@ static NTSTATUS NTAPI srv_LsaDeregisterLogonProcess(u64 handle)
 	return ASK_LOGON(LOGON_DEREGISTER, handle);
 }
 
-/* Events of drivers go nowhere yet, as with EtwWrite. */
-static NTSTATUS NTAPI srv_EtwWriteEx(u64 provider, const void *event, u64 filter, ULONG flags, const GUID *activity, const GUID *related,
-				     ULONG count, PVOID data)
-{
-	(void)provider;
-	(void)event;
-	(void)filter;
-	(void)flags;
-	(void)activity;
-	(void)related;
-	(void)count;
-	(void)data;
-	return STATUS_SUCCESS;
-}
-
 static const struct nt_export_entry server_exports[] = {
 	{ "RtlIpv4StringToAddressA",         (void *)srv_RtlIpv4StringToAddressA },
 	{ "RtlIpv4StringToAddressW",         (void *)srv_RtlIpv4StringToAddressW },
@@ -247,7 +232,6 @@ static const struct nt_export_entry server_exports[] = {
 	{ "LsaLogonUser",                    (void *)srv_LsaLogonUser },
 	{ "LsaFreeReturnBuffer",             (void *)srv_LsaFreeReturnBuffer },
 	{ "LsaDeregisterLogonProcess",       (void *)srv_LsaDeregisterLogonProcess },
-	{ "EtwWriteEx",                      (void *)srv_EtwWriteEx },
 };
 
 const struct gb_export_table gb_server_export_table = GB_EXPORT_TABLE(server_exports);

@@ -44,3 +44,8 @@ EXPORTS
     MmUnmapViewOfSection
     MmMapViewInSystemSpace
     MmUnmapViewInSystemSpace
+    EtwRegister
+    EtwUnregister
+    EtwEventEnabled
+    EtwProviderEnabled
+    EtwWrite

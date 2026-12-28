@@ -961,6 +961,11 @@ A reader gives the kernel memory for the buffers and a bit map of it. One bit is
 buffer: a buffer takes, and the reader returns, as many bits as its data needs pages. The reader
 links the buffers it holds inside of their headers, so a page in use must never be written again.
 
+- Drivers are providers as well (`nt_etw_drivers.c`). A session switches them on like programs, a worker tells the driver in its
+  callback, and `EtwEventEnabled` knows which events are wanted. An event may be written at any IRQL: it is put together on the
+  spot, and a worker hands it to the sessions. `samples/etw_services` does this with `samples/hello_drv`. Related activities and the
+  descriptions that TraceLogging adds to its events are left out, for programs too.
+
 ### Other executive services
 
 - `NtQueryLicenseValue` (`nt_license.c`) answers from the booted installation's license

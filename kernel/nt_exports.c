@@ -87,6 +87,7 @@
 #include "nt_image.h"
 #include "nt_cm.h"
 #include "nt_etw.h"
+#include "nt_etw_drivers.h"
 #include "nt_input.h"
 #include "nt_audio.h"
 #include "nt_wddm.h"
@@ -10339,76 +10340,6 @@ static NTSTATUS NTAPI nt_IoSetDeviceInterfaceState(PUNICODE_STRING symbolic_link
 
 /* ---------------- ETW & Windows 10/11 Feature Configuration ---------------- */
 
-static atomic64_t gb_etw_reg_seq = ATOMIC64_INIT(0x45545700ULL);
-
-static NTSTATUS NTAPI nt_EtwRegister(const GUID *provider_id,
-				     PVOID enable_cb,
-				     PVOID cb_ctx,
-				     ULONGLONG *reg_handle)
-{
-	(void)provider_id;
-	(void)enable_cb;
-	(void)cb_ctx;
-	if (!reg_handle)
-		return STATUS_INVALID_PARAMETER;
-	*reg_handle = (ULONGLONG)atomic64_inc_return(&gb_etw_reg_seq);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_EtwUnregister(ULONGLONG reg_handle)
-{
-	(void)reg_handle;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_EtwWriteTransfer(ULONGLONG reg_handle,
-					  const void *event_desc,
-					  const GUID *activity_id,
-					  const GUID *related_activity_id,
-					  ULONG user_data_count,
-					  PVOID user_data)
-{
-	(void)reg_handle;
-	(void)event_desc;
-	(void)activity_id;
-	(void)related_activity_id;
-	(void)user_data_count;
-	(void)user_data;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_EtwWrite(ULONGLONG reg_handle,
-				  const void *event_desc,
-				  const GUID *activity_id,
-				  ULONG user_data_count,
-				  PVOID user_data)
-{
-	return nt_EtwWriteTransfer(reg_handle, event_desc, activity_id, NULL,
-				   user_data_count, user_data);
-}
-
-static NTSTATUS NTAPI nt_EtwSetInformation(ULONGLONG reg_handle,
-					   ULONG info_class,
-					   PVOID info,
-					   ULONG info_len)
-{
-	(void)reg_handle;
-	(void)info_class;
-	(void)info;
-	(void)info_len;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_EtwActivityIdControl(ULONG control_code, PGUID activity_id)
-{
-	if (!activity_id)
-		return STATUS_INVALID_PARAMETER;
-	if (control_code == 3 || control_code == 4) /* CREATE_ID / CREATE_SET_ID */
-		return nt_ExUuidCreate(activity_id);
-	memset(activity_id, 0, sizeof(*activity_id));
-	return STATUS_SUCCESS;
-}
-
 /*
  * Registry-backed Windows 11 FeatureManagement (Velocity) reader.
  * Reads \Registry\Machine\SYSTEM\CurrentControlSet\Control\FeatureManagement\
@@ -19221,21 +19152,6 @@ static NTSTATUS NTAPI nt_PoUnregisterPowerSettingCallback(PVOID handle)
 	return STATUS_SUCCESS;
 }
 
-static ULONG NTAPI nt_EtwEventEnabled(ULONGLONG reg_handle, PVOID ev_desc)
-{
-	(void)reg_handle;
-	(void)ev_desc;
-	return 0;
-}
-
-static ULONG NTAPI nt_EtwProviderEnabled(ULONGLONG reg_handle, UCHAR level, ULONGLONG keyword)
-{
-	(void)reg_handle;
-	(void)level;
-	(void)keyword;
-	return 0;
-}
-
 static NTSTATUS NTAPI nt_WmiQueryTraceInformation(ULONG info_class, PVOID info, ULONG len,
 						   PULONG req_len, PVOID buf)
 {
@@ -23398,12 +23314,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "IoValidateDeviceIoControlAccess",    (void *)nt_IoValidateDeviceIoControlAccess },
 
 	/* ETW & Windows 10/11 Feature Configuration */
-	{ "EtwRegister",                        (void *)nt_EtwRegister },
-	{ "EtwUnregister",                      (void *)nt_EtwUnregister },
-	{ "EtwWriteTransfer",                   (void *)nt_EtwWriteTransfer },
-	{ "EtwWrite",                           (void *)nt_EtwWrite },
-	{ "EtwSetInformation",                  (void *)nt_EtwSetInformation },
-	{ "EtwActivityIdControl",               (void *)nt_EtwActivityIdControl },
 	{ "RtlQueryFeatureConfiguration",       (void *)nt_RtlQueryFeatureConfiguration },
 	{ "RtlQueryFeatureConfigurationChangeStamp",          (void *)nt_RtlQueryFeatureConfigurationChangeStamp },
 	{ "RtlRegisterFeatureConfigurationChangeNotification", (void *)nt_RtlRegisterFeatureConfigurationChangeNotification },
@@ -23858,8 +23768,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "KdPitchDebugger",                    (void *)&gb_kd_pitch_debugger },
 	{ "PoRegisterPowerSettingCallback",     (void *)nt_PoRegisterPowerSettingCallback },
 	{ "PoUnregisterPowerSettingCallback",   (void *)nt_PoUnregisterPowerSettingCallback },
-	{ "EtwEventEnabled",                    (void *)nt_EtwEventEnabled },
-	{ "EtwProviderEnabled",                 (void *)nt_EtwProviderEnabled },
 	{ "WmiQueryTraceInformation",           (void *)nt_WmiQueryTraceInformation },
 	{ "WmiTraceMessage",                    (void *)nt_WmiTraceMessage },
 	{ "WmiTraceMessageVa",                  (void *)nt_WmiTraceMessageVa },
@@ -24288,6 +24196,7 @@ static const struct gb_export_table *const gb_ntoskrnl_extra_tables[] = {
 	&gb_time_zone_export_table,
 	&gb_locale_export_table,
 	&gb_security_export_table,
+	&gb_etw_drivers_export_table,
 	&gb_ps_export_table,
 	&gb_ob_export_table,
 	&gb_cm_export_table,

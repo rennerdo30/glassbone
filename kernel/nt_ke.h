@@ -65,6 +65,7 @@ struct gb_ke_thread {
 	bool                 user_apc_pending; /* KTHREAD.ApcState.UserApcPending */
 	atomic_t             alerted_by_id;    /* an alert by thread id that no wait has taken yet */
 	struct rcuwait       alert_wait;       /* the thread, while it waits for one */
+	u8                   activity[16];     /* what it works for, which its events carry (EtwActivityIdControl) */
 };
 
 int  gb_ke_init(void);

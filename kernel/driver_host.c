@@ -37,6 +37,7 @@
 #include "pe_loader.h"
 #include "nt_devfile.h"
 #include "nt_devnode.h"
+#include "nt_etw_drivers.h"
 #include "nt_exports.h"
 #include "nt_file.h"
 #include "nt_cm.h"
@@ -2476,6 +2477,7 @@ static void free_driver_locked(struct gb_loaded_driver *drv)
 	while (drv->drv_obj && drv->drv_obj->DeviceObject)
 		gb_host_unregister_device(drv->drv_obj->DeviceObject);
 
+	gb_etw_forget_driver(drv->image_base);
 	gb_pool_free_all_for_driver(drv);
 
 	if (drv->drv_obj)

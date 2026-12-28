@@ -83,6 +83,7 @@ DECLSPEC_IMPORT NTSTATUS NTAPI MmUnmapViewInSystemSpace(PVOID base);
 #define IOCTL_GLASSBONE_IMAGE_VM_SELFTEST 0x00222010U
 #define IOCTL_GLASSBONE_INTERFACE_STATE 0x00222014U
 #define IOCTL_GLASSBONE_SYSINFO 0x00222018U
+#define IOCTL_GLASSBONE_EVENTS  0x0022201CU
 #define MEM_RELEASE             0x00008000U
 #define SEC_RESERVE             0x04000000U
 #define SECTION_MAP_WRITE       0x0002U
@@ -827,6 +828,55 @@ static NTSTATUS hello_system_information(void)
 	return STATUS_SUCCESS;
 }
 
+/* ---- Events: samples/etw_services switches this provider on and off and asks what the driver knows of it ---- */
+
+struct hello_event { /* EVENT_DESCRIPTOR */
+	USHORT id;
+	UCHAR version, channel, level, opcode;
+	USHORT task;
+	uint64_t keyword;
+};
+
+NTSTATUS NTAPI EtwRegister(const void *guid, PVOID routine, PVOID context, uint64_t *handle);
+NTSTATUS NTAPI EtwUnregister(uint64_t handle);
+BOOLEAN NTAPI EtwEventEnabled(uint64_t handle, const struct hello_event *event);
+BOOLEAN NTAPI EtwProviderEnabled(uint64_t handle, UCHAR level, uint64_t keyword);
+NTSTATUS NTAPI EtwWrite(uint64_t handle, const struct hello_event *event, const void *activity, ULONG count, const void *data);
+
+static const uint8_t hello_provider[16] = { 0x91, 0x92, 0x93, 0x94, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+static uint64_t hello_provider_handle;
+static struct {
+	uint32_t calls, control, level, context_is_right;
+	uint64_t any, all;
+	uint32_t wants_level_3, wants_level_5, wants_other_keyword, written, without_handle, too_many;
+} hello_events;
+
+static void NTAPI hello_events_switched(const void *session, ULONG control, UCHAR level, uint64_t any, uint64_t all, PVOID filter, PVOID context)
+{
+	(void)session;
+	(void)filter;
+	hello_events.calls++;
+	hello_events.control = control;
+	hello_events.level = level;
+	hello_events.any = any;
+	hello_events.all = all;
+	hello_events.context_is_right = context == &hello_events;
+}
+
+static void hello_ask_about_events(void)
+{
+	static const struct hello_event event = { .id = 7, .level = 3, .keyword = 1 }, detail = { .id = 8, .level = 5, .keyword = 1 };
+	uint32_t value = 0x12345678;
+	struct { const void *address; ULONG bytes, reserved; } data = { &value, sizeof(value), 0 };
+
+	hello_events.wants_level_3 = EtwEventEnabled(hello_provider_handle, &event);
+	hello_events.wants_level_5 = EtwEventEnabled(hello_provider_handle, &detail);
+	hello_events.wants_other_keyword = EtwProviderEnabled(hello_provider_handle, 3, 0x100);
+	hello_events.written = (uint32_t)EtwWrite(hello_provider_handle, &event, NULL, 1, &data);
+	hello_events.without_handle = (uint32_t)EtwWrite(0, &event, NULL, 1, &data);
+	hello_events.too_many = (uint32_t)EtwWrite(hello_provider_handle, &event, NULL, 129, &data);
+}
+
 static NTSTATUS NTAPI HelloDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp)
 {
 	PIO_STACK_LOCATION stack = gb_io_get_current_irp_stack_location(irp);
@@ -848,6 +898,18 @@ static NTSTATUS NTAPI HelloDeviceControl(PDEVICE_OBJECT dev_obj, PIRP irp)
 		}
 		irp->IoStatus.Status = st;
 		irp->IoStatus.Information = 0;
+		IoCompleteRequest(irp, IO_NO_INCREMENT);
+		return st;
+	}
+	if (code == IOCTL_GLASSBONE_EVENTS) {
+		NTSTATUS st = !sys_buf || out_len < sizeof(hello_events) ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+
+		if (NT_SUCCESS(st)) {
+			hello_ask_about_events();
+			RtlCopyMemory(sys_buf, &hello_events, sizeof(hello_events));
+		}
+		irp->IoStatus.Status = st;
+		irp->IoStatus.Information = NT_SUCCESS(st) ? sizeof(hello_events) : 0;
 		IoCompleteRequest(irp, IO_NO_INCREMENT);
 		return st;
 	}
@@ -960,6 +1022,7 @@ static void NTAPI HelloUnload(PDRIVER_OBJECT drv_obj)
 	PDEVICE_OBJECT dev_obj = drv_obj->DeviceObject;
 
 	DbgPrint("hello_drv.sys: DriverUnload called!\n");
+	EtwUnregister(hello_provider_handle);
 	if (dev_obj) {
 		struct hello_dev_ext *ext = (struct hello_dev_ext *)dev_obj->DeviceExtension;
 
@@ -1011,6 +1074,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT drv_obj, PUNICODE_STRING reg_path)
 	drv_obj->MajorFunction[IRP_MJ_CLEANUP] = HelloFile;
 	drv_obj->MajorFunction[IRP_MJ_CLOSE] = HelloFile;
 	drv_obj->MajorFunction[IRP_MJ_DEVICE_CONTROL] = HelloDeviceControl;
+	EtwRegister(hello_provider, (PVOID)hello_events_switched, &hello_events, &hello_provider_handle);
 	drv_obj->DriverUnload = HelloUnload;
 
 	DbgPrint("hello_drv.sys: initialized device %wZ (scratch=%p)\n",

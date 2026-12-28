@@ -232,6 +232,54 @@ static void check_wishes(void)
 	trace_control(ETW_STOP_LOGGER, two, sizeof(two), two, sizeof(two), &ret);
 }
 
+/* A driver as provider: samples/hello_drv, when it is loaded */
+struct driver_events {
+	uint32_t calls, control, level, context_is_right;
+	uint64_t any, all;
+	uint32_t wants_level_3, wants_level_5, wants_other_keyword, written, without_handle, too_many;
+};
+
+static int ask_driver(struct driver_events *e)
+{
+	struct gb_device_ioctl req = {
+		.device_name = "\\Device\\GlassboneHello", .ioctl_code = 0x0022201C,
+		.out_ptr = (uint64_t)(uintptr_t)e, .out_len = sizeof(*e),
+	};
+
+	memset(e, 0, sizeof(*e));
+	usleep(100000); /* a worker tells the drivers */
+	return ioctl(g_fd, GLASSBONE_IOC_DEVICE_IOCTL, &req) || req.nt_status || req.bytes_returned != sizeof(*e) ? -1 : 0;
+}
+
+static void check_driver(void)
+{
+	static const uint8_t guid[16] = { 0x91, 0x92, 0x93, 0x94, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+	uint8_t one[WLI_SIZE + 64], two[WLI_SIZE + 64];
+	struct driver_events e;
+	uint32_t a, b, ret = 0, calls;
+
+	if (ask_driver(&e)) {
+		printf("(hello_drv.sys is not loaded: no events of drivers)\n");
+		return;
+	}
+	calls = e.calls;
+	check(!e.wants_level_3 && e.written == 0 && e.without_handle == 0xC0000008U && e.too_many == 0xC000000DU,
+	      "a driver whose events nobody wants");
+	a = start_session("GbDriverOne", one, sizeof(one));
+	b = start_session("GbDriverTwo", two, sizeof(two));
+	check(a && b && enable(guid, a, 1, 4, 0x1, 0) == STATUS_SUCCESS && !ask_driver(&e), "a session switches the driver on");
+	check(e.calls == calls + 1 && e.control == 1 && e.level == 4 && e.any == 1 && !e.all && e.context_is_right,
+	      "the driver's callback hears of it");
+	check(e.wants_level_3 && !e.wants_level_5 && !e.wants_other_keyword && e.written == 0, "it knows which events are wanted");
+	check(enable(guid, b, 1, 5, 0x100, 0) == STATUS_SUCCESS && !ask_driver(&e) && e.calls == calls + 2 && e.level == 5 &&
+	      e.any == 0x101 && e.wants_level_5 && e.wants_other_keyword, "a second session wants more");
+	trace_control(ETW_STOP_LOGGER, two, sizeof(two), two, sizeof(two), &ret);
+	check(!ask_driver(&e) && e.calls == calls + 3 && e.level == 4 && e.any == 1 && e.control == 1 && !e.wants_level_5,
+	      "it has ended, the first one goes on");
+	trace_control(ETW_STOP_LOGGER, one, sizeof(one), one, sizeof(one), &ret);
+	check(!ask_driver(&e) && e.calls == calls + 4 && !e.control && !e.wants_level_3, "nobody is left");
+}
+
 /* The registry's boot-time sessions enable their providers (only where a Windows registry is loaded). */
 static void check_boot_sessions(void)
 {
@@ -930,6 +978,7 @@ int main(void)
 	}
 
 	check_wishes();
+	check_driver();
 	check_boot_sessions();
 	close_handle(event.handle);
 	printf("%d failures\n", g_failures);
