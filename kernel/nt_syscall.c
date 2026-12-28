@@ -262,9 +262,9 @@ static NTSTATUS sys_nt_create_file(struct gb_nt_process *proc, const u64 *a)
 		if (disposition == 0 || disposition == 5)
 			flags |= O_TRUNC;
 
-		filp = filp_open(linux_path, flags, 0644);
+		filp = filp_open(linux_path, flags | O_LARGEFILE, 0644);
 		if (IS_ERR(filp)) {
-			filp = filp_open(linux_path, O_RDONLY, 0);
+			filp = filp_open(linux_path, O_RDONLY | O_LARGEFILE, 0);
 			if (IS_ERR(filp))
 				return STATUS_UNSUCCESSFUL;
 		}

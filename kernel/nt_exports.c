@@ -5615,7 +5615,7 @@ static bool gb_ci_filldir(struct dir_context *ctx, const char *name, int namelen
 
 static bool gb_path_exists_exact(const char *path)
 {
-	struct file *f = filp_open(path, O_RDONLY, 0);
+	struct file *f = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
 
 	if (!IS_ERR(f)) {
 		filp_close(f, NULL);
@@ -5757,11 +5757,11 @@ static struct file *gb_open_nt_file_inner(const char *linux_path, int open_flags
 	struct file *filp;
 	char *ci_path;
 
-	filp = filp_open(linux_path, open_flags, 0644);
+	filp = filp_open(linux_path, open_flags | O_LARGEFILE, 0644);
 	if (!IS_ERR(filp))
 		return filp;
 	if (open_flags != O_RDONLY) {
-		filp = filp_open(linux_path, O_RDONLY, 0);
+		filp = filp_open(linux_path, O_RDONLY | O_LARGEFILE, 0);
 		if (!IS_ERR(filp))
 			return filp;
 	}
@@ -5770,9 +5770,9 @@ static struct file *gb_open_nt_file_inner(const char *linux_path, int open_flags
 	if (!ci_path)
 		return filp;
 	if (gb_resolve_linux_path_ci(linux_path, ci_path, PATH_MAX)) {
-		filp = filp_open(ci_path, open_flags, 0644);
+		filp = filp_open(ci_path, open_flags | O_LARGEFILE, 0644);
 		if (IS_ERR(filp) && open_flags != O_RDONLY)
-			filp = filp_open(ci_path, O_RDONLY, 0);
+			filp = filp_open(ci_path, O_RDONLY | O_LARGEFILE, 0);
 	}
 	kfree(ci_path);
 	return filp;

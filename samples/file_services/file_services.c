@@ -1600,6 +1600,41 @@ static void test_large_transfers(const char *dir)
 }
 
 /* A section cannot be larger than its file unless it is writable: then the file grows. As on Windows 11 */
+/* More than 2 and more than 4 GB. The file takes no room: there is one word in it, at its end. */
+static void test_large_file(const char *dir)
+{
+	const uint32_t access = 0xC0010000U; /* read, write, delete */
+	const uint64_t size = 5ULL << 30, at = size - 4;
+	char path[192], word[4] = { 0 };
+	struct { int64_t allocated, end; uint32_t links; uint8_t doomed, folder, pad[2]; } standard = { 0 };
+	struct iosb io;
+	uint64_t h;
+	uint32_t st;
+
+	snprintf(path, sizeof(path), "%s\\large_file.dat", dir);
+	check(open_as(path, access, 0, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, &h) == STATUS_SUCCESS, "a new file");
+	{
+		const uint64_t args[11] = { h, 0, 0, 0, (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)"last", 4,
+					    (uint64_t)(uintptr_t)&at };
+
+		st = svc_call(svc_lookup("NtWriteFile"), args);
+		check(st == STATUS_SUCCESS && io.info == 4, "write behind 4 GB");
+	}
+	close_handle(h);
+	check(open_as(path, access, 0, FILE_OPEN, FILE_NON_DIRECTORY_FILE | 0x1000U /* gone when closed */, &h) == STATUS_SUCCESS,
+	      "a file of 5 GB can be opened");
+	{
+		const uint64_t query[11] = { h, (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)&standard, sizeof(standard), 5 };
+		const uint64_t args[11] = { h, 0, 0, 0, (uint64_t)(uintptr_t)&io, (uint64_t)(uintptr_t)word, 4,
+					    (uint64_t)(uintptr_t)&at };
+
+		check(svc_call(svc_lookup("NtQueryInformationFile"), query) == STATUS_SUCCESS && (uint64_t)standard.end == size,
+		      "its size");
+		check(svc_call(svc_lookup("NtReadFile"), args) == STATUS_SUCCESS && !memcmp(word, "last", 4), "read its end");
+	}
+	close_handle(h);
+}
+
 static void test_section_sizes(const char *dir)
 {
 	static const uint32_t protections[] = { 0x02, 0x08, 0x20, 0x80, 0x04 }; /* the last one is writable */
@@ -2307,6 +2342,7 @@ int main(void)
 	test_share_modes(dir_nt);
 	test_section_sizes(dir_nt);
 	test_large_transfers(dir_nt);
+	test_large_file(dir_nt);
 	test_file_attributes(dir_nt);
 	test_change_numbers(dir_nt);
 	test_missing_drives();

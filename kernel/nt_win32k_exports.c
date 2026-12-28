@@ -1039,10 +1039,10 @@ static void *gb_load_real_apiset_schema(void)
 		return NULL;
 
 	snprintf(path, PATH_MAX, "%s/System32/apisetschema.dll", sysroot);
-	filp = filp_open(path, O_RDONLY, 0);
+	filp = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
 	if (IS_ERR(filp)) {
 		snprintf(path, PATH_MAX, "%s/system32/apisetschema.dll", sysroot);
-		filp = filp_open(path, O_RDONLY, 0);
+		filp = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
 	}
 	kfree(path);
 	if (IS_ERR(filp))

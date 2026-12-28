@@ -748,7 +748,7 @@ static int gb_file_copy_up_if_needed(const char *src_path, char *dst_path)
 		return 0;
 	}
 
-	src = filp_open(src_path, O_RDONLY, 0);
+	src = filp_open(src_path, O_RDONLY | O_LARGEFILE, 0);
 	if (IS_ERR(src)) {
 		rc = PTR_ERR(src);
 		mutex_unlock(&gb_file_copyup_lock);
@@ -776,7 +776,7 @@ static int gb_file_copy_up_if_needed(const char *src_path, char *dst_path)
 	}
 
 	gb_file_ensure_parent_dirs(dst_path);
-	dst = filp_open(dst_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+	dst = filp_open(dst_path, O_WRONLY | O_CREAT | O_EXCL | O_LARGEFILE, 0644);
 	if (IS_ERR(dst)) {
 		rc = PTR_ERR(dst);
 		filp_close(src, NULL);
@@ -4244,7 +4244,7 @@ device_fail:
 						(void)gb_file_copy_up_if_needed(resolved, ov_path);
 					}
 				}
-				filp = filp_open(ov_path, ov_flags, 0644);
+				filp = filp_open(ov_path, ov_flags | O_LARGEFILE, 0644);
 				if (!IS_ERR(filp))
 					strscpy(resolved, ov_path, PATH_MAX);
 			}
@@ -4252,7 +4252,7 @@ device_fail:
 		}
 
 		if (!filp || IS_ERR(filp))
-			filp = filp_open(resolved, oflags, 0644);
+			filp = filp_open(resolved, oflags | O_LARGEFILE, 0644);
 		if (IS_ERR(filp) && PTR_ERR(filp) == -EROFS && oflags != O_RDONLY) {
 			char *ov_path = kmalloc(PATH_MAX, GFP_KERNEL);
 
@@ -4268,7 +4268,7 @@ device_fail:
 					else
 						(void)gb_file_copy_up_if_needed(resolved, ov_path);
 				}
-				filp = filp_open(ov_path, ov_flags, 0644);
+				filp = filp_open(ov_path, ov_flags | O_LARGEFILE, 0644);
 				if (!IS_ERR(filp))
 					strscpy(resolved, ov_path, PATH_MAX);
 			}
@@ -4280,7 +4280,7 @@ device_fail:
 		 */
 		if (IS_ERR(filp) && create_disp == GB_FILE_OPEN && want_write &&
 		    PTR_ERR(filp) != -EROFS && (desired_access & 0x40000006U) == 0)
-			filp = filp_open(resolved, O_RDONLY, 0);
+			filp = filp_open(resolved, O_RDONLY | O_LARGEFILE, 0);
 		if (IS_ERR(filp)) {
 			long err = PTR_ERR(filp);
 
@@ -4754,7 +4754,7 @@ static bool gb_file_reopen_overlay_rw(struct gb_file *f)
 		kfree(ov_path);
 		return false;
 	}
-	new_filp = filp_open(ov_path, O_RDWR, 0644);
+	new_filp = filp_open(ov_path, O_RDWR | O_LARGEFILE, 0644);
 	if (IS_ERR(new_filp)) {
 		kfree(ov_path);
 		return false;

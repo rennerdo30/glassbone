@@ -84,7 +84,7 @@ void gb_nls_load(const char *windows_dir)
 	if (nls)
 		goto out;
 	path = kasprintf(GFP_KERNEL, "%s/" NLS_FILE, windows_dir);
-	f = path ? filp_open(path, O_RDONLY, 0) : ERR_PTR(-ENOMEM);
+	f = path ? filp_open(path, O_RDONLY | O_LARGEFILE, 0) : ERR_PTR(-ENOMEM);
 	kfree(path);
 	if (IS_ERR(f)) {
 		pr_warn("glassbone[nls]: no case table in %s (%ld), only A to Z have two cases\n",

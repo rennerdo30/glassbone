@@ -2704,7 +2704,7 @@ int gb_host_load_apiset_schema(const char *system_root)
 
 	for (i = 0; i < ARRAY_SIZE(rels); i++) {
 		snprintf(path, 640, "%s/%s", system_root, rels[i]);
-		filp = filp_open(path, O_RDONLY, 0);
+		filp = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
 		if (!IS_ERR(filp))
 			break;
 		filp = NULL;
