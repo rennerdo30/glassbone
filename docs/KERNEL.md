@@ -211,6 +211,15 @@ of the device's interfaces and its registry key come from it.
   `samples/monitor_names` tests the names inside a session.
 - Not done: programs cannot open such a device by its path yet (error 2).
 
+### Functions for drivers
+
+`ntoskrnl.exe` and `hal.dll` are one set of about 1,700 functions. They are in files by topic, each with a table of its own at the end:
+`nt_ex_pool.c`, `nt_ex_lock.c`, `nt_ke_time.c`, `nt_ke_wait.c`, `nt_ke_cpu.c`, `nt_mm_driver.c`, `nt_ps_driver.c`, `nt_ob_driver.c`,
+`nt_se_driver.c`, `nt_io_irp.c`, `nt_io_pnp.c`, `nt_zw_driver.c`, `nt_callbacks.c`, `nt_rtl_text.c`, `nt_rtl_data.c`, `nt_feature.c`,
+`nt_fsrtl.c`, and those of the subsystems. `nt_exports.c` puts all tables into one index by name. The module does not start when two
+files offer the same function. What these files share is in `nt_exports_internal.h`. Each topic cleans up what a driver leaves behind
+(`gb_..._forget`), and `nt_exports.c` has the order of start and end.
+
 ### Services for drivers
 
 - A driver calls a service as `ZwXxx`. That is the same function that serves the programs (`nt_zw.c`, one list of names), called with the
