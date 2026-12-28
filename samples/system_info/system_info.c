@@ -239,7 +239,7 @@ static int read_proc_cpuinfo_id(int *family, int *model, int *stepping)
 
 static void test_unimplemented_classes(void)
 {
-	static const uint32_t bad_classes[] = { 4U, 0x4aU, 0x7FFFU, 0xFFFFFFFFU };
+	static const uint32_t bad_classes[] = { 0x4aU, 1000U, 0x7FFFU, 0xFFFFFFFFU };
 	uint8_t buf[128];
 
 	for (size_t i = 0; i < sizeof(bad_classes) / sizeof(bad_classes[0]); i++) {
@@ -1089,6 +1089,32 @@ static void test_round14_sysinfo_classes(void)
 	      "SpeculationControl(0xc9): len>=8 writes 8 bytes and preserves tail");
 }
 
+/* Classes 28 (clock), 7 (devices), and some that Windows 11 refuses whatever the caller asks for */
+static void test_clock_and_refusals(void)
+{
+	static const struct { uint32_t class; uint32_t status; } refused[] = {
+		{ 4, 0xC0000002 }, { 13, 0xC0000002 }, { 6, 0xC00000BB }, { 95, 0xC00000BB }, { 72, 0xC000000D }, { 181, 0xC000000D },
+	};
+	uint32_t v[12], need = 0;
+	int32_t st;
+
+	memset(v, 0x55, sizeof(v));
+	st = qsi(28, v, 12, &need);
+	CHECK(st == STATUS_SUCCESS && need == 12 && v[0] == 156250 && v[1] == 156250 && (v[2] & 0xff) == 1, "the clock in ticks");
+	memset(v, 0x55, sizeof(v));
+	st = qsi(28, v, 24, &need);
+	CHECK(st == STATUS_SUCCESS && need == 24 && v[0] == 10000000 && !v[1] && v[2] == 10000000 && !v[3] && (v[4] & 0xff) == 1,
+	      "and exactly");
+	CHECK(qsi(28, v, 40, &need) == STATUS_INFO_LENGTH_MISMATCH && need == 12, "no other size");
+	CHECK(qsi(28, v, 0, &need) == STATUS_INFO_LENGTH_MISMATCH && need == 12, "nor none");
+	st = qsi(7, v, 24, &need);
+	CHECK(st == STATUS_SUCCESS && need == 24 && v[0] > 0, "there is a disk");
+	for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+		CHECK((uint32_t)qsi(refused[i].class, NULL, 0, &need) == refused[i].status, "refused without a buffer");
+		CHECK((uint32_t)qsi(refused[i].class, v, sizeof(v), &need) == refused[i].status, "and with one");
+	}
+}
+
 int main(void)
 {
 	struct abi_basic basic;
@@ -1122,6 +1148,7 @@ int main(void)
 	test_round10_sysinfo_classes();
 	test_round11_sysinfo_classes();
 	test_round14_sysinfo_classes();
+	test_clock_and_refusals();
 
 	close(g_fd);
 	printf("system_info: %d passed, %d failed\n", g_pass, g_fail);

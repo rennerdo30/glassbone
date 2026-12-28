@@ -445,11 +445,36 @@ static void gb_sysinfo_snapshot_time_zone(struct gb_sysinfo_time_zone *out)
 	gb_ob_close_handle(key);
 }
 
+#define GB_TICK_100NS 156250U    /* as KeQueryTimeIncrement */
+#define GB_CLOCK_HZ   10000000U  /* of the performance counter */
+
+/*
+ * What Windows 11 answers whatever the caller asks for: classes that never were or are no more, and those that only
+ * NtQuerySystemInformationEx takes. Without such an answer the class is not known here.
+ */
+static NTSTATUS gb_sysinfo_refusal(u32 info_class)
+{
+	switch (info_class) {
+	case 4: case 10: case 13: case 14: case 15: case 19: case 25: case 29: case 96:
+		return STATUS_NOT_IMPLEMENTED;
+	case 6: case 69: case 95: case 232: case 236: case 237:
+		return STATUS_NOT_SUPPORTED;
+	case 72: case 160: case 178: case 181: case 230:
+		return STATUS_INVALID_PARAMETER;
+	default:
+		return STATUS_SUCCESS;
+	}
+}
+
 bool gb_sysinfo_handles_class(u32 info_class)
 {
+	if (gb_sysinfo_refusal(info_class))
+		return true;
 	switch (info_class) {
 	case GB_SYSINFO_BASIC:
 	case GB_SYSINFO_TIME_OF_DAY:
+	case GB_SYSINFO_DEVICES:
+	case GB_SYSINFO_TIME_ADJUSTMENT:
 	case GB_SYSINFO_REGISTRY_QUOTA:
 	case GB_SYSINFO_RANGE_START:
 	case GB_SYSINFO_COMPLUS_PACKAGE:
@@ -757,7 +782,29 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 					const struct gb_sysinfo_dst *dst,
 					u32 len)
 {
+	const NTSTATUS refusal = gb_sysinfo_refusal(info_class);
+
+	if (refusal)
+		return refusal;
 	switch (info_class) {
+	case GB_SYSINFO_DEVICES: {
+		const struct { u32 disks, floppies, cdroms, tapes, serial_ports, parallel_ports; } devices = { .disks = 1 };
+
+		if (len != sizeof(devices))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(devices));
+		return gb_sysinfo_complete_copy(dst, &devices, sizeof(devices));
+	}
+	case GB_SYSINFO_TIME_ADJUSTMENT: {
+		/* Linux keeps the clock right, so it goes on by a whole tick with every tick. */
+		const struct { u32 adjustment, increment, disabled; } ticks = { GB_TICK_100NS, GB_TICK_100NS, 1 };
+		const struct { u64 adjustment, increment; u32 disabled, pad; } exact = { GB_CLOCK_HZ, GB_CLOCK_HZ, 1, 0 };
+
+		if (len == sizeof(exact))
+			return gb_sysinfo_complete_copy(dst, &exact, sizeof(exact));
+		if (len != sizeof(ticks))
+			return gb_sysinfo_complete_mismatch(dst, sizeof(ticks));
+		return gb_sysinfo_complete_copy(dst, &ticks, sizeof(ticks));
+	}
 	case GB_SYSINFO_TIME_OF_DAY: {
 		struct {
 			u64 boot_time, current_time, time_zone_bias;
