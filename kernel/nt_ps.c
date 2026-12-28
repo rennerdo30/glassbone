@@ -2612,8 +2612,23 @@ void gb_ps_window_thread_ended(PETHREAD thread)
 {
 	struct gb_ps_object *obj = container_of((u8 *)thread, struct gb_ps_object, body[0]);
 
-	if (xchg(&obj->window_counted, false))
-		atomic_dec(&obj->process->window_threads);
+	if (xchg(&obj->window_counted, false) && atomic_dec_and_test(&obj->process->window_threads))
+		gb_w32_window_threads_gone((PEPROCESS)obj->process->body);
+}
+
+/* For the kernel log: the threads that win32k has yet to clean up, and whether they still run */
+void gb_ps_report_window_threads(PEPROCESS process)
+{
+	const struct gb_ps_object *obj;
+	unsigned long flags;
+	int bkt;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	hash_for_each(gb_ps_by_body, bkt, obj, by_body)
+		if (!obj->is_process && obj->process && (PEPROCESS)obj->process->body == process && READ_ONCE(obj->window_counted))
+			pr_warn("glassbone:   window thread %u %s\n", (u32)(uintptr_t)gb_ps_thread_id((PETHREAD)obj->body),
+				obj->pid_hashed ? "still runs" : "has ended");
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
 }
 
 int gb_ps_window_threads(PEPROCESS process)

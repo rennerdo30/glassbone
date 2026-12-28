@@ -54,6 +54,7 @@ void gb_w32_teardown_current_process(void);
 bool gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm,
 			bool process_dead);
 void gb_w32_wait_process_exit(PEPROCESS process);
+void gb_w32_window_threads_gone(PEPROCESS process);
 void gb_w32_callback_undelivered(u64 token);
 void gb_w32_register_kernel_exports(void *set_fn);
 void gb_fast_res_release_for_task(struct task_struct *task);

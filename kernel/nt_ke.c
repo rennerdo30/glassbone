@@ -334,13 +334,15 @@ void gb_ke_begin_unload(void)
 
 /*
  * A driver's worker that is attached to a program of a session that is gone. dxgkrnl waits like this until a thread of
- * csrss.exe has switched the display. On a PC csrss.exe ends with the system.
+ * csrss.exe has switched the display. On a PC csrss.exe ends with the system. A thread that a driver made in the program
+ * itself is something else: it waits for work, and would ask again at once.
  */
 static bool ke_nobody_answers(PETHREAD thread)
 {
 	PEPROCESS process = thread && (current->flags & PF_KTHREAD) ? gb_ps_thread_apc_process(thread) : NULL;
 
-	return process && process != gb_ps_system_process() && gb_w32_session_is_silent(gb_ps_process_session_id(process));
+	return process && process != gb_ps_system_process() && process != gb_ps_thread_process(thread) &&
+	       gb_w32_session_is_silent(gb_ps_process_session_id(process));
 }
 
 void gb_ke_look_again(void)

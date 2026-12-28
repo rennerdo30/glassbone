@@ -1563,6 +1563,7 @@ struct gb_w32_exit {
 	struct mm_struct *mm;   /* the cleanup reads and writes the TEB */
 	bool process_dead;
 	bool done;              /* the thread's part */
+	bool gave_up;           /* the last window thread of the process brings it back */
 	bool session_ends;      /* a thread of a csrss that ends as a whole */
 };
 
@@ -1861,6 +1862,42 @@ static void gb_w32_report_calls(PEPROCESS process)
 	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
 }
 
+/* The last thread of the process that win32k had data of: a clean-up that has given up goes on. */
+void gb_w32_window_threads_gone(PEPROCESS process)
+{
+	struct gb_w32_exit *x;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_w32_exit_lock, flags);
+	list_for_each_entry(x, &gb_w32_exits, node) {
+		if (x->process != process || !x->gave_up || !gb_w32_exit_queue)
+			continue;
+		x->gave_up = false;
+		x->done = false; /* nobody else may finish it now */
+		queue_work(gb_w32_exit_queue, &x->work);
+		break;
+	}
+	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
+}
+
+/* The caller's own entry may be gone already: another one of the process does as well. */
+static void gb_w32_exit_give_up(PEPROCESS process)
+{
+	struct gb_w32_exit *x;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_w32_exit_lock, flags);
+	list_for_each_entry(x, &gb_w32_exits, node) {
+		if (x->process == process && x->done) {
+			x->gave_up = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
+	if (!gb_ps_window_threads(process)) /* gone meanwhile */
+		gb_w32_window_threads_gone(process);
+}
+
 /* The calls of dead threads end by themselves or were thrown away: wait for them. */
 static bool gb_w32_exit_is_last(struct gb_w32_exit *x, PEPROCESS process, struct list_head *finished)
 {
@@ -1880,7 +1917,9 @@ static bool gb_w32_exit_is_last(struct gb_w32_exit *x, PEPROCESS process, struct
 	if (state == GB_W32_EXIT_CALLS && !gb_ke_is_unloading()) {
 		pr_warn("glassbone: win32k keeps the data of process %u: %d window threads left\n",
 			(u32)(uintptr_t)gb_ps_process_id(process), gb_ps_window_threads(process));
+		gb_ps_report_window_threads(process);
 		gb_w32_report_calls(process);
+		gb_w32_exit_give_up(process);
 	}
 	return state == GB_W32_EXIT_LAST;
 }
