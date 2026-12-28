@@ -86,6 +86,7 @@
 #include "nt_topology.h"
 #include "nt_win32k_exports.h"
 #include "nt_wow64.h"
+#include "nt_wmi.h"
 #include "pe_loader.h"
 #include "win_fpu.h"
 #include "driver_host.h"
@@ -11817,8 +11818,7 @@ static NTSTATUS NTAPI nt_IoWMIRegistrationControl(PDEVICE_OBJECT dev_obj, ULONG 
 
 static NTSTATUS NTAPI nt_IoWMIWriteEvent(PVOID wnode_event_item)
 {
-	nt_ExFreePool(wnode_event_item);
-	return STATUS_SUCCESS;
+	return gb_wmi_write_event(wnode_event_item);
 }
 
 static ULONG NTAPI nt_IoWMIDeviceObjectToProviderId(PDEVICE_OBJECT dev_obj)

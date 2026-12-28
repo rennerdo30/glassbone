@@ -32,9 +32,14 @@ IMPORT NTSTATUS NTAPI IoCsqInitialize(struct queue *queue, PVOID insert, PVOID r
 				      PVOID canceled);
 IMPORT void NTAPI IoCsqInsertIrp(struct queue *queue, PIRP irp, PVOID ticket);
 IMPORT PIRP NTAPI IoCsqRemoveNextIrp(struct queue *queue, PVOID context);
+IMPORT PVOID NTAPI ExAllocatePoolWithTag(ULONG type, SIZE_T bytes, ULONG tag);
+IMPORT NTSTATUS NTAPI IoWMIWriteEvent(PVOID event);
 
 #define FILE_DEVICE_UNKNOWN 0x22U
 #define NO_MORE_ENTRIES     ((NTSTATUS)0x8000001AL)
+#define NON_PAGED_NX        512U
+#define TAG                 0x7065654BU
+#define FLAGS_EVENT         0x0000000AU /* WNODE_FLAG_SINGLE_INSTANCE | WNODE_FLAG_EVENT_ITEM */
 
 static const WCHAR device_name[] = L"\\Device\\GlassboneKeeper";
 static struct queue queue;
@@ -147,6 +152,32 @@ static NTSTATUS invert(PIRP irp)
 	return over(irp, STATUS_SUCCESS, 0); /* no length: the program sees the change all the same */
 }
 
+/* WNODE_SINGLE_INSTANCE with a number as data */
+struct event {
+	ULONG bytes, provider, version, linkage;
+	ULONGLONG time;
+	unsigned char guid[16];
+	ULONG client, flags;
+	ULONG value;
+};
+
+static NTSTATUS announce(PIRP irp)
+{
+	const struct keeper_event *in = irp->AssociatedIrp.SystemBuffer;
+	struct event *e;
+	size_t i;
+
+	if (place(irp)->Parameters.DeviceIoControl.InputBufferLength < sizeof(*in))
+		return over(irp, STATUS_INVALID_PARAMETER, 0);
+	e = ExAllocatePoolWithTag(NON_PAGED_NX, sizeof(*e), TAG);
+	if (!e)
+		return over(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
+	*e = (struct event){ .bytes = offsetof(struct event, value) + sizeof(e->value), .flags = FLAGS_EVENT, .value = in->value };
+	for (i = 0; i < sizeof(e->guid); i++)
+		e->guid[i] = in->guid[i];
+	return over(irp, IoWMIWriteEvent(e), 0); /* the memory is not ours any more */
+}
+
 static NTSTATUS NTAPI control(PDEVICE_OBJECT device, PIRP irp)
 {
 	ULONG *buffer = irp->AssociatedIrp.SystemBuffer;
@@ -160,6 +191,8 @@ static NTSTATUS NTAPI control(PDEVICE_OBJECT device, PIRP irp)
 		return answer(irp);
 	case KEEPER_INVERT:
 		return invert(irp);
+	case KEEPER_ANNOUNCE:
+		return announce(irp);
 	case KEEPER_COUNT:
 		if (place(irp)->Parameters.DeviceIoControl.OutputBufferLength < sizeof(*buffer))
 			break;

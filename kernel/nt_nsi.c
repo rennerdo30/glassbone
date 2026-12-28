@@ -12,15 +12,17 @@
  * the service "nsi", and the service registers here. It gets one call for each entry that came, went or
  * changed, and passes it on.
  *
- * An echo request is an entry that a program adds to a table (nt_icmp.c).
+ * An echo request is an entry that a program adds to a table (nt_icmp.c). Some settings of a card are only for
+ * Windows' own services: which network it leads to, whether that is a private one, whether the internet is there.
  *
- * Not done: changes to the network, neighbours, open connections, and the smaller structures of 32-bit
- * programs.
+ * Not done: changes to the network of Linux, open connections, and the smaller structures of 32-bit programs.
  */
+#include <linux/in.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 #include <net/flow.h>
@@ -61,6 +63,7 @@
 #define MEDIUM_LOOPBACK        17U
 #define PHYSICAL_ETHERNET      14U
 #define OPERATION_NO_MEDIUM    2U
+#define OPERATION_DORMANT      5U
 #define DUPLEX_FULL            2U
 #define CARD_IS_HARDWARE       0x21U
 #define ORIGIN_MANUAL          1U
@@ -155,7 +158,7 @@ struct ip_card_rw {
 	u8 unknown3[2];
 	u8 managed, other_settings;
 	u32 unknown4;
-	u32 always;
+	u32 category; /* public, private, or that of a domain */
 	u32 router_discovery;
 	u32 unknown5;
 	u32 metric;
@@ -172,11 +175,14 @@ struct ip_card_rw {
 	u32 unknown10;
 	u32 unknown11[5];
 	u32 unknown12;
-	u32 unknown13[5];
-	u32 always2;
+	u32 signature_kind;
+	GUID signature; /* of the network that the card leads to */
+	u32 internet;
 	u32 unknown14;
 	u32 unknown15;
-	u32 unknown16;
+	u8 unknown16;
+	u8 restrictions;
+	u8 unknown16b[2];
 	u32 unknown17;
 	u32 unknown18;
 	u32 unknown19;
@@ -196,6 +202,35 @@ struct ip_card_static {
 	u64 hardware;
 	u64 unknown4;
 };
+
+/* ip table 18: what went through a card. The key can name a part of it, but there are none here. */
+struct traffic_key {
+	u64 card, part;
+};
+struct traffic {
+	u64 operation;
+	u64 in_octets, out_octets, in_packets, out_packets;
+	u64 rest[7];
+};
+
+/* ip tables 11 and 20: a machine on the same network. The second one asks the network. */
+struct neighbour_key {
+	u64 card, part;
+	u8 address[GB_NET_ADDRESS_MAX];
+};
+struct neighbour_dynamic {
+	u32 known;
+	u32 reachable_ms; /* since then */
+	u8 router, unreachable;
+	u16 mac_length;
+	u32 in_list;
+};
+#define NEIGHBOUR4_KEY_SIZE   24U
+#define NEIGHBOUR_MANY        1U /* the last part of a row: multicast */
+#define NEIGHBOUR_ONE4        5U
+#define NEIGHBOUR_ONE6        11U
+#define MAC_LENGTH            6U
+#define MS_PER_CENTISECOND    10U
 
 /* ip table 10: an address of a card */
 struct address4_key {
@@ -298,7 +333,7 @@ struct row {
 };
 
 /* Which list of the network a table shows */
-enum source { NOTHING, CARDS, ADDRESSES, ROUTES, SOCKETS };
+enum source { NOTHING, CARDS, ADDRESSES, ROUTES, NEIGHBOURS, SOCKETS };
 
 struct table {
 	u8 module;
@@ -469,6 +504,46 @@ static void fill_index(const struct table *table, const struct gb_net_info *info
 }
 
 /* The settings that Linux does not have are those of a new installation of Windows. */
+/* What services keep with a card, for each protocol on its own */
+#define NOT_KNOWN 0xffffffffU
+struct card_settings {
+	struct list_head node;
+	u64 card;
+	bool v6;
+	u32 category, signature_kind, internet;
+	GUID signature;
+	u8 restrictions;
+};
+static DEFINE_MUTEX(settings_lock);
+static LIST_HEAD(all_settings);
+
+/* settings_lock held */
+static struct card_settings *find_settings(u64 card, bool v6)
+{
+	struct card_settings *s;
+
+	list_for_each_entry(s, &all_settings, node)
+		if (s->card == card && s->v6 == v6)
+			return s;
+	return NULL;
+}
+
+static void fill_settings(struct ip_card_rw *rw, u64 card, bool v6)
+{
+	const struct card_settings *s;
+
+	mutex_lock(&settings_lock);
+	s = find_settings(card, v6);
+	rw->category = s ? s->category : NOT_KNOWN;
+	rw->internet = s ? s->internet : NOT_KNOWN;
+	if (s) {
+		rw->signature_kind = s->signature_kind;
+		rw->signature = s->signature;
+		rw->restrictions = s->restrictions;
+	}
+	mutex_unlock(&settings_lock);
+}
+
 static void fill_ip_card(const struct table *table, const struct gb_net_info *info, u32 entry, struct row *row)
 {
 	const struct gb_net_card *card = &info->cards[entry];
@@ -481,7 +556,6 @@ static void fill_ip_card(const struct table *table, const struct gb_net_info *in
 	rw->watch_neighbours = !card->loopback;
 	rw->automatic_metric = 1;
 	rw->managed = rw->other_settings = !table->v6;
-	rw->always = 0xffffffffU;
 	rw->router_discovery = table->v6 ? 1 : 2; /* enabled; controlled by DHCP */
 	rw->metric = card->loopback ? METRIC_LOOPBACK : METRIC_ETHERNET;
 	rw->reachable_ms = 30000;
@@ -500,10 +574,10 @@ static void fill_ip_card(const struct table *table, const struct gb_net_info *in
 	rw->unknown9 = 1800;
 	rw->unknown10 = 1;
 	rw->unknown12 = 3;
-	rw->always2 = 0xffffffffU;
 	rw->unknown15 = 1000;
 	rw->unknown17 = 1;
 	rw->unknown19 = 1;
+	fill_settings(rw, card_luid(card), table->v6);
 	dynamic->index = card->index;
 	dynamic->compartment = COMPARTMENT;
 	dynamic->reachable_ms = 30000;
@@ -512,6 +586,62 @@ static void fill_ip_card(const struct table *table, const struct gb_net_info *in
 	fixed->unknown = 1;
 	fixed->type = card_type(card);
 	fixed->hardware = card->loopback ? 0 : card_luid(card);
+}
+
+static void fill_traffic(const struct table *table, const struct gb_net_info *info, u32 entry, struct row *row)
+{
+	const struct gb_net_card *card = &info->cards[entry];
+	struct traffic_key *key = (struct traffic_key *)row->part[KEY];
+	struct traffic *t = (struct traffic *)row->part[DYNAMIC];
+
+	key->card = key->part = card_luid(card);
+	t->operation = card_works(card) ? STATUS_UP : OPERATION_DORMANT;
+	if (table->v6) {
+		t->in_octets = card->in_octets6;
+		t->out_octets = card->out_octets6;
+		t->in_packets = card->in_packets6;
+		t->out_packets = card->out_packets6;
+	} else {
+		t->in_octets = card->in_octets - min(card->in_octets, card->in_octets6);
+		t->out_octets = card->out_octets - min(card->out_octets, card->out_octets6);
+		t->in_packets = card->in_packets - min(card->in_packets, card->in_packets6);
+		t->out_packets = card->out_packets - min(card->out_packets, card->out_packets6);
+	}
+}
+
+/* ip table 24: signs of the internet that the network code itself has seen. It does not look for any. */
+static void fill_signs(const struct table *table, const struct gb_net_info *info, u32 entry, struct row *row)
+{
+	*(u64 *)row->part[KEY] = card_luid(&info->cards[entry]);
+}
+
+static bool is_multicast(bool v6, const u8 *address)
+{
+	return v6 ? address[0] == 0xff : ipv4_is_multicast(*(const __be32 *)address);
+}
+
+static void fill_found(struct row *row, const struct gb_net_neighbour *n)
+{
+	struct neighbour_dynamic *d = (struct neighbour_dynamic *)row->part[DYNAMIC];
+
+	memcpy(row->part[RW], n->mac, sizeof(n->mac));
+	d->known = n->known;
+	d->reachable_ms = n->known == GB_NET_FIXED ? 0 : n->confirmed * MS_PER_CENTISECOND;
+	d->router = n->router;
+	d->unreachable = n->known == GB_NET_UNREACHABLE;
+	d->mac_length = n->mac_length;
+}
+
+static void fill_neighbour(const struct table *table, const struct gb_net_info *info, u32 entry, struct row *row)
+{
+	const struct gb_net_neighbour *n = &info->neighbours[entry];
+	struct neighbour_key *key = (struct neighbour_key *)row->part[KEY];
+
+	key->card = key->part = card_luid(&info->cards[n->card]);
+	memcpy(key->address, n->address, n->v6 ? 16 : 4);
+	fill_found(row, n);
+	((struct neighbour_dynamic *)row->part[DYNAMIC])->in_list = 1;
+	*(u32 *)row->part[STATIC] = is_multicast(n->v6, n->address) ? NEIGHBOUR_MANY : n->v6 ? NEIGHBOUR_ONE6 : NEIGHBOUR_ONE4;
 }
 
 static void fill_address(const struct table *table, const struct gb_net_info *info, u32 entry, struct row *row)
@@ -541,11 +671,6 @@ static void fill_address(const struct table *table, const struct gb_net_info *in
 	dynamic->scope = address->link_local && table->v6 ? card->index : 0;
 	dynamic->state = address->tentative ? DAD_TENTATIVE : DAD_PREFERRED;
 	*(u64 *)row->part[STATIC] = now - (u64)address->age * TICKS_PER_CENTISECOND;
-}
-
-static bool is_multicast(const struct gb_net_route *route)
-{
-	return route->v6 ? route->destination[0] == 0xff : ipv4_is_multicast(*(const __be32 *)route->destination);
 }
 
 static void fill_route(const struct table *table, const struct gb_net_info *info, u32 entry, struct row *row)
@@ -590,7 +715,7 @@ static void fill_route(const struct table *table, const struct gb_net_info *info
 	rw->immortal = !route->on_link;
 	rw->unknown[0] = rw->unknown[1] = 1;
 	rw->unknown[2] = route->on_link;
-	fixed->origin = is_multicast(route) ? ROUTE_WELL_KNOWN : table->v6 && route->automatic ? ROUTE_ROUTER : ROUTE_MANUAL;
+	fixed->origin = is_multicast(route->v6, route->destination) ? ROUTE_WELL_KNOWN : table->v6 && route->automatic ? ROUTE_ROUTER : ROUTE_MANUAL;
 	fixed->index = card->index;
 }
 
@@ -670,6 +795,9 @@ static const struct module_id any_module = {
 };
 
 #define TABLE_ECHOES          4U /* of IPv4 and IPv6 */
+#define TABLE_IP_CARDS        7U
+#define ACTION_CHANGE         0U
+#define ACTION_EXACTLY        0U /* the entry with this key, not the first or the next one */
 #define ACTION_ADD            6U
 #define ACTION_REMOVE         7U
 #define TABLE_CONNECTIONS_ALL 3U /* with the listeners */
@@ -687,6 +815,12 @@ static const struct table tables[] = {
 	{ IPV4, 16, false, ROUTES, { sizeof(struct route4_key), sizeof(struct route_rw), sizeof(struct route4_dynamic), sizeof(struct route_static) }, fill_route },
 	{ IPV6, 16, true, ROUTES, { sizeof(struct route6_key), sizeof(struct route_rw), sizeof(struct route6_dynamic), sizeof(struct route_static) }, fill_route },
 	{ IPV6, 33, true, CARDS, { 8, 0, ANNOUNCED_SERVERS_SIZE, 0 }, fill_announced_servers },
+	{ IPV4, 11, false, NEIGHBOURS, { NEIGHBOUR4_KEY_SIZE, GB_NET_MAC_MAX, sizeof(struct neighbour_dynamic), 4 }, fill_neighbour },
+	{ IPV6, 11, true, NEIGHBOURS, { sizeof(struct neighbour_key), GB_NET_MAC_MAX, sizeof(struct neighbour_dynamic), 4 }, fill_neighbour },
+	{ IPV4, 18, false, CARDS, { sizeof(struct traffic_key), 0, sizeof(struct traffic), 0 }, fill_traffic },
+	{ IPV6, 18, true, CARDS, { sizeof(struct traffic_key), 0, sizeof(struct traffic), 0 }, fill_traffic },
+	{ IPV4, 24, false, CARDS, { 8, 0, 1, 0 }, fill_signs },
+	{ IPV6, 24, true, CARDS, { 8, 0, 1, 0 }, fill_signs },
 	{ UDP, 1, false, SOCKETS, { GB_AFD_INET_BYTES, 0, sizeof(struct port_dynamic), sizeof(struct port_static) }, fill_port },
 	{ TCP, TABLE_CONNECTIONS_ALL, false, SOCKETS, { sizeof(struct connection_key), 0, sizeof(struct connection_dynamic), sizeof(struct connection_static) }, fill_connection },
 	{ TCP, TABLE_CONNECTIONS, false, SOCKETS, { sizeof(struct connection_key), 0, sizeof(struct connection_dynamic), sizeof(struct connection_static) }, fill_connection },
@@ -696,8 +830,7 @@ static const struct table tables[] = {
 	{ IPV6, 8, true, NOTHING, { 24, 0, 0, 0 } },
 	{ IPV4, 9, false, NOTHING, { 16, 0, 12, 4 } },
 	{ IPV6, 9, true, NOTHING, { 24, 0, 12, 4 } },
-	{ IPV4, 11, false, NOTHING, { 24, 32, 16, 4 } },
-	{ IPV6, 11, true, NOTHING, { 32, 32, 16, 4 } },
+	{ NDIS, 14, false, NOTHING, { 8, 0, 0, 0 } }, /* which card is above which: there are no filters */
 };
 
 /*
@@ -788,10 +921,11 @@ static const struct {
 	u32 lists;
 } watched[] = {
 	{ NDIS, 0, GB_NET_CARDS }, { NDIS, 1, GB_NET_CARDS }, { NDIS, 6, 0 }, { NDIS, 7, 0 }, { NDIS, 17, 0 },
-	{ IPV4, 4, 0 }, { IPV4, 7, GB_NET_CARDS }, { IPV4, 10, GB_NET_ADDRESSES }, { IPV4, 11, 0 },
-	{ IPV4, 16, GB_NET_ROUTES }, { IPV4, 23, 0 },
-	{ IPV6, 4, 0 }, { IPV6, 7, GB_NET_CARDS }, { IPV6, 10, GB_NET_ADDRESSES }, { IPV6, 11, 0 }, { IPV6, 13, 0 },
-	{ IPV6, 16, GB_NET_ROUTES }, { IPV6, 17, 0 }, { IPV6, 23, 0 }, { IPV6, 33, 0 },
+	{ IPV4, 4, 0 }, { IPV4, 7, GB_NET_CARDS }, { IPV4, 10, GB_NET_ADDRESSES }, { IPV4, 11, GB_NET_NEIGHBOURS },
+	{ IPV4, 16, GB_NET_ROUTES }, { IPV4, 23, 0 }, { IPV4, 26, 0 }, { IPV4, 36, 0 },
+	{ IPV6, 4, 0 }, { IPV6, 7, GB_NET_CARDS }, { IPV6, 10, GB_NET_ADDRESSES }, { IPV6, 11, GB_NET_NEIGHBOURS }, { IPV6, 13, 0 },
+	{ IPV6, 16, GB_NET_ROUTES }, { IPV6, 17, 0 }, { IPV6, 23, 0 }, { IPV6, 26, 0 }, { IPV6, 33, 0 }, { IPV6, 36, 0 },
+	{ TCP, 32, 0 },
 };
 
 /* A table that the service "nsi" wants to hear about */
@@ -812,7 +946,7 @@ static bool listening;
 /* What the caller wants from which rows */
 static u32 lists_for(enum source source)
 {
-	return source == ADDRESSES ? GB_NET_ADDRESSES : source == ROUTES ? GB_NET_ROUTES : 0;
+	return source == ADDRESSES ? GB_NET_ADDRESSES : source == ROUTES ? GB_NET_ROUTES : source == NEIGHBOURS ? GB_NET_NEIGHBOURS : 0;
 }
 
 static int read_lists(const struct table *table, struct gb_net_info *info)
@@ -832,6 +966,8 @@ static u32 entry_count(const struct table *table, const struct gb_net_info *info
 		return info->card_count;
 	case ADDRESSES:
 		return info->address_count;
+	case NEIGHBOURS:
+		return info->neighbour_count;
 	case ROUTES:
 		return info->route_count;
 	default:
@@ -846,6 +982,8 @@ static bool entry_belongs(const struct table *table, const struct gb_net_info *i
 		return (info->sockets[entry].state == GB_AFD_LISTENS) == (table->number == TABLE_LISTENERS);
 	if (table->source == ADDRESSES)
 		return info->addresses[entry].v6 == table->v6;
+	if (table->source == NEIGHBOURS)
+		return info->neighbours[entry].v6 == table->v6;
 	return table->source != ROUTES || info->routes[entry].v6 == table->v6;
 }
 
@@ -1002,6 +1140,8 @@ static void clean_key(const struct table *table, u8 *key)
 {
 	if (table->fill == fill_address && !table->v6) {
 		((struct address4_key *)key)->rest = 0;
+	} else if (table->fill == fill_neighbour && !table->v6) {
+		memset(key + offsetof(struct neighbour_key, address) + 4, 0, 4);
 	} else if (table->fill == fill_route && table->v6) {
 		memset(((struct route6_key *)key)->rest, 0, sizeof(((struct route6_key *)key)->rest));
 	} else if (table->fill == fill_route) {
@@ -1184,9 +1324,89 @@ static NTSTATUS answer_way(bool v6, const struct row_request *ask)
 	return st;
 }
 
+/* ---- The machine with an address ---- */
+
+#define TABLE_NEIGHBOURS 11U
+#define TABLE_ASK_NEIGHBOUR 20U
+
+/* Is it an address of @card, or one that means all or many machines of its network? Windows has one answer for them. */
+static bool is_own(const struct gb_net_info *info, u32 card, bool v6, const u8 *address)
+{
+	const u32 wanted = v6 ? 0 : be32_to_cpu(*(const __be32 *)address);
+	u32 i;
+
+	if (is_multicast(v6, address) || wanted == INADDR_BROADCAST)
+		return true;
+	for (i = 0; i < info->address_count; i++) {
+		const struct gb_net_address *a = &info->addresses[i];
+
+		if (a->card != card || a->v6 != v6)
+			continue;
+		if (!memcmp(a->address, address, v6 ? 16 : 4))
+			return true;
+		if (!v6 && a->prefix < 31 && wanted == (be32_to_cpu(*(const __be32 *)a->address) | (U32_MAX >> a->prefix)))
+			return true;
+	}
+	return false;
+}
+
+static NTSTATUS ask_neighbour(const struct table *table, u64 from, struct row *row)
+{
+	struct neighbour_key key = {};
+	struct gb_net_neighbour n = {};
+	const struct gb_net_card *card;
+	struct gb_net_info info;
+	NTSTATUS st = STATUS_NOT_FOUND;
+
+	if (copy_from_user(&key, u64_to_user_ptr(from), table->sizes[KEY]))
+		return STATUS_ACCESS_VIOLATION;
+	if (gb_net_read(&info, GB_NET_ADDRESSES))
+		return STATUS_INSUFFICIENT_RESOURCES;
+	while (n.card < info.card_count && card_luid(&info.cards[n.card]) != key.card)
+		n.card++;
+	if (n.card == info.card_count)
+		goto out;
+	card = &info.cards[n.card];
+	st = STATUS_SUCCESS;
+	if (card->loopback || is_own(&info, n.card, table->v6, key.address)) {
+		n.known = GB_NET_FIXED;
+		n.mac_length = card->mac_length;
+		memcpy(n.mac, card->mac, sizeof(n.mac));
+	} else {
+		if (gb_net_find_neighbour(&n, table->v6, card->index, key.address))
+			st = STATUS_INSUFFICIENT_RESOURCES;
+		n.mac_length = MAC_LENGTH;
+		((struct neighbour_dynamic *)row->part[DYNAMIC])->in_list = 1;
+	}
+	fill_found(row, &n);
+out:
+	gb_net_free(&info);
+	return st;
+}
+
+static NTSTATUS answer_neighbour(bool v6, const struct row_request *ask)
+{
+	const struct table *table = find_table(v6 ? IPV6 : IPV4, TABLE_NEIGHBOURS);
+	struct row row = {};
+	NTSTATUS st = check_sizes(table, ask->part, true);
+
+	if (NT_SUCCESS(st) && ask->about.action != ACTION_EXACTLY)
+		st = STATUS_NOT_SUPPORTED;
+	if (!NT_SUCCESS(st))
+		return st;
+	if (!row_init(table, &row))
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = ask_neighbour(table, ask->part[KEY].data, &row);
+	if (NT_SUCCESS(st))
+		st = copy_row(table, &row, ask->part, 0, RW);
+	kfree(row.part[KEY]);
+	return st;
+}
+
 static NTSTATUS answer_row(u64 in, u32 in_size, u64 *used)
 {
-	const struct thread_network network = { .compartment = COMPARTMENT };
+	const struct thread_network network = {
+		.compartment = COMPARTMENT, .scope = gb_ps_thread_attrs(gb_ps_current_thread())->network_scope };
 	struct row_request ask;
 	const struct table *table;
 	struct row row = {};
@@ -1201,6 +1421,12 @@ static NTSTATUS answer_row(u64 in, u32 in_size, u64 *used)
 		return st;
 	if (is_way_table(module, ask.about.table)) {
 		st = answer_way(module == IPV6, &ask);
+		if (NT_SUCCESS(st))
+			*used = sizeof(ask);
+		return st;
+	}
+	if (ask.about.table == TABLE_ASK_NEIGHBOUR && (module == IPV4 || module == IPV6)) {
+		st = answer_neighbour(module == IPV6, &ask);
 		if (NT_SUCCESS(st))
 			*used = sizeof(ask);
 		return st;
@@ -1503,6 +1729,11 @@ static void forget_progress(const struct gb_net_info *now)
 			if (told.cards[i].index == now->cards[j].index)
 				memcpy((u8 *)&told.cards[i] + counters, (const u8 *)&now->cards[j] + counters,
 				       sizeof(*told.cards) - counters);
+	for (i = 0; i < told.neighbour_count; i++)
+		for (j = 0; j < now->neighbour_count; j++)
+			if (told.neighbours[i].v6 == now->neighbours[j].v6 &&
+			    !memcmp(told.neighbours[i].address, now->neighbours[j].address, sizeof(now->neighbours[j].address)))
+				told.neighbours[i].confirmed = now->neighbours[j].confirmed;
 	for (i = 0; i < told.address_count; i++)
 		for (j = 0; j < now->address_count; j++) {
 			struct gb_net_address *old = &told.addresses[i];
@@ -1551,7 +1782,140 @@ void gb_nsi_tell_echo(bool v6, const u8 *key, const void *answer, u32 size)
 	mutex_unlock(&telling_lock);
 }
 
-/* A program adds an entry to a table, or takes one away. It may do so with echo requests only. */
+/* Administrators and the services that look after the network */
+static bool may_change_network(void)
+{
+	static const struct {
+		u8 revision, count, authority[6];
+		__le32 number;
+	} __packed services[] = {
+		{ 1, 1, { 0, 0, 0, 0, 0, 5 }, cpu_to_le32(19) }, /* LOCAL SERVICE */
+		{ 1, 1, { 0, 0, 0, 0, 0, 5 }, cpu_to_le32(20) }, /* NETWORK SERVICE */
+	};
+	const PEPROCESS process = gb_ps_current_process();
+	PVOID token = gb_se_reference_primary_token(process);
+	const bool admin = token && gb_se_token_is_admin(token);
+
+	if (token)
+		gb_se_dereference_token(token);
+	return admin || gb_se_process_has_sid(process, &services[0]) || gb_se_process_has_sid(process, &services[1]);
+}
+
+/* Is a field left as it was? */
+static bool is_same(const u8 *wanted, const u8 *now, const u8 *unchanged, u32 at, u32 size)
+{
+	return !memcmp(wanted + at, unchanged + at, size) || !memcmp(wanted + at, now + at, size);
+}
+
+/* Everything but what services keep belongs to Linux. */
+static bool changes_linux(const struct ip_card_rw *wanted, const struct ip_card_rw *now, const struct ip_card_rw *unchanged)
+{
+	const u32 bytes_end = offsetof(struct ip_card_rw, unknown4), bytes2 = offsetof(struct ip_card_rw, unknown16);
+	const u8 *w = (const u8 *)wanted, *n = (const u8 *)now, *u = (const u8 *)unchanged;
+	u32 at, size;
+
+	for (at = 0; at < sizeof(*wanted); at += size) {
+		size = at < bytes_end || (at >= bytes2 && at < bytes2 + 4) ? 1 : 4;
+		if (at == offsetof(struct ip_card_rw, category) || at == offsetof(struct ip_card_rw, internet) ||
+		    at == offsetof(struct ip_card_rw, restrictions) ||
+		    (at >= offsetof(struct ip_card_rw, signature_kind) && at < offsetof(struct ip_card_rw, internet)))
+			continue;
+		if (!is_same(w, n, u, at, size))
+			return true;
+	}
+	return false;
+}
+
+static NTSTATUS keep_settings(u64 card, bool v6, const struct ip_card_rw *wanted, const struct ip_card_rw *unchanged)
+{
+	struct card_settings *s, *new = kzalloc(sizeof(*new), GFP_KERNEL);
+
+	if (!new)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	mutex_lock(&settings_lock);
+	s = find_settings(card, v6);
+	if (!s) {
+		*new = (struct card_settings){ .card = card, .v6 = v6, .category = NOT_KNOWN, .internet = NOT_KNOWN };
+		list_add_tail(&new->node, &all_settings);
+		s = new;
+		new = NULL;
+	}
+	if (wanted->category != unchanged->category)
+		s->category = wanted->category;
+	if (wanted->internet != unchanged->internet)
+		s->internet = wanted->internet;
+	if (wanted->signature_kind != unchanged->signature_kind)
+		s->signature_kind = wanted->signature_kind;
+	if (wanted->restrictions != unchanged->restrictions)
+		s->restrictions = wanted->restrictions;
+	if (memcmp(&wanted->signature, &unchanged->signature, sizeof(GUID)))
+		s->signature = wanted->signature;
+	mutex_unlock(&settings_lock);
+	kfree(new);
+	return STATUS_SUCCESS;
+}
+
+/* The caller fills in what it wants to change; all others have a value that says so. */
+static NTSTATUS change_ip_card(const struct table *table, const struct part_request *key, const struct part_request *value)
+{
+	struct ip_card_rw *wanted, unchanged;
+	struct row before = {}, now = {};
+	NTSTATUS st;
+
+	if (key->size != table->sizes[KEY] || value->size != sizeof(*wanted))
+		return STATUS_INVALID_PARAMETER;
+	memset(&unchanged, 0xff, sizeof(unchanged));
+	unchanged.reachable_ms = unchanged.retransmit_ms = unchanged.path_mtu_ms = unchanged.mtu = unchanged.unknown15 = 0;
+	wanted = memdup_user(u64_to_user_ptr(value->data), sizeof(*wanted));
+	if (IS_ERR(wanted))
+		return STATUS_ACCESS_VIOLATION;
+	st = find_row(table, key->data, &before);
+	if (NT_SUCCESS(st) && changes_linux(wanted, (struct ip_card_rw *)before.part[RW], &unchanged))
+		st = STATUS_ACCESS_DENIED;
+	if (NT_SUCCESS(st))
+		st = keep_settings(*(u64 *)before.part[KEY], table->v6, wanted, &unchanged);
+	if (NT_SUCCESS(st))
+		st = find_row(table, key->data, &now);
+	if (NT_SUCCESS(st) && is_registered(table->module, table->number)) {
+		mutex_lock(&telling_lock);
+		tell_differences(table, &before, &now);
+		mutex_unlock(&telling_lock);
+	}
+	kfree(before.part[KEY]);
+	kfree(now.part[KEY]);
+	kfree(wanted);
+	return st;
+}
+
+/* Which network a thread asks about: its number, and whether it means the others, too. There is only one. */
+static NTSTATUS answer_set_value(u64 in, u32 in_size)
+{
+	struct value_request ask;
+	u32 value;
+	u8 module;
+	NTSTATUS st;
+
+	st = read_request(&ask, sizeof(ask), in, in_size, VALUE_FORM);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = read_module_id(ask.about.module, &module);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (module != NDIS || ask.about.table != TABLE_THREAD_NETWORK || !may_change_network())
+		return STATUS_ACCESS_DENIED;
+	if (ask.key.size || value_part(&ask) != RW || ask.size != sizeof(value) ||
+	    (ask.offset != offsetof(struct thread_network, compartment) && ask.offset != offsetof(struct thread_network, scope)))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(&value, u64_to_user_ptr(ask.data), sizeof(value)))
+		return STATUS_ACCESS_VIOLATION;
+	if (ask.offset == offsetof(struct thread_network, scope))
+		gb_ps_thread_attrs(gb_ps_current_thread())->network_scope = value;
+	else if (value && value != COMPARTMENT)
+		return STATUS_NOT_FOUND;
+	return STATUS_SUCCESS;
+}
+
+/* A program changes an entry, adds one to a table, or takes one away. The last two go with echo requests only. */
 static NTSTATUS answer_set_row(u64 in, u32 in_size)
 {
 	struct set_request ask;
@@ -1564,7 +1928,11 @@ static NTSTATUS answer_set_row(u64 in, u32 in_size)
 	st = read_module_id(ask.about.module, &module);
 	if (!NT_SUCCESS(st))
 		return st;
-	if (ask.about.table != TABLE_ECHOES || (module != IPV4 && module != IPV6))
+	if (module != IPV4 && module != IPV6)
+		return STATUS_ACCESS_DENIED;
+	if (ask.about.table == TABLE_IP_CARDS && ask.about.action == ACTION_CHANGE && may_change_network())
+		return change_ip_card(find_table(module, TABLE_IP_CARDS), &ask.key, &ask.value);
+	if (ask.about.table != TABLE_ECHOES)
 		return STATUS_ACCESS_DENIED;
 	switch (ask.about.action) {
 	case ACTION_ADD:
@@ -1772,6 +2140,7 @@ unsigned int gb_nsi_cancel(PVOID file, gb_lock_match_fn match, void *arg)
 void gb_nsi_exit(void)
 {
 	struct registration *r, *next;
+	struct card_settings *s, *next_settings;
 	LIST_HEAD(over);
 
 	gb_net_stop_listening();
@@ -1788,6 +2157,9 @@ void gb_nsi_exit(void)
 	if (told_any)
 		gb_net_free(&told);
 	told_any = false;
+	list_for_each_entry_safe(s, next_settings, &all_settings, node)
+		kfree(s);
+	INIT_LIST_HEAD(&all_settings);
 }
 
 NTSTATUS gb_nsi_ioctl(PVOID file, u32 code, u64 in, u32 in_size, u64 out, u32 out_size, u64 *used)
@@ -1799,7 +2171,9 @@ NTSTATUS gb_nsi_ioctl(PVOID file, u32 code, u64 in, u32 in_size, u64 out, u32 ou
 	BUILD_BUG_ON(offsetof(struct brief_dynamic, wanted) != 0x268);
 	BUILD_BUG_ON(sizeof(struct brief_static) != 0x238 || offsetof(struct brief_static, guid) != 0x218);
 	BUILD_BUG_ON(sizeof(struct ip_card_rw) != 0xf0 || offsetof(struct ip_card_rw, mtu) != 0x78);
-	BUILD_BUG_ON(offsetof(struct ip_card_rw, unknown9) != 0x9c || offsetof(struct ip_card_rw, always2) != 0xd0);
+	BUILD_BUG_ON(offsetof(struct ip_card_rw, unknown9) != 0x9c || offsetof(struct ip_card_rw, internet) != 0xd0);
+	BUILD_BUG_ON(offsetof(struct ip_card_rw, signature) != 0xc0 || offsetof(struct ip_card_rw, restrictions) != 0xdd);
+	BUILD_BUG_ON(sizeof(struct traffic) != 0x60 || sizeof(struct neighbour_key) != 32 || sizeof(struct neighbour_dynamic) != 16);
 	BUILD_BUG_ON(offsetof(struct ip_card_rw, unknown12) != 0xb8 || offsetof(struct ip_card_rw, unknown19) != 0xe8);
 	BUILD_BUG_ON(sizeof(struct ip_card_dynamic) != 0x58 || sizeof(struct ip_card_static) != 0x20);
 	BUILD_BUG_ON(sizeof(struct address4_key) != 16 || sizeof(struct address6_key) != 24);
@@ -1830,7 +2204,7 @@ NTSTATUS gb_nsi_ioctl(PVOID file, u32 code, u64 in, u32 in_size, u64 out, u32 ou
 	case IOCTL_SET_ROW:
 		return answer_set_row(in, in_size);
 	case IOCTL_SET_PARAMETER:
-		return STATUS_ACCESS_DENIED;
+		return answer_set_value(in, in_size);
 	case IOCTL_REGISTER:
 		return answer_registration(file, in, in_size, used);
 	case IOCTL_DEREGISTER:

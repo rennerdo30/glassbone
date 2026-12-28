@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -74,9 +75,8 @@ static uint32_t call(const char *name, const uint64_t *a)
 	return ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &request) ? 0xC0000001U : (uint32_t)request.nt_status;
 }
 
-static uint64_t open_keeper(uint32_t options)
+static uint64_t open_device(const char *name, uint32_t options)
 {
-	static const char name[] = "\\Device\\GlassboneKeeper";
 	struct {
 		uint16_t length, room;
 		uint32_t pad;
@@ -88,12 +88,12 @@ static uint64_t open_keeper(uint32_t options)
 		uint32_t flags, pad2;
 		uint64_t sd, qos;
 	} oa = { 0 };
-	uint16_t wide[sizeof(name)];
+	uint16_t wide[64];
 	struct iosb io;
 	uint64_t h = 0;
 	size_t i;
 
-	for (i = 0; name[i]; i++)
+	for (i = 0; name[i] && i < 64; i++)
 		wide[i] = (uint8_t)name[i];
 	us.length = us.room = (uint16_t)(i * 2);
 	us.text = PTR(wide);
@@ -101,6 +101,11 @@ static uint64_t open_keeper(uint32_t options)
 	oa.name = PTR(&us);
 	oa.flags = 0x40;
 	return CALL("NtCreateFile", PTR(&h), GENERIC_RW, PTR(&oa), PTR(&io), 0, 0, 3, 1, options, 0, 0) ? 0 : h;
+}
+
+static uint64_t open_keeper(uint32_t options)
+{
+	return open_device("\\Device\\GlassboneKeeper", options);
 }
 
 static uint32_t control(uint64_t file, uint64_t event, uint64_t context, struct iosb *io, uint32_t code, const void *in,
@@ -345,6 +350,124 @@ static void test_buffers(uint64_t other)
 	CALL("NtClose", file);
 }
 
+/* What a program hears of the events of drivers, through \Device\WMIDataDevice as wmiclnt.dll uses it */
+#define WMI_OPEN_EVENT  0x00224140U
+#define WMI_RECEIVE     0x00228144U
+#define NOTIFICATION    4U
+#define SYNCHRONIZE     0x00100000U
+#define INVALID_HANDLE  0xC0000008U
+
+struct open_event {
+	uint64_t attributes;
+	uint32_t access, rest;
+	uint64_t handle;
+};
+struct listen {
+	uint32_t count, rest;
+	uint64_t handles[2];
+};
+struct happened { /* the event of keeper.sys */
+	uint32_t bytes, provider, version, next;
+	uint64_t time;
+	uint8_t guid[16];
+	uint32_t client, flags;
+	uint32_t value, rest;
+};
+
+static uint64_t open_event(uint64_t wmi, const char *guid, uint32_t access, uint32_t *status)
+{
+	struct {
+		uint16_t length, room;
+		uint32_t pad;
+		uint64_t text;
+	} us = { 0 };
+	struct {
+		uint32_t length, pad;
+		uint64_t root, name;
+		uint32_t flags, pad2;
+		uint64_t sd, qos;
+	} oa = { .length = sizeof(oa), .name = PTR(&us) };
+	struct open_event ask = { .attributes = PTR(&oa), .access = access };
+	uint16_t wide[64];
+	char name[64];
+	struct iosb io;
+	int i;
+
+	snprintf(name, sizeof(name), "\\WmiGuid\\%s", guid);
+	for (i = 0; name[i]; i++)
+		wide[i] = (uint8_t)name[i];
+	us.length = us.room = (uint16_t)(i * 2);
+	us.text = PTR(wide);
+	*status = control(wmi, 0, 0, &io, WMI_OPEN_EVENT, &ask, sizeof(ask), &ask, sizeof(ask));
+	return *status ? 0 : ask.handle;
+}
+
+static uint32_t announce(uint64_t keeper, uint8_t first, uint32_t value)
+{
+	const struct keeper_event e = { .guid = { first, 0x22, 0x33, 0x44, 1, 0, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10 }, .value = value };
+	struct iosb io;
+
+	return control(keeper, 0, 0, &io, KEEPER_ANNOUNCE, &e, sizeof(e), NULL, 0);
+}
+
+static void test_events(uint64_t other)
+{
+	const uint64_t now = open_device("\\Device\\WMIDataDevice", SYNC_NONALERT), wmi = open_device("\\Device\\WMIDataDevice", 0);
+	const uint64_t event = new_event();
+	const int64_t at_once = 0;
+	struct listen listen = { .count = 2 };
+	struct happened got[3];
+	struct iosb io = { UNTOUCHED, UNTOUCHED };
+	uint32_t st;
+
+	check(now && wmi, "the device for events", 0);
+	listen.handles[0] = open_event(now, "44332211-0001-0002-0304-05060708090a", NOTIFICATION | SYNCHRONIZE, &st);
+	check(listen.handles[0] != 0, "an event", st);
+	listen.handles[1] = open_event(now, "44332212-0001-0002-0304-05060708090A", NOTIFICATION, &st);
+	check(listen.handles[1] != 0, "a second one", st);
+	open_event(now, "44332212-0001-0002-0304", NOTIFICATION, &st);
+	check(st == 0xC0000033U, "a name that is no GUID", st);
+	st = CALL("NtWaitForSingleObject", listen.handles[0], 0, PTR(&at_once));
+	check(st == TIMEOUT, "programs can wait for an event itself", st);
+	st = CALL("NtWaitForSingleObject", listen.handles[1], 0, PTR(&at_once));
+	check(st == 0xC0000022U, "but have to ask for that right", st);
+
+	st = control(wmi, event, 0, &io, WMI_RECEIVE, &listen, sizeof(listen), got, sizeof(got));
+	check(st == PENDING && !is_signaled(event), "nothing has happened", st);
+	st = announce(other, 0x13, 1);
+	check(!st && !is_signaled(event), "somebody else's event", st);
+	st = announce(other, 0x11, 2);
+	check(!st && becomes_signaled(event) && !io.status && io.info == offsetof(struct happened, rest), "the event", (uint32_t)io.status);
+	check(got[0].bytes == io.info && got[0].value == 2 && got[0].guid[0] == 0x11 && !got[0].next, "what it says", got[0].value);
+
+	/* What happens while nobody asks is not lost. */
+	announce(other, 0x12, 3);
+	announce(other, 0x11, 4);
+	check(is_signaled(listen.handles[0]) && is_signaled(listen.handles[0]), "it is signaled until somebody asks", 0);
+	st = control(wmi, event, 0, &io, WMI_RECEIVE, &listen, sizeof(listen), got, sizeof(got));
+	check((!st || st == PENDING) && becomes_signaled(event) && got[0].value == 4 && got[0].next == sizeof(*got) && got[1].value == 3 &&
+	      !got[1].next, "two at once", got[1].value);
+	check(!is_signaled(listen.handles[0]), "and no longer", 0);
+	announce(other, 0x11, 5);
+	st = control(wmi, event, 0, &io, WMI_RECEIVE, &listen, sizeof(listen), got, 0x38);
+	check((!st || st == PENDING) && becomes_signaled(event) && got[0].value == 5 && io.info == 0x34, "just enough room", (uint32_t)io.info);
+
+	/* The end of the wait */
+	st = control(wmi, event, 0, &io, WMI_RECEIVE, &listen, sizeof(listen), got, sizeof(got));
+	check(st == PENDING, "to wait again", st);
+	st = CALL("NtCancelIoFileEx", wmi, PTR(&io), PTR(got));
+	check(!st && becomes_signaled(event) && io.status == CANCELED, "cancelled", (uint32_t)io.status);
+	control(wmi, event, 0, &io, WMI_RECEIVE, &listen, sizeof(listen), got, sizeof(got));
+	CALL("NtClose", listen.handles[0]);
+	check(becomes_signaled(event) && (uint32_t)io.status == INVALID_HANDLE, "one of the events is closed", (uint32_t)io.status);
+	st = control(wmi, event, 0, &io, WMI_RECEIVE, &listen, sizeof(listen), got, sizeof(got));
+	check(st == INVALID_HANDLE, "to wait for a closed one", st);
+	CALL("NtClose", listen.handles[1]);
+	CALL("NtClose", event);
+	CALL("NtClose", wmi);
+	CALL("NtClose", now);
+}
+
 int main(void)
 {
 	uint64_t other;
@@ -364,6 +487,7 @@ int main(void)
 	test_close(other);
 	test_synchronous(other);
 	test_buffers(other);
+	test_events(other);
 	CALL("NtClose", other);
 	printf("device_requests: %u passed, %u failed\n", g_passed, g_failed);
 	return g_failed != 0;

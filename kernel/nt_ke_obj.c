@@ -32,6 +32,7 @@
 #include "nt_services.h"
 #include "nt_tm.h"
 #include "nt_win32k_exports.h"
+#include "nt_wmi.h"
 
 #define GB_KE_ALERT_PARAMETER_BYTES 16 /* one parameter of NtAlertMultipleThreadByThreadId */
 
@@ -344,7 +345,8 @@ static bool ke_obj_is_waitable(PVOID object)
 	       gb_file_event(object) ||
 	       gb_ps_is_process(object) ||
 	       gb_ps_is_thread(object) ||
-	       gb_tm_is_transaction(object);
+	       gb_tm_is_transaction(object) ||
+	       gb_wmi_is_event(object);
 }
 
 /* Where the signal of an object is: at its start, but a file has an event in it. */

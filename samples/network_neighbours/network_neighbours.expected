@@ -1,0 +1,16 @@
+the gateway: 00000000, state 5, address one of 6, router 0, unreachable 0, in the list 1, last part 0
+own address: 00000000, state 6, address one of 6, router 0, unreachable 0, in the list 0, last part 0
+everybody: 00000000, state 6, address own of 6, router 0, unreachable 0, in the list 0, last part 0
+multicast: 00000000, state 6, address own of 6, router 0, unreachable 0, in the list 0, last part 0
+nobody: 00000000, state 0, address zero of 6, router 0, unreachable 1, in the list 1, last part 0
+loopback: 00000000, state 6, address none of 0, router 0, unreachable 0, in the list 0, last part 0
+no such card: c0000225, state 0, address none of 0, router 0, unreachable 0, in the list 0, last part 0
+IPv6 loopback: 00000000, state 6, address none of 0, router 0, unreachable 0, in the list 0, last part 0
+no such card with IPv6: c0000225, state 0, address none of 0, router 0, unreachable 0, in the list 0, last part 0
+  the gateway: part of the key the card, known 1, address one of 6, unreachable 0, in the list 1, last part 5
+neighbours: 00000000, the gateway 1 times
+IPv4: 2 cards up, packets went in and out 1
+IPv4 traffic: 00000000, all cards 1, the key names the card twice 1
+IPv4 signs: 00000000, all cards 1
+IPv6 traffic: 00000000, all cards 1, the key names the card twice 1
+IPv6 signs: 00000000, all cards 1

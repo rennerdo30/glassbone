@@ -12,3 +12,5 @@ EXPORTS
     IoCsqInitialize
     IoCsqInsertIrp
     IoCsqRemoveNextIrp
+    ExAllocatePoolWithTag
+    IoWMIWriteEvent

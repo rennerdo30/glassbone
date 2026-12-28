@@ -3,6 +3,7 @@
  * What Linux knows about the network, for \Device\Nsi. It comes over the same netlink messages that "ip"
  * uses: they do not change from one kernel to the next, unlike the structures behind them.
  */
+#include <linux/cred.h>
 #include <linux/if_arp.h>
 #include <linux/if_link.h>
 #include <linux/in.h>
@@ -12,6 +13,7 @@
 #include <linux/rtnetlink.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/snmp.h>
 #include <linux/socket.h>
 #include <linux/workqueue.h>
 #include <net/ipv6.h>
@@ -23,6 +25,8 @@
 #define MOST_ENTRIES   4096U
 #define FIRST_ROOM     16U
 #define WAIT_JIFFIES   HZ /* the answers of the kernel do not take long */
+#define NEIGHBOUR_WAIT (5 * HZ) /* Linux asks three times, a second each */
+#define NEWS_OF(group) BIT(RTNLGRP_##group - 1)
 
 typedef int (*entry_fn)(struct gb_net_info *info, const struct nlmsghdr *message);
 
@@ -48,6 +52,22 @@ static int find_card(const struct gb_net_info *info, u32 index, u32 *card)
 		if (info->cards[*card].index == index)
 			return 0;
 	return -ENOENT;
+}
+
+/* What went through a card with IPv6 is counted on its own. */
+static void read_traffic6(struct gb_net_card *card, const struct nlattr *families)
+{
+	const struct nlattr *family = nla_find_nested(families, AF_INET6), *counters;
+	u64 count[__IPSTATS_MIB_MAX] = {};
+
+	counters = family ? nla_find_nested(family, IFLA_INET6_STATS) : NULL;
+	if (!counters)
+		return;
+	memcpy(count, nla_data(counters), min_t(size_t, nla_len(counters), sizeof(count)));
+	card->in_packets6 = count[IPSTATS_MIB_INPKTS];
+	card->in_octets6 = count[IPSTATS_MIB_INOCTETS];
+	card->out_packets6 = count[IPSTATS_MIB_OUTPKTS];
+	card->out_octets6 = count[IPSTATS_MIB_OUTOCTETS];
 }
 
 static int read_card(struct gb_net_info *info, const struct nlmsghdr *message)
@@ -96,6 +116,9 @@ static int read_card(struct gb_net_info *info, const struct nlmsghdr *message)
 			card->out_packets = stats.tx_packets;
 			card->out_errors = stats.tx_errors;
 			card->out_discards = stats.tx_dropped;
+			break;
+		case IFLA_AF_SPEC:
+			read_traffic6(card, a);
 			break;
 		}
 	}
@@ -190,6 +213,63 @@ static int read_route(struct gb_net_info *info, const struct nlmsghdr *message)
 	return 0;
 }
 
+static u8 known_of(u16 state)
+{
+	switch (state) {
+	case NUD_REACHABLE:
+		return GB_NET_REACHABLE;
+	case NUD_STALE:
+		return GB_NET_STALE;
+	case NUD_DELAY:
+		return GB_NET_WAITING;
+	case NUD_PROBE:
+		return GB_NET_PROBING;
+	case NUD_INCOMPLETE:
+		return GB_NET_ASKING;
+	case NUD_NOARP:
+	case NUD_PERMANENT:
+		return GB_NET_FIXED;
+	default:
+		return GB_NET_UNREACHABLE;
+	}
+}
+
+static int read_neighbour(struct gb_net_info *info, const struct nlmsghdr *message)
+{
+	const struct ndmsg *entry = nlmsg_data(message);
+	const u32 bytes = entry->ndm_family == AF_INET6 ? 16 : 4;
+	struct gb_net_neighbour *n;
+	const struct nlattr *a;
+	struct nda_cacheinfo age;
+	u32 card;
+	int left;
+
+	if (message->nlmsg_type != RTM_NEWNEIGH || nlmsg_len(message) < (int)sizeof(*entry) ||
+	    (entry->ndm_family != AF_INET && entry->ndm_family != AF_INET6) || entry->ndm_state == NUD_NONE ||
+	    find_card(info, (u32)entry->ndm_ifindex, &card))
+		return 0;
+	n = one_more((void **)&info->neighbours, info->neighbour_count, sizeof(*n));
+	if (!n)
+		return -ENOMEM;
+	info->neighbour_count++;
+	n->card = card;
+	n->v6 = entry->ndm_family == AF_INET6;
+	n->router = entry->ndm_flags & NTF_ROUTER;
+	n->known = known_of(entry->ndm_state);
+	n->mac_length = info->cards[card].mac_length; /* also when there is no answer */
+	nlmsg_for_each_attr(a, message, sizeof(*entry), left) {
+		if (nla_type(a) == NDA_DST && nla_len(a) >= (int)bytes) {
+			memcpy(n->address, nla_data(a), bytes);
+		} else if (nla_type(a) == NDA_LLADDR && nla_len(a) >= n->mac_length) {
+			memcpy(n->mac, nla_data(a), n->mac_length);
+		} else if (nla_type(a) == NDA_CACHEINFO && nla_len(a) >= (int)sizeof(age)) {
+			memcpy(&age, nla_data(a), sizeof(age));
+			n->confirmed = age.ndm_confirmed;
+		}
+	}
+	return 0;
+}
+
 /* A question for a list has many answers and an end, any other one has one answer. */
 static int ask(struct socket *socket, struct gb_net_info *info, struct nlmsghdr *question, void *reply, entry_fn read)
 {
@@ -281,6 +361,7 @@ void gb_net_free(struct gb_net_info *info)
 	kfree(info->cards);
 	kfree(info->addresses);
 	kfree(info->routes);
+	kfree(info->neighbours);
 	kvfree(info->sockets);
 	memset(info, 0, sizeof(*info));
 }
@@ -304,6 +385,8 @@ int gb_net_read(struct gb_net_info *info, u32 lists)
 		error = ask_list(socket, info, RTM_GETADDR, reply, read_address);
 	if (!error && (lists & GB_NET_ROUTES))
 		error = ask_list(socket, info, RTM_GETROUTE, reply, read_route);
+	if (!error && (lists & GB_NET_NEIGHBOURS))
+		error = ask_list(socket, info, RTM_GETNEIGH, reply, read_neighbour);
 	sock_release(socket);
 	if (error)
 		gb_net_free(info);
@@ -437,9 +520,127 @@ int gb_net_find_way(struct gb_net_way *way, const struct gb_net_target *wanted)
 	return error;
 }
 
-/* ---- Changes ---- */
+/* ---- The machine with an address ---- */
 
-#define NEWS_OF(group) BIT(RTNLGRP_##group - 1)
+struct neighbour_question {
+	struct nlmsghdr header;
+	struct ndmsg about;
+	u8 attributes[NLA_HDRLEN + GB_NET_ADDRESS_MAX] __aligned(NLA_ALIGNTO);
+};
+
+static void about_neighbour(struct neighbour_question *q, u16 type, bool v6, u32 index, const u8 *address)
+{
+	const int bytes = v6 ? 16 : 4;
+	struct nlattr *a = (struct nlattr *)q->attributes;
+
+	memset(q, 0, sizeof(*q));
+	q->header.nlmsg_type = type;
+	q->header.nlmsg_flags = NLM_F_REQUEST;
+	q->header.nlmsg_len = (u32)(offsetof(struct neighbour_question, attributes) + nla_total_size(bytes));
+	q->about.ndm_family = v6 ? AF_INET6 : AF_INET;
+	q->about.ndm_ifindex = (int)index;
+	a->nla_type = NDA_DST;
+	a->nla_len = nla_attr_size(bytes);
+	memcpy(nla_data(a), address, bytes);
+}
+
+/* Linux starts to ask the network. Only an administrator of Linux may demand that, but on Windows everybody may. */
+static int start_asking(struct socket *socket, struct neighbour_question *q, bool has_answer)
+{
+	struct sockaddr_nl kernel = { .nl_family = AF_NETLINK }; /* named, so that the rights of this thread count */
+	struct msghdr message = { .msg_name = &kernel, .msg_namelen = sizeof(kernel) };
+	struct kvec part = { .iov_base = q, .iov_len = q->header.nlmsg_len };
+	struct cred *cred = prepare_kernel_cred(&init_task);
+	const struct cred *own;
+	int sent;
+
+	if (!cred)
+		return -ENOMEM;
+	if (has_answer) {
+		q->header.nlmsg_flags |= NLM_F_REPLACE;
+		q->about.ndm_state = NUD_PROBE;
+	} else {
+		q->header.nlmsg_flags |= NLM_F_CREATE;
+		q->about.ndm_flags = NTF_USE;
+	}
+	own = override_creds(cred);
+	sent = kernel_sendmsg(socket, &message, &part, 1, part.iov_len);
+	put_cred(revert_creds(own));
+	return min(sent, 0);
+}
+
+/* @news hears of every change of a neighbour. */
+static int find_neighbour(struct socket *socket, struct socket *news_socket, void *reply, struct gb_net_info *info, bool v6,
+			  u32 index, const u8 *address)
+{
+	const unsigned long end = jiffies + NEIGHBOUR_WAIT;
+	struct neighbour_question q;
+	bool asked = false;
+	u8 known;
+	int error;
+
+	do {
+		struct kvec part = { .iov_base = reply, .iov_len = REPLY_SIZE };
+		struct msghdr message = {};
+
+		info->neighbour_count = 0;
+		about_neighbour(&q, RTM_GETNEIGH, v6, index, address);
+		error = ask(socket, info, &q.header, reply, read_neighbour);
+		if (error && error != -ENETUNREACH) /* that one: there is no such entry */
+			return error;
+		known = info->neighbour_count ? info->neighbours[0].known : GB_NET_UNREACHABLE;
+		if (known >= GB_NET_REACHABLE || (asked && known == GB_NET_UNREACHABLE))
+			return 0;
+		if (!asked) {
+			about_neighbour(&q, RTM_NEWNEIGH, v6, index, address);
+			error = start_asking(socket, &q, known > GB_NET_ASKING);
+			if (error)
+				return error;
+			asked = true;
+			continue;
+		}
+		error = kernel_recvmsg(news_socket, &message, &part, 1, REPLY_SIZE, 0);
+		if (error < 0 && error != -EAGAIN && error != -ENOBUFS)
+			return error;
+	} while (time_before(jiffies, end));
+	return 0;
+}
+
+int gb_net_find_neighbour(struct gb_net_neighbour *found, bool v6, u32 index, const u8 *address)
+{
+	struct sockaddr_nl groups = { .nl_family = AF_NETLINK, .nl_groups = NEWS_OF(NEIGH) };
+	struct socket *socket, *news_socket = NULL;
+	struct gb_net_info info = {};
+	void *reply = kvmalloc(REPLY_SIZE, GFP_KERNEL);
+	int error;
+
+	memset(found, 0, sizeof(*found));
+	if (!reply)
+		return -ENOMEM;
+	socket = open_route_socket();
+	error = PTR_ERR_OR_ZERO(socket);
+	if (error)
+		goto out;
+	news_socket = open_route_socket();
+	error = PTR_ERR_OR_ZERO(news_socket);
+	if (!error)
+		error = kernel_bind(news_socket, (void *)&groups, sizeof(groups));
+	if (!error)
+		error = ask_list(socket, &info, RTM_GETLINK, reply, read_card);
+	if (!error)
+		error = find_neighbour(socket, news_socket, reply, &info, v6, index, address);
+	if (!error && info.neighbour_count)
+		*found = info.neighbours[0];
+	if (!IS_ERR(news_socket))
+		sock_release(news_socket);
+	sock_release(socket);
+	gb_net_free(&info);
+out:
+	kvfree(reply);
+	return error;
+}
+
+/* ---- Changes ---- */
 
 static struct socket *news;
 static void (*news_ready_before)(struct sock *socket);
@@ -457,6 +658,9 @@ static u32 lists_of_message(u16 type)
 	case RTM_NEWROUTE:
 	case RTM_DELROUTE:
 		return GB_NET_ROUTES;
+	case RTM_NEWNEIGH:
+	case RTM_DELNEIGH:
+		return GB_NET_NEIGHBOURS;
 	default:
 		return 0;
 	}
@@ -503,7 +707,7 @@ int gb_net_listen(void (*changed)(u32 lists))
 	struct sockaddr_nl groups = {
 		.nl_family = AF_NETLINK,
 		.nl_groups = NEWS_OF(LINK) | NEWS_OF(IPV4_IFADDR) | NEWS_OF(IPV6_IFADDR) | NEWS_OF(IPV4_ROUTE) |
-			     NEWS_OF(IPV6_ROUTE),
+			     NEWS_OF(IPV6_ROUTE) | NEWS_OF(NEIGH),
 	};
 	struct socket *socket;
 	int error = sock_create_kern(current->nsproxy ? current->nsproxy->net_ns : &init_net, AF_NETLINK, SOCK_RAW,

@@ -34,6 +34,7 @@
 #include "nt_services.h"
 #include "nt_thread.h"
 #include "nt_win32k_exports.h"
+#include "nt_wmi.h"
 
 #define GB_IOCP_ALL_ACCESS        0x001F0003U
 #define GB_WAIT_PKT_SET_STATE     0x0001U
@@ -764,7 +765,8 @@ static bool gb_iocp_is_waitable_target(PVOID obj)
 	POBJECT_TYPE t = gb_ob_type_of(obj);
 
 	return t == gb_ke_event_type || t == gb_ke_semaphore_type || t == gb_ke_timer_type ||
-	       t == gb_ps_process_type || t == gb_ps_thread_type || t == gb_alpc_port_type || gb_file_event(obj);
+	       t == gb_ps_process_type || t == gb_ps_thread_type || t == gb_alpc_port_type || gb_file_event(obj) ||
+	       gb_wmi_is_event(obj);
 }
 
 /* Lets the packet wait for the target. Takes over the references to iocp and target on success. */

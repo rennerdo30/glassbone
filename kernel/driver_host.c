@@ -50,6 +50,7 @@
 #include <linux/uaccess.h>
 #include "nt_net_exports.h"
 #include "nt_wfp.h"
+#include "nt_wmi.h"
 #include "nt_win32k_exports.h"
 #include "win_fpu.h"
 
@@ -2356,6 +2357,7 @@ int gb_host_load_driver(const char *name, const u8 *raw, size_t raw_size,
 		return rc;
 	}
 
+	gb_wmi_start();
 	mutex_lock(&gb_host_lock);
 
 	if (find_driver_locked(name) || gb_host_is_builtin_driver(name)) {
@@ -3827,6 +3829,7 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 	if (!sc.drvs)
 		return -ENOMEM;
 
+	gb_wmi_start(); /* it is there before the first driver */
 	mutex_lock(&gb_host_lock);
 	/* 1. Map every image that is not loaded yet. */
 	for (i = 0; i < req->entry_count; i++) {
@@ -4721,6 +4724,7 @@ void gb_driver_host_exit(void)
 	 * session/GPU worker threads.
 	 */
 	gb_wfp_stop();
+	gb_wmi_stop();
 	atomic_set(&gb_pnp_unloading, 1);
 	wake_up_all(&gb_pnp_idle_wq);
 	gb_ke_begin_unload();

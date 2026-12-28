@@ -22,6 +22,7 @@ struct gb_net_card {
 	char name[IFNAMSIZ];
 	u64 in_octets, in_packets, in_multicast, in_errors, in_discards, in_unknown;
 	u64 out_octets, out_packets, out_errors, out_discards;
+	u64 in_octets6, in_packets6, out_octets6, out_packets6; /* the part of IPv6 */
 };
 
 struct gb_net_address {
@@ -48,21 +49,36 @@ struct gb_net_route {
 	u32 metric;
 };
 
+/* A machine on the same network */
+enum gb_net_known { GB_NET_UNREACHABLE, GB_NET_ASKING, GB_NET_PROBING, GB_NET_WAITING, GB_NET_STALE, GB_NET_REACHABLE, GB_NET_FIXED };
+struct gb_net_neighbour {
+	u32 card;
+	bool v6;
+	bool router;
+	u8 known; /* enum gb_net_known */
+	u8 address[GB_NET_ADDRESS_MAX];
+	u8 mac_length;
+	u8 mac[GB_NET_MAC_MAX];
+	u32 confirmed; /* since it answered, in hundredths of a second */
+};
+
 struct gb_afd_entry;
 struct gb_net_info {
 	struct gb_net_card *cards;
 	struct gb_net_address *addresses;
 	struct gb_net_route *routes;
-	u32 card_count, address_count, route_count;
+	struct gb_net_neighbour *neighbours;
+	u32 card_count, address_count, route_count, neighbour_count;
 	struct gb_afd_entry *sockets; /* of Windows programs, instead of the rest */
 	u32 socket_count;
 };
 
 /* The lists: which to read besides the cards, and which have changed */
-#define GB_NET_ADDRESSES BIT(0)
-#define GB_NET_ROUTES    BIT(1)
-#define GB_NET_CARDS     BIT(2)
-#define GB_NET_ALL       (GB_NET_ADDRESSES | GB_NET_ROUTES | GB_NET_CARDS)
+#define GB_NET_ADDRESSES  BIT(0)
+#define GB_NET_ROUTES     BIT(1)
+#define GB_NET_CARDS      BIT(2)
+#define GB_NET_NEIGHBOURS BIT(3)
+#define GB_NET_ALL        (GB_NET_ADDRESSES | GB_NET_ROUTES | GB_NET_CARDS | GB_NET_NEIGHBOURS)
 
 int gb_net_read(struct gb_net_info *info, u32 lists);
 void gb_net_free(struct gb_net_info *info);
@@ -85,6 +101,12 @@ struct gb_net_way {
  * address of another card; -ENETUNREACH: no way. Free the network after a success.
  */
 int gb_net_find_way(struct gb_net_way *way, const struct gb_net_target *target);
+
+/*
+ * Lets Linux ask the network for the machine with an address, even if it knows an old answer. That takes some seconds
+ * when there is none; @found says so then. @index: the number that Linux gave the card.
+ */
+int gb_net_find_neighbour(struct gb_net_neighbour *found, bool v6, u32 index, const u8 *address);
 
 /* Calls back, and may sleep there, whenever one of the lists has changed. For one listener. */
 int gb_net_listen(void (*changed)(u32 lists));

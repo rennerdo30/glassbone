@@ -482,6 +482,7 @@ struct gb_ps_thread_attrs {
 	bool no_boost, critical, case_sensitive, reports_error, stronger_badge;
 	u8 ideal_processor;
 	u32 throttling_control, throttling_state;
+	u32 network_scope; /* which networks its questions are about (nt_nsi.c) */
 	struct gb_property *properties; /* nt_net_exports.c */
 };
 

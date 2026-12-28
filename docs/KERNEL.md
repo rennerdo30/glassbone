@@ -154,6 +154,20 @@ on each other. The firewall gets `mpsdrv.sys` this way.
 - Both need the privilege to load drivers.
 - Not done: starting drivers that nobody asks for by their load order group, and checking signatures.
 
+### Events of drivers (WMI)
+
+A driver announces an event with `IoWMIWriteEvent`, for example that a network card has come. Services open the event by
+its GUID on `\Device\WMIDataDevice` (`nt_wmi.c`), get a handle to an object of the type `WmiGuid`, and leave a request
+with the device until something happens. The codes and the layouts are measured on Windows 11.
+
+- The registry (`Control\WMI\Security`) says who may open which event, with a default for those it does not name.
+- What happens while nobody asks waits for the next request, up to 256 events. Until then the object itself is signaled:
+  `Winmgmt` lets its thread pool wait for it and ends when that is impossible.
+- The wait ends with `c0000008` when one of the handles is closed.
+- `samples/device_requests` has a driver that announces events.
+- Not done: the data that drivers offer (asking for it, changing it, methods), telling a driver that somebody listens,
+  drivers that listen themselves, and the requests of 32-bit programs.
+
 ### Performance counters
 
 The original `pcw.sys` runs in the driver host and does the work: queries, instances, and the counters that
@@ -562,7 +576,14 @@ the moment of the question. The layouts and the refusals are measured on Windows
   between `rpcrt4` and `rpcrt4` on Windows 11. Parameters and answers have to fit into one message.
 - The tables of TCP connections and UDP ports have the sockets of Windows programs (`gb_afd_snapshot`), with the
   program that made them. Programs look up there who connects to them. Sockets of Linux are not in them.
-- Not done: changes to the network, multicast addresses and neighbours.
+- The neighbours (`GetIpNetTable2`) and what went through each card are those of Linux. `ResolveIpNetEntry2` makes Linux
+  ask the network for the neighbour and waits for its answer, five seconds at most. `samples/network_neighbours` compares
+  this with Windows 11.
+- Services keep a few things with a card, for example whether its network is a public one and whether the internet can be
+  reached through it. The kernel remembers them until it is unloaded. Administrators, LocalService and NetworkService may
+  write them. What belongs to Linux, such as the metric or the MTU, cannot be changed from here and is refused.
+- `Wcmsvc` (connections) and `iphlpsvc` (IP helper) run with this.
+- Not done: other changes to the network, multicast addresses, and paths (`GetIpPathTable`).
 
 #### The filter engine
 

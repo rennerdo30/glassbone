@@ -11,10 +11,16 @@
 #define KEEPER_COUNT       0x0022200CU /* how many it keeps */
 #define KEEPER_PENDING_NOW 0x00222010U /* STATUS_PENDING for a request that is over already */
 
+#define KEEPER_ANNOUNCE    0x00222014U /* tells everybody who listens to an event about it */
+
 #define KEEPER_NOW_VALUE   0x600D600DU
 
 struct keeper_answer {
 	uint32_t status, value;
+};
+struct keeper_event {
+	uint8_t guid[16];
+	uint32_t value;
 };
 
 #endif
