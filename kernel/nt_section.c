@@ -1159,8 +1159,6 @@ NTSTATUS gb_section_create_handle_kernel(PHANDLE out_h, ACCESS_MASK access,
 	if (file_h) {
 		backing = gb_file_ref_filp(file_h, NULL);
 		if (!backing)
-			backing = gb_khandle_ref_file(file_h);
-		if (!backing)
 			return STATUS_INVALID_HANDLE;
 	}
 

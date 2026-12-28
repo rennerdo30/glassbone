@@ -157,8 +157,6 @@ int  gb_nt_boot_fb_mmap(struct vm_area_struct *vma);
 void gb_nt_boot_fb_init(void);
 void gb_nt_boot_fb_present(const void *src, u32 width, u32 height, u32 pitch);
 
-/* Reference the Linux struct file behind a kernel-mode GB_KHND_FILE handle. */
-struct file *gb_khandle_ref_file(HANDLE handle);
 
 /* Shared ZwAllocateVirtualMemory implementation (user VMA when proc_h == -1 && current->mm). */
 NTSTATUS gb_nt_zw_allocate_virtual_memory(HANDLE proc_h, PVOID *base_addr,

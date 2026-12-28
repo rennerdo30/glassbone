@@ -134,18 +134,7 @@ static ULONG     gb_init_safe_boot_mode;
 static struct workqueue_struct *gb_dpc_wq;
 static struct workqueue_struct *gb_work_wq;
 
-/* Tracked kernel handles (ZwOpenProcess, PsCreateSystemThread, ZwCreateFile, ZwOpenKey) */
-#define GB_KOBJ_REGKEY_MAGIC  0x4742524BU /* 'GBRK' */
-
-enum gb_khandle_kind {
-	GB_KHND_NONE = 0,
-	GB_KHND_PROCESS,
-	GB_KHND_THREAD,
-	GB_KHND_FILE,
-	GB_KHND_REGKEY,
-	GB_KHND_EVENT,
-	GB_KHND_DEVFILE,
-};
+#define THREAD_ALL_ACCESS_MASK 0x001FFFFFU
 
 /* Bookkeeping of a PsCreateSystemThread thread; drivers see its ETHREAD. */
 struct gb_sys_thread {
@@ -160,29 +149,6 @@ struct gb_sys_thread {
 	NTSTATUS                 exit_status;
 	bool                     exited;
 };
-
-struct gb_reg_key {
-	u32  magic; /* GB_KOBJ_MAGIC */
-	char path[256];
-};
-
-struct gb_khandle_entry {
-	struct list_head         list;
-	struct work_struct       release_work;
-	u64                      handle;
-	enum gb_khandle_kind     kind;
-	struct gb_loaded_driver *owner;
-	PVOID                    object; /* GB_KHND_PROCESS / _THREAD: referenced NT object */
-	ACCESS_MASK              granted; /* requested process access, including kernel-only handles */
-	struct file             *filp;
-	struct gb_reg_key       *regkey;
-	PKEVENT                  kevent;
-	char                     nt_path[GLASSBONE_MAX_WIN_PATH];
-};
-
-static DEFINE_SPINLOCK(gb_khandle_lock);
-static LIST_HEAD(gb_khandles);
-static u64 gb_next_khandle = 0x80000100ULL;
 
 static DEFINE_SPINLOCK(gb_sthread_lock);
 static LIST_HEAD(gb_sthreads);
@@ -893,105 +859,6 @@ static void gb_sthread_put(struct gb_sys_thread *st)
 			put_task_struct(st->kthread);
 		kfree(st);
 	}
-}
-
-/* `object` is a referenced NT process or thread object; the handle takes over the reference. */
-static HANDLE gb_khandle_alloc(enum gb_khandle_kind kind,
-			       PVOID object,
-			       struct file *filp,
-			       struct gb_reg_key *regkey, ACCESS_MASK granted)
-{
-	struct gb_khandle_entry *ent;
-	unsigned long flags;
-	u64 h;
-
-	ent = kzalloc(sizeof(*ent), GFP_KERNEL);
-	if (!ent)
-		return NULL;
-
-	ent->kind = kind;
-	ent->owner = gb_current_driver();
-	ent->object = object;
-	if (kind == GB_KHND_PROCESS) {
-		if (!granted || (granted & 0x12000000U)) /* 0, GENERIC_ALL, MAXIMUM_ALLOWED */
-			granted |= 0x001FFFFFU;
-		if (granted & 0x80000000U) /* GENERIC_READ */
-			granted |= 0x00021400U;
-		granted |= 0x00001400U; /* Kernel-mode process handles always allow QUERY/QUERY_LIMITED */
-	}
-	ent->granted = granted;
-	ent->filp = filp;
-	ent->regkey = regkey;
-
-	spin_lock_irqsave(&gb_khandle_lock, flags);
-	h = gb_next_khandle;
-	gb_next_khandle += 4ULL;
-	ent->handle = h;
-	list_add_tail(&ent->list, &gb_khandles);
-	spin_unlock_irqrestore(&gb_khandle_lock, flags);
-
-	return (HANDLE)(uintptr_t)h;
-}
-
-static struct gb_khandle_entry *gb_khandle_find_locked(HANDLE handle)
-{
-	struct gb_khandle_entry *ent;
-	u64 hv = (u64)(uintptr_t)handle;
-
-	list_for_each_entry(ent, &gb_khandles, list) {
-		if (ent->handle == hv)
-			return ent;
-	}
-	return NULL;
-}
-
-static NTSTATUS gb_zw_file_end(PVOID file, u8 major);
-
-static NTSTATUS gb_khandle_free_entry(struct gb_khandle_entry *ent)
-{
-	NTSTATUS st = STATUS_SUCCESS;
-
-	if (!ent)
-		return STATUS_INVALID_HANDLE;
-	switch (ent->kind) {
-	case GB_KHND_DEVFILE:
-		if (ent->object) {
-			/* Retire before draining. A pending read owns a File reference,
-			 * so cancellation must follow the handle, never final release.
-			 */
-			if (gb_file_begin_cleanup(ent->object)) {
-				gb_input_cancel_file(ent->object);
-				if (!gb_ke_is_unloading())
-					st = gb_zw_file_end(ent->object, IRP_MJ_CLEANUP);
-			}
-			gb_ob_dereference(ent->object);
-		}
-		break;
-	case GB_KHND_PROCESS:
-	case GB_KHND_THREAD:
-		if (ent->object)
-			gb_ps_dereference(ent->object);
-		break;
-	case GB_KHND_FILE:
-		if (ent->filp)
-			filp_close(ent->filp, NULL);
-		break;
-	case GB_KHND_REGKEY:
-		kfree(ent->regkey);
-		break;
-	case GB_KHND_EVENT:
-		kfree(ent->kevent);
-		break;
-	default:
-		break;
-	}
-	kfree(ent);
-	return st;
-}
-
-static void gb_khandle_release_work(struct work_struct *work)
-{
-	gb_khandle_free_entry(container_of(work, struct gb_khandle_entry, release_work));
 }
 
 /* Whether this is a thread made by PsCreateSystemThread. Not all of them have a known driver. */
@@ -1918,168 +1785,39 @@ static LONG_PTR NTAPI nt_ObfDereferenceObject(PVOID object)
 	return 0;
 }
 
-static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle,
-						   ACCESS_MASK desired_access,
-						   POBJECT_TYPE obj_type,
-						   KPROCESSOR_MODE access_mode,
-						   PVOID *out_object,
-						   PVOID handle_info)
+static NTSTATUS NTAPI nt_ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK desired_access, POBJECT_TYPE obj_type,
+						   KPROCESSOR_MODE access_mode, PVOID *out_object, PVOID handle_info)
 {
 	struct gb_obj_handle_info {
-		ULONG HandleAttributes;
+		ULONG       HandleAttributes;
 		ACCESS_MASK GrantedAccess;
 	} *hi = handle_info;
-	struct gb_khandle_entry *ent;
-	unsigned long flags;
-	u64 hv = (u64)(uintptr_t)handle;
-
-	(void)desired_access;
-	(void)access_mode;
+	ACCESS_MASK granted = 0;
+	PVOID object = NULL;
+	NTSTATUS st;
 
 	if (!out_object)
 		return STATUS_INVALID_PARAMETER;
 	*out_object = NULL;
-
-	/* NtCurrentProcess() == (HANDLE)-1 */
-	if (hv == ~0ULL) {
-		PEPROCESS process = gb_ps_current_process();
-
-		if (!process || !gb_ps_reference(process))
-			return STATUS_INSUFFICIENT_RESOURCES;
-		*out_object = process;
-		if (hi) {
-			hi->HandleAttributes = 0;
-			hi->GrantedAccess = 0x001FFFFFU;
-		}
-		return STATUS_SUCCESS;
+	/* What a program passes on must be its own, and good for what the driver wants to do. */
+	st = access_mode != KernelMode && gb_ob_is_kernel_handle(handle) ? STATUS_INVALID_HANDLE :
+									   gb_ob_reference_by_handle(handle, obj_type, &object, &granted);
+	if (NT_SUCCESS(st) && access_mode != KernelMode && (gb_ob_map_object_access(object, desired_access) & ~granted)) {
+		gb_ob_dereference(object);
+		st = STATUS_ACCESS_DENIED;
 	}
-	/* NtCurrentThread() == (HANDLE)-2 */
-	if (hv == ~1ULL) {
-		PETHREAD thread = gb_ps_current_thread();
-
-		if (!thread || !gb_ps_reference(thread))
-			return STATUS_INSUFFICIENT_RESOURCES;
-		*out_object = thread;
-		if (hi) {
-			hi->HandleAttributes = 0;
-			hi->GrantedAccess = 0x001FFFFFU;
-		}
-		return STATUS_SUCCESS;
+	if (!NT_SUCCESS(st)) {
+		if (unlikely(gb_trace_session))
+			pr_info_ratelimited("glassbone[ob]: ObReferenceObjectByHandle(h=%px access=0x%x type=%px mode=%u) -> 0x%08x\n",
+					    handle, (u32)desired_access, obj_type, (u32)access_mode, (u32)st);
+		return st;
 	}
-	{
-		ACCESS_MASK granted = 0;
-		NTSTATUS st = gb_ob_reference_by_handle(handle, obj_type, out_object, &granted);
-
-		if (st != STATUS_INVALID_HANDLE) {
-			if (NT_SUCCESS(st) && hi) {
-				hi->HandleAttributes = 0;
-				hi->GrantedAccess = granted;
-			} else if (unlikely(gb_trace_session && !NT_SUCCESS(st))) {
-				if (current->flags & PF_KTHREAD)
-					pr_info("glassbone[ob]: kObRefByHandle(h=%px acc=0x%x type=%px mode=%u) -> 0x%08x\n",
-						handle, (u32)desired_access, obj_type,
-						(u32)access_mode, (u32)st);
-				else
-					pr_info_ratelimited("glassbone[ob]: ObReferenceObjectByHandle(h=%px type=%px mode=%u) -> 0x%08x\n",
-							    handle, obj_type, (u32)access_mode, (u32)st);
-			}
-			return st;
-		}
+	*out_object = object;
+	if (hi) {
+		hi->HandleAttributes = 0;
+		hi->GrantedAccess = granted;
 	}
-
-	spin_lock_irqsave(&gb_khandle_lock, flags);
-	ent = gb_khandle_find_locked(handle);
-	if (!ent) {
-		spin_unlock_irqrestore(&gb_khandle_lock, flags);
-		if (unlikely(gb_trace_session)) {
-			if (current->flags & PF_KTHREAD)
-				pr_info("glassbone[ob]: kObRefByHandle(h=%px acc=0x%x type=%px mode=%u) -> INVALID_HANDLE\n",
-					handle, (u32)desired_access, obj_type, (u32)access_mode);
-			else
-				pr_info_ratelimited("glassbone[ob]: ObReferenceObjectByHandle(h=%px type=%px mode=%u) -> INVALID_HANDLE\n",
-						    handle, obj_type, (u32)access_mode);
-		}
-		if (unlikely(gb_trace_nt)) {
-			void *ra = __builtin_return_address(0);
-			PVOID img = gb_host_find_image_base_for_ptr(ra);
-
-			pr_info("glassbone[trace]: ObReferenceObjectByHandle(h=0x%llx type=%px) -> INVALID_HANDLE caller=%px(img=%px+0x%lx)\n",
-				(unsigned long long)hv, obj_type, ra, img,
-				img ? (unsigned long)((u8 *)ra - (u8 *)img) : 0UL);
-		}
-		return STATUS_INVALID_HANDLE;
-	}
-
-	switch (ent->kind) {
-	case GB_KHND_PROCESS:
-	case GB_KHND_THREAD:
-		if (ent->object && gb_ps_reference(ent->object)) {
-			PVOID obj = ent->object;
-
-			spin_unlock_irqrestore(&gb_khandle_lock, flags);
-			*out_object = obj;
-			if (hi) {
-				hi->HandleAttributes = 0;
-				hi->GrantedAccess = 0x001FFFFFU;
-			}
-			return STATUS_SUCCESS;
-		}
-		break;
-	case GB_KHND_FILE:
-		if (ent->filp) {
-			PVOID f = (PVOID)ent->filp;
-
-			spin_unlock_irqrestore(&gb_khandle_lock, flags);
-			*out_object = f;
-			if (hi) {
-				hi->HandleAttributes = 0;
-				hi->GrantedAccess = 0x001F01FFU;
-			}
-			return STATUS_SUCCESS;
-		}
-		break;
-	case GB_KHND_DEVFILE:
-		if (ent->object) {
-			PVOID fo = ent->object;
-			ACCESS_MASK granted = ent->granted;
-
-			if (obj_type && obj_type != gb_io_file_object_type) {
-				spin_unlock_irqrestore(&gb_khandle_lock, flags);
-				return STATUS_OBJECT_TYPE_MISMATCH;
-			}
-			if (access_mode != KernelMode &&
-			    (gb_ob_map_object_access(fo, desired_access) & ~granted)) {
-				spin_unlock_irqrestore(&gb_khandle_lock, flags);
-				return STATUS_ACCESS_DENIED;
-			}
-			gb_ob_reference(fo);
-			spin_unlock_irqrestore(&gb_khandle_lock, flags);
-			*out_object = fo;
-			if (hi) {
-				hi->HandleAttributes = 0;
-				hi->GrantedAccess = granted;
-			}
-			return STATUS_SUCCESS;
-		}
-		break;
-	case GB_KHND_EVENT:
-		if (ent->kevent) {
-			PVOID ev = (PVOID)ent->kevent;
-
-			spin_unlock_irqrestore(&gb_khandle_lock, flags);
-			*out_object = ev;
-			if (hi) {
-				hi->HandleAttributes = 0;
-				hi->GrantedAccess = 0x001F0003U;
-			}
-			return STATUS_SUCCESS;
-		}
-		break;
-	default:
-		break;
-	}
-	spin_unlock_irqrestore(&gb_khandle_lock, flags);
-	return STATUS_INVALID_HANDLE;
+	return STATUS_SUCCESS;
 }
 
 static bool gb_is_kernel_va(unsigned long addr)
@@ -3075,9 +2813,6 @@ static NTSTATUS NTAPI nt_PsCreateSystemThread(PHANDLE thread_handle,
 	PEPROCESS owner_proc = NULL;
 	unsigned long flags;
 
-	(void)desired_access;
-	(void)obj_attr;
-
 	if (!start_routine)
 		return STATUS_INVALID_PARAMETER;
 
@@ -3088,32 +2823,11 @@ static NTSTATUS NTAPI nt_PsCreateSystemThread(PHANDLE thread_handle,
 	 * process and inherits its session context.
 	 */
 	if (proc_handle) {
-		u64 hv = (u64)(uintptr_t)proc_handle;
+		PVOID obj;
 
-		if (hv == ~0ULL) {
-			owner_proc = gb_ps_current_process();
-			if (owner_proc && !gb_ps_reference(owner_proc))
-				owner_proc = NULL;
-		} else {
-			struct gb_khandle_entry *ent;
-
-			spin_lock_irqsave(&gb_khandle_lock, flags);
-			ent = gb_khandle_find_locked(proc_handle);
-			if (ent && ent->kind == GB_KHND_PROCESS && ent->object &&
-			    gb_ps_reference(ent->object))
-				owner_proc = ent->object;
-			spin_unlock_irqrestore(&gb_khandle_lock, flags);
-			if (!owner_proc) {
-				PVOID obj = NULL;
-
-				if (NT_SUCCESS(gb_ob_reference_by_handle(
-						proc_handle, gb_ps_process_type,
-						&obj, NULL)))
-					owner_proc = (PEPROCESS)obj;
-			}
-		}
-		if (!owner_proc)
+		if (!NT_SUCCESS(gb_ob_reference_by_handle(proc_handle, gb_ps_process_type, &obj, NULL)))
 			return STATUS_INVALID_HANDLE;
+		owner_proc = obj;
 	}
 
 	st = kzalloc(sizeof(*st), GFP_KERNEL);
@@ -3167,14 +2881,10 @@ static NTSTATUS NTAPI nt_PsCreateSystemThread(PHANDLE thread_handle,
 	}
 
 	if (thread_handle) {
-		HANDLE h = NULL;
-
-		if (gb_ps_reference(st->ethread)) {
-			h = gb_khandle_alloc(GB_KHND_THREAD, st->ethread, NULL, NULL, 0);
-			if (!h)
-				gb_ps_dereference(st->ethread);
-		}
-		*thread_handle = h;
+		*thread_handle = NULL;
+		if (!NT_SUCCESS(gb_ob_create_handle(st->ethread, desired_access ? desired_access : THREAD_ALL_ACCESS_MASK,
+						    obj_attr ? obj_attr->Attributes : 0, thread_handle)))
+			pr_warn("glassbone: no memory for the handle of a driver's thread\n");
 	}
 
 	wake_up_process(kt);
@@ -5242,367 +4952,26 @@ static int NTAPI nt_wcsicmp(const WCHAR *s1, const WCHAR *s2)
 
 /* ---------------- Kernel Zw* Executive Routines ---------------- */
 
-static void gb_nt_path_to_linux(const char *nt_path, char *out, size_t out_sz)
-{
-	const char *p = nt_path;
-	const char *prefix = "", *rest;
-	const struct gb_volume *volume;
-	size_t i = 0;
-
-	if (!nt_path || !out || out_sz == 0)
-		return;
-	out[0] = '\0';
-	volume = gb_volume_of_path(p, &rest);
-
-	if (strncasecmp(p, "\\??\\", 4) == 0 || strncasecmp(p, "\\\\?\\", 4) == 0)
-		p += 4;
-	else if (strncasecmp(p, "\\DosDevices\\", 12) == 0)
-		p += 12;
-	else if (strncasecmp(p, "\\Global??\\", 10) == 0)
-		p += 10;
-
-	if (volume && volume->letter == 'Z') {
-		p = rest;
-		if (!*p)
-			prefix = "/";
-	} else if (strncasecmp(p, "\\SystemRoot\\", 12) == 0) {
-		const char *cm_root = gb_cm_get_system_root();
-
-		p += 12;
-		if (cm_root && cm_root[0])
-			snprintf(out, out_sz, "%s/", cm_root);
-		else
-			snprintf(out, out_sz, "%s/Windows/",
-				 gb_sysroot_dir ? gb_sysroot_dir : "/var/glassbone/glassbone-sysroot");
-		i = strlen(out);
-	} else if (strncasecmp(p, "\\SystemRoot", 11) == 0 && p[11] == '\0') {
-		const char *cm_root = gb_cm_get_system_root();
-
-		if (cm_root && cm_root[0])
-			snprintf(out, out_sz, "%s", cm_root);
-		else
-			snprintf(out, out_sz, "%s/Windows",
-				 gb_sysroot_dir ? gb_sysroot_dir : "/var/glassbone/glassbone-sysroot");
-		return;
-	} else if (strncasecmp(p, "\\Device\\HarddiskVolume", 22) == 0) {
-		const char *slash = strchr(p + 22, '\\');
-
-		if (slash) {
-			p = slash + 1;
-			if (strncasecmp(p, "Windows\\", 8) == 0 || strcasecmp(p, "Windows") == 0) {
-				const char *cm_root = gb_cm_get_system_root();
-
-				if (cm_root && cm_root[0]) {
-					p += 7;
-					if (*p == '\\' || *p == '/')
-						p++;
-					snprintf(out, out_sz, "%s%s", cm_root, *p ? "/" : "");
-				} else {
-					snprintf(out, out_sz, "%s/",
-						 gb_sysroot_dir ? gb_sysroot_dir : "/var/glassbone/glassbone-sysroot");
-				}
-				i = strlen(out);
-			} else if (strncasecmp(p, "Program Files", 13) == 0 ||
-				   strncasecmp(p, "ProgramData", 11) == 0 ||
-				   strncasecmp(p, "Users", 5) == 0) {
-				snprintf(out, out_sz, "%s/",
-					 gb_drive_c_dir ? gb_drive_c_dir : "/home/tom/.local/state/glassbone/drive_c");
-				i = strlen(out);
-			} else {
-				prefix = "/";
-			}
-		}
-	} else if ((p[0] == 'C' || p[0] == 'c') && p[1] == ':') {
-		p += 2;
-		if (*p == '\\' || *p == '/')
-			p++;
-		if (strncasecmp(p, "Windows\\", 8) == 0 || strcasecmp(p, "Windows") == 0) {
-			const char *cm_root = gb_cm_get_system_root();
-
-			if (cm_root && cm_root[0]) {
-				p += 7;
-				if (*p == '\\' || *p == '/')
-					p++;
-				snprintf(out, out_sz, "%s%s", cm_root, *p ? "/" : "");
-			} else {
-				snprintf(out, out_sz, "%s/",
-					 gb_sysroot_dir ? gb_sysroot_dir : "/var/glassbone/glassbone-sysroot");
-			}
-			i = strlen(out);
-		} else {
-			snprintf(out, out_sz, "%s/",
-				 gb_drive_c_dir ? gb_drive_c_dir : "/home/tom/.local/state/glassbone/drive_c");
-			i = strlen(out);
-		}
-	}
-
-	if (prefix[0] && i + 1 < out_sz)
-		out[i++] = prefix[0];
-
-	while (*p && i + 1 < out_sz) {
-		out[i++] = (*p == '\\') ? '/' : *p;
-		p++;
-	}
-	out[i] = '\0';
-}
-
-struct gb_ci_match_ctx {
-	struct dir_context ctx;
-	const char        *target;
-	size_t             target_len;
-	char              *matched;
-	size_t             matched_sz;
-	bool               found;
-};
-
-static bool gb_ci_filldir(struct dir_context *ctx, const char *name, int namelen,
-			  loff_t offset, u64 ino, unsigned int d_type)
-{
-	struct gb_ci_match_ctx *mc = container_of(ctx, struct gb_ci_match_ctx, ctx);
-
-	(void)offset;
-	(void)ino;
-	(void)d_type;
-	if ((size_t)namelen == mc->target_len && strncasecmp(name, mc->target, mc->target_len) == 0) {
-		size_t copy = min_t(size_t, (size_t)namelen, mc->matched_sz - 1);
-
-		memcpy(mc->matched, name, copy);
-		mc->matched[copy] = '\0';
-		mc->found = true;
-		return false;
-	}
-	return true;
-}
-
-static bool gb_path_exists_exact(const char *path)
-{
-	struct file *f = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
-
-	if (!IS_ERR(f)) {
-		filp_close(f, NULL);
-		return true;
-	}
-	f = filp_open(path, O_RDONLY | O_DIRECTORY, 0);
-	if (!IS_ERR(f)) {
-		filp_close(f, NULL);
-		return true;
-	}
-	return false;
-}
-
-static bool gb_resolve_linux_path_ci(const char *path, char *resolved, size_t resolved_sz)
-{
-	const char *p = path;
-	char seg[NAME_MAX + 1];
-	char cand[NAME_MAX + 1];
-	char match[NAME_MAX + 1];
-	char *probe;
-	size_t cur_len = 0;
-
-	if (!path || path[0] != '/' || !resolved || resolved_sz < 4)
-		return false;
-
-	probe = kmalloc(PATH_MAX, GFP_KERNEL);
-	if (!probe)
-		return false;
-
-	resolved[0] = '/';
-	resolved[1] = '\0';
-	cur_len = 1;
-	p++;
-
-	while (*p) {
-		const char *slash = strchr(p, '/');
-		size_t slen = slash ? (size_t)(slash - p) : strlen(p);
-		struct file *dir;
-		struct gb_ci_match_ctx mc;
-		bool matched = false;
-		size_t k;
-
-		if (slen == 0) {
-			if (!slash)
-				break;
-			p = slash + 1;
-			continue;
-		}
-		if (slen >= sizeof(seg)) {
-			kfree(probe);
-			return false;
-		}
-		memcpy(seg, p, slen);
-		seg[slen] = '\0';
-
-		/* Fast O(1) probes before scanning directory: exact, all-lower, Capitalized */
-		for (k = 0; k < 3 && !matched; k++) {
-			size_t j;
-
-			if (k == 0) {
-				memcpy(cand, seg, slen + 1);
-			} else if (k == 1) {
-				for (j = 0; j < slen; j++)
-					cand[j] = (char)tolower((unsigned char)seg[j]);
-				cand[slen] = '\0';
-			} else {
-				cand[0] = (char)toupper((unsigned char)seg[0]);
-				for (j = 1; j < slen; j++)
-					cand[j] = (char)tolower((unsigned char)seg[j]);
-				cand[slen] = '\0';
-			}
-			snprintf(probe, PATH_MAX, "%s%s%s", resolved,
-				 (cur_len > 1) ? "/" : "", cand);
-			if (gb_path_exists_exact(probe)) {
-				strscpy(match, cand, sizeof(match));
-				matched = true;
-			}
-		}
-
-		if (!matched) {
-			dir = filp_open(resolved, O_RDONLY | O_DIRECTORY, 0);
-			if (IS_ERR(dir)) {
-				kfree(probe);
-				return false;
-			}
-
-			mc.ctx.actor = gb_ci_filldir;
-			mc.ctx.pos = 0;
-			mc.target = seg;
-			mc.target_len = slen;
-			mc.matched = match;
-			mc.matched_sz = sizeof(match);
-			mc.found = false;
-
-			/* Loop iterate_dir until match or EOF (FUSE/virtiofs returns 1 chunk per call) */
-			for (k = 0; k < 512 && !mc.found; k++) {
-				loff_t prev_pos = mc.ctx.pos;
-				int rc = iterate_dir(dir, &mc.ctx);
-
-				if (rc < 0 || mc.found || mc.ctx.pos == prev_pos)
-					break;
-			}
-			filp_close(dir, NULL);
-			matched = mc.found;
-		}
-
-		if (!matched) {
-			if (unlikely(gb_trace_nt))
-				pr_info("glassbone[trace]: ci_miss resolved='%s' seg='%s' (path='%s')\n",
-					resolved, seg, path);
-			kfree(probe);
-			return false;
-		}
-
-		if (cur_len > 1) {
-			if (cur_len + 1 >= resolved_sz) {
-				kfree(probe);
-				return false;
-			}
-			resolved[cur_len++] = '/';
-		}
-		if (cur_len + strlen(match) >= resolved_sz) {
-			kfree(probe);
-			return false;
-		}
-		strcpy(resolved + cur_len, match);
-		cur_len += strlen(match);
-
-		if (!slash)
-			break;
-		p = slash + 1;
-	}
-	kfree(probe);
-	return true;
-}
-
-static struct file *gb_open_nt_file_inner(const char *linux_path, int open_flags)
-{
-	struct file *filp;
-	char *ci_path;
-
-	filp = filp_open(linux_path, open_flags | O_LARGEFILE, 0644);
-	if (!IS_ERR(filp))
-		return filp;
-	if (open_flags != O_RDONLY) {
-		filp = filp_open(linux_path, O_RDONLY | O_LARGEFILE, 0);
-		if (!IS_ERR(filp))
-			return filp;
-	}
-
-	ci_path = kmalloc(PATH_MAX, GFP_KERNEL);
-	if (!ci_path)
-		return filp;
-	if (gb_resolve_linux_path_ci(linux_path, ci_path, PATH_MAX)) {
-		filp = filp_open(ci_path, open_flags | O_LARGEFILE, 0644);
-		if (IS_ERR(filp) && open_flags != O_RDONLY)
-			filp = filp_open(ci_path, O_RDONLY | O_LARGEFILE, 0);
-	}
-	kfree(ci_path);
-	return filp;
-}
-
-static struct file *gb_open_nt_file(const char *linux_path, int open_flags)
-{
-#ifdef scoped_with_init_fs
-	if (current->flags & PF_KTHREAD) {
-		struct file *filp;
-
-		scoped_with_init_fs() {
-			filp = gb_open_nt_file_inner(linux_path, open_flags);
-		}
-		return filp;
-	}
-#endif
-	return gb_open_nt_file_inner(linux_path, open_flags);
-}
-
 static NTSTATUS NTAPI nt_ZwClose(HANDLE handle)
 {
-	struct gb_khandle_entry *ent;
-	unsigned long flags;
-
-	if (!handle)
-		return STATUS_INVALID_HANDLE;
-	/* Object manager handles first; the legacy table is migrated per object kind */
-	if (gb_ob_close_handle(handle) == STATUS_SUCCESS)
-		return STATUS_SUCCESS;
-
-	spin_lock_irqsave(&gb_khandle_lock, flags);
-	ent = gb_khandle_find_locked(handle);
-	if (ent)
-		list_del(&ent->list);
-	spin_unlock_irqrestore(&gb_khandle_lock, flags);
-
-	if (!ent)
-		return STATUS_INVALID_HANDLE;
-
-
-	return gb_khandle_free_entry(ent);
+	return handle ? gb_ob_close_handle(handle) : STATUS_INVALID_HANDLE;
 }
 
-static NTSTATUS NTAPI nt_ZwOpenProcess(PHANDLE proc_handle,
-				       ACCESS_MASK desired_access,
-				       POBJECT_ATTRIBUTES obj_attr,
+static NTSTATUS NTAPI nt_ZwOpenProcess(PHANDLE proc_handle, ACCESS_MASK desired_access, POBJECT_ATTRIBUTES obj_attr,
 				       PCLIENT_ID client_id)
 {
 	PEPROCESS process;
-	HANDLE h;
-
-	(void)obj_attr;
+	NTSTATUS st;
 
 	if (!proc_handle || !client_id)
 		return STATUS_INVALID_PARAMETER;
 	*proc_handle = NULL;
-
 	process = gb_ps_lookup_process(client_id->UniqueProcess);
 	if (!process)
 		return STATUS_INVALID_CID;
-
-	h = gb_khandle_alloc(GB_KHND_PROCESS, process, NULL, NULL, desired_access);
-	if (!h) {
-		gb_ps_dereference(process);
-		return STATUS_INSUFFICIENT_RESOURCES;
-	}
-	*proc_handle = h;
-	return STATUS_SUCCESS;
+	st = gb_ob_create_handle(process, desired_access, obj_attr ? obj_attr->Attributes : 0, proc_handle);
+	gb_ps_dereference(process);
+	return st;
 }
 
 /* A Ps lookup can create an EPROCESS for an arbitrary Linux task. Only
@@ -5800,69 +5169,14 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 	}
 }
 
-#define GB_VM_OPERATION 0x0008U
-#define GB_VM_QUERY     0x0400U
-#define GB_VM_LIMITED   0x1000U
-
-/* A W32 worker aliases a real ETHREAD. Its Linux group leader is never the
- * owner of the requested memory. The current-process pseudo handle uses the
- * APC process (including a nested attach), independent of the worker task.
- */
-static NTSTATUS gb_vm_resolve_process(HANDLE h, ACCESS_MASK access, PEPROCESS *out,
-				      const char **source)
+/* The process that a driver's handle means. Drivers can do everything, whatever the handle was opened for. */
+static NTSTATUS gb_vm_reference_process(HANDLE h, PEPROCESS *out)
 {
-	struct gb_khandle_entry *ent;
-	ACCESS_MASK granted = 0;
 	PVOID obj = NULL;
-	unsigned long flags;
-	NTSTATUS st;
+	NTSTATUS st = gb_ob_reference_by_handle(h, gb_ps_process_type, &obj, NULL);
 
-	*out = NULL;
-	if (source)
-		*source = "invalid";
-	if (h == (HANDLE)(LONG_PTR)-1) {
-		if (source)
-			*source = "pseudo";
-		obj = gb_ps_current_process();
-		if (!obj || !gb_ps_reference(obj))
-			return STATUS_PROCESS_IS_TERMINATING;
-		*out = obj;
-		return STATUS_SUCCESS;
-	}
-	if (!h || h == (HANDLE)(LONG_PTR)-2)
-		return STATUS_INVALID_HANDLE;
-	if (source)
-		*source = gb_ob_is_kernel_handle(h) ? "ob-kernel" : "ob-process";
-	st = gb_ob_reference_by_handle(h, gb_ps_process_type, &obj, &granted);
-	if (st == STATUS_INVALID_HANDLE) {
-		spin_lock_irqsave(&gb_khandle_lock, flags);
-		ent = gb_khandle_find_locked(h);
-		if (source)
-			*source = ent ? "driver" : "missing";
-		if (ent && ent->kind == GB_KHND_PROCESS && gb_ps_reference(ent->object)) {
-			obj = ent->object;
-			granted = ent->granted;
-			st = STATUS_SUCCESS;
-		}
-		spin_unlock_irqrestore(&gb_khandle_lock, flags);
-	}
-	if (!NT_SUCCESS(st))
-		return st;
-	/* The two query masks are alternatives, never a substitute for VM_OPERATION. */
-	if (!(granted & access)) {
-		if (unlikely(gb_trace_session && (current->flags & PF_KTHREAD)))
-			pr_info("glassbone[se]: vm_resolve_process ACCESS_DENIED h=%px granted=0x%x want=0x%x src=%s\n",
-				h, (u32)granted, (u32)access, source ? *source : "?");
-		gb_ps_dereference(obj);
-		return STATUS_ACCESS_DENIED;
-	}
 	*out = obj;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS gb_vm_reference_process(HANDLE h, ACCESS_MASK access, PEPROCESS *out)
-{
-	return gb_vm_resolve_process(h, access, out, NULL);
+	return st;
 }
 
 static void gb_trace_image_failure(const char *api, ULONG info_class, struct task_struct *task,
@@ -5984,28 +5298,6 @@ static NTSTATUS gb_vm_process_filename(PEPROCESS proc, bool win32, PVOID dst, UL
 	return st;
 }
 
-static void gb_trace_process_image_failure(PEPROCESS proc, const char *source,
-					   const char *reason, NTSTATUS st)
-{
-	PETHREAD thread = gb_ps_current_thread();
-	PEPROCESS apc = gb_ps_thread_apc_process(thread);
-	struct task_struct *task = proc ? gb_ps_get_task(proc) : NULL;
-	const struct gb_ps_layout *l = &gb_ps_layout;
-	u64 seq = proc ? READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_sequence_number)) : 0;
-
-	pr_info_ratelimited("glassbone[session]: ZwQueryInformationProcess class=37 target=%d worker=%u same_mm=%u pseudo=%u same_apc=%u same_owner=%u reason=%s status=0x%08x source=%s cid=%u seq=%llu base_set=%u exited=%u has_mm=%u\n",
-			    gb_ps_process_linux_tgid(proc), !!(current->flags & PF_KTHREAD),
-			    !!(task && current->mm && READ_ONCE(task->mm) == current->mm),
-			    !strcmp(source, "pseudo"), !!(proc && proc == apc),
-			    !!(proc && proc == gb_ps_thread_process(thread)), reason, (u32)st, source,
-			    proc ? (u32)(uintptr_t)gb_ps_process_id(proc) : 0, (unsigned long long)seq,
-			    !!(proc && READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_section_base_address))),
-			    !!(proc && READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_exit_time))),
-			    !!(task && READ_ONCE(task->mm)));
-	if (task)
-		put_task_struct(task);
-}
-
 static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 						   ULONG info_class,
 						   PVOID proc_info,
@@ -6013,13 +5305,13 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 						   PULONG ret_len)
 {
 	PEPROCESS proc = NULL;
-	const char *source, *reason = "target";
-	NTSTATUS st = gb_vm_resolve_process(proc_handle, GB_VM_QUERY | GB_VM_LIMITED, &proc, &source);
+	const char *reason = "target";
+	NTSTATUS st = gb_vm_reference_process(proc_handle, &proc);
 
 	if (!NT_SUCCESS(st)) {
 		if (unlikely(gb_trace_session && info_class != 37))
-			pr_info_ratelimited("glassbone[session]: ZwQueryInformationProcess resolve failed h=%px class=%u source=%s st=0x%08x\n",
-					    proc_handle, info_class, source, (u32)st);
+			pr_info_ratelimited("glassbone[session]: ZwQueryInformationProcess(h=%px class=%u) -> 0x%08x\n",
+					    proc_handle, info_class, (u32)st);
 		goto out;
 	}
 	switch (info_class) {
@@ -6200,8 +5492,6 @@ static NTSTATUS NTAPI nt_ZwQueryInformationProcess(HANDLE proc_handle,
 		break;
 	}
 out:
-	if (unlikely(gb_trace_session && info_class == 37 && !NT_SUCCESS(st)))
-		gb_trace_process_image_failure(proc, source, reason, st);
 	if (unlikely(gb_trace_session && (current->flags & PF_KTHREAD) &&
 		     proc_handle != (HANDLE)(LONG_PTR)-1))
 		pr_info("glassbone[se]: kZwQueryInfoProc h=%px pid=%d cls=%u len=%u -> 0x%08x\n",
@@ -6841,7 +6131,7 @@ static NTSTATUS NTAPI nt_ZwQueryVirtualMemory(HANDLE proc_handle,
 	/* Resolve kernel and driver handles here, including the APC process
 	 * of an attached worker. Nt's handle path remains user-only.
 	 */
-	st = gb_vm_reference_process(proc_handle, GB_VM_QUERY, &proc);
+	st = gb_vm_reference_process(proc_handle, &proc);
 	if (!NT_SUCCESS(st))
 		goto out;
 	task = gb_ps_get_task(proc);
@@ -7042,6 +6332,8 @@ struct gb_zw_device_io {
 	void *input, *output;
 };
 
+static NTSTATUS gb_zw_file_end(PVOID file, u8 major);
+
 static void gb_zw_io_release(struct gb_driver_request *request)
 {
 	struct gb_zw_device_io *io = container_of(request, struct gb_zw_device_io, request);
@@ -7177,7 +6469,10 @@ static NTSTATUS gb_zw_file_end(PVOID file, u8 major)
 
 void gb_nt_device_file_cleanup(PVOID file)
 {
-	if (gb_file_begin_cleanup(file))
+	if (!gb_file_begin_cleanup(file))
+		return;
+	gb_input_cancel_file(file); /* a read that waits has a reference to the file */
+	if (!gb_ke_is_unloading())
 		gb_zw_file_end(file, IRP_MJ_CLEANUP);
 }
 
@@ -7210,464 +6505,90 @@ static NTSTATUS gb_create_driver_file(PDEVICE_OBJECT top, PVOID file, PIO_STATUS
 	return st;
 }
 
-static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle,
-				      ACCESS_MASK desired_access,
-				      POBJECT_ATTRIBUTES obj_attr,
-				      PIO_STATUS_BLOCK iosb,
-				      PLARGE_INTEGER alloc_size,
-				      ULONG file_attr,
-				      ULONG share_access,
-				      ULONG create_disp,
-				      ULONG create_opts,
-				      PVOID ea_buf,
-				      ULONG ea_len)
+/* A device that a driver made, by its name or by the link of one of its interfaces */
+static NTSTATUS gb_zw_create_device_file(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES obj_attr, PIO_STATUS_BLOCK iosb,
+					 ULONG file_attr, ULONG share_access, ULONG create_disp, ULONG create_opts)
 {
 	char nt_path[GLASSBONE_MAX_WIN_PATH];
-	char linux_path[GLASSBONE_MAX_WIN_PATH];
-	struct file *filp;
-	HANDLE h;
-	int open_flags = O_RDWR;
+	PDEVICE_OBJECT top;
 	NTSTATUS st;
+	PVOID fo;
+
+	if (gb_utf16_to_ascii(obj_attr->ObjectName, nt_path, sizeof(nt_path)) <= 0)
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+	st = gb_open_driver_file(nt_path, access, share_access, create_opts, create_disp, file_attr, &fo, &top);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_create_driver_file(top, fo, iosb); /* which keeps the file only when it succeeds */
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ob_create_handle(fo, access, obj_attr->Attributes, handle);
+	if (!NT_SUCCESS(st))
+		gb_nt_device_file_cleanup(fo);
+	gb_ob_dereference(fo);
+	return st;
+}
+
+static NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle, ACCESS_MASK desired_access, POBJECT_ATTRIBUTES obj_attr,
+				      PIO_STATUS_BLOCK iosb, PLARGE_INTEGER alloc_size, ULONG file_attr, ULONG share_access,
+				      ULONG create_disp, ULONG create_opts, PVOID ea_buf, ULONG ea_len)
+{
+	NTSTATUS st, device;
 
 	(void)alloc_size;
 	(void)ea_buf;
 	(void)ea_len;
-
 	if (!file_handle || !obj_attr || !obj_attr->ObjectName)
 		return STATUS_INVALID_PARAMETER;
 	*file_handle = NULL;
-
-	st = gb_file_create_kernel(file_handle, desired_access, obj_attr, iosb, file_attr, share_access,
-				   create_disp, create_opts);
-	if (st == STATUS_SUCCESS || st == STATUS_SHARING_VIOLATION || st == STATUS_DELETE_PENDING)
+	st = gb_file_create_kernel(file_handle, desired_access, obj_attr, iosb, file_attr, share_access, create_disp, create_opts);
+	if (NT_SUCCESS(st) || st == STATUS_SHARING_VIOLATION || st == STATUS_DELETE_PENDING || st == STATUS_ACCESS_DENIED ||
+	    st == STATUS_OBJECT_NAME_COLLISION)
 		return st;
+	device = gb_zw_create_device_file(file_handle, desired_access, obj_attr, iosb, file_attr, share_access, create_disp,
+					  create_opts);
+	if (device != STATUS_OBJECT_NAME_NOT_FOUND)
+		return device;
+	if (unlikely(gb_trace_nt || gb_trace_session)) {
+		char name[128];
 
-	if (gb_utf16_to_ascii(obj_attr->ObjectName, nt_path, sizeof(nt_path)) <= 0)
-		return STATUS_OBJECT_NAME_NOT_FOUND;
-
-	/* Open registered device interfaces (\??\...) and NT device objects (\Device\...) */
-	{
-		PDEVICE_OBJECT top;
-		PVOID fo;
-		NTSTATUS open = gb_open_driver_file(nt_path, desired_access, share_access,
-						   create_opts, create_disp, file_attr, &fo, &top);
-
-		if (open != STATUS_OBJECT_NAME_NOT_FOUND && !NT_SUCCESS(open))
-			return open;
-		if (NT_SUCCESS(open)) {
-			NTSTATUS st = gb_create_driver_file(top, fo, iosb);
-
-			if (!NT_SUCCESS(st))
-				return st;
-			h = gb_khandle_alloc(GB_KHND_DEVFILE, fo, NULL, NULL,
-					     gb_ob_map_object_access(fo, desired_access));
-			if (!h) {
-				if (gb_file_begin_cleanup(fo))
-					gb_zw_file_end(fo, IRP_MJ_CLEANUP);
-				gb_ob_dereference(fo);
-				if (iosb) {
-					iosb->Status = STATUS_INSUFFICIENT_RESOURCES;
-					iosb->Information = 0;
-				}
-				return STATUS_INSUFFICIENT_RESOURCES;
-			}
-			*file_handle = h;
-			if (unlikely(gb_trace_nt))
-				pr_info("glassbone[trace]: ZwCreateFile opened driver device\n");
-			return st;
-		}
+		gb_utf16_to_ascii(obj_attr->ObjectName, name, sizeof(name));
+		pr_info("glassbone[file]: ZwCreateFile('%s') -> 0x%08x\n", name, (u32)st);
 	}
-
-	gb_nt_path_to_linux(nt_path, linux_path, sizeof(linux_path));
-	if (create_disp == 0 || create_disp == 2 || create_disp == 3 || create_disp == 5)
-		open_flags |= O_CREAT;
-	if (create_disp == 0 || create_disp == 5)
-		open_flags |= O_TRUNC;
-
-	filp = gb_open_nt_file(linux_path, open_flags);
-	if (IS_ERR(filp)) {
-		if (unlikely(gb_trace_nt))
-			pr_info("glassbone[trace]: ZwCreateFile('%s' -> '%s') -> NOT_FOUND (%ld)\n",
-				nt_path, linux_path, PTR_ERR(filp));
-		if (iosb) {
-			iosb->Status = STATUS_OBJECT_NAME_NOT_FOUND;
-			iosb->Information = 0;
-		}
-		return STATUS_OBJECT_NAME_NOT_FOUND;
-	}
-
-	h = gb_khandle_alloc(GB_KHND_FILE, NULL, filp, NULL, 0);
-	if (!h) {
-		filp_close(filp, NULL);
-		return STATUS_INSUFFICIENT_RESOURCES;
-	}
-	{
-		struct gb_khandle_entry *fent;
-		unsigned long fflags;
-		const char *np = nt_path;
-
-		spin_lock_irqsave(&gb_khandle_lock, fflags);
-		fent = gb_khandle_find_locked(h);
-		if (fent) {
-			if (strncasecmp(np, "\\??\\C:\\", 7) == 0)
-				snprintf(fent->nt_path, sizeof(fent->nt_path),
-					 "\\Device\\HarddiskVolume1\\%s", np + 7);
-			else if (strncasecmp(np, "\\SystemRoot\\", 12) == 0)
-				snprintf(fent->nt_path, sizeof(fent->nt_path),
-					 "\\Device\\HarddiskVolume1\\Windows\\%s", np + 12);
-			else
-				strscpy(fent->nt_path, np, sizeof(fent->nt_path));
-		}
-		spin_unlock_irqrestore(&gb_khandle_lock, fflags);
-	}
-
-	*file_handle = h;
-	if (iosb) {
-		iosb->Status = STATUS_SUCCESS;
-		iosb->Information = 1; /* FILE_OPENED */
-	}
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: ZwCreateFile('%s' -> '%s') -> OK h=%px\n",
-			nt_path, linux_path, h);
-	return STATUS_SUCCESS;
+	return st;
 }
 
-static NTSTATUS NTAPI nt_ZwReadFile(HANDLE file_handle,
-				    HANDLE event,
-				    PVOID apc_routine,
-				    PVOID apc_context,
-				    PIO_STATUS_BLOCK iosb,
-				    PVOID buffer,
-				    ULONG length,
-				    PLARGE_INTEGER byte_offset,
-				    PULONG key)
+static NTSTATUS NTAPI nt_ZwReadFile(HANDLE file_handle, HANDLE event, PVOID apc_routine, PVOID apc_context,
+				    PIO_STATUS_BLOCK iosb, PVOID buffer, ULONG length, PLARGE_INTEGER byte_offset, PULONG key)
 {
-	struct gb_khandle_entry *ent;
-	struct file *filp = NULL;
-	PVOID dev_fo = NULL;
-	unsigned long flags;
-	loff_t pos;
-	ssize_t nread;
+	PDEVICE_OBJECT dobj;
+	PVOID fo;
+	NTSTATUS st;
 
 	(void)key;
-
 	if (!buffer && length > 0)
 		return STATUS_INVALID_PARAMETER;
-	{
-		NTSTATUS fst = gb_file_read_kernel(file_handle, iosb, buffer, length, byte_offset);
-
-		if (fst != STATUS_INVALID_HANDLE)
-			return fst;
-	}
-
-	spin_lock_irqsave(&gb_khandle_lock, flags);
-	ent = gb_khandle_find_locked(file_handle);
-	if (ent && ent->kind == GB_KHND_FILE && ent->filp)
-		filp = get_file(ent->filp);
-	else if (ent && ent->kind == GB_KHND_DEVFILE && ent->object) {
-		dev_fo = ent->object;
-		gb_ob_reference(dev_fo);
-	}
-	spin_unlock_irqrestore(&gb_khandle_lock, flags);
-
-	if (dev_fo) {
-		PDEVICE_OBJECT dobj = gb_file_open_device(dev_fo);
-		NTSTATUS st = STATUS_NOT_SUPPORTED;
-
-		if (dobj && gb_input_is_device(dobj))
-			st = gb_input_read_file(dobj, dev_fo, event, apc_routine,
-						apc_context, iosb, buffer, length,
-						__builtin_return_address(0));
-		gb_ob_dereference(dev_fo);
+	st = gb_ob_reference_by_handle(file_handle, gb_io_file_object_type, &fo, NULL);
+	if (!NT_SUCCESS(st))
 		return st;
-	}
-
-	if (!filp)
-		return STATUS_INVALID_HANDLE;
-	if (!(filp->f_mode & (FMODE_READ | FMODE_CAN_READ))) {
-		fput(filp);
-		if (iosb) {
-			iosb->Status = STATUS_ACCESS_DENIED;
-			iosb->Information = 0;
-		}
-		return STATUS_ACCESS_DENIED;
-	}
-
-	pos = (byte_offset && byte_offset->QuadPart >= 0) ? (loff_t)byte_offset->QuadPart : filp->f_pos;
-	nread = kernel_read(filp, buffer, length, &pos);
-	if (nread >= 0)
-		filp->f_pos = pos;
-	fput(filp);
-
-	if (nread < 0) {
-		if (iosb) {
-			iosb->Status = STATUS_UNSUCCESSFUL;
-			iosb->Information = 0;
-		}
-		return STATUS_UNSUCCESSFUL;
-	}
-	if (nread == 0 && length > 0) {
-		if (iosb) {
-			iosb->Status = STATUS_END_OF_FILE;
-			iosb->Information = 0;
-		}
-		return STATUS_END_OF_FILE;
-	}
-
-	if (iosb) {
-		iosb->Status = STATUS_SUCCESS;
-		iosb->Information = (ULONG_PTR)nread;
-	}
-	return STATUS_SUCCESS;
+	dobj = gb_file_open_device(fo);
+	st = dobj && gb_input_is_device(dobj) ?
+		     gb_input_read_file(dobj, fo, event, apc_routine, apc_context, iosb, buffer, length, __builtin_return_address(0)) :
+		     gb_file_read_kernel(file_handle, iosb, buffer, length, byte_offset);
+	gb_ob_dereference(fo);
+	return st;
 }
 
-static NTSTATUS NTAPI nt_ZwWriteFile(HANDLE file_handle,
-				     HANDLE event,
-				     PVOID apc_routine,
-				     PVOID apc_context,
-				     PIO_STATUS_BLOCK iosb,
-				     PVOID buffer,
-				     ULONG length,
-				     PLARGE_INTEGER byte_offset,
-				     PULONG key)
+static NTSTATUS NTAPI nt_ZwWriteFile(HANDLE file_handle, HANDLE event, PVOID apc_routine, PVOID apc_context,
+				     PIO_STATUS_BLOCK iosb, PVOID buffer, ULONG length, PLARGE_INTEGER byte_offset, PULONG key)
 {
-	struct gb_khandle_entry *ent;
-	struct file *filp = NULL;
-	unsigned long flags;
-	loff_t pos;
-	ssize_t nwritten;
-
 	(void)event;
 	(void)apc_routine;
 	(void)apc_context;
 	(void)key;
-
 	if (!buffer && length > 0)
 		return STATUS_INVALID_PARAMETER;
-	{
-		NTSTATUS fst = gb_file_write_kernel(file_handle, iosb, buffer, length, byte_offset);
-
-		if (fst != STATUS_INVALID_HANDLE)
-			return fst;
-	}
-
-	spin_lock_irqsave(&gb_khandle_lock, flags);
-	ent = gb_khandle_find_locked(file_handle);
-	if (ent && ent->kind == GB_KHND_FILE && ent->filp)
-		filp = get_file(ent->filp);
-	spin_unlock_irqrestore(&gb_khandle_lock, flags);
-
-	if (!filp)
-		return STATUS_INVALID_HANDLE;
-	if (!(filp->f_mode & (FMODE_WRITE | FMODE_CAN_WRITE))) {
-		fput(filp);
-		if (iosb) {
-			iosb->Status = STATUS_ACCESS_DENIED;
-			iosb->Information = 0;
-		}
-		return STATUS_ACCESS_DENIED;
-	}
-
-	pos = (byte_offset && byte_offset->QuadPart >= 0) ? (loff_t)byte_offset->QuadPart : filp->f_pos;
-	nwritten = kernel_write(filp, buffer, length, &pos);
-	if (nwritten >= 0)
-		filp->f_pos = pos;
-	fput(filp);
-
-	if (nwritten < 0) {
-		if (iosb) {
-			iosb->Status = STATUS_UNSUCCESSFUL;
-			iosb->Information = 0;
-		}
-		return STATUS_UNSUCCESSFUL;
-	}
-
-	if (iosb) {
-		iosb->Status = STATUS_SUCCESS;
-		iosb->Information = (ULONG_PTR)nwritten;
-	}
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwOpenKey(PHANDLE key_handle,
-				   ACCESS_MASK desired_access,
-				   POBJECT_ATTRIBUTES obj_attr)
-{
-	struct gb_reg_key *rk;
-	HANDLE h;
-
-	(void)desired_access;
-	if (!key_handle || !obj_attr || !obj_attr->ObjectName)
-		return STATUS_INVALID_PARAMETER;
-	*key_handle = NULL;
-
-	rk = kzalloc(sizeof(*rk), GFP_KERNEL);
-	if (!rk)
-		return STATUS_INSUFFICIENT_RESOURCES;
-
-	rk->magic = GB_KOBJ_REGKEY_MAGIC;
-	gb_utf16_to_ascii(obj_attr->ObjectName, rk->path, sizeof(rk->path));
-
-	h = gb_khandle_alloc(GB_KHND_REGKEY, NULL, NULL, rk, 0);
-	if (!h) {
-		kfree(rk);
-		return STATUS_INSUFFICIENT_RESOURCES;
-	}
-	*key_handle = h;
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: ZwOpenKey('%s') -> h=%px\n", rk->path, h);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS gb_fill_reg_value(ULONG info_class,
-				  const char *val_name,
-				  ULONG reg_type,
-				  const void *data,
-				  ULONG data_len,
-				  PVOID out_buf,
-				  ULONG out_len,
-				  PULONG result_len)
-{
-	if (info_class == 2) { /* KeyValuePartialInformation */
-		ULONG needed = (ULONG)(offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data) + data_len);
-
-		if (result_len)
-			*result_len = needed;
-		if (!out_buf || out_len < needed)
-			return STATUS_BUFFER_TOO_SMALL;
-		{
-			PKEY_VALUE_PARTIAL_INFORMATION pi = (PKEY_VALUE_PARTIAL_INFORMATION)out_buf;
-
-			pi->TitleIndex = 0;
-			pi->Type = reg_type;
-			pi->DataLength = data_len;
-			memcpy(pi->Data, data, data_len);
-		}
-		return STATUS_SUCCESS;
-	}
-
-	if (info_class == 1) { /* KeyValueFullInformation */
-		size_t nchars = strlen(val_name);
-		ULONG name_bytes = (ULONG)(nchars * sizeof(WCHAR));
-		ULONG data_off = ALIGN((ULONG)(offsetof(KEY_VALUE_FULL_INFORMATION, Name) + name_bytes), 4);
-		ULONG needed = data_off + data_len;
-
-		if (result_len)
-			*result_len = needed;
-		if (!out_buf || out_len < needed)
-			return STATUS_BUFFER_TOO_SMALL;
-		{
-			PKEY_VALUE_FULL_INFORMATION fi = (PKEY_VALUE_FULL_INFORMATION)out_buf;
-			size_t i;
-
-			memset(fi, 0, needed);
-			fi->Type = reg_type;
-			fi->NameLength = name_bytes;
-			fi->DataOffset = data_off;
-			fi->DataLength = data_len;
-			for (i = 0; i < nchars; i++)
-				fi->Name[i] = (WCHAR)(unsigned char)val_name[i];
-			memcpy((u8 *)fi + data_off, data, data_len);
-		}
-		return STATUS_SUCCESS;
-	}
-
-	if (info_class == 0) { /* KeyValueBasicInformation */
-		size_t nchars = strlen(val_name);
-		ULONG name_bytes = (ULONG)(nchars * sizeof(WCHAR));
-		ULONG needed = (ULONG)(offsetof(KEY_VALUE_BASIC_INFORMATION, Name) + name_bytes);
-
-		if (result_len)
-			*result_len = needed;
-		if (!out_buf || out_len < needed)
-			return STATUS_BUFFER_TOO_SMALL;
-		{
-			PKEY_VALUE_BASIC_INFORMATION bi = (PKEY_VALUE_BASIC_INFORMATION)out_buf;
-			size_t i;
-
-			bi->TitleIndex = 0;
-			bi->Type = reg_type;
-			bi->NameLength = name_bytes;
-			for (i = 0; i < nchars; i++)
-				bi->Name[i] = (WCHAR)(unsigned char)val_name[i];
-		}
-		return STATUS_SUCCESS;
-	}
-
-	return STATUS_INVALID_INFO_CLASS;
-}
-
-static NTSTATUS NTAPI nt_ZwQueryValueKey(HANDLE key_handle,
-					 PUNICODE_STRING value_name,
-					 ULONG info_class,
-					 PVOID key_val_info,
-					 ULONG length,
-					 PULONG result_len)
-{
-	struct gb_khandle_entry *ent;
-	unsigned long flags;
-	char vname[128];
-	WCHAR wval[64];
-	int n;
-
-	if (!value_name)
-		return STATUS_INVALID_PARAMETER;
-
-	spin_lock_irqsave(&gb_khandle_lock, flags);
-	ent = gb_khandle_find_locked(key_handle);
-	if (!ent || ent->kind != GB_KHND_REGKEY) {
-		spin_unlock_irqrestore(&gb_khandle_lock, flags);
-		return STATUS_INVALID_HANDLE;
-	}
-	spin_unlock_irqrestore(&gb_khandle_lock, flags);
-
-	gb_utf16_to_ascii(value_name, vname, sizeof(vname));
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: ZwQueryValueKey(h=%px, val='%s', class=%u)\n",
-			key_handle, vname, info_class);
-
-	if (strcasecmp(vname, "CurrentBuild") == 0 ||
-	    strcasecmp(vname, "CurrentBuildNumber") == 0) {
-		char build[8];
-
-		scnprintf(build, sizeof(build), "%u", READ_ONCE(gb_nt_build_number) & 0xffff);
-		n = gb_ascii_to_utf16(build, wval, ARRAY_SIZE(wval));
-		return gb_fill_reg_value(info_class, vname, 1 /* REG_SZ */, wval,
-					 (ULONG)((n + 1) * sizeof(WCHAR)),
-					 key_val_info, length, result_len);
-	}
-	if (strcasecmp(vname, "ProductName") == 0) {
-		n = gb_ascii_to_utf16("Windows 10 Pro", wval, ARRAY_SIZE(wval));
-		return gb_fill_reg_value(info_class, vname, 1, wval,
-					 (ULONG)((n + 1) * sizeof(WCHAR)),
-					 key_val_info, length, result_len);
-	}
-	if (strcasecmp(vname, "CurrentVersion") == 0) {
-		n = gb_ascii_to_utf16("6.3", wval, ARRAY_SIZE(wval));
-		return gb_fill_reg_value(info_class, vname, 1, wval,
-					 (ULONG)((n + 1) * sizeof(WCHAR)),
-					 key_val_info, length, result_len);
-	}
-	if (strcasecmp(vname, "SystemRoot") == 0) {
-		n = gb_ascii_to_utf16("C:\\Windows", wval, ARRAY_SIZE(wval));
-		return gb_fill_reg_value(info_class, vname, 1, wval,
-					 (ULONG)((n + 1) * sizeof(WCHAR)),
-					 key_val_info, length, result_len);
-	}
-	if (strcasecmp(vname, "CurrentMajorVersionNumber") == 0) {
-		ULONG v = 10;
-
-		return gb_fill_reg_value(info_class, vname, 4 /* REG_DWORD */, &v,
-					 sizeof(v), key_val_info, length, result_len);
-	}
-	if (strcasecmp(vname, "CurrentMinorVersionNumber") == 0) {
-		ULONG v = 0;
-
-		return gb_fill_reg_value(info_class, vname, 4, &v,
-					 sizeof(v), key_val_info, length, result_len);
-	}
-
-	return STATUS_OBJECT_NAME_NOT_FOUND;
+	return gb_file_write_kernel(file_handle, iosb, buffer, length, byte_offset);
 }
 
 /* ---------------- I/O Manager ---------------- */
@@ -9720,70 +8641,27 @@ static void NTAPI nt_IoBuildPartialMdl(PMDL src_mdl, PMDL dst_mdl,
 	}
 }
 
-static NTSTATUS NTAPI nt_ObOpenObjectByPointer(PVOID object,
-					       ULONG handle_attrs,
-					       PVOID passed_access_state,
-					       ACCESS_MASK desired_access,
-					       POBJECT_TYPE obj_type,
-					       KPROCESSOR_MODE access_mode,
-					       PHANDLE out_handle)
+static NTSTATUS NTAPI nt_ObOpenObjectByPointer(PVOID object, ULONG handle_attrs, PVOID passed_access_state,
+					       ACCESS_MASK desired_access, POBJECT_TYPE obj_type,
+					       KPROCESSOR_MODE access_mode, PHANDLE out_handle)
 {
-	enum gb_khandle_kind kind;
+	const POBJECT_TYPE type = gb_ob_type_of(object);
 	ACCESS_MASK eff;
-	HANDLE h;
+	NTSTATUS st;
 
-	(void)handle_attrs;
 	(void)access_mode;
-
 	if (!object || !out_handle)
 		return STATUS_INVALID_PARAMETER;
 	*out_handle = NULL;
+	if (!type || (obj_type && type != obj_type))
+		return STATUS_OBJECT_TYPE_MISMATCH;
 	eff = gb_ob_effective_access(passed_access_state, desired_access);
-
-	if (gb_ps_is_process(object))
-		kind = GB_KHND_PROCESS;
-	else if (gb_ps_is_thread(object))
-		kind = GB_KHND_THREAD;
-	else if (gb_ob_is_object(object)) {
-		NTSTATUS st;
-		if (obj_type && gb_ob_type_of(object) != obj_type) {
-			if (unlikely(gb_trace_nt))
-				pr_info("glassbone[trace]: ObOpenObjectByPointer(obj=%px type=%px) -> TYPE_MISMATCH\n",
-					object, obj_type);
-			return STATUS_OBJECT_TYPE_MISMATCH;
-		}
-		st = gb_ob_create_handle(object, eff, handle_attrs, out_handle);
-		if (NT_SUCCESS(st) && passed_access_state)
-			gb_ob_record_access_state(passed_access_state, object, eff);
-		if (unlikely(gb_trace_session && gb_ex_composition_type &&
-			     gb_ob_type_of(object) == gb_ex_composition_type))
-			pr_info("glassbone[ob]: ObOpenObjectByPointer(comp obj=%px as=%px acc=0x%x eff=0x%x attrs=0x%x mode=%u) -> 0x%08x h=%px\n",
-				object, passed_access_state, (u32)desired_access, (u32)eff,
-				(u32)handle_attrs, (u32)access_mode, (u32)st, *out_handle);
-		if (unlikely(gb_trace_nt))
-			pr_info("glassbone[trace]: ObOpenObjectByPointer(ob=%px) -> 0x%08x h=%px\n",
-				object, (u32)st, *out_handle);
-		return st;
-	} else
-		return STATUS_OBJECT_TYPE_MISMATCH;
-	if ((obj_type == gb_ps_process_type && kind != GB_KHND_PROCESS) ||
-	    (obj_type == gb_ps_thread_type && kind != GB_KHND_THREAD))
-		return STATUS_OBJECT_TYPE_MISMATCH;
-
-	if (!gb_ps_reference(object))
-		return STATUS_INVALID_PARAMETER;
-	h = gb_khandle_alloc(kind, object, NULL, NULL, eff);
-	if (!h) {
-		gb_ps_dereference(object);
-		return STATUS_INSUFFICIENT_RESOURCES;
-	}
-	if (passed_access_state)
+	st = gb_ob_create_handle(object, eff, handle_attrs, out_handle);
+	if (NT_SUCCESS(st) && passed_access_state)
 		gb_ob_record_access_state(passed_access_state, object, eff);
 	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: ObOpenObjectByPointer(obj=%px type=%px) -> 0x%08x\n",
-			object, obj_type, (u32)STATUS_SUCCESS);
-	*out_handle = h;
-	return STATUS_SUCCESS;
+		pr_info("glassbone[trace]: ObOpenObjectByPointer(ob=%px) -> 0x%08x h=%px\n", object, (u32)st, *out_handle);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_ObReferenceObjectByPointer(PVOID object,
@@ -12856,174 +11734,10 @@ static NTSTATUS NTAPI nt_ZwOpenFile(PHANDLE file_handle,
 			       open_opts, NULL, 0);
 }
 
-struct file *gb_khandle_ref_file(HANDLE handle)
-{
-	struct gb_khandle_entry *ent;
-	struct file *filp = NULL;
-	unsigned long flags;
-
-	if (!handle)
-		return NULL;
-	spin_lock_irqsave(&gb_khandle_lock, flags);
-	ent = gb_khandle_find_locked(handle);
-	if (ent && ent->kind == GB_KHND_FILE && ent->filp)
-		filp = get_file(ent->filp);
-	spin_unlock_irqrestore(&gb_khandle_lock, flags);
-	return filp;
-}
-
-static NTSTATUS NTAPI nt_ZwQueryInformationFile(HANDLE file_handle,
-						PIO_STATUS_BLOCK iosb,
-						PVOID file_info,
-						ULONG length,
+static NTSTATUS NTAPI nt_ZwQueryInformationFile(HANDLE file_handle, PIO_STATUS_BLOCK iosb, PVOID file_info, ULONG length,
 						ULONG info_class)
 {
-	struct gb_khandle_entry *ent;
-	struct file *filp = NULL;
-	struct inode *inode;
-	unsigned long flags;
-	NTSTATUS st = STATUS_INVALID_INFO_CLASS;
-	ULONG written = 0;
-
-	if (!file_info)
-		return STATUS_INVALID_PARAMETER;
-	{
-		NTSTATUS fst = gb_file_query_info_kernel(file_handle, iosb, file_info,
-							 length, info_class);
-
-		if (fst != STATUS_INVALID_HANDLE)
-			return fst;
-	}
-
-	spin_lock_irqsave(&gb_khandle_lock, flags);
-	ent = gb_khandle_find_locked(file_handle);
-	if (ent && ent->kind == GB_KHND_FILE && ent->filp)
-		filp = get_file(ent->filp);
-	spin_unlock_irqrestore(&gb_khandle_lock, flags);
-
-	if (!filp)
-		return STATUS_INVALID_HANDLE;
-
-	inode = file_inode(filp);
-	switch (info_class) {
-	case 4: { /* FileBasicInformation */
-		FILE_BASIC_INFORMATION bi;
-		struct timespec64 mt = inode_get_mtime(inode);
-		LONGLONG ft = ((LONGLONG)mt.tv_sec + 11644473600LL) * 10000000LL +
-			      (LONGLONG)(mt.tv_nsec / 100);
-
-		if (length < sizeof(bi)) {
-			st = STATUS_INFO_LENGTH_MISMATCH;
-			break;
-		}
-		memset(&bi, 0, sizeof(bi));
-		bi.CreationTime.QuadPart = ft;
-		bi.LastAccessTime.QuadPart = ft;
-		bi.LastWriteTime.QuadPart = ft;
-		bi.ChangeTime.QuadPart = ft;
-		bi.FileAttributes = S_ISDIR(inode->i_mode) ? 0x10U : 0x80U;
-		memcpy(file_info, &bi, sizeof(bi));
-		written = sizeof(bi);
-		st = STATUS_SUCCESS;
-		break;
-	}
-	case 6: { /* FileInternalInformation (8B) */
-		u64 ino = (u64)inode->i_ino;
-
-		if (length < sizeof(ino)) {
-			st = STATUS_INFO_LENGTH_MISMATCH;
-			break;
-		}
-		memcpy(file_info, &ino, sizeof(ino));
-		written = sizeof(ino);
-		st = STATUS_SUCCESS;
-		break;
-	}
-	case 34: { /* FileNetworkOpenInformation (56B) */
-		struct {
-			LONGLONG creation_time;
-			LONGLONG last_access_time;
-			LONGLONG last_write_time;
-			LONGLONG change_time;
-			LONGLONG alloc_size;
-			LONGLONG end_of_file;
-			ULONG    attrs;
-			ULONG    pad;
-		} ni;
-		struct timespec64 mt = inode_get_mtime(inode);
-		LONGLONG ft = ((LONGLONG)mt.tv_sec + 11644473600LL) * 10000000LL +
-			      (LONGLONG)(mt.tv_nsec / 100);
-		loff_t sz = i_size_read(inode);
-
-		if (length < sizeof(ni)) {
-			st = STATUS_INFO_LENGTH_MISMATCH;
-			break;
-		}
-		memset(&ni, 0, sizeof(ni));
-		ni.creation_time = ft;
-		ni.last_access_time = ft;
-		ni.last_write_time = ft;
-		ni.change_time = ft;
-		ni.alloc_size = (LONGLONG)ALIGN((u64)sz, 4096ULL);
-		ni.end_of_file = (LONGLONG)sz;
-		ni.attrs = S_ISDIR(inode->i_mode) ? 0x10U : 0x80U;
-		memcpy(file_info, &ni, sizeof(ni));
-		written = sizeof(ni);
-		st = STATUS_SUCCESS;
-		break;
-	}
-	case 51: { /* FileIsRemoteDeviceInformation (1B BOOLEAN) */
-		if (length < 1) {
-			st = STATUS_INFO_LENGTH_MISMATCH;
-			break;
-		}
-		*(u8 *)file_info = 0; /* local device */
-		written = 1;
-		st = STATUS_SUCCESS;
-		break;
-	}
-	case 5: { /* FileStandardInformation */
-		FILE_STANDARD_INFORMATION si;
-		loff_t sz = i_size_read(inode);
-
-		if (length < sizeof(si)) {
-			st = STATUS_INFO_LENGTH_MISMATCH;
-			break;
-		}
-		memset(&si, 0, sizeof(si));
-		si.EndOfFile.QuadPart = (LONGLONG)sz;
-		si.AllocationSize.QuadPart = (LONGLONG)ALIGN((u64)sz, 4096ULL);
-		si.NumberOfLinks = inode->i_nlink;
-		si.Directory = S_ISDIR(inode->i_mode) ? 1 : 0;
-		memcpy(file_info, &si, sizeof(si));
-		written = sizeof(si);
-		st = STATUS_SUCCESS;
-		break;
-	}
-	case 14: { /* FilePositionInformation */
-		FILE_POSITION_INFORMATION pi;
-
-		if (length < sizeof(pi)) {
-			st = STATUS_INFO_LENGTH_MISMATCH;
-			break;
-		}
-		pi.CurrentByteOffset.QuadPart = (LONGLONG)filp->f_pos;
-		memcpy(file_info, &pi, sizeof(pi));
-		written = sizeof(pi);
-		st = STATUS_SUCCESS;
-		break;
-	}
-	default:
-		st = STATUS_INVALID_INFO_CLASS;
-		break;
-	}
-
-	fput(filp);
-	if (iosb) {
-		iosb->Status = st;
-		iosb->Information = written;
-	}
-	return st;
+	return file_info ? gb_file_query_info_kernel(file_handle, iosb, file_info, length, info_class) : STATUS_INVALID_PARAMETER;
 }
 
 static NTSTATUS NTAPI nt_IoQueryFileInformation(PVOID file_object,
@@ -13182,113 +11896,6 @@ static NTSTATUS NTAPI nt_IoQueryFileInformation(PVOID file_object,
 		fput(filp);
 	*returned_length = written;
 	return st;
-}
-
-static NTSTATUS NTAPI nt_ZwCreateKey(PHANDLE key_handle,
-				     ACCESS_MASK desired_access,
-				     POBJECT_ATTRIBUTES obj_attr,
-				     ULONG title_index,
-				     PUNICODE_STRING class_str,
-				     ULONG create_opts,
-				     PULONG disposition)
-{
-	NTSTATUS st;
-
-	(void)title_index;
-	(void)class_str;
-	(void)create_opts;
-	st = nt_ZwOpenKey(key_handle, desired_access, obj_attr);
-	if (NT_SUCCESS(st) && disposition)
-		*disposition = 2; /* REG_OPENED_EXISTING_KEY */
-	return st;
-}
-
-static NTSTATUS NTAPI nt_ZwSetValueKey(HANDLE key_handle,
-				       PUNICODE_STRING value_name,
-				       ULONG title_index,
-				       ULONG type,
-				       PVOID data,
-				       ULONG data_size)
-{
-	struct gb_khandle_entry *ent;
-	unsigned long flags;
-
-	(void)value_name;
-	(void)title_index;
-	(void)type;
-	(void)data;
-	(void)data_size;
-
-	spin_lock_irqsave(&gb_khandle_lock, flags);
-	ent = gb_khandle_find_locked(key_handle);
-	if (!ent || ent->kind != GB_KHND_REGKEY) {
-		spin_unlock_irqrestore(&gb_khandle_lock, flags);
-		return STATUS_INVALID_HANDLE;
-	}
-	spin_unlock_irqrestore(&gb_khandle_lock, flags);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwEnumerateKey(HANDLE key_handle,
-					ULONG index,
-					ULONG info_class,
-					PVOID key_info,
-					ULONG length,
-					PULONG result_len)
-{
-	(void)key_handle;
-	(void)index;
-	(void)info_class;
-	(void)key_info;
-	(void)length;
-	if (result_len)
-		*result_len = 0;
-	return STATUS_NO_MORE_ENTRIES;
-}
-
-static NTSTATUS NTAPI nt_ZwEnumerateValueKey(HANDLE key_handle,
-					     ULONG index,
-					     ULONG info_class,
-					     PVOID val_info,
-					     ULONG length,
-					     PULONG result_len)
-{
-	(void)key_handle;
-	(void)index;
-	(void)info_class;
-	(void)val_info;
-	(void)length;
-	if (result_len)
-		*result_len = 0;
-	return STATUS_NO_MORE_ENTRIES;
-}
-
-static NTSTATUS NTAPI nt_ZwDeleteValueKey(HANDLE key_handle, PUNICODE_STRING value_name)
-{
-	(void)key_handle;
-	(void)value_name;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwDeleteKey(HANDLE key_handle)
-{
-	(void)key_handle;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwQueryKey(HANDLE key_handle,
-				    ULONG info_class,
-				    PVOID key_info,
-				    ULONG length,
-				    PULONG result_len)
-{
-	(void)key_handle;
-	(void)info_class;
-	if (result_len)
-		*result_len = 0;
-	if (key_info && length > 0)
-		memset(key_info, 0, length);
-	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI nt_ZwCreateEvent(PHANDLE event_handle,
@@ -14078,31 +12685,7 @@ static NTSTATUS NTAPI nt_ObQueryNameString(PVOID object,
 			return STATUS_SUCCESS;
 		}
 	} else if (object && !gb_host_lookup_object_name(object, resolved, sizeof(resolved))) {
-		/* Safe pointer-equality check against registered Windows processes and open kernel files */
-		struct gb_win_proc *wp;
-		struct gb_khandle_entry *ke;
-		unsigned long flags;
-
-		spin_lock_irqsave(&gb_khandle_lock, flags);
-		list_for_each_entry(ke, &gb_khandles, list) {
-			if (ke->kind == GB_KHND_FILE && (PVOID)ke->filp == object &&
-			    ke->nt_path[0]) {
-				strscpy(resolved, ke->nt_path, sizeof(resolved));
-				break;
-			}
-		}
-		spin_unlock_irqrestore(&gb_khandle_lock, flags);
-
-		if (!resolved[0]) {
-			spin_lock_irqsave(&gb_win_proc_lock, flags);
-			list_for_each_entry(wp, &gb_win_procs, list) {
-				if ((PVOID)wp->leader == object && wp->image_path[0]) {
-					strscpy(resolved, wp->image_path, sizeof(resolved));
-					break;
-				}
-			}
-			spin_unlock_irqrestore(&gb_win_proc_lock, flags);
-		}
+		resolved[0] = '\0';
 	}
 	if (!resolved[0])
 		strscpy(resolved, "\\Device\\Glassbone", sizeof(resolved));
@@ -14947,7 +13530,7 @@ static NTSTATUS NTAPI nt_ZwAllocateVirtualMemory(HANDLE proc_h,
 						 ULONG protect)
 {
 	PEPROCESS target;
-	NTSTATUS st = gb_vm_reference_process(proc_h, GB_VM_OPERATION, &target);
+	NTSTATUS st = gb_vm_reference_process(proc_h, &target);
 
 	if (NT_SUCCESS(st)) {
 		if (target == gb_ps_system_process() && alloc_type == MEM_COMMIT && !zero_bits)
@@ -14983,7 +13566,7 @@ static NTSTATUS NTAPI nt_ZwFreeVirtualMemory(HANDLE proc_h,
 					     ULONG free_type)
 {
 	PEPROCESS target;
-	NTSTATUS st = gb_vm_reference_process(proc_h, GB_VM_OPERATION, &target);
+	NTSTATUS st = gb_vm_reference_process(proc_h, &target);
 
 	if (NT_SUCCESS(st)) {
 		st = gb_section_private_vm(target, base_addr, 0, region_sz, free_type, 0, true);
@@ -15124,22 +13707,11 @@ static NTSTATUS NTAPI nt_ZwDeviceIoControlFile(HANDLE file_h, HANDLE ev, PVOID a
 					       ULONG ioctl_code, PVOID in_buf, ULONG in_len,
 					       PVOID out_buf, ULONG out_len)
 {
-	struct gb_khandle_entry *ent;
 	PVOID fo = NULL;
-	unsigned long flags;
 
-	(void)ev;
 	(void)apc;
 	(void)apc_ctx;
-
-	spin_lock_irqsave(&gb_khandle_lock, flags);
-	ent = gb_khandle_find_locked(file_h);
-	if (ent && ent->kind == GB_KHND_DEVFILE) {
-		fo = ent->object;
-		gb_ob_reference(fo);
-	}
-	spin_unlock_irqrestore(&gb_khandle_lock, flags);
-
+	(void)gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &fo, NULL);
 	if (fo) {
 		PDEVICE_OBJECT top = gb_host_reference_stack(gb_file_open_device(fo), false);
 
@@ -15225,7 +13797,7 @@ static NTSTATUS NTAPI nt_ZwMapViewOfSection(HANDLE sec_h, HANDLE proc_h, PVOID *
 	/* The section object owns the validated RVA layout for SEC_IMAGE.
 	 * Neither a malformed image nor a stale process handle is a data view.
 	 */
-	status = gb_vm_reference_process(proc_h, GB_VM_OPERATION, &target);
+	status = gb_vm_reference_process(proc_h, &target);
 	if (NT_SUCCESS(status)) {
 		status = gb_section_map_process(obj, target, base_addr, zero_bits,
 						 sec_off, view_sz, prot ? prot : NT_PAGE_READWRITE);
@@ -15250,7 +13822,7 @@ static NTSTATUS NTAPI nt_ZwUnmapViewOfSection(HANDLE proc_h, PVOID base_addr)
 
 	if (!base_addr)
 		return STATUS_INVALID_PARAMETER;
-	status = gb_vm_reference_process(proc_h, GB_VM_OPERATION, &target);
+	status = gb_vm_reference_process(proc_h, &target);
 	if (NT_SUCCESS(status)) {
 		status = gb_section_unmap_process(target, base_addr);
 		gb_ps_dereference(target);
@@ -15391,55 +13963,21 @@ static NTSTATUS NTAPI nt_ZwQuerySymbolicLinkObject(HANDLE link_h, PUNICODE_STRIN
 	return st;
 }
 
-static NTSTATUS NTAPI nt_ZwOpenProcessTokenEx(HANDLE proc_h, ACCESS_MASK access,
-					      ULONG handle_attrs, PHANDLE token_h)
+static NTSTATUS NTAPI nt_ZwOpenProcessTokenEx(HANDLE proc_h, ACCESS_MASK access, ULONG handle_attrs, PHANDLE token_h)
 {
-	struct gb_khandle_entry *ent;
-	PEPROCESS proc = NULL;
-	PVOID proc_obj = NULL;
-	unsigned long flags;
+	PEPROCESS proc;
 	NTSTATUS st;
 
 	if (!token_h)
 		return STATUS_INVALID_PARAMETER;
 	*token_h = NULL;
-
-	if (proc_h == (HANDLE)(LONG_PTR)-1) {
-		proc = gb_ps_current_process();
-		if (!proc || !gb_ps_reference(proc)) {
-			st = STATUS_PROCESS_IS_TERMINATING;
-			goto trace_err;
-		}
-	} else if (!proc_h || proc_h == (HANDLE)(LONG_PTR)-2) {
-		st = STATUS_INVALID_HANDLE;
-		goto trace_err;
-	} else {
-		st = gb_ob_reference_by_handle(proc_h, gb_ps_process_type, &proc_obj, NULL);
-		if (NT_SUCCESS(st)) {
-			proc = proc_obj;
-		} else if (st == STATUS_INVALID_HANDLE) {
-			spin_lock_irqsave(&gb_khandle_lock, flags);
-			ent = gb_khandle_find_locked(proc_h);
-			if (ent && ent->kind == GB_KHND_PROCESS &&
-			    gb_ps_reference(ent->object)) {
-				proc = ent->object;
-				st = STATUS_SUCCESS;
-			}
-			spin_unlock_irqrestore(&gb_khandle_lock, flags);
-		}
-		if (!NT_SUCCESS(st))
-			goto trace_err;
+	st = gb_vm_reference_process(proc_h, &proc);
+	if (NT_SUCCESS(st)) {
+		st = gb_se_open_process_token_kernel(proc, access, handle_attrs | GB_OBJ_KERNEL_HANDLE, token_h);
+		gb_ps_dereference(proc);
 	}
-
-	st = gb_se_open_process_token_kernel(proc, access,
-					     handle_attrs | GB_OBJ_KERNEL_HANDLE, token_h);
-	gb_ps_dereference(proc);
-trace_err:
-	if (unlikely(gb_trace_session &&
-		     (!NT_SUCCESS(st) ||
-		      ((current->flags & PF_KTHREAD) && proc_h != (HANDLE)(LONG_PTR)-1))))
-		pr_info("glassbone[se]: ZwOpenProcessTokenEx(proc_h=%px access=0x%x attrs=0x%x) -> 0x%08x tok=%px\n",
-			proc_h, (u32)access, handle_attrs, (u32)st, *token_h);
+	if (unlikely(gb_trace_session && !NT_SUCCESS(st)))
+		pr_info("glassbone[se]: ZwOpenProcessTokenEx(proc_h=%px access=0x%x) -> 0x%08x\n", proc_h, (u32)access, (u32)st);
 	return st;
 }
 
@@ -19736,7 +18274,7 @@ static NTSTATUS NTAPI nt_RtlDeleteRegistryValue(ULONG rel_to, const WCHAR *path,
 	name.Buffer = (WCHAR *)val;
 	name.Length = (USHORT)(gb_wstr_len(val, 256) * sizeof(WCHAR));
 	name.MaximumLength = name.Length;
-	st = nt_ZwDeleteValueKey(h, &name);
+	st = gb_cm_delete_value(h, name.Buffer, name.Length / sizeof(WCHAR));
 	if (close)
 		gb_ob_close_handle(h);
 	return st;
@@ -21307,16 +19845,6 @@ static NTSTATUS NTAPI nt_MmCreateSection(PVOID *sec_obj, ACCESS_MASK access, POB
 	}
 	if (file_h) {
 		filp = gb_file_ref_filp(file_h, &is_dir);
-		if (!filp && !is_dir) {
-			struct gb_khandle_entry *fent;
-			unsigned long flags;
-
-			spin_lock_irqsave(&gb_khandle_lock, flags);
-			fent = gb_khandle_find_locked(file_h);
-			if (fent && fent->kind == GB_KHND_FILE && fent->filp)
-				filp = get_file(fent->filp);
-			spin_unlock_irqrestore(&gb_khandle_lock, flags);
-		}
 		if (is_dir || !filp) {
 			if (filp)
 				fput(filp);
@@ -21324,19 +19852,6 @@ static NTSTATUS NTAPI nt_MmCreateSection(PVOID *sec_obj, ACCESS_MASK access, POB
 		}
 	} else if (file_obj) {
 		filp = gb_file_ref_object_filp(file_obj, &is_dir);
-		if (!filp && !is_dir) {
-			struct gb_khandle_entry *ke;
-			unsigned long flags;
-
-			spin_lock_irqsave(&gb_khandle_lock, flags);
-			list_for_each_entry(ke, &gb_khandles, list) {
-				if (ke->kind == GB_KHND_FILE && (PVOID)ke->filp == file_obj) {
-					filp = get_file(ke->filp);
-					break;
-				}
-			}
-			spin_unlock_irqrestore(&gb_khandle_lock, flags);
-		}
 		if (is_dir || !filp) {
 			if (filp)
 				fput(filp);
@@ -22535,13 +21050,6 @@ static void NTAPI nt_RtlMapGenericMask(ACCESS_MASK *mask, const ULONG *generic_m
 	if (*mask & 0x10000000U)
 		*mask |= generic_map[3];
 	*mask &= 0x0FFFFFFFU;
-}
-
-static NTSTATUS NTAPI nt_ZwOpenKeyEx(PHANDLE key_h, ACCESS_MASK access,
-				     POBJECT_ATTRIBUTES oa, ULONG open_opts)
-{
-	(void)open_opts;
-	return nt_ZwOpenKey(key_h, access, oa);
 }
 
 static NTSTATUS NTAPI nt_ZwQueryAttributesFile(POBJECT_ATTRIBUTES oa, PVOID info)
@@ -25375,8 +23883,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ZwCreateFile",                       (void *)nt_ZwCreateFile },
 	{ "ZwReadFile",                         (void *)nt_ZwReadFile },
 	{ "ZwWriteFile",                        (void *)nt_ZwWriteFile },
-	{ "ZwOpenKey",                          (void *)nt_ZwOpenKey },
-	{ "ZwQueryValueKey",                    (void *)nt_ZwQueryValueKey },
 
 	/* I/O Manager */
 	{ "IoGetCurrentProcess",                (void *)nt_IoGetCurrentProcess },
@@ -25693,13 +24199,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	/* Additional Kernel Zw* Executive Calls */
 	{ "ZwOpenFile",                         (void *)nt_ZwOpenFile },
 	{ "ZwQueryInformationFile",             (void *)nt_ZwQueryInformationFile },
-	{ "ZwCreateKey",                        (void *)nt_ZwCreateKey },
-	{ "ZwSetValueKey",                      (void *)nt_ZwSetValueKey },
-	{ "ZwEnumerateKey",                     (void *)nt_ZwEnumerateKey },
-	{ "ZwEnumerateValueKey",                (void *)nt_ZwEnumerateValueKey },
-	{ "ZwDeleteValueKey",                   (void *)nt_ZwDeleteValueKey },
-	{ "ZwDeleteKey",                        (void *)nt_ZwDeleteKey },
-	{ "ZwQueryKey",                         (void *)nt_ZwQueryKey },
 	{ "ZwCreateEvent",                      (void *)nt_ZwCreateEvent },
 	{ "ZwWaitForSingleObject",              (void *)nt_ZwWaitForSingleObject },
 
@@ -26051,15 +24550,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "NtOpenSection",                      (void *)nt_ZwOpenSection },
 	{ "NtMapViewOfSection",                 (void *)nt_ZwMapViewOfSection },
 	{ "NtUnmapViewOfSection",               (void *)nt_ZwUnmapViewOfSection },
-	{ "NtOpenKey",                          (void *)nt_ZwOpenKey },
-	{ "NtCreateKey",                        (void *)nt_ZwCreateKey },
-	{ "NtQueryValueKey",                    (void *)nt_ZwQueryValueKey },
-	{ "NtSetValueKey",                      (void *)nt_ZwSetValueKey },
-	{ "NtEnumerateKey",                     (void *)nt_ZwEnumerateKey },
-	{ "NtEnumerateValueKey",                (void *)nt_ZwEnumerateValueKey },
-	{ "NtDeleteKey",                        (void *)nt_ZwDeleteKey },
-	{ "NtDeleteValueKey",                   (void *)nt_ZwDeleteValueKey },
-	{ "NtQueryKey",                         (void *)nt_ZwQueryKey },
 	{ "NtOpenProcessToken",                 (void *)nt_ZwOpenProcessToken },
 	{ "NtOpenProcessTokenEx",               (void *)nt_ZwOpenProcessTokenEx },
 	{ "NtQueryInformationToken",            (void *)nt_ZwQueryInformationToken },
@@ -26274,8 +24764,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "RtlAbsoluteToSelfRelativeSD",        (void *)nt_RtlAbsoluteToSelfRelativeSD },
 	{ "RtlSelfRelativeToAbsoluteSD",        (void *)nt_RtlSelfRelativeToAbsoluteSD },
 	{ "RtlMapGenericMask",                  (void *)nt_RtlMapGenericMask },
-	{ "ZwOpenKeyEx",                        (void *)nt_ZwOpenKeyEx },
-	{ "NtOpenKeyEx",                        (void *)nt_ZwOpenKeyEx },
 	{ "ZwQueryAttributesFile",              (void *)nt_ZwQueryAttributesFile },
 	{ "ZwQueryInformationByName",           (void *)nt_ZwQueryInformationByName },
 	{ "ZwQueryFullAttributesFile",          (void *)nt_ZwQueryFullAttributesFile },
@@ -26984,10 +25472,8 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 	struct gb_ex_callback_obj *cbo;
 	struct gb_ex_callback_reg *cbr, *cbr_tmp;
 	struct gb_eresource_entry *er, *er_tmp;
-	struct gb_khandle_entry *kh, *kh_tmp;
 	LIST_HEAD(dead_timers);
 	LIST_HEAD(dead_extimers);
-	LIST_HEAD(dead_handles);
 	unsigned long flags;
 
 	if (!drv)
@@ -27131,38 +25617,14 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 		}
 	}
 	spin_unlock_irqrestore(&gb_eres_lock, flags);
-
-	/* 4. Close any leaked kernel handles opened by this driver */
-	spin_lock_irqsave(&gb_khandle_lock, flags);
-	list_for_each_entry_safe(kh, kh_tmp, &gb_khandles, list) {
-		if (kh->owner == drv)
-			list_move(&kh->list, &dead_handles);
-	}
-	spin_unlock_irqrestore(&gb_khandle_lock, flags);
-
-	list_for_each_entry_safe(kh, kh_tmp, &dead_handles, list) {
-		list_del(&kh->list);
-		/* Driver cleanup runs under gb_host_lock. Never call back into a
-		 * target driver under that lock. This queue drains on shutdown.
-		 */
-		if (kh->kind == GB_KHND_DEVFILE && gb_work_wq && !gb_ke_is_unloading()) {
-			INIT_WORK(&kh->release_work, gb_khandle_release_work);
-			queue_work(gb_work_wq, &kh->release_work);
-		} else {
-			gb_khandle_free_entry(kh);
-		}
-	}
-
 }
 
 void gb_nt_exports_exit(void)
 {
-	struct gb_khandle_entry *kh, *kh_tmp;
 	struct gb_ex_callback_obj *cbo, *cbo_tmp;
 	struct gb_ex_callback_reg *cbr, *cbr_tmp;
 	struct gb_win_proc *wp, *wp_tmp;
 	LIST_HEAD(dead_procs);
-	LIST_HEAD(dead_handles);
 	unsigned long flags;
 
 	/* Prevent new mm exit work before draining its queue. */
@@ -27194,15 +25656,6 @@ void gb_nt_exports_exit(void)
 		kfree(cbo);
 	}
 	spin_unlock_irqrestore(&gb_excb_lock, flags);
-
-	spin_lock_irqsave(&gb_khandle_lock, flags);
-	list_splice_init(&gb_khandles, &dead_handles);
-	spin_unlock_irqrestore(&gb_khandle_lock, flags);
-
-	list_for_each_entry_safe(kh, kh_tmp, &dead_handles, list) {
-		list_del(&kh->list);
-		gb_khandle_free_entry(kh);
-	}
 
 	{
 		struct gb_dev_iface_entry *di, *di_tmp;
