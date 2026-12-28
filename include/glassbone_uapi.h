@@ -321,6 +321,21 @@ struct gb_load_image_set {
  * begin, for others that look at a thread that is held at its start.
  */
 #define GB_HANDLE_OP_FIRST_CONTEXT 18
+/* Ends the making of a child that adopted its identity, and gives its creator
+ * the handles of NtCreateUserProcess. 'target_pid' is the Linux process,
+ * 'handle' the address of a struct gb_child_handles. Until then the creator
+ * may open the child even if it is protected.
+ */
+#define GB_HANDLE_OP_FINISH_CHILD 19
+struct gb_child_handles {
+	__u32 process_access;
+	__u32 thread_access;
+	__u64 process_attributes; /* OBJECT_ATTRIBUTES of the caller, 0 for none */
+	__u64 thread_attributes;
+	__u64 process; /* out */
+	__u64 thread;  /* out */
+};
+
 struct gb_child_inheritance {
 	__u64 token;
 	__u64 handles;

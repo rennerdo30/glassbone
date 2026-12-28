@@ -2570,6 +2570,9 @@ PETHREAD gb_ps_next_thread(PEPROCESS process, PETHREAD prev)
 
 /* Sets or clears a thread's window data; clearing only succeeds while it still is `prev`. The process
  * counts its threads with window data, because win32k's process cleanup has to come after theirs.
+ *
+ * The data can outlive that cleanup: another thread may still hold a reference, and win32k deletes the
+ * data with the last one. It finds them through the ended thread then, so nobody else may clear them.
  */
 void gb_ps_set_win32_thread(PETHREAD thread, PVOID win32_thread, PVOID prev)
 {

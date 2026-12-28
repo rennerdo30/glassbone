@@ -335,6 +335,8 @@ void      gb_ps_window_thread_ended(PETHREAD thread);
 #define GB_PS_PROTECTED_WINTCB_LIGHT 0x61U /* smss, csrss, wininit and services */
 bool      gb_ps_valid_protection(u32 protection);
 void      gb_ps_set_protection(PEPROCESS process, u8 protection);
+struct gb_child_handles;
+NTSTATUS  gb_ps_finish_child(u32 pid, struct gb_child_handles *handles);
 /* Whether `opener` may get this access to a process, or to a thread of it */
 NTSTATUS  gb_ps_check_protection(PEPROCESS opener, PEPROCESS target, ACCESS_MASK access,
 				 bool thread);
@@ -459,6 +461,7 @@ struct gb_ps_proc_attrs {
 	u32 power_throttling_state;
 	u32 leap_second_flags;
 	u64 policy_paid_until; /* see gb_sysinfo_refuse_policy() */
+	u64 maker; /* process ID of the creator until NtCreateUserProcess is done, then 0 */
 };
 struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process);
 NTSTATUS gb_ps_query_mitigation(PEPROCESS process, u32 policy, u32 *flags);

@@ -10,5 +10,6 @@ void gb_child_session_get(struct gb_child_session *session);
 void gb_child_session_put(struct gb_child_session *session);
 struct file *gb_child_prepare(struct gb_handle_op *op);
 void gb_child_adopt(struct gb_handle_op *op);
+void gb_child_finish(struct gb_handle_op *op);
 
 #endif

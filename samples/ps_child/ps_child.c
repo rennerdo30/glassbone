@@ -45,6 +45,7 @@
 #define THREAD_CONTEXT     0x0010U
 #define THREAD_LIMITED     0x0800U
 #define SAME_ACCESS        2U
+#define MAXIMUM_ALLOWED    0x02000000U
 #define PROCESS_ENDS       ((int32_t)0xc000010a)
 #define CLASS_BELOW_NORMAL 5U /* PROCESS_PRIORITY_CLASS_BELOW_NORMAL */
 
@@ -451,6 +452,8 @@ static void protected_child(int ticket, int socket, pid_t parent)
 		    sizeof(level), 0) && level == WINDOWS_LIGHT);
 	check_open("NtOpenProcess", getpid(), 0, PROCESS_ALL, 0);
 	CHECK(trust_level() == TRUST_WINDOWS_LIGHT);
+	CHECK(send(socket, &copy, sizeof(copy), MSG_NOSIGNAL) == sizeof(copy)); /* the creator may finish it now */
+	CHECK(recv(socket, &copy, sizeof(copy), 0) == sizeof(copy));
 
 	/* It cannot be opened by passing on its own handle either. */
 	CHECK(!open_by_id("NtOpenProcess", parent, 0, PROCESS_DUP, &creator));
@@ -461,6 +464,70 @@ static void protected_child(int ticket, int socket, pid_t parent)
 	CHECK(send(socket, &copy, sizeof(copy), MSG_NOSIGNAL) == sizeof(copy));
 	CHECK(recv(socket, &copy, sizeof(copy), 0) == 0);
 	_exit(0);
+}
+
+static uint32_t rights_of(uint64_t handle)
+{
+	uint32_t basic[14] = { 0 };
+
+	CHECK(!CALL("NtQueryObject", handle, 0, PTR(basic), sizeof(basic), 0));
+	return basic[1];
+}
+
+static int32_t finish_child(pid_t pid, uint32_t process, uint32_t thread, struct gb_child_handles *handles)
+{
+	struct gb_handle_op op = { .op = GB_HANDLE_OP_FINISH_CHILD, .target_pid = (uint32_t)pid, .handle = PTR(handles) };
+
+	*handles = (struct gb_child_handles){ .process_access = process, .thread_access = thread };
+	CHECK(!ioctl(fd, GLASSBONE_IOC_HANDLE, &op));
+	return op.nt_status;
+}
+
+/*
+ * The loader completes the child, so until then the child is open to it. The handles that the program gets have the
+ * rights that Windows 11 gives the creator of sppsvc.exe: all that the protection leaves if it asks for as many as
+ * possible, else exactly those it asks for or none.
+ */
+static void test_creator_rights(pid_t pid)
+{
+	static const struct { uint32_t process, thread; } refused[] = {
+		{ 0x1fffff, 0x1fffff }, { 0x1010, 0x808 }, { 0x10000000, 0x10000000 }, { 0x10, 0x8 },
+		{ 0x80000000, 0x80000000 }, { 0x101000, 0x808 }, { 0x1010, 0x100800 },
+	};
+	struct gb_child_handles handles;
+
+	check_open("NtOpenProcess", pid, 0, PROCESS_ALL, 0);
+	check_open("NtOpenThread", pid, pid, THREAD_CONTEXT, 0);
+	for (unsigned i = 0; i < sizeof(refused) / sizeof(refused[0]); i++)
+		CHECK(finish_child(pid, refused[i].process, refused[i].thread, &handles) == ACCESS_DENIED);
+	CHECK(!finish_child(pid, MAXIMUM_ALLOWED, MAXIMUM_ALLOWED, &handles));
+	CHECK(rights_of(handles.process) == 0x103901 && rights_of(handles.thread) == 0x101c03);
+	operation(GB_HANDLE_OP_CLOSE, handles.process, 0, 0);
+	operation(GB_HANDLE_OP_CLOSE, handles.thread, 0, 0);
+	CHECK(finish_child(pid, MAXIMUM_ALLOWED, MAXIMUM_ALLOWED, &handles) == ACCESS_DENIED);
+}
+
+/* The generic rights to processes and threads, and those that come with others */
+static void test_rights(void)
+{
+	static const struct { uint32_t asked, process, thread; } known[] = {
+		{ 0x02, 0x02, 0x1002 }, { 0x20, 0x20, 0x420 }, { 0x40, 0x40, 0x840 }, { 0x200, 0x2200, 0x200 },
+		{ 0x400, 0x1400, 0x400 }, { 0x28, 0x1028, 0x428 }, { 0x02000000, 0x1fffff, 0x1fffff }, { 0x10000000, 0x1fffff, 0x1fffff },
+		{ 0x20000000, 0x121001, 0x121800 }, { 0x40000000, 0x23bea, 0x21437 }, { 0x80000000, 0x21410, 0x20848 },
+	};
+	uint64_t handle;
+
+	for (unsigned i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+		CHECK(!open_by_id("NtOpenProcess", getpid(), 0, known[i].asked, &handle));
+		CHECK(rights_of(handle) == known[i].process);
+		operation(GB_HANDLE_OP_CLOSE, handle, 0, 0);
+		CHECK(!open_by_id("NtOpenThread", getpid(), getpid(), known[i].asked, &handle));
+		CHECK(rights_of(handle) == known[i].thread);
+		operation(GB_HANDLE_OP_CLOSE, handle, 0, 0);
+	}
+	check_open("NtOpenProcess", getpid(), 0, 0, ACCESS_DENIED);
+	check_open("NtOpenThread", getpid(), getpid(), 0, ACCESS_DENIED);
+	check_open("NtOpenProcess", getpid(), 0, 0x200000, ACCESS_DENIED);
 }
 
 /* A protected process answers questions, but nobody below it gets at its memory or threads. */
@@ -489,6 +556,9 @@ static void test_protection(void)
 	}
 	close(pair[1]);
 	close((int)op.handle);
+	CHECK(recv(pair[0], &copy, sizeof(copy), 0) == sizeof(copy));
+	test_creator_rights(pid);
+	CHECK(send(pair[0], &copy, sizeof(copy), MSG_NOSIGNAL) == sizeof(copy));
 	CHECK(recv(pair[0], &copy, sizeof(copy), 0) == sizeof(copy));
 	operation(GB_HANDLE_OP_CLOSE, copy, 0, 0);
 
@@ -655,6 +725,7 @@ int main(void)
 	CHECK(one_id != zero_id && check_identity(0, AUTH_PARENT) == parent_id);
 	CHECK(reap_last());
 	CHECK(reap_last());
+	test_rights();
 	test_protection();
 	test_other_parent();
 	test_kinship();

@@ -165,6 +165,22 @@ pub const GB_HANDLE_OP_REGISTER_FRAME: u32 = 16;
 pub const GB_HANDLE_OP_PAUSE: u32 = 17;
 /// Tells the kernel where the CONTEXT is with which this thread will begin.
 pub const GB_HANDLE_OP_FIRST_CONTEXT: u32 = 18;
+/// Ends the making of the child `target_pid` and gives its creator the handles; `handle` is the address of a
+/// [`GbChildHandles`].
+pub const GB_HANDLE_OP_FINISH_CHILD: u32 = 19;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GbChildHandles {
+    pub process_access: u32,
+    pub thread_access: u32,
+    /// OBJECT_ATTRIBUTES of the Windows program, 0 for none
+    pub process_attributes: u64,
+    pub thread_attributes: u64,
+    /// Out: the handles
+    pub process: u64,
+    pub thread: u64,
+}
 
 /// Only termination calls return a disposition and the full NT exit status.
 pub const GB_TERMINATE_ACTION_INDEX: usize = 2;

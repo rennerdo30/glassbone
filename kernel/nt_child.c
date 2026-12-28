@@ -6,6 +6,9 @@
  * A creator may name another process as the parent (Appinfo does so for programs that run with more rights). As on
  * Windows 11 token, handles, jobs, priority and error mode are then those of that process, and only the environment,
  * the standard handles and the parameters come from the creator.
+ *
+ * On Windows the kernel completes a new process. Here the loader of the creator does, so it may open the child until
+ * GB_HANDLE_OP_FINISH_CHILD, whatever the child's protection is.
  */
 #include <linux/anon_inodes.h>
 #include <linux/file.h>
@@ -92,6 +95,7 @@ struct gb_child_identity {
 	struct gb_ob_inheritance *inheritance;
 	struct gb_child_session *session;
 	PVOID token;
+	u64 maker;
 	u32 sid;
 	u8 protection;
 	bool breakaway;
@@ -157,6 +161,7 @@ struct file *gb_child_prepare(struct gb_handle_op *op)
 	if (!c)
 		return NULL;
 	c->parent = get_pid(task_tgid(current));
+	c->maker = (u64)(uintptr_t)gb_ps_process_id(proc);
 	op->nt_status = gb_ps_reference_parent((HANDLE)(uintptr_t)op->parent, &from);
 	if (!NT_SUCCESS(op->nt_status))
 		goto fail;
@@ -249,10 +254,27 @@ void gb_child_adopt(struct gb_handle_op *op)
 	if (NT_SUCCESS(op->nt_status)) {
 		gb_ps_inherit_attributes(proc, c->parent_process);
 		gb_ps_set_child_session(proc, c->session);
+		WRITE_ONCE(gb_ps_process_attrs(proc)->maker, c->maker);
 		gb_ps_set_protection(proc, c->protection);
 		op->kind = c->sid;
 		op->access = c->protection;
 	}
 done:
 	fput(file);
+}
+
+void gb_child_finish(struct gb_handle_op *op)
+{
+	void __user *at = (void __user *)(uintptr_t)op->handle;
+	struct gb_child_handles handles;
+
+	op->nt_status = STATUS_ACCESS_VIOLATION;
+	if (copy_from_user(&handles, at, sizeof(handles)))
+		return;
+	op->nt_status = gb_ps_finish_child(op->target_pid, &handles);
+	if (!NT_SUCCESS(op->nt_status) || !copy_to_user(at, &handles, sizeof(handles)))
+		return;
+	gb_ob_close_handle((HANDLE)(uintptr_t)handles.process);
+	gb_ob_close_handle((HANDLE)(uintptr_t)handles.thread);
+	op->nt_status = STATUS_ACCESS_VIOLATION;
 }

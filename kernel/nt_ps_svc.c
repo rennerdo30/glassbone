@@ -885,32 +885,44 @@ void gb_ps_set_protection(PEPROCESS process, u8 protection)
 	gb_se_set_process_trust(process, protection);
 }
 
-NTSTATUS gb_ps_check_protection(PEPROCESS opener, PEPROCESS target, ACCESS_MASK access, bool thread)
+/* The rights to the process or to its threads that its protection takes from the opener */
+static u32 gb_ps_protected_rights(PEPROCESS opener, PEPROCESS target, bool thread)
 {
 	const struct gb_ps_layout *l = &gb_ps_layout;
 	const u8 theirs = READ_ONCE(*(u8 *)gb_ps_field(target, l->eprocess_protection));
+	const u8 own = READ_ONCE(*(u8 *)gb_ps_field(opener, l->eprocess_protection));
 	const u32 signer = theirs >> 4;
-	u32 denied;
-	u8 own;
 
 	if (!(theirs & GB_PS_PROTECTION_TYPE) || opener == target ||
 	    signer >= ARRAY_SIZE(gb_ps_protected_access))
-		return STATUS_SUCCESS;
-	denied = thread ? gb_ps_protected_access[signer].thread :
-			  gb_ps_protected_access[signer].process;
-	/* The process that started it may end it. */
-	if (!thread && READ_ONCE(*(u64 *)gb_ps_field(target,
-				 l->eprocess_inherited_from_unique_process_id)) ==
-		       (u64)(uintptr_t)gb_ps_process_id(opener))
-		denied &= ~GB_PROCESS_TERMINATE;
-	if (!(access & (denied | GB_PS_MAXIMUM_ALLOWED)))
-		return STATUS_SUCCESS;
-	own = READ_ONCE(*(u8 *)gb_ps_field(opener, l->eprocess_protection));
+		return 0;
 	if ((own & GB_PS_PROTECTION_TYPE) >= (theirs & GB_PS_PROTECTION_TYPE) &&
 	    own >> 4 < ARRAY_SIZE(gb_ps_protected_access) &&
 	    gb_ps_protected_access[own >> 4].dominates & BIT(signer))
+		return 0;
+	return thread ? gb_ps_protected_access[signer].thread :
+			gb_ps_protected_access[signer].process;
+}
+
+static bool gb_ps_is_maker(PEPROCESS opener, PEPROCESS target)
+{
+	const struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(target);
+
+	return attrs && READ_ONCE(attrs->maker) == (u64)(uintptr_t)gb_ps_process_id(opener);
+}
+
+NTSTATUS gb_ps_check_protection(PEPROCESS opener, PEPROCESS target, ACCESS_MASK access, bool thread)
+{
+	u32 denied = gb_ps_protected_rights(opener, target, thread);
+
+	if (!denied || gb_ps_is_maker(opener, target))
 		return STATUS_SUCCESS;
-	return STATUS_ACCESS_DENIED;
+	/* The process that started it may end it. */
+	if (!thread && READ_ONCE(*(u64 *)gb_ps_field(target,
+				 gb_ps_layout.eprocess_inherited_from_unique_process_id)) ==
+		       (u64)(uintptr_t)gb_ps_process_id(opener))
+		denied &= ~GB_PROCESS_TERMINATE;
+	return access & (denied | GB_PS_MAXIMUM_ALLOWED) ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
 }
 
 /* ---- NtOpenProcess / NtOpenThread ---- */
@@ -1026,6 +1038,60 @@ NTSTATUS gb_svc_NtOpenThread(const u64 *a)
 	st = gb_ps_write_handle_user(out_ptr, h);
 	if (!NT_SUCCESS(st))
 		gb_ob_close_handle(h);
+	return st;
+}
+
+/* ---- The end of NtCreateUserProcess ---- */
+
+/*
+ * The rights of the creator to its child. A protected process keeps its rights from the creator as from anybody else,
+ * but who asks for as many as possible gets the others, and may always end the child and its thread. (Measured on
+ * Windows 11 with sppsvc.exe and WerFaultSecure.exe.)
+ */
+static NTSTATUS gb_ps_creator_handle(PEPROCESS child, PVOID object, ACCESS_MASK desired, u64 oa_ptr, HANDLE *handle)
+{
+	const bool thread = object != child;
+	const u32 denied = gb_ps_protected_rights(gb_ps_current_process(), child, thread) & ~GB_PROCESS_TERMINATE;
+	u32 access = thread ? gb_ps_map_thread_access(desired) : gb_ps_map_process_access(desired);
+	OBJECT_ATTRIBUTES oa = {};
+
+	if (oa_ptr && copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+		return STATUS_ACCESS_VIOLATION;
+	if (desired & GB_MAXIMUM_ALLOWED)
+		access &= ~denied;
+	else if (access & denied)
+		return STATUS_ACCESS_DENIED;
+	return gb_ob_create_handle(object, access, oa.Attributes & GB_OBJ_INHERIT, handle);
+}
+
+NTSTATUS gb_ps_finish_child(u32 pid, struct gb_child_handles *handles)
+{
+	HANDLE id = gb_ps_encode_cid(pid), process = NULL, thread = NULL;
+	PEPROCESS child = gb_ps_lookup_process(id);
+	PETHREAD first = gb_ps_lookup_thread(id);
+	NTSTATUS st = STATUS_INVALID_CID;
+
+	if (!child || !first)
+		goto done;
+	st = STATUS_ACCESS_DENIED;
+	if (!gb_ps_is_maker(gb_ps_current_process(), child))
+		goto done;
+	st = gb_ps_creator_handle(child, child, handles->process_access, handles->process_attributes, &process);
+	if (NT_SUCCESS(st))
+		st = gb_ps_creator_handle(child, first, handles->thread_access, handles->thread_attributes, &thread);
+	if (!NT_SUCCESS(st)) {
+		if (process)
+			gb_ob_close_handle(process);
+		goto done;
+	}
+	WRITE_ONCE(gb_ps_process_attrs(child)->maker, 0);
+	handles->process = (u64)(uintptr_t)process;
+	handles->thread = (u64)(uintptr_t)thread;
+done:
+	if (first)
+		gb_ps_dereference(first);
+	if (child)
+		gb_ps_dereference(child);
 	return st;
 }
 

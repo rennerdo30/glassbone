@@ -533,6 +533,9 @@ static long gb_ioctl_handle(struct file *filp, unsigned long arg)
 	} else if (op.op == GB_HANDLE_OP_ADOPT_CHILD) {
 		gb_child_adopt(&op);
 		rc = 0;
+	} else if (op.op == GB_HANDLE_OP_FINISH_CHILD) {
+		gb_child_finish(&op);
+		rc = 0;
 	} else if (op.op == GB_HANDLE_OP_INHERIT) {
 		struct task_struct *parent = gb_nt_inherit_parent(filp->private_data);
 

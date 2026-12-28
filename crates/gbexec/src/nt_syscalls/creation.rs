@@ -3,8 +3,9 @@
 //! has registered its image and the parent has collected the startup data.
 use super::*;
 use glassbone_uapi::{
-    GB_HANDLE_OP_ADOPT_CHILD, GB_HANDLE_OP_PREPARE_CHILD, GB_HANDLE_OP_PREPARE_INHERIT,
-    GLASSBONE_IOC_HANDLE, GbChildInheritance, GbHandleOp,
+    GB_HANDLE_OP_ADOPT_CHILD, GB_HANDLE_OP_FINISH_CHILD, GB_HANDLE_OP_PREPARE_CHILD,
+    GB_HANDLE_OP_PREPARE_INHERIT, GLASSBONE_IOC_HANDLE, GbChildHandles, GbChildInheritance,
+    GbHandleOp,
 };
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
@@ -483,6 +484,13 @@ const PROTECTION_TYPE: u8 = 7;
 const PROTECTED_FULL: u8 = 2;
 /// Asked for with the flag alone: Authenticode, full
 const PROTECTED_AUTHENTICODE: u8 = 0x12;
+/// PS_CREATE_INFO.InitFlags: WriteOutputOnExit and DetectManifest
+const PS_CREATE_WRITE_OUTPUT: u32 = 1;
+const PS_CREATE_DETECT_MANIFEST: u32 = 2;
+/// PS_CREATE_INFO.OutputFlags of a new process
+const PS_CREATED_PROTECTED: u32 = 0x01;
+const PS_CREATED_MANIFEST: u32 = 0x08;
+const PS_CREATED_PROTECTED_LIGHT: u32 = 0x10;
 const STATUS_INVALID_IMAGE_HASH: i32 = 0xc000_0428u32 as i32;
 const STATUS_IO_REPARSE_TAG_NOT_HANDLED: i32 = 0xc000_0279u32 as i32;
 
@@ -503,7 +511,7 @@ const PROTECTED_IMAGES: [(&str, u8); 12] = [
 ];
 
 /// The protection of a new process, 0 for none. What the creator asks for comes first, then
-/// the kernel's own list; full protection from the list needs the flag as well.
+/// the kernel's own list. The flag alone asks for Authenticode.
 ///
 /// Windows also verifies that the image's signature reaches the level. We cannot check signatures
 /// yet; only programs of the installation itself get a protection.
@@ -513,8 +521,7 @@ fn protection(exe: &Path, windows: &Path, flags: u32, asked: Option<u8>) -> Resu
     let listed = lower(exe)
         .strip_prefix(&format!("{}/system32/", lower(windows)))
         .and_then(|name| PROTECTED_IMAGES.iter().find(|(n, _)| *n == name))
-        .map(|&(_, level)| level)
-        .filter(|&level| flagged || level & PROTECTION_TYPE != PROTECTED_FULL);
+        .map(|&(_, level)| level);
     let level = asked
         .or(listed)
         .unwrap_or(if flagged { PROTECTED_AUTHENTICODE } else { 0 });
@@ -765,21 +772,24 @@ fn await_registration(child: &mut Child, thread: u64) -> Result<(), i32> {
 
 /// The name of the file that is opened when a program asks for `path`
 fn file_name_behind_links(path: &str) -> Option<String> {
-    let file = open_image(path).ok()?;
+    let file = open_image(path, 0x0012_0089).ok()?;
     let name = super::kernel_file::name(file.0);
     (!name.is_empty()).then_some(name)
 }
 
-fn image_handles(image: &str) -> Result<(PendingHandle, PendingHandle), i32> {
-    let file = open_image(image)?;
+/// The file has the rights to run it, and those that the creator asks for on top.
+fn image_handles(image: &str, more: u32) -> Result<(PendingHandle, PendingHandle), i32> {
+    const SYNCHRONIZE_AND_EXECUTE: u32 = 0x0010_0020;
+    const READ: u32 = 0x0012_0089;
+    let source = open_image(image, READ)?; // the kernel's own on Windows
     let section = PendingHandle::open(
         "NtCreateSection",
-        &mut [0, 0x000f_001f, 0, 0, 2, 0x0100_0000, file.0],
+        &mut [0, 0x000f_001f, 0, 0, 2, 0x0100_0000, source.0],
     )?;
-    Ok((file, section))
+    Ok((open_image(image, SYNCHRONIZE_AND_EXECUTE | more)?, section))
 }
 
-fn open_image(image: &str) -> Result<PendingHandle, i32> {
+fn open_image(image: &str, access: u32) -> Result<PendingHandle, i32> {
     let units: Vec<u16> = image.encode_utf16().collect();
     let n = u16::try_from(units.len() * 2).map_err(|_| STATUS_INVALID_PARAMETER)?;
     let name = glassbone_uapi::UnicodeString {
@@ -799,7 +809,7 @@ fn open_image(image: &str) -> Result<PendingHandle, i32> {
         "NtOpenFile",
         &mut [
             0,
-            0x0012_0089,
+            u64::from(access),
             &oa as *const _ as u64,
             iosb.as_mut_ptr() as u64,
             7,
@@ -1048,6 +1058,29 @@ fn is_reparse_point(path: &std::path::Path) -> bool {
     })
 }
 
+/// Ends the making of the child: the kernel gives the creator the handles that it asked for, with the rights that the
+/// child's protection leaves it.
+fn finish(pid: u32, a: &[u64; 11]) -> Result<(PendingHandle, PendingHandle), i32> {
+    let mut handles = GbChildHandles {
+        process_access: a[2] as u32,
+        thread_access: a[3] as u32,
+        process_attributes: a[4],
+        thread_attributes: a[5],
+        ..Default::default()
+    };
+    let mut op = GbHandleOp {
+        op: GB_HANDLE_OP_FINISH_CHILD,
+        handle: &mut handles as *mut GbChildHandles as u64,
+        target_pid: pid,
+        ..Default::default()
+    };
+    handle_op(&mut op)?;
+    Ok((
+        PendingHandle(handles.process),
+        PendingHandle(handles.thread),
+    ))
+}
+
 fn create(a: &[u64; 11]) -> Result<(), i32> {
     if a[0] == 0 || a[1] == 0 {
         return Err(ACCESS_VIOLATION);
@@ -1123,12 +1156,19 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     if is_reparse_point(&exe) {
         return Err(STATUS_IO_REPARSE_TAG_NOT_HANDLED);
     }
+    let mut find_manifest = false;
     let handles = if a[9] != 0 {
-        let input = read::<16>(a[9])?;
+        let input = read::<24>(a[9])?;
         if word(&input, 0) != 0x58 || word(&input, 8) as u32 != 0 {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        Some(image_handles(&attr.image)?)
+        let wanted = word(&input, 16);
+        find_manifest = wanted as u32 & PS_CREATE_DETECT_MANIFEST != 0;
+        if wanted as u32 & PS_CREATE_WRITE_OUTPUT != 0 {
+            Some(image_handles(&attr.image, (wanted >> 32) as u32)?)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -1175,8 +1215,8 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     let cid = [id, id];
     let cid_ptr = cid.as_ptr() as u64;
 
-    // Hold private, minimal grants while the child is unpublished. Return
-    // separate handles with exactly the rights and attributes NT requested.
+    // Hold private, minimal grants while the child is unpublished. The handles
+    // that the creator gets come from the kernel when the child is complete.
     let thread = PendingHandle::open("NtOpenThread", &mut [0, 0x42, 0, cid_ptr])?;
     await_registration(pending.0.as_mut().unwrap(), thread.0)?;
     let process = PendingHandle::open("NtOpenProcess", &mut [0, 0x610, 0, cid_ptr])?;
@@ -1202,8 +1242,6 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
             &[process.0, 12, &mode as *const u32 as u64, 4],
         )?;
     }
-    let proc_out = PendingHandle::open("NtOpenProcess", &mut [0, a[2], a[4], cid_ptr])?;
-    let thread_out = PendingHandle::open("NtOpenThread", &mut [0, a[3], a[5], cid_ptr])?;
     let mut image_info = [0u8; 64];
     call(
         "NtQueryInformationProcess",
@@ -1244,7 +1282,16 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
         if peb32 != 0 {
             read_child(process.0, peb32 + 0x10, &mut upp32).ok_or(INVALID_IMAGE)?;
         }
-        let (manifest, manifest_size) = process_manifest(process.0, peb).unwrap_or((0, 0));
+        let (manifest, manifest_size) = find_manifest
+            .then(|| process_manifest(process.0, peb))
+            .flatten()
+            .unwrap_or((0, 0));
+        // OutputFlags: kernelbase leaves a protected child alone.
+        let mut output = match level & PROTECTION_TYPE {
+            0 => 0,
+            PROTECTED_FULL => PS_CREATED_PROTECTED,
+            _ => PS_CREATED_PROTECTED | PS_CREATED_PROTECTED_LIGHT,
+        };
         // `success` holds PS_CREATE_INFO from +0x08 (State) through +0x58.
         let mut success = [0u8; 0x50];
         success[..4].copy_from_slice(&6u32.to_le_bytes()); // PsCreateSuccess
@@ -1252,9 +1299,10 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
         success[0x2c..0x30].copy_from_slice(&flags); // CurrentParameterFlags
         success[0x38..0x3c].copy_from_slice(&(peb32 as u32).to_le_bytes()); // PebAddressWow64
         if manifest_size != 0 {
-            success[0x08..0x0c].copy_from_slice(&0x8u32.to_le_bytes()); // OutputFlags.ManifestDetected
+            output |= PS_CREATED_MANIFEST;
             success[0x48..0x4c].copy_from_slice(&manifest_size.to_le_bytes()); // ManifestSize
         }
+        success[0x08..0x0c].copy_from_slice(&output.to_le_bytes());
         for (offset, value) in [
             (0x18, file.0),
             (0x20, section.0),
@@ -1266,6 +1314,7 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
         }
         write(a[9] + 8, &success)?;
     }
+    let (proc_out, thread_out) = finish(pid, a)?;
     let mut client = [0u8; 16];
     client[..8].copy_from_slice(&id.to_le_bytes());
     client[8..].copy_from_slice(&id.to_le_bytes());
@@ -1414,8 +1463,8 @@ mod tests {
             level("/w/Windows/System32/svchost.exe", 0x40, Some(0x51)),
             Ok(0x51)
         );
-        // Full protection from the list only with the flag
-        assert_eq!(level("/w/Windows/System32/sppsvc.exe", 0, None), Ok(0));
+        // Full protection from the list needs no flag either
+        assert_eq!(level("/w/Windows/System32/sppsvc.exe", 0, None), Ok(0x52));
         assert_eq!(
             level("/w/Windows/System32/sppsvc.exe", 0x40, None),
             Ok(0x52)

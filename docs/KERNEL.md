@@ -312,6 +312,10 @@ Service, for example, ends at once when it is not protected.
   to handles that are passed on. The process that started a protected one may still end it.
 - `gbexec` finds the level when it starts a program, the kernel keeps it and hands it to the
   child. The PEB says it as well.
+- The creator gets the handles of a new process from `GB_HANDLE_OP_FINISH_CHILD`. Whoever asks for as many rights as
+  possible gets what the protection leaves, and may always end the child (`0x103901` and `0x101c03` for `sppsvc.exe`
+  under `services.exe`). Rights that are asked for by name and that the protection takes make the creation fail. Before
+  this call the child is open to its creator, because the creator's loader completes it. Windows does that in the kernel.
 - The token of a protected process carries the matching trust level (`S-1-19-512-4096` for a light
   Windows process). `ntdll` refuses to write a trust label into a descriptor without it.
 - Not checked yet: the image's signature. Windows gives a level only to images signed for it. We
