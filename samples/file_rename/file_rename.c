@@ -170,7 +170,10 @@ static void begin(void)
 
 static void add(const char *text)
 {
-	strncat(g_tree, text, sizeof(g_tree) - strlen(g_tree) - 1);
+	const size_t used = strlen(g_tree), room = sizeof(g_tree) - 1 - used, n = strlen(text);
+
+	memcpy(g_tree + used, text, n < room ? n : room);
+	g_tree[used + (n < room ? n : room)] = 0;
 }
 
 static void show_tree(const char *name)
