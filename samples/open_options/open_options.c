@@ -112,18 +112,25 @@ struct iosb {
  * Opens the null device. Whether the arguments are refused is all that counts here: the user's rights on the device
  * come after that.
  */
-static const char *try_open(uint32_t access, uint32_t attributes, uint32_t share, uint32_t disposition, uint32_t options)
+static const char *try_open_with(uint32_t access, uint32_t attributes, uint32_t share, uint32_t disposition, uint32_t options,
+				 uint64_t ea, uint32_t ea_length)
 {
 	struct iosb io = { 0 };
 	uint16_t wide[] = { '\\', 'D', 'e', 'v', 'i', 'c', 'e', '\\', 'N', 'u', 'l', 'l' };
 	struct ustr us = { .length = sizeof(wide), .room = sizeof(wide), .text = PTR(wide) };
 	struct oattr oa = { .length = sizeof(oa), .name = PTR(&us), .flags = 0x40 };
 	uint64_t h = 0;
-	uint32_t st = CALL("NtCreateFile", PTR(&h), access, PTR(&oa), PTR(&io), 0, attributes, share, disposition, options, 0, 0);
+	uint32_t st = CALL("NtCreateFile", PTR(&h), access, PTR(&oa), PTR(&io), 0, attributes, share, disposition, options, ea,
+			   ea_length);
 
 	if (!(st >> 31))
 		CALL("NtClose", h);
-	return st == 0xC000000DU ? "refused" : "taken";
+	return st == 0xC0000005U ? "bad address" : st == 0xC000000DU ? "refused" : "taken";
+}
+
+static const char *try_open(uint32_t access, uint32_t attributes, uint32_t share, uint32_t disposition, uint32_t options)
+{
+	return try_open_with(access, attributes, share, disposition, options, 0, 0);
 }
 
 #define OPEN        1U
@@ -133,6 +140,35 @@ static const char *try_open(uint32_t access, uint32_t attributes, uint32_t share
 #define NONALERT    0x00000020U
 #define EVERYTHING  0x001F01FFU
 #define NO_APPEND   0x001F01FBU
+#define EXTENDED    0x10000000U
+
+static const char *try_open_ea(uint32_t options, uint64_t ea, uint32_t ea_length)
+{
+	return try_open_with(READ_SYNC, 0, 7, OPEN, options, ea, ea_length);
+}
+
+/* FILE_CONTAINS_EXTENDED_CREATE_INFORMATION: a structure in place of the extended attributes. CopyFile needs it. */
+static void extended(void)
+{
+	struct {
+		uint64_t flags, ea;
+		uint32_t ea_length, pad;
+		uint64_t more[2];
+	} x = { 0 };
+	uint32_t length;
+
+	for (length = 0; length <= sizeof(x); length += 8)
+		say("extended information of %u bytes: %s", length, try_open_ea(EXTENDED, PTR(&x), length));
+	say("without the structure: %s", try_open_ea(EXTENDED, 0, 24));
+	x.flags = 1;
+	say("the source of a copy: %s", try_open_ea(EXTENDED, PTR(&x), 24));
+	x.flags = ~0ULL;
+	say("all flags: %s", try_open_ea(EXTENDED, PTR(&x), 24));
+	x.ea_length = 20;
+	say("attributes in it, only their length: %s", try_open_ea(EXTENDED, PTR(&x), 24));
+	say("at a bad address: %s", try_open_ea(EXTENDED, 0x10, 24));
+	say("for a folder: %s", try_open_ea(EXTENDED | DIRECTORY, PTR(&x), 24));
+}
 
 int main(int argc, char **argv)
 {
@@ -161,6 +197,7 @@ int main(int argc, char **argv)
 	for (bit = 0; bit < 32; bit++)
 		say("share %x: %s, attribute: %s", 1U << bit, try_open(READ_SYNC, 0, 1U << bit, OPEN, 0),
 		    try_open(READ_SYNC, 1U << bit, 7, OPEN, 0));
+	extended();
 	if (!g_expected)
 		return 0;
 	if (fgetc(g_expected) != EOF) {

@@ -625,6 +625,9 @@ the moment of the question. The layouts and the refusals are measured on Windows
 - The null device is a File object, too (`samples/null_device`).
 - `NtCreateFile` refuses rights, options, sharing and attributes that do not go together before it looks for the
   file (`samples/open_options`). A synchronous file needs the right to wait, for example.
+  `FILE_CONTAINS_EXTENDED_CREATE_INFORMATION` puts a structure in place of the extended attributes, which then are
+  in it. `CopyFile` says that way that it opens the source or the target of a copy. Without the structure the option
+  is refused.
 - Console windows (`nt_condrv.c`, `samples/console_driver`): the driver only stands between programs and the
   console's server, which is the real `conhost.exe`. It has no idea of a screen or a keyboard.
   - A program that needs a console opens `\Server` and has the driver start `conhost.exe` with that handle

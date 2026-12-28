@@ -5639,6 +5639,17 @@ static NTSTATUS gb_file_set_creator_sd(HANDLE h, u64 oa_ptr)
 #define GB_FILE_RIGHT_APPEND          0x00000004U
 #define GB_FILE_RIGHT_DELETE          0x00010000U
 #define GB_FILE_RIGHT_SYNCHRONIZE     0x00100000U
+#define GB_FILE_EXTENDED_CREATE       0x10000000U /* FILE_CONTAINS_EXTENDED_CREATE_INFORMATION */
+
+/*
+ * EXTENDED_CREATE_INFORMATION, in place of the extended attributes. CopyFile says with a flag that it opens the source
+ * or the target of a copy. That is for filters; Windows takes any flags, and we need none.
+ */
+struct gb_extended_create {
+	u64 flags;
+	u64 ea;
+	u32 ea_length, pad;
+};
 
 static bool gb_file_arguments_valid(u32 rights, u32 attrs, u32 share, u32 disposition, u32 options)
 {
@@ -5677,7 +5688,18 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 	bool device, socket = false;
 	u8 *raw_bytes = NULL;
 	size_t raw_len = 0;
+	u64 ea = is_create ? a[9] : 0;
+	u32 ea_length = is_create ? (u32)a[10] : 0;
 
+	if (ea && create_opts & GB_FILE_EXTENDED_CREATE && ea_length >= sizeof(struct gb_extended_create)) {
+		struct gb_extended_create extended;
+
+		if (copy_from_user(&extended, u64_to_user_ptr(ea), sizeof(extended)))
+			return STATUS_ACCESS_VIOLATION;
+		ea = extended.ea;
+		ea_length = ea ? extended.ea_length : 0;
+		create_opts &= ~GB_FILE_EXTENDED_CREATE; /* without the structure it is refused */
+	}
 	if (!out_h_ptr || !gb_file_arguments_valid(desired, is_create ? (u32)a[5] : 0, (u32)a[is_create ? 6 : 4], create_disp,
 						    create_opts))
 		return STATUS_INVALID_PARAMETER;
@@ -5699,8 +5721,8 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 		goto opened;
 	}
 	st = gb_file_open_common(root_h, nt_name, oa_attrs, desired, (ULONG)a[is_create ? 6 : 4],
-				 create_disp, create_opts, is_create ? (u32)a[5] : 0, is_create ? a[9] : 0,
-				 is_create ? (u32)a[10] : 0, raw_bytes, raw_len, &h, &info);
+				 create_disp, create_opts, is_create ? (u32)a[5] : 0, ea, ea_length, raw_bytes, raw_len, &h,
+				 &info);
 	kfree(raw_bytes);
 	socket = !root_h && gb_afd_is_path(nt_name);
 	if (socket)

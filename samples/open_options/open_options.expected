@@ -104,3 +104,15 @@ share 10000000: refused, attribute: refused
 share 20000000: refused, attribute: refused
 share 40000000: refused, attribute: refused
 share 80000000: refused, attribute: refused
+extended information of 0 bytes: refused
+extended information of 8 bytes: refused
+extended information of 16 bytes: refused
+extended information of 24 bytes: taken
+extended information of 32 bytes: taken
+extended information of 40 bytes: taken
+without the structure: refused
+the source of a copy: taken
+all flags: taken
+attributes in it, only their length: taken
+at a bad address: bad address
+for a folder: taken
