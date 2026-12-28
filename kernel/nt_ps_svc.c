@@ -544,6 +544,41 @@ static void gb_ps_fill_usage(SYSTEM_PROCESS_INFORMATION *pi, struct gb_ps_extens
 	more->shared_commit = mem.shared_commit;
 }
 
+/* The name of a process that belongs in the lists, and how long it is; -1 for others */
+static int gb_ps_listed_name(PEPROCESS proc, struct gb_ps_image_name *name)
+{
+	const struct gb_ps_layout *l = &gb_ps_layout;
+	int chars;
+
+	if (proc == gb_ps_system_process()) {
+		gb_ps_copy_process_image_path(proc, name->utf8, sizeof(name->utf8));
+	} else {
+		struct task_struct *t;
+		bool registered;
+
+		if (!READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_peb)) ||
+		    !READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_section_base_address)))
+			return -1;
+		t = gb_ps_get_task(proc);
+		if (!t)
+			return -1;
+		registered = READ_ONCE(t->mm) && !(READ_ONCE(t->flags) & PF_EXITING) &&
+			     gb_ps_encode_cid(task_tgid_vnr(t)) == gb_ps_process_id(proc) &&
+			     gb_nt_registered_image(t, name->utf8, sizeof(name->utf8));
+		put_task_struct(t);
+		if (!registered || gb_ps_signaled(proc))
+			return -1;
+	}
+
+	chars = utf8s_to_utf16s(name->utf8, strlen(name->utf8), UTF16_LITTLE_ENDIAN,
+				(wchar_t *)name->utf16, ARRAY_SIZE(name->utf16) - 1);
+	/* Bad UTF-8 in one registration must not poison all other entries. */
+	if (chars <= 0)
+		chars = 0;
+	name->utf16[chars] = 0;
+	return chars;
+}
+
 static NTSTATUS gb_ps_append_process(struct gb_ps_snapshot *s, PEPROCESS proc,
 				     struct gb_ps_image_name *name)
 {
@@ -554,34 +589,10 @@ static NTSTATUS gb_ps_append_process(struct gb_ps_snapshot *s, PEPROCESS proc,
 	u32 start = s->used;
 	PETHREAD thread;
 	NTSTATUS st;
-	int chars;
+	int chars = gb_ps_listed_name(proc, name);
 
-	if (system) {
-		gb_ps_copy_process_image_path(proc, name->utf8, sizeof(name->utf8));
-	} else {
-		struct task_struct *t;
-		bool registered;
-
-		if (!READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_peb)) ||
-		    !READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_section_base_address)))
-			return STATUS_SUCCESS;
-		t = gb_ps_get_task(proc);
-		if (!t)
-			return STATUS_SUCCESS;
-		registered = READ_ONCE(t->mm) && !(READ_ONCE(t->flags) & PF_EXITING) &&
-			     gb_ps_encode_cid(task_tgid_vnr(t)) == gb_ps_process_id(proc) &&
-			     gb_nt_registered_image(t, name->utf8, sizeof(name->utf8));
-		put_task_struct(t);
-		if (!registered || gb_ps_signaled(proc))
-			return STATUS_SUCCESS;
-	}
-
-	chars = utf8s_to_utf16s(name->utf8, strlen(name->utf8), UTF16_LITTLE_ENDIAN,
-				(wchar_t *)name->utf16, ARRAY_SIZE(name->utf16) - 1);
-	/* Bad UTF-8 in one registration must not poison all other entries. */
-	if (chars <= 0)
-		chars = 0;
-	name->utf16[chars] = 0;
+	if (chars < 0)
+		return STATUS_SUCCESS;
 	st = gb_ps_append(s, NULL, sizeof(pi));
 	if (!NT_SUCCESS(st))
 		return st;
@@ -739,6 +750,105 @@ NTSTATUS gb_ps_query_system_process_info_kernel(PVOID buf, ULONG len, PULONG ret
 		*ret_len = s.used;
 	if (NT_SUCCESS(st))
 		memcpy(buf, s.data, s.used);
+	kvfree(s.data);
+	return st;
+}
+
+/*
+ * SystemBasicProcessInformation: who there is, and no more. EnumProcesses of Windows 11 uses it. An entry is as long as
+ * its name needs, in steps of 8 bytes, and MaximumLength says so.
+ */
+struct gb_ps_basic {
+	u32 next, pad;
+	HANDLE id, parent;
+	u64 sequence_number;
+	UNICODE_STRING name;
+};
+static_assert(sizeof(struct gb_ps_basic) == 0x30);
+#define GB_PS_NAME_STEP 8U
+
+/* The process that this one says it comes from, if that is one of ours and older (see gb_ps_filter_parents) */
+static HANDLE gb_ps_known_parent(PEPROCESS proc)
+{
+	const struct gb_ps_layout *l = &gb_ps_layout;
+	HANDLE id = (HANDLE)(uintptr_t)READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_inherited_from_unique_process_id));
+	PEPROCESS parent = id ? gb_ps_lookup_process(id) : NULL;
+	bool known;
+
+	if (!parent)
+		return NULL;
+	known = (parent == gb_ps_system_process() || READ_ONCE(*(u64 *)gb_ps_field(parent, l->eprocess_peb))) &&
+		READ_ONCE(*(u64 *)gb_ps_field(parent, l->eprocess_create_time)) <=
+			READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_create_time));
+	gb_ps_dereference(parent);
+	return known ? id : NULL;
+}
+
+static NTSTATUS gb_ps_append_basic(struct gb_ps_snapshot *s, PEPROCESS proc, struct gb_ps_image_name *name)
+{
+	const struct gb_ps_layout *l = &gb_ps_layout;
+	const int chars = gb_ps_listed_name(proc, name);
+	const u32 start = s->used;
+	struct gb_ps_basic e = { };
+	NTSTATUS st;
+
+	if (chars < 0)
+		return STATUS_SUCCESS;
+	e.id = gb_ps_process_id(proc);
+	e.parent = gb_ps_known_parent(proc);
+	e.sequence_number = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_sequence_number));
+	e.name.Length = chars * sizeof(WCHAR);
+	e.name.MaximumLength = ALIGN(e.name.Length + sizeof(WCHAR), GB_PS_NAME_STEP);
+	e.name.Buffer = (WCHAR *)(s->base + start + sizeof(e));
+	e.next = sizeof(e) + e.name.MaximumLength;
+	memset(name->utf16 + chars, 0, min_t(size_t, sizeof(name->utf16), e.name.MaximumLength) - e.name.Length);
+	st = gb_ps_append(s, &e, sizeof(e));
+	if (NT_SUCCESS(st))
+		st = gb_ps_append(s, name->utf16, e.name.MaximumLength);
+	if (NT_SUCCESS(st) && s->used <= s->limit)
+		s->last = start;
+	return st;
+}
+
+NTSTATUS gb_ps_query_basic_processes(const u64 *a)
+{
+	struct gb_ps_snapshot s = { .base = a[1], .limit = (u32)a[2] };
+	struct gb_ps_image_name *name = kmalloc(sizeof(*name), GFP_KERNEL);
+	struct gb_ps_basic idle = { .next = sizeof(idle) };
+	PEPROCESS proc = NULL, prev;
+	NTSTATUS st, ret;
+
+	if (!name)
+		return STATUS_NO_MEMORY;
+	st = gb_ps_append(&s, &idle, sizeof(idle));
+	if (NT_SUCCESS(st))
+		st = gb_ps_append_basic(&s, gb_ps_system_process(), name);
+	while (NT_SUCCESS(st)) {
+		prev = proc;
+		rcu_read_lock();
+		proc = gb_ps_next_process(prev);
+		rcu_read_unlock();
+		if (prev)
+			gb_ps_dereference(prev);
+		if (!proc)
+			break;
+		st = gb_ps_append_basic(&s, proc, name);
+	}
+	if (proc)
+		gb_ps_dereference(proc);
+	kfree(name);
+	if (NT_SUCCESS(st)) {
+		ret = gb_ps_write_u32_user(a[3], s.used);
+		if (!NT_SUCCESS(ret))
+			st = ret;
+		else if (s.used > s.limit)
+			st = STATUS_INFO_LENGTH_MISMATCH;
+	}
+	if (NT_SUCCESS(st)) {
+		((struct gb_ps_basic *)(s.data + s.last))->next = 0;
+		if (copy_to_user((void __user *)s.base, s.data, s.used))
+			st = STATUS_ACCESS_VIOLATION;
+	}
 	kvfree(s.data);
 	return st;
 }

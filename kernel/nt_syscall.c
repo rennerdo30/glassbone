@@ -550,6 +550,8 @@ NTSTATUS gb_svc_NtQuerySystemInformation(const u64 *a)
 		return gb_ps_query_system_process_info(a, false);
 	case 0x39: /* SystemExtendedProcessInformation */
 		return gb_ps_query_system_process_info(a, true);
+	case 0xfc: /* SystemBasicProcessInformation */
+		return gb_ps_query_basic_processes(a);
 	case 0x94: /* SystemFullProcessInformation: with tokens, for administrators. Nobody gets it here. */
 		return STATUS_ACCESS_DENIED;
 	case 9: /* SystemFlagsInformation */

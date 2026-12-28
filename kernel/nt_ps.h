@@ -343,6 +343,7 @@ NTSTATUS  gb_ps_check_protection(PEPROCESS opener, PEPROCESS target, ACCESS_MASK
 bool      gb_nt_registered_image(struct task_struct *task, char *dst, size_t cap);
 bool      gb_nt_process_runs_file(PEPROCESS process, const struct file *filp);
 NTSTATUS  gb_ps_query_system_process_info(const u64 *a, bool extended);
+NTSTATUS  gb_ps_query_basic_processes(const u64 *a);
 NTSTATUS  gb_ps_query_name_by_id(const u64 *a);
 NTSTATUS  gb_ps_query_system_process_info_kernel(PVOID buf, ULONG len, PULONG ret_len, bool extended);
 

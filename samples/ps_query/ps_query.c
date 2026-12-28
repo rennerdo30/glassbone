@@ -184,6 +184,49 @@ static void snapshot(int registered, uint64_t child, uint64_t worker_tid, uint32
 	CHECK(offset == need && idle == 1 && system == 1 && self == (uint32_t)registered && children == !!child);
 }
 
+struct text { uint16_t length, maximum; uint32_t pad; uint64_t at; };
+
+/* The short list (252) names the same processes as the long one, in the same order. */
+static void check_short_list(void)
+{
+	static uint8_t list[256 * 1024] __attribute__((aligned(8)));
+	uint32_t need = 0, whole = 0, next, long_next, entries = 0, at = 0, long_at = 0;
+
+	CHECK(call_status("NtQuerySystemInformation", 252, (uintptr_t)list, 0, (uintptr_t)&whole) == MISMATCH && whole > 48);
+	CHECK(call_status("NtQuerySystemInformation", 252, (uintptr_t)list, whole - 1, (uintptr_t)&need) == MISMATCH && need == whole);
+	service("NtQuerySystemInformation", 5, (uintptr_t)data, sizeof(data), (uintptr_t)&need);
+	service("NtQuerySystemInformation", 252, (uintptr_t)list, whole, (uintptr_t)&need);
+	CHECK(need == whole && whole % 8 == 0);
+	do {
+		uint64_t ids[3], long_ids[2], sequence;
+		struct text name, long_name;
+
+		memcpy(&next, list + at, 4);
+		memcpy(&long_next, data + long_at, 4);
+		memcpy(ids, list + at + 8, sizeof(ids));
+		memcpy(long_ids, data + long_at + 0x50, sizeof(long_ids));
+		memcpy(&name, list + at + 0x20, sizeof(name));
+		memcpy(&long_name, data + long_at + 0x38, sizeof(long_name));
+		CHECK(ids[0] == long_ids[0] && ids[1] == long_ids[1]);
+		CHECK((next ? next : whole - at) == 0x30U + name.maximum);
+		CHECK(name.length == long_name.length);
+		if (entries) {
+			CHECK(name.maximum == ((name.length + 2 + 7) & ~7) && name.at == (uintptr_t)list + at + 0x30);
+			CHECK(!memcmp(list + at + 0x30, (const void *)(uintptr_t)long_name.at, name.length + 2U));
+			memcpy(&sequence, (const uint8_t *)(uintptr_t)long_name.at - 8, sizeof(sequence));
+			CHECK(ids[2] == sequence);
+		} else {
+			CHECK(!ids[0] && !ids[2] && !name.maximum && !name.at);
+		}
+		CHECK(!next == !long_next);
+		at += next;
+		long_at += long_next;
+		entries++;
+	} while (next);
+	CHECK(entries >= 4);
+	printf("PASS the short list has the same %u entries as the long one\n", entries);
+}
+
 int main(void)
 {
 	pthread_t thread;
@@ -220,6 +263,7 @@ int main(void)
 	close(ready[1]);
 	close(release[0]);
 	CHECK(read(ready[0], &signal, 1) == 1);
+	check_short_list();
 	service("NtOpenProcess", (uintptr_t)&handle, 0x001fffff, 0, (uintptr_t)id);
 	CHECK(handle != 0);
 	CHECK(pthread_barrier_init(&gate, NULL, 2) == 0);
