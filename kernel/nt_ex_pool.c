@@ -10,13 +10,14 @@ static DEFINE_HASHTABLE(gb_pool_hash, 12);
 
 static LIST_HEAD(gb_pool_orphans);
 
-PVOID gb_pool_alloc_impl(SIZE_T num_bytes, ULONG tag, bool zero_init, void *caller)
+static PVOID pool_alloc(SIZE_T num_bytes, ULONG tag, bool zero_init, bool mdl, void *caller)
 {
 	struct gb_loaded_driver *drv = gb_current_driver();
 	struct gb_pool_alloc *rec;
 	void *ptr;
 	gfp_t base_gfp = in_atomic() ? GFP_ATOMIC : GFP_KERNEL;
 	gfp_t gfp = base_gfp | (zero_init ? __GFP_ZERO : 0);
+	unsigned long flags;
 
 	if (num_bytes == 0 || num_bytes > (32UL * 1024UL * 1024UL))
 		return NULL;
@@ -35,19 +36,30 @@ PVOID gb_pool_alloc_impl(SIZE_T num_bytes, ULONG tag, bool zero_init, void *call
 			       ptr, (u64)num_bytes, tag, caller);
 
 	rec = kmalloc(sizeof(*rec), base_gfp);
-	if (rec) {
-		unsigned long flags;
-
-		rec->ptr = ptr;
-		rec->size = num_bytes;
-		rec->tag = tag;
-		spin_lock_irqsave(&gb_pool_lock, flags);
-		hash_add(gb_pool_hash, &rec->hnode, (unsigned long)ptr);
-		list_add(&rec->list, drv ? &drv->allocs : &gb_pool_orphans);
-		spin_unlock_irqrestore(&gb_pool_lock, flags);
+	if (!rec) {
+		kvfree(ptr);
+		return NULL;
 	}
-
+	rec->ptr = ptr;
+	rec->size = num_bytes;
+	rec->tag = tag;
+	rec->mdl = mdl;
+	spin_lock_irqsave(&gb_pool_lock, flags);
+	hash_add(gb_pool_hash, &rec->hnode, (unsigned long)ptr);
+	list_add(&rec->list, drv ? &drv->allocs : &gb_pool_orphans);
+	spin_unlock_irqrestore(&gb_pool_lock, flags);
 	return ptr;
+}
+
+PVOID gb_pool_alloc_impl(SIZE_T num_bytes, ULONG tag, bool zero_init, void *caller)
+{
+	return pool_alloc(num_bytes, tag, zero_init, false, caller);
+}
+
+/* A driver frees a descriptor with ExFreePool, or not at all. Then its pages are given back with the memory of the driver. */
+PMDL gb_pool_alloc_mdl(size_t size, ULONG tag)
+{
+	return pool_alloc(size, tag, false, true, __builtin_return_address(0));
 }
 
 PVOID gb_pool_alloc_common(SIZE_T num_bytes, ULONG tag, bool zero_init)
@@ -209,6 +221,8 @@ void gb_pool_free_all_for_driver(struct gb_loaded_driver *drv)
 
 	list_for_each_entry_safe(rec, tmp, &to_free, list) {
 		list_del(&rec->list);
+		if (rec->mdl)
+			gb_mdl_let_go(rec->ptr);
 		kvfree(rec->ptr);
 		kfree(rec);
 		leaked++;
@@ -424,6 +438,8 @@ void gb_pool_exit(void)
 	spin_unlock_irqrestore(&gb_pool_lock, flags);
 	list_for_each_entry_safe(rec, next, &orphans, list) {
 		list_del(&rec->list);
+		if (rec->mdl)
+			gb_mdl_let_go(rec->ptr);
 		kvfree(rec->ptr);
 		kfree(rec);
 	}

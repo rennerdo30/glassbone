@@ -183,6 +183,28 @@ A driver can bring its own packet for a completion port (`IoAllocateMiniCompleti
 fail for lack of memory. When a thread has taken the packet, the driver's routine is called and may use it again.
 The layout of the packet is fixed: `pcw.sys` writes the context for its routine into it.
 
+### Requests between drivers
+
+A driver sends a request to another one with `IoCallDriver`, or uses a service such as `ZwDeviceIoControlFile` (`nt_io_irp.c`).
+
+- The dispatch routine runs at once, on the thread of whoever sent the request. A request that waits for its end waits as long as it
+  takes. After 15 seconds the log says which driver has it.
+- A program that opens a device can be killed while the driver has the request. It is cancelled then.
+- A status block that a driver gives to a `ZwXxx` service lies in the driver's memory, often on its stack. It is written when the
+  service returns. An asynchronous service writes it at its end, too, except `ZwNotifyChangeKey`: drivers of Windows pass
+  a stack address there that is long gone when the key changes.
+- A device answers only the control codes that it knows. The others get `STATUS_INVALID_DEVICE_REQUEST`. A made-up success is no way
+  out: win32k asks the keyboard to tell it about a change, and an answer at once made it ask again without end.
+
+### Memory in requests
+
+An MDL (`nt_mdl.c`) describes pages for a driver. All that is known about it is in the MDL itself, as on Windows.
+
+- `MmProbeAndLockPages` holds the pages of a program or finds those of the kernel. It raises an exception when that
+  fails, and drivers have a `__try` around it.
+- `MmUnlockPages` lets go of the pages, and only that. `IoFreeMdl` just frees the description.
+- Each mapping has an address of its own. A mapping in a program is ordinary memory of that program, also for Linux.
+
 ### Drivers on demand
 
 The service manager starts a driver with `NtLoadDriver` when a service needs one (`nt_driver_load.c`). The registry says
@@ -246,7 +268,7 @@ of the device's interfaces and its registry key come from it.
 ### Functions for drivers
 
 `ntoskrnl.exe` and `hal.dll` are one set of about 1,700 functions. They are in files by topic, each with a table of its own at the end:
-`nt_ex_pool.c`, `nt_ex_lock.c`, `nt_ke_time.c`, `nt_ke_wait.c`, `nt_ke_cpu.c`, `nt_mm_driver.c`, `nt_ps_driver.c`, `nt_ob_driver.c`,
+`nt_ex_pool.c`, `nt_ex_lock.c`, `nt_ke_time.c`, `nt_ke_wait.c`, `nt_ke_cpu.c`, `nt_mm_driver.c`, `nt_mdl.c`, `nt_ps_driver.c`, `nt_ob_driver.c`,
 `nt_se_driver.c`, `nt_io_irp.c`, `nt_io_pnp.c`, `nt_zw_driver.c`, `nt_callbacks.c`, `nt_rtl_text.c`, `nt_rtl_data.c`, `nt_feature.c`,
 `nt_fsrtl.c`, and those of the subsystems. `nt_exports.c` puts all tables into one index by name. The module does not start when two
 files offer the same function. What these files share is in `nt_exports_internal.h`. Each topic cleans up what a driver leaves behind

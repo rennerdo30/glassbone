@@ -7,6 +7,7 @@
 #include "nt_ps.h"
 #include "nt_ob.h"
 #include "nt_wow64.h"
+#include "nt_caller.h"
 
 #define WOW64_FIELDS 32U /* the most that a form has here */
 
@@ -105,7 +106,7 @@ struct iosb_image {
 static void make_iosb(struct iosb_image *image, u64 iosb, NTSTATUS status, u64 info)
 {
 	memset(image, 0, sizeof(*image));
-	if (iosb & GB_IOSB_NARROW) {
+	if (gb_iosb_is_narrow(iosb)) {
 		image->bytes = sizeof(image->narrow);
 		image->narrow.status = (u32)status;
 		image->narrow.information = (u32)info;

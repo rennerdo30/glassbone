@@ -19,6 +19,8 @@ void NTAPI gb_win64_raise_access_violation(void);
 void NTAPI gb_win64_raise_misalignment(void);
 void NTAPI gb_win64_probe_for_read(const void *address, SIZE_T length, ULONG alignment);
 void NTAPI gb_win64_probe_for_write(PVOID address, SIZE_T length, ULONG alignment);
+void NTAPI gb_win64_probe_and_lock(PMDL mdl, KPROCESSOR_MODE mode, ULONG operation);
+void NTAPI gb_win64_probe_and_lock_process(PMDL mdl, PEPROCESS process, KPROCESSOR_MODE mode, ULONG operation);
 PVOID NTAPI gb_driver_memcpy(PVOID dst, const void *src, SIZE_T n);
 PVOID NTAPI gb_driver_memmove(PVOID dst, const void *src, SIZE_T n);
 PVOID NTAPI gb_driver_memset(PVOID dst, int c, SIZE_T n);
@@ -36,9 +38,11 @@ void  NTAPI gb_seh_unwind_ex(PVOID frame, PVOID target, PVOID record, PVOID valu
 			     PVOID history);
 void  NTAPI gb_seh_unwind(PVOID frame, PVOID target, PVOID record, PVOID value);
 
-/* nt_exports.c: the probes' checks, and the end of a driver call whose exception nobody handles */
+/* nt_mm_driver.c, nt_mdl.c, nt_ke_cpu.c: the probes' checks, and the end of a driver call whose exception nobody handles */
 NTSTATUS NTAPI gb_probe_for_read(const void *address, SIZE_T length, ULONG alignment);
 NTSTATUS NTAPI gb_probe_for_write(PVOID address, SIZE_T length, ULONG alignment);
+NTSTATUS NTAPI gb_mdl_probe_and_lock(PMDL mdl, KPROCESSOR_MODE mode, ULONG operation);
+NTSTATUS NTAPI gb_mdl_probe_and_lock_process(PMDL mdl, PEPROCESS process, KPROCESSOR_MODE mode, ULONG operation);
 void gb_driver_exception_unhandled(NTSTATUS status, const void *where);
 
 #endif /* _GLASSBONE_SEH_H */

@@ -391,7 +391,7 @@ NTSTATUS gb_open_driver_file(const char *name, ACCESS_MASK access, ULONG share,
  */
 NTSTATUS gb_create_driver_file(PDEVICE_OBJECT top, PVOID file, PIO_STATUS_BLOCK iosb)
 {
-	NTSTATUS st = gb_zw_driver_request(top, file, iosb, IRP_MJ_CREATE, 0, NULL, 0, NULL, 0);
+	NTSTATUS st = gb_zw_file_request(top, file, iosb, IRP_MJ_CREATE);
 
 	if (NT_SUCCESS(st))
 		gb_file_device_opened(file);
@@ -721,46 +721,6 @@ static NTSTATUS NTAPI nt_ZwFreeVirtualMemory(HANDLE proc_h,
 	}
 	gb_uac_restore_if_active();
 	return st;
-}
-
-static NTSTATUS NTAPI nt_ZwDeviceIoControlFile(HANDLE file_h, HANDLE ev, PVOID apc,
-					       PVOID apc_ctx, PIO_STATUS_BLOCK iosb,
-					       ULONG ioctl_code, PVOID in_buf, ULONG in_len,
-					       PVOID out_buf, ULONG out_len)
-{
-	PVOID fo = NULL;
-
-	(void)apc;
-	(void)apc_ctx;
-	(void)gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &fo, NULL);
-	if (fo) {
-		PDEVICE_OBJECT top = gb_host_reference_stack(gb_file_open_device(fo), false);
-
-		if (top) {
-			PVOID user_ev = NULL;
-			NTSTATUS st;
-
-			if (ev && NT_SUCCESS(gb_ob_reference_by_handle(ev, gb_ke_event_type,
-								       &user_ev, NULL)))
-				gb_ke_reset_event((PKEVENT)user_ev);
-			st = gb_zw_driver_request(top, fo, iosb, IRP_MJ_DEVICE_CONTROL,
-						  ioctl_code, in_buf, in_len, out_buf, out_len);
-			gb_ob_dereference(top);
-			gb_ob_dereference(fo);
-			if (user_ev) {
-				gb_ke_set_event((PKEVENT)user_ev);
-				gb_ob_dereference(user_ev);
-			}
-			return st;
-		}
-		gb_ob_dereference(fo);
-	}
-
-	if (iosb) {
-		iosb->Status = STATUS_NOT_SUPPORTED;
-		iosb->Information = 0;
-	}
-	return STATUS_NOT_SUPPORTED;
 }
 
 static NTSTATUS NTAPI nt_ZwCreateSection(PHANDLE sec_h, ACCESS_MASK access,
@@ -1785,8 +1745,6 @@ static const struct nt_export_entry exports[] = {
 	{ "NtAllocateVirtualMemory", (void *)nt_ZwAllocateVirtualMemory },
 	{ "ZwFreeVirtualMemory", (void *)nt_ZwFreeVirtualMemory },
 	{ "NtFreeVirtualMemory", (void *)nt_ZwFreeVirtualMemory },
-	{ "ZwDeviceIoControlFile", (void *)nt_ZwDeviceIoControlFile },
-	{ "ZwFsControlFile", (void *)nt_ZwDeviceIoControlFile },
 	{ "ZwCreateSection", (void *)nt_ZwCreateSection },
 	{ "ZwOpenSection", (void *)nt_ZwOpenSection },
 	{ "ZwMapViewOfSection", (void *)nt_ZwMapViewOfSection },
@@ -1802,8 +1760,6 @@ static const struct nt_export_entry exports[] = {
 	{ "NtOpenFile", (void *)nt_ZwOpenFile },
 	{ "NtReadFile", (void *)nt_ZwReadFile },
 	{ "NtWriteFile", (void *)nt_ZwWriteFile },
-	{ "NtDeviceIoControlFile", (void *)nt_ZwDeviceIoControlFile },
-	{ "NtFsControlFile", (void *)nt_ZwDeviceIoControlFile },
 	{ "NtQueryInformationFile", (void *)nt_ZwQueryInformationFile },
 	{ "NtCreateSection", (void *)nt_ZwCreateSection },
 	{ "NtOpenSection", (void *)nt_ZwOpenSection },

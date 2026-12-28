@@ -201,6 +201,9 @@ STACK_FRAME_NON_STANDARD(\name)
 
 GB_PROBE gb_win64_probe_for_read, gb_probe_for_read
 GB_PROBE gb_win64_probe_for_write, gb_probe_for_write
+/* MmProbeAndLockPages and MmProbeAndLockProcessPages: up to four arguments, in registers */
+GB_PROBE gb_win64_probe_and_lock, gb_mdl_probe_and_lock
+GB_PROBE gb_win64_probe_and_lock_process, gb_mdl_probe_and_lock_process
 
 SYM_FUNC_START(gb_win64_raise_access_violation)
 	ENDBR

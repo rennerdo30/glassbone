@@ -126,7 +126,7 @@ static NTSTATUS give_pages(struct device_io *io, u64 buffer, u32 bytes, bool dri
 {
 	if (!bytes)
 		return STATUS_SUCCESS;
-	io->mdl = gb_nt_lock_program_buffer(buffer, bytes, driver_writes);
+	io->mdl = gb_nt_lock_buffer(buffer, bytes, driver_writes, io->irp->RequestorMode);
 	io->irp->MdlAddress = io->mdl;
 	return io->mdl ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
 }
@@ -239,7 +239,7 @@ static NTSTATUS send_irp(PDEVICE_OBJECT device, PVOID file, u8 major, const stru
 	io->irp = gb_nt_alloc_irp(device->StackSize);
 	if (!io->irp)
 		goto out;
-	io->irp->RequestorMode = UserMode;
+	io->irp->RequestorMode = gb_caller_mode();
 	io->irp->Tail.OriginalFileObject = file;
 	io->irp->Tail.Thread = io->thread;
 	sl = io->irp->Tail.CurrentStackLocation - 1;
@@ -273,8 +273,8 @@ NTSTATUS gb_devfile_control(PVOID file, ACCESS_MASK granted, const struct gb_dev
 	IO_STATUS_BLOCK iosb;
 
 	*info = 0;
-	if (((ACCESS_OF(q->code) & WANTS_READ) && !(granted & FILE_MAY_READ)) ||
-	    ((ACCESS_OF(q->code) & WANTS_WRITE) && !(granted & FILE_MAY_WRITE)))
+	if (!gb_caller_is_kernel() && (((ACCESS_OF(q->code) & WANTS_READ) && !(granted & FILE_MAY_READ)) ||
+				       ((ACCESS_OF(q->code) & WANTS_WRITE) && !(granted & FILE_MAY_WRITE))))
 		return STATUS_ACCESS_DENIED;
 	/* The driver's fast path gets the program's own buffers and may decline. */
 	if (device && gb_host_fast_control(device, file, q, &iosb)) {

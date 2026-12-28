@@ -2862,6 +2862,7 @@ NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, ACCESS_MASK
 		return STATUS_NO_SUCH_DEVICE;
 	}
 	gb_ob_on_last_release(obj, gb_nt_last_device_file_reference);
+	f->dev_kind = GB_FILE_DEV_DRIVER;
 	f->fo.device_object = device;
 	f->fo.type = 5;
 	f->fo.size = sizeof(f->fo);
@@ -6440,6 +6441,23 @@ static NTSTATUS gb_pipe_file_read(struct gb_file *f, ACCESS_MASK granted, const 
 static NTSTATUS gb_afd_file_transfer(struct gb_file *f, ACCESS_MASK granted, const u64 *a, bool write);
 static NTSTATUS gb_pipe_file_write(struct gb_file *f, ACCESS_MASK granted, const u64 *a);
 
+/* The request is over already when the call returns. */
+static void gb_file_queue_apc(u64 routine, u64 ctx, u64 iosb)
+{
+	const PVOID fn = (PVOID)(uintptr_t)routine;
+	struct gb_driver_activity *driver;
+
+	if (!gb_caller_is_kernel()) {
+		gb_ke_queue_user_apc(gb_ps_current_thread(), routine, ctx, gb_iosb_address(iosb), 0, false);
+		return;
+	}
+	driver = gb_driver_activity_get(fn, fn);
+	if (!driver)
+		return;
+	gb_ke_queue_io_apc(gb_ps_current_thread(), fn, (PVOID)(uintptr_t)ctx, (PIO_STATUS_BLOCK)(uintptr_t)iosb, driver);
+	gb_driver_activity_put(driver);
+}
+
 /* `apc_routine`: 0, or PIO_APC_ROUTINE(ApcContext, IoStatusBlock, 0) of the calling thread. */
 static void gb_file_complete_io(struct gb_file *f, HANDLE ev_h, u64 apc_routine, u64 apc_ctx,
 				u64 iosb_ptr, NTSTATUS st, u64 info)
@@ -6460,8 +6478,7 @@ static void gb_file_complete_io(struct gb_file *f, HANDLE ev_h, u64 apc_routine,
 	    apc_ctx != 0 && !skip_iocp && !(f->completion_modes & GB_SKIP_PORT_ON_SUCCESS))
 		gb_iocp_post(f->iocp_obj, f->iocp_key, apc_ctx, st, info);
 	if (apc_routine && st != STATUS_PENDING && (u32)st < GB_FILE_FIRST_ERROR)
-		gb_ke_queue_user_apc(gb_ps_current_thread(), apc_routine, apc_ctx, gb_iosb_address(iosb_ptr), 0,
-				     false);
+		gb_file_queue_apc(apc_routine, apc_ctx, iosb_ptr);
 }
 
 void gb_file_post_iocp(struct gb_file *f, u64 apc_ctx, NTSTATUS st, u64 info)
@@ -9347,7 +9364,7 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 		if (NT_SUCCESS(st) && st != STATUS_PENDING && f->iocp_obj && !f->sync_io &&
 		    apc_ctx != 0 && !((uintptr_t)ev_h & 1U) &&
 		    !(f->completion_modes & GB_SKIP_PORT_ON_SUCCESS)) {
-			const bool narrow = iosb_ptr & GB_IOSB_NARROW;
+			const bool narrow = gb_iosb_is_narrow(iosb_ptr);
 			u64 dq_info = 0;
 
 			if (iosb_ptr &&
@@ -9569,7 +9586,8 @@ struct gb_io_request {
 	bool thread_gone;
 	unsigned int (*cancel)(PVOID file, gb_lock_match_fn match, void *arg);
 	/* What the end of the wait has to tell, and to whom */
-	struct mm_struct *mm;
+	struct mm_struct *mm; /* NULL: a driver has made the request, and its buffers are the kernel's */
+	struct gb_driver_activity *driver; /* whose APC routine it is then */
 	struct task_struct *task;
 	PETHREAD thread;
 	PVOID file, event;
@@ -9606,7 +9624,10 @@ static void gb_io_request_free(struct gb_io_request *r)
 	if (r->thread)
 		gb_ps_dereference(r->thread);
 	put_task_struct(r->task);
-	mmdrop(r->mm);
+	if (r->mm)
+		mmdrop(r->mm);
+	if (r->driver)
+		gb_driver_activity_put(r->driver);
 	gb_ob_dereference(r->file);
 	kfree(r);
 }
@@ -9640,7 +9661,10 @@ static void gb_io_request_tell(struct gb_io_request *r, NTSTATUS st, u64 info)
 		gb_iocp_post(port, key, r->apc_ctx, st, info);
 		gb_ob_dereference(port);
 	}
-	if (r->apc_routine)
+	if (r->driver)
+		gb_ke_queue_io_apc(r->thread, (PVOID)(uintptr_t)r->apc_routine, (PVOID)(uintptr_t)r->apc_ctx,
+				   (PIO_STATUS_BLOCK)(uintptr_t)r->iosb, r->driver);
+	else if (r->apc_routine)
 		gb_ke_queue_user_apc(r->thread, r->apc_routine, r->apc_ctx, gb_iosb_address(r->iosb), 0, false);
 }
 
@@ -9852,8 +9876,16 @@ static NTSTATUS gb_waiting_request(struct gb_file *f, const u64 *a,
 	init_completion(&r->over);
 	INIT_LIST_HEAD(&r->parked);
 	r->task = get_task_struct(current);
-	r->mm = current->mm;
-	mmgrab(r->mm);
+	if (!gb_caller_is_kernel()) {
+		r->mm = current->mm;
+		mmgrab(r->mm);
+	} else if (a[2]) {
+		r->driver = gb_driver_activity_get((PVOID)(uintptr_t)a[2], (PVOID)(uintptr_t)a[2]);
+		if (!r->driver) {
+			gb_io_request_free(r);
+			return STATUS_INSUFFICIENT_RESOURCES;
+		}
+	}
 	r->iosb = a[4];
 	r->apc_routine = a[2];
 	r->apc_ctx = a[3];

@@ -360,39 +360,6 @@ static void NTAPI net_RtlPrefetchMemoryNonTemporal(const void *at, SIZE_T bytes)
 
 /* ---- Requests ---- */
 
-struct sync_call {
-	KEVENT done;
-};
-
-static NTSTATUS NTAPI net_sync_done(PDEVICE_OBJECT device, PIRP irp, PVOID context)
-{
-	struct sync_call *call = context;
-
-	(void)device;
-	if (irp->PendingReturned)
-		gb_ke_set_event(&call->done);
-	return (NTSTATUS)0xC0000016L; /* STATUS_MORE_PROCESSING_REQUIRED: the request stays the caller's */
-}
-
-static NTSTATUS NTAPI net_IoSynchronousCallDriver(PDEVICE_OBJECT device, PIRP irp)
-{
-	PIO_STACK_LOCATION next = irp->Tail.CurrentStackLocation - 1;
-	struct sync_call call;
-	void *objects[] = { &call.done };
-	NTSTATUS st;
-
-	gb_ke_initialize_event(&call.done, NotificationEvent, false);
-	next->CompletionRoutine = (PVOID)net_sync_done;
-	next->Context = &call;
-	next->Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
-	st = gb_nt_call_driver(device, irp);
-	if (st == STATUS_PENDING) {
-		gb_ke_wait(1, objects, WaitAny, KernelMode, false, NULL);
-		st = irp->IoStatus.Status;
-	}
-	return st;
-}
-
 /* Only one memory node is shown to drivers. */
 static NTSTATUS NTAPI net_IoGetDeviceNumaNode(PDEVICE_OBJECT device, USHORT *node)
 {
@@ -611,7 +578,7 @@ static const struct nt_export_entry net_exports[] = {
 	{ "RtlFindClearBitsAndSetEx",             (void *)net_RtlFindClearBitsAndSetEx },
 	{ "RtlRunOnceInitialize",                 (void *)net_RtlRunOnceInitialize },
 	{ "RtlPrefetchMemoryNonTemporal",         (void *)net_RtlPrefetchMemoryNonTemporal },
-	{ "IoSynchronousCallDriver",              (void *)net_IoSynchronousCallDriver },
+	{ "IoSynchronousCallDriver",              (void *)gb_nt_call_driver_and_wait },
 	{ "IoGetDeviceNumaNode",                  (void *)net_IoGetDeviceNumaNode },
 	{ "IoRegisterDriverReinitialization",     (void *)net_IoRegisterDriverReinitialization },
 	{ "IoRegisterBootDriverReinitialization", (void *)net_IoRegisterDriverReinitialization },

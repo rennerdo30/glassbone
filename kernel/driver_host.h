@@ -50,6 +50,7 @@ struct gb_pool_alloc {
 	void             *ptr;
 	size_t            size;
 	u32               tag;
+	bool              mdl; /* a descriptor, which can have pages and mappings */
 };
 
 struct gb_nt_symlink {

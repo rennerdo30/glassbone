@@ -264,10 +264,7 @@ static NTSTATUS NTAPI gb_input_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp)
 			break;
 		}
 		default:
-			if (buf && out_len > 0) {
-				memset(buf, 0, out_len);
-				info = out_len;
-			}
+			st = STATUS_INVALID_DEVICE_REQUEST;
 			break;
 		}
 	} else {
@@ -338,10 +335,7 @@ static NTSTATUS NTAPI gb_input_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp)
 			}
 			break;
 		default:
-			if (buf && out_len > 0) {
-				memset(buf, 0, out_len);
-				info = out_len;
-			}
+			st = STATUS_INVALID_DEVICE_REQUEST;
 			break;
 		}
 	}

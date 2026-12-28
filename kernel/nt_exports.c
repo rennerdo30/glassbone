@@ -90,6 +90,7 @@ static const struct gb_export_table *const gb_ntoskrnl_tables[] = {
 	&gb_ex_resource_export_table,
 	&gb_ke_time_export_table,
 	&gb_mm_driver_export_table,
+	&gb_mdl_export_table,
 	&gb_ps_driver_export_table,
 	&gb_ke_wait_export_table,
 	&gb_callbacks_export_table,
@@ -251,7 +252,7 @@ static const struct {
 /* The end has an order of its own: what still holds something of others goes first. */
 static void (*const gb_ends[])(void) = {
 	gb_win_procs_exit, /* first, so that no process adds work to the queues that end next */
-	gb_dpc_exit, gb_driver_requests_drain, gb_callbacks_exit, gb_pnp_exit, gb_pool_exit, gb_irp_exit, gb_mdl_exit, gb_ps_exit_driver_data,
+	gb_dpc_exit, gb_driver_requests_drain, gb_callbacks_exit, gb_pnp_exit, gb_pool_exit, gb_irp_exit, gb_ps_exit_driver_data,
 	gb_feat_exit, gb_po_setting_exit, gb_boot_fb_exit, gb_win32k_exports_exit, gb_section_exit, gb_file_exit,
 	gb_power_exit, gb_alpc_exit, gb_wnf_exit, gb_etw_exit, gb_license_exit, gb_ps_exit, gb_cm_exit, gb_ke_obj_exit, gb_iocp_exit, gb_se_exit,
 	gb_ps_types_exit, gb_ob_exit, gb_ke_exit, gb_exports_drop_index,

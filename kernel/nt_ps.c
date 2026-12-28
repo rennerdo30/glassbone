@@ -1983,6 +1983,10 @@ int gb_ps_access_vm_target(struct gb_ps_vm_target *target,
 
 bool gb_ps_write_memory(struct mm_struct *mm, u64 address, const void *from, size_t length)
 {
+	if (!mm) {
+		memcpy((void *)(uintptr_t)address, from, length);
+		return true;
+	}
 	if (current->mm == mm)
 		return !copy_to_user(u64_to_user_ptr(address), from, length);
 	if (!mmget_not_zero(mm))

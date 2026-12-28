@@ -1916,8 +1916,8 @@ struct gb_cm_watch {
 	PETHREAD           thread;
 	PVOID              event;
 	u64                iosb, apc_routine, apc_context;
-	IO_STATUS_BLOCK   *driver_iosb; /* a driver has these two instead */
-	struct gb_ex_work_wrapper *driver_work;
+	bool               of_driver;
+	struct gb_ex_work_wrapper *driver_work; /* tells the driver instead of the APC */
 };
 
 /* A session has thousands of these, so there is no limit besides the memory of who asks. */
@@ -2014,11 +2014,13 @@ static void gb_cm_free_watch(struct gb_cm_watch *w)
 	kfree(w);
 }
 
+/*
+ * Drivers of Windows have the status block for such a watch on their stack, which is something else by the time the key changes. So
+ * a driver hears of the end only through its event and its work item.
+ */
 static void gb_cm_answer(struct gb_cm_watch *w, NTSTATUS st)
 {
-	if (w->driver_iosb)
-		*w->driver_iosb = (IO_STATUS_BLOCK){ .Status = st };
-	else
+	if (!w->of_driver)
 		(void)gb_iosb_put_in(w->mm, w->iosb, st, 0);
 }
 
@@ -3883,7 +3885,7 @@ static NTSTATUS gb_cm_notify_common(const struct gb_cm_notify_args *a)
 	INIT_LIST_HEAD(&w->node);
 	if (gb_caller_mode() == KernelMode) {
 		/* Instead of an APC a driver has a work item, and the context is the queue for it. */
-		w->driver_iosb = (IO_STATUS_BLOCK *)(uintptr_t)a->iosb;
+		w->of_driver = true;
 		if (a->apc_routine)
 			w->driver_work = gb_ex_work_prepare((const WORK_QUEUE_ITEM *)(uintptr_t)a->apc_routine, NULL);
 	} else {

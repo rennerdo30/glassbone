@@ -33,24 +33,6 @@ LIST_HEAD(gb_attach_frames);
 
 static atomic64_t gb_attach_sequence = ATOMIC64_INIT(0);
 
-struct task_struct *gb_get_attached_task(void)
-{
-	struct gb_attach_frame *af;
-	struct task_struct *res = NULL;
-	unsigned long flags;
-
-	spin_lock_irqsave(&gb_attach_lock, flags);
-	list_for_each_entry(af, &gb_attach_frames, list) {
-		if (af->caller == current && af->target) {
-			res = af->target;
-			get_task_struct(res);
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&gb_attach_lock, flags);
-	return res;
-}
-
 static void gb_sthread_put(struct gb_sys_thread *st)
 {
 	if (!st)

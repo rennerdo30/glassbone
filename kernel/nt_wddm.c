@@ -433,6 +433,7 @@ struct gb_wddm_alloc {
 	struct list_head link;
 	u64 id;
 	struct gb_wddm_surface surface;
+	void *mapping; /* what surface.kva points into */
 	u32 format;
 	u32 users;
 	size_t aperture_page;
@@ -1097,6 +1098,7 @@ static void gb_wddm_free_adapter(struct gb_wddm_adapter *adp)
 	list_for_each_entry_safe(al, next, &adp->allocs, link) {
 		list_del(&al->link);
 		wait_event(adp->idle, !READ_ONCE(al->users));
+		gb_nt_mdl_vunmap(al->mapping);
 		kfree(al);
 	}
 	list_for_each_entry_safe(res, rnext, &adp->resources, link) {
@@ -2001,6 +2003,7 @@ static NTSTATUS NTAPI gb_ddi_destroy_allocation(PVOID miniport_ctx, PVOID p_dest
 	list_for_each_entry_safe(al, next, &retired, link) {
 		list_del(&al->link);
 		wait_event(adp->idle, !READ_ONCE(al->users));
+		gb_nt_mdl_vunmap(al->mapping);
 		kfree(al);
 	}
 	kfree(retired_res);
@@ -2354,6 +2357,7 @@ static NTSTATUS NTAPI gb_ddi_build_paging_buffer(PVOID miniport_ctx, PVOID p_arg
 {
 	struct gb_wddm_adapter *adp = miniport_ctx;
 	u8 *arg = p_arg, *kva = NULL;
+	void *mapping = NULL;
 	struct gb_wddm_alloc *al;
 	size_t page, pages, len = 0;
 	u32 op;
@@ -2463,12 +2467,12 @@ static NTSTATUS NTAPI gb_ddi_build_paging_buffer(PVOID miniport_ctx, PVOID p_arg
 			}
 			len = min_t(size_t, mdl->ByteCount - skip, pages * PAGE_SIZE);
 		}
-		kva = gb_nt_mdl_map_kernel(mdl);
-		if (!kva) {
+		mapping = gb_nt_mdl_vmap(mdl);
+		if (!mapping) {
 			status = STATUS_INSUFFICIENT_RESOURCES;
 			goto done;
 		}
-		kva += skip;
+		kva = (u8 *)mapping + skip;
 	} else if (!al->surface.kva || al->aperture_page != page ||
 		   (al->blittable ? pages != DIV_ROUND_UP(al->surface.size, PAGE_SIZE)
 				  : pages != al->mapped_pages)) {
@@ -2484,6 +2488,8 @@ static NTSTATUS NTAPI gb_ddi_build_paging_buffer(PVOID miniport_ctx, PVOID p_arg
 	al->mapped_pages = 0;
 	spin_unlock_irqrestore(&adp->lock, flags);
 	wait_event(adp->idle, !READ_ONCE(al->users));
+	gb_nt_mdl_vunmap(al->mapping);
+	al->mapping = mapping;
 	if (kva) {
 		bool is_primary;
 
@@ -3862,65 +3868,30 @@ static void NTAPI gb_ddi_system_display_write(PVOID miniport_ctx, PVOID source,
 
 /* ---------------- Registration & PnP Bring-Up with dxgkrnl.sys ---------------- */
 
+/* dxgkrnl hands out its start function for display drivers. */
 static NTSTATUS gb_wddm_query_dxgk_init(PDEVICE_OBJECT dxgkrnl, void **out_fn)
 {
-	struct {
-		KEVENT          ev;
-		IO_STATUS_BLOCK iosb;
-		void           *fn;
-	} *ctx;
-	PIRP irp;
-	PIO_STACK_LOCATION sl;
-	NTSTATUS st, wst = STATUS_SUCCESS;
-	ULONG codes[2] = { IOCTL_VIDEO_DDI_INITIALIZE_V2, IOCTL_VIDEO_DDI_INITIALIZE };
-	int i;
+	static const ULONG codes[] = { IOCTL_VIDEO_DDI_INITIALIZE_V2, IOCTL_VIDEO_DDI_INITIALIZE };
+	NTSTATUS st = STATUS_NOT_SUPPORTED;
+	size_t i;
 
 	*out_fn = NULL;
-	for (i = 0; i < 2; i++) {
-		ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
-		if (!ctx)
-			return STATUS_INSUFFICIENT_RESOURCES;
-		irp = gb_nt_alloc_irp((CCHAR)(dxgkrnl->StackSize + 1));
-		if (!irp) {
-			kfree(ctx);
-			return STATUS_INSUFFICIENT_RESOURCES;
-		}
-		ctx->ev.Header.Type = NotificationEvent;
-		ctx->ev.Header.Size = sizeof(KEVENT) / sizeof(ULONG);
-		ctx->ev.Header.SignalState = 0;
-		ctx->ev.Header.WaitListHead.Flink = &ctx->ev.Header.WaitListHead;
-		ctx->ev.Header.WaitListHead.Blink = &ctx->ev.Header.WaitListHead;
-		ctx->iosb.Status = STATUS_NOT_SUPPORTED;
+	for (i = 0; i < ARRAY_SIZE(codes); i++) {
+		PIRP irp = gb_nt_alloc_irp((CCHAR)(dxgkrnl->StackSize + 1));
+		PIO_STACK_LOCATION sl;
 
+		if (!irp)
+			return STATUS_INSUFFICIENT_RESOURCES;
 		irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
-		irp->UserEvent = &ctx->ev;
-		irp->UserIosb = &ctx->iosb;
-		irp->UserBuffer = &ctx->fn;
-		irp->AssociatedIrp.SystemBuffer = &ctx->fn;
-		irp->RequestorMode = KernelMode;
-
+		irp->UserBuffer = out_fn;
+		irp->AssociatedIrp.SystemBuffer = out_fn;
 		sl = irp->Tail.CurrentStackLocation - 1;
 		sl->MajorFunction = IRP_MJ_INTERNAL_DEVICE_CONTROL;
 		sl->Parameters.DeviceIoControl.IoControlCode = codes[i];
-		sl->Parameters.DeviceIoControl.InputBufferLength = 0;
-		sl->Parameters.DeviceIoControl.OutputBufferLength = sizeof(void *);
-		sl->Parameters.DeviceIoControl.Type3InputBuffer = NULL;
-
-		st = gb_nt_call_driver(dxgkrnl, irp);
-		if (st == STATUS_PENDING) {
-			PVOID wait_obj = &ctx->ev;
-			s64 to = -30000000LL; /* 3s bound */
-
-			wst = gb_ke_wait(1, &wait_obj, WaitAny, KernelMode, false, &to);
-			st = (wst == STATUS_TIMEOUT) ? STATUS_TIMEOUT : ctx->iosb.Status;
-		}
-		if (NT_SUCCESS(st) && ctx->fn)
-			*out_fn = ctx->fn;
-		if (wst != STATUS_TIMEOUT) {
-			gb_nt_free_irp(irp);
-			kfree(ctx);
-		}
-		if (*out_fn)
+		sl->Parameters.DeviceIoControl.OutputBufferLength = sizeof(*out_fn);
+		st = gb_nt_call_driver_and_wait(dxgkrnl, irp);
+		gb_nt_free_irp(irp);
+		if (NT_SUCCESS(st) && *out_fn)
 			return STATUS_SUCCESS;
 		if (st != STATUS_INVALID_DEVICE_REQUEST)
 			return st;
@@ -3930,50 +3901,18 @@ static NTSTATUS gb_wddm_query_dxgk_init(PDEVICE_OBJECT dxgkrnl, void **out_fn)
 
 static NTSTATUS gb_wddm_send_pnp_start(PDEVICE_OBJECT top)
 {
-	struct {
-		KEVENT          ev;
-		IO_STATUS_BLOCK iosb;
-	} *ctx;
-	PIRP irp;
+	PIRP irp = gb_nt_alloc_irp((CCHAR)(top->StackSize + 1));
 	PIO_STACK_LOCATION sl;
-	NTSTATUS st, wst = STATUS_SUCCESS;
+	NTSTATUS st;
 
-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
-	if (!ctx)
+	if (!irp)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	irp = gb_nt_alloc_irp((CCHAR)(top->StackSize + 1));
-	if (!irp) {
-		kfree(ctx);
-		return STATUS_INSUFFICIENT_RESOURCES;
-	}
-	ctx->ev.Header.Type = NotificationEvent;
-	ctx->ev.Header.Size = sizeof(KEVENT) / sizeof(ULONG);
-	ctx->ev.Header.SignalState = 0;
-	ctx->ev.Header.WaitListHead.Flink = &ctx->ev.Header.WaitListHead;
-	ctx->ev.Header.WaitListHead.Blink = &ctx->ev.Header.WaitListHead;
-	ctx->iosb.Status = STATUS_NOT_SUPPORTED;
-
 	irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
-	irp->UserEvent = &ctx->ev;
-	irp->UserIosb = &ctx->iosb;
-	irp->RequestorMode = KernelMode;
-
 	sl = irp->Tail.CurrentStackLocation - 1;
 	sl->MajorFunction = IRP_MJ_PNP;
 	sl->MinorFunction = IRP_MN_START_DEVICE;
-
-	st = gb_nt_call_driver(top, irp);
-	if (st == STATUS_PENDING) {
-		PVOID wait_obj = &ctx->ev;
-		s64 to = -50000000LL; /* 5s bound */
-
-		wst = gb_ke_wait(1, &wait_obj, WaitAny, KernelMode, false, &to);
-		st = (wst == STATUS_TIMEOUT) ? STATUS_TIMEOUT : ctx->iosb.Status;
-	}
-	if (wst != STATUS_TIMEOUT) {
-		gb_nt_free_irp(irp);
-		kfree(ctx);
-	}
+	st = gb_nt_call_driver_and_wait(top, irp);
+	gb_nt_free_irp(irp);
 	return st;
 }
 

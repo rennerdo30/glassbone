@@ -338,10 +338,12 @@ PMDL NTAPI nt_IoAllocateMdl(PVOID va,
 				   PIRP irp);
 void NTAPI nt_IoFreeMdl(PMDL mdl);
 ULONG gb_vm_flags_to_nt_protect(vm_flags_t vm_flags);
-void gb_mdl_exit(void);
+PMDL gb_pool_alloc_mdl(size_t size, ULONG tag);
+/* Undoes what is left of a descriptor whose memory goes away */
+void gb_mdl_let_go(PMDL mdl);
+NTSTATUS gb_mdl_lock(PMDL mdl, PEPROCESS process, KPROCESSOR_MODE mode, ULONG operation);
 
 /* nt_ps_driver.c */
-struct task_struct *gb_get_attached_task(void);
 bool gb_in_system_thread(void);
 struct task_struct *gb_process_task_get(PEPROCESS process);
 PVOID NTAPI nt_PsGetProcessWow64Process(PEPROCESS process);
@@ -393,9 +395,7 @@ void gb_pnp_exit(void);
 
 /* nt_io_irp.c */
 void gb_driver_requests_drain(void);
-NTSTATUS gb_zw_driver_request(PDEVICE_OBJECT device, PVOID file, PIO_STATUS_BLOCK iosb,
-				     u8 major, ULONG code, PVOID in, ULONG in_len,
-				     PVOID out, ULONG out_len);
+NTSTATUS gb_zw_file_request(PDEVICE_OBJECT device, PVOID file, PIO_STATUS_BLOCK iosb, u8 major);
 NTSTATUS NTAPI nt_IofCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp);
 void gb_drv_ext_forget(PDRIVER_OBJECT driver);
 void gb_irp_exit(void);
@@ -459,6 +459,7 @@ extern const struct gb_export_table gb_ex_resource_export_table;
 void gb_locks_forget_range(const void *base, size_t size);
 extern const struct gb_export_table gb_ke_time_export_table;
 extern const struct gb_export_table gb_mm_driver_export_table;
+extern const struct gb_export_table gb_mdl_export_table;
 extern const struct gb_export_table gb_ps_driver_export_table;
 extern const struct gb_export_table gb_ke_wait_export_table;
 extern const struct gb_export_table gb_callbacks_export_table;

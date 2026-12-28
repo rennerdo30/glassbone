@@ -29,13 +29,19 @@ unsigned long gb_wow64_map_flag(void);
 /*
  * The status block of a request that may end after its call. That of a 32-bit program has 8 bytes. wow64.dll
  * passes a 64-bit one on its stack, which is gone by then, with the address of the program's own in it. It
- * is kept as that address with this bit; the functions below take both kinds.
+ * is kept as that address with this bit; the functions below take both kinds. The address of a driver's block has all
+ * of the highest bits set, so that both can be told apart.
  */
-#define GB_IOSB_NARROW (1ULL << 63)
+#define GB_IOSB_NARROW (1ULL << 62)
+
+static inline bool gb_iosb_is_narrow(u64 iosb)
+{
+	return (iosb & (3ULL << 62)) == GB_IOSB_NARROW;
+}
 
 static inline u64 gb_iosb_address(u64 iosb)
 {
-	return iosb & ~GB_IOSB_NARROW;
+	return gb_iosb_is_narrow(iosb) ? iosb & ~GB_IOSB_NARROW : iosb;
 }
 
 u64 gb_iosb_of_wow64(u64 iosb);                        /* from the 64-bit block of the caller */

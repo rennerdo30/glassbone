@@ -76,10 +76,12 @@ unsigned long gb_clear_for_kernel_caller(void *to, unsigned long bytes)
 	X(CreateSymbolicLinkObject) \
 	X(CreateTransaction) \
 	X(DeleteFile) \
+	X(DeviceIoControlFile) \
 	X(EnumerateSystemEnvironmentValuesEx) \
 	X(FilterToken) \
 	X(FlushBuffersFile) \
 	X(FlushBuffersFileEx) \
+	X(FsControlFile) \
 	X(GetContextThread) \
 	X(GetNextProcess) \
 	X(GetNextThread) \

@@ -4,6 +4,8 @@
  */
 #include "nt_exports_internal.h"
 
+#define GB_FIRST_ERROR 0xC0000000U /* of an NTSTATUS */
+
 struct gb_object_type_stub {
 	u32  magic;
 	char name[24];
@@ -103,30 +105,36 @@ NTSTATUS gb_driver_request_send(struct gb_driver_request *request, PDEVICE_OBJEC
 	return st;
 }
 
+#define GB_LONG_REQUEST_MS 15000U
+
+/* A driver may keep a request for as long as it likes. When that is very long, somebody should know. */
+static void gb_wait_for_request(struct completion *done, u8 major)
+{
+	while (!wait_for_completion_timeout(done, msecs_to_jiffies(GB_LONG_REQUEST_MS)))
+		pr_warn_ratelimited("glassbone: %s (%d) waits since long for a driver to end a request (major %u)\n", current->comm,
+				    task_pid_nr(current), major);
+}
+
+/* @host_completed: the request is a program's. False there when the program is being killed: then the request is left behind. */
 NTSTATUS gb_driver_request_wait(struct gb_driver_request *request, PDEVICE_OBJECT device,
 				PIRP irp, bool *host_completed)
 {
-	bool create = irp->Tail.CurrentStackLocation[-1].MajorFunction == IRP_MJ_CREATE;
+	const u8 major = irp->Tail.CurrentStackLocation[-1].MajorFunction;
 	NTSTATUS st = gb_driver_request_send(request, device, irp);
-	long waited;
 
-	if (host_completed) {
-		waited = wait_for_completion_interruptible_timeout(&request->done,
-								 msecs_to_jiffies(15000));
-		*host_completed = waited > 0;
+	if (!host_completed) {
+		gb_wait_for_request(&request->done, major);
 	} else {
-		waited = wait_for_completion_timeout(&request->done, msecs_to_jiffies(5000));
+		*host_completed = !wait_for_completion_state(&request->done, TASK_KILLABLE | TASK_NOLOAD);
+		if (!*host_completed) {
+			if (major == IRP_MJ_CREATE)
+				request->abandoned_create = irp;
+			gb_nt_cancel_irp(irp);
+			return STATUS_CANCELLED;
+		}
 	}
-	if (waited <= 0 && create)
-		request->abandoned_create = irp;
-	if (waited < 0)
-		return STATUS_CANCELLED;
-	if (!waited)
-		return (NTSTATUS)0xc00000b5L; /* STATUS_IO_TIMEOUT */
-	if (NT_SUCCESS(st) && irp->IoStatus.Status != STATUS_PENDING)
+	if (st == STATUS_PENDING || (NT_SUCCESS(st) && irp->IoStatus.Status != STATUS_PENDING))
 		st = irp->IoStatus.Status;
-	if (st == STATUS_TIMEOUT)
-		return (NTSTATUS)0xc00000b5L;
 	return st == STATUS_PENDING ? STATUS_INVALID_DEVICE_REQUEST : st;
 }
 
@@ -147,30 +155,25 @@ void gb_driver_requests_drain(void)
 	}
 }
 
-struct gb_zw_device_io {
+/* A driver opens or closes a file on a device: requests without a buffer */
+struct gb_zw_file_io {
 	struct gb_driver_request request;
 	PVOID file;
 	PDEVICE_OBJECT device;
 	PIRP irp;
-	PMDL mdl;
-	void *input, *output;
 };
 
 static NTSTATUS gb_zw_file_end(PVOID file, u8 major);
 
 static void gb_zw_io_release(struct gb_driver_request *request)
 {
-	struct gb_zw_device_io *io = container_of(request, struct gb_zw_device_io, request);
+	struct gb_zw_file_io *io = container_of(request, struct gb_zw_file_io, request);
 
 	if (request->abandoned_create) {
 		gb_file_device_opened(io->file);
 		if (gb_file_begin_cleanup(io->file))
 			gb_zw_file_end(io->file, IRP_MJ_CLEANUP);
 	}
-	if (io->mdl)
-		nt_IoFreeMdl(io->mdl);
-	kvfree(io->input);
-	kvfree(io->output);
 	gb_nt_free_irp(io->irp);
 	gb_ob_dereference(io->file);
 	gb_ob_dereference(io->device);
@@ -178,24 +181,13 @@ static void gb_zw_io_release(struct gb_driver_request *request)
 	kfree(io);
 }
 
-NTSTATUS gb_zw_driver_request(PDEVICE_OBJECT device, PVOID file, PIO_STATUS_BLOCK iosb,
-				     u8 major, ULONG code, PVOID in, ULONG in_len,
-				     PVOID out, ULONG out_len)
+NTSTATUS gb_zw_file_request(PDEVICE_OBJECT device, PVOID file, PIO_STATUS_BLOCK iosb, u8 major)
 {
-	struct gb_zw_device_io *io;
-	PIO_STACK_LOCATION sl;
-	PIRP irp;
-	ULONG method = code & 3;
-	size_t size = method ? in_len : max(in_len, out_len);
+	struct gb_zw_file_io *io = kzalloc(sizeof(*io), GFP_KERNEL);
 	NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
-	ULONG_PTR bytes = 0;
+	PIO_STACK_LOCATION sl;
+	ULONG_PTR info = 0;
 
-	if ((in_len && !in) || (out_len && !out) ||
-	    in_len > SZ_32M || out_len > SZ_32M) {
-		st = STATUS_INVALID_PARAMETER;
-		goto result;
-	}
-	io = kzalloc(sizeof(*io), GFP_KERNEL);
 	if (!io)
 		goto result;
 	refcount_set(&io->request.refs, 1);
@@ -208,67 +200,25 @@ NTSTATUS gb_zw_driver_request(PDEVICE_OBJECT device, PVOID file, PIO_STATUS_BLOC
 		st = STATUS_NO_SUCH_DEVICE;
 		goto release;
 	}
-	irp = io->irp = gb_nt_alloc_irp(device->StackSize);
-	if (!irp)
+	io->irp = gb_nt_alloc_irp(device->StackSize);
+	if (!io->irp)
 		goto release;
-	irp->RequestorMode = KernelMode;
-	irp->Tail.OriginalFileObject = file;
-	sl = irp->Tail.CurrentStackLocation - 1;
+	io->irp->RequestorMode = KernelMode;
+	io->irp->Tail.OriginalFileObject = file;
+	sl = io->irp->Tail.CurrentStackLocation - 1;
 	sl->MajorFunction = major;
 	sl->FileObject = file;
 	if (major == IRP_MJ_CREATE)
 		gb_file_prepare_create(file, sl);
-	if (major == IRP_MJ_DEVICE_CONTROL) {
-		/* Use request-owned memory, independent of the dispatching driver's
-		 * pool. Only the waiting caller may copy a successful result back.
-		 */
-		if (size) {
-			io->input = kvzalloc(size, GFP_KERNEL);
-			if (!io->input)
-				goto release;
-			if (in_len)
-				memcpy(io->input, in, in_len);
-		}
-		if (method && out_len) {
-			io->output = kvzalloc(out_len, GFP_KERNEL);
-			if (!io->output)
-				goto release;
-			if (method == 1) /* METHOD_IN_DIRECT */
-				memcpy(io->output, out, out_len);
-		}
-		sl->Parameters.DeviceIoControl.IoControlCode = code;
-		sl->Parameters.DeviceIoControl.InputBufferLength = in_len;
-		sl->Parameters.DeviceIoControl.OutputBufferLength = out_len;
-		irp->UserBuffer = method ? io->output : io->input;
-		if (method == 3) {
-			sl->Parameters.DeviceIoControl.Type3InputBuffer = io->input;
-		} else {
-			irp->AssociatedIrp.SystemBuffer = io->input;
-			if (!method)
-				irp->Flags |= 0x10U | (out_len ? 0x40U : 0);
-			else if (out_len) {
-				io->mdl = nt_IoAllocateMdl(io->output, out_len, 0, 0, irp);
-				if (!io->mdl)
-					goto release;
-				io->mdl->MdlFlags |= MDL_PAGES_LOCKED;
-			}
-		}
-	}
-	st = gb_driver_request_wait(&io->request, device, irp, NULL);
-	if (NT_SUCCESS(st)) {
-		bytes = irp->IoStatus.Information;
-		if (major == IRP_MJ_DEVICE_CONTROL && method != 1 && bytes) {
-			bytes = min_t(ULONG_PTR, bytes, out_len);
-			if (bytes)
-				memcpy(out, method ? io->output : io->input, bytes);
-		}
-	}
+	st = gb_driver_request_wait(&io->request, device, io->irp, NULL);
+	if ((u32)st < GB_FIRST_ERROR)
+		info = io->irp->IoStatus.Information;
 release:
 	gb_driver_request_put(&io->request);
 result:
 	if (iosb) {
 		iosb->Status = st;
-		iosb->Information = bytes;
+		iosb->Information = info;
 	}
 	return st;
 }
@@ -283,7 +233,7 @@ static NTSTATUS gb_zw_file_end(PVOID file, u8 major)
 	NTSTATUS st = STATUS_NO_SUCH_DEVICE;
 
 	if (top) {
-		st = gb_zw_driver_request(top, file, NULL, major, 0, NULL, 0, NULL, 0);
+		st = gb_zw_file_request(top, file, NULL, major);
 		gb_ob_dereference(top);
 	}
 	if (!NT_SUCCESS(st) && unlikely(gb_trace_nt))
@@ -371,6 +321,8 @@ static NTSTATUS NTAPI nt_IoDeleteSymbolicLink(PUNICODE_STRING sym_name)
 	return gb_host_unregister_symlink(sym_a);
 }
 
+static void gb_irp_over(PIRP irp);
+
 static void NTAPI nt_IoCompleteRequest(PIRP irp, CCHAR priority_boost)
 {
 	(void)priority_boost;
@@ -424,43 +376,7 @@ static void NTAPI nt_IoCompleteRequest(PIRP irp, CCHAR priority_boost)
 		}
 	}
 
-	if (irp->UserIosb)
-		*irp->UserIosb = irp->IoStatus;
-	if ((irp->Flags & 0x00000010U /* IRP_BUFFERED_IO */) &&
-	    (irp->Flags & 0x00000040U /* IRP_INPUT_OPERATION */) &&
-	    irp->UserBuffer && irp->AssociatedIrp.SystemBuffer &&
-	    NT_SUCCESS(irp->IoStatus.Status) && irp->IoStatus.Information > 0) {
-		size_t copy_len = (size_t)irp->IoStatus.Information;
-
-		if (irp->StackCount > 0) {
-			PIO_STACK_LOCATION top_sl =
-				(PIO_STACK_LOCATION)((u8 *)irp + sizeof(IRP)) +
-				(irp->StackCount - 1);
-			if (top_sl->MajorFunction == IRP_MJ_DEVICE_CONTROL ||
-			    top_sl->MajorFunction == IRP_MJ_INTERNAL_DEVICE_CONTROL) {
-				size_t max_out = top_sl->Parameters.DeviceIoControl.OutputBufferLength;
-				if (copy_len > max_out)
-					copy_len = max_out;
-			} else if (top_sl->MajorFunction == IRP_MJ_READ) {
-				size_t max_out = top_sl->Parameters.ReadWrite.Length;
-				if (copy_len > max_out)
-					copy_len = max_out;
-			}
-		}
-		if (copy_len > 0)
-			memcpy(irp->UserBuffer, irp->AssociatedIrp.SystemBuffer, copy_len);
-	}
-	if ((irp->Flags & 0x00000020U /* IRP_DEALLOCATE_BUFFER */) &&
-	    irp->AssociatedIrp.SystemBuffer) {
-		nt_ExFreePool(irp->AssociatedIrp.SystemBuffer);
-		irp->AssociatedIrp.SystemBuffer = NULL;
-	}
-	if ((irp->Flags & 0x00000080U /* GB_IRP_FREE_MDL */) && irp->MdlAddress) {
-		nt_IoFreeMdl(irp->MdlAddress);
-		irp->MdlAddress = NULL;
-	}
-	if (irp->UserEvent)
-		nt_KeSetEvent(irp->UserEvent, 0, 0);
+	gb_irp_over(irp);
 }
 
 void gb_nt_complete_irp(PIRP irp)
@@ -761,135 +677,190 @@ NTSTATUS gb_nt_call_driver(PDEVICE_OBJECT dev_obj, PIRP irp)
 	return e.st;
 }
 
-static NTSTATUS NTAPI gb_fwd_sync_completion(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx)
+static NTSTATUS NTAPI gb_sync_call_done(PDEVICE_OBJECT device, PIRP irp, PVOID done)
 {
-	(void)dev;
+	(void)device;
 	(void)irp;
-	if (ctx)
-		nt_KeSetEvent((PKEVENT)ctx, 0, 0);
-	return (NTSTATUS)0xC0000016L; /* STATUS_MORE_PROCESSING_REQUIRED */
+	complete(done);
+	return (NTSTATUS)0xC0000016L; /* STATUS_MORE_PROCESSING_REQUIRED: the request stays the caller's */
+}
+
+NTSTATUS NTAPI gb_nt_call_driver_and_wait(PDEVICE_OBJECT device, PIRP irp)
+{
+	PIO_STACK_LOCATION next = irp->Tail.CurrentStackLocation - 1;
+	DECLARE_COMPLETION_ONSTACK(done);
+	NTSTATUS st;
+
+	next->CompletionRoutine = (PVOID)gb_sync_call_done;
+	next->Context = &done;
+	next->Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
+	st = gb_nt_call_driver(device, irp);
+	if (st == STATUS_PENDING) {
+		gb_wait_for_request(&done, next->MajorFunction);
+		st = irp->IoStatus.Status;
+	}
+	return st;
 }
 
 static ULONG NTAPI nt_IoForwardIrpSynchronously(PDEVICE_OBJECT dev_obj, PIRP irp)
 {
-	KEVENT ev;
-	PIO_STACK_LOCATION cur, next;
-	NTSTATUS st;
-
 	if (!dev_obj || !irp || irp->CurrentLocation <= 1)
 		return 0;
-	nt_KeInitializeEvent(&ev, NotificationEvent, 0);
-	cur = irp->Tail.CurrentStackLocation;
-	next = cur - 1;
-	*next = *cur;
-	next->Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
-	next->CompletionRoutine = (PVOID)gb_fwd_sync_completion;
-	next->Context = &ev;
-	st = nt_IofCallDriver(dev_obj, irp);
-	if (st == STATUS_PENDING)
-		nt_KeWaitForSingleObject(&ev, 0, KernelMode, 0, NULL);
+	irp->Tail.CurrentStackLocation[-1] = irp->Tail.CurrentStackLocation[0];
+	gb_nt_call_driver_and_wait(dev_obj, irp);
 	return 1;
 }
 
-static PIRP NTAPI nt_IoBuildDeviceIoControlRequest(ULONG ioctl_code,
-						   PDEVICE_OBJECT dev_obj,
-						   PVOID in_buf,
-						   ULONG in_len,
-						   PVOID out_buf,
-						   ULONG out_len,
-						   BOOLEAN internal_ioctl,
-						   PKEVENT event,
-						   PIO_STATUS_BLOCK iosb)
+/* ---- Requests that a driver has built ---- */
+
+#define GB_IRP_OF_SYSTEM  0x80U /* in AllocationFlags: freed when it is over, and not by the driver */
+#define IRP_BUFFERED_IO       0x10U
+#define IRP_DEALLOCATE_BUFFER 0x20U
+#define IRP_INPUT_OPERATION   0x40U
+#define SYSTEM_BUFFER_TAG 0x66426F49U /* 'IoBf' */
+#define METHOD_OF(code)   ((code) & 3U)
+
+static void gb_irp_free_built(PIRP irp)
 {
-	CCHAR stack_sz = (dev_obj && dev_obj->StackSize > 0) ? dev_obj->StackSize : 1;
-	PIRP irp = nt_IoAllocateIrp(stack_sz, 0);
-	PIO_STACK_LOCATION next_sl;
-	ULONG method = ioctl_code & 3U;
+	PMDL mdl = irp->MdlAddress, next;
+
+	for (; mdl; mdl = next) {
+		next = mdl->Next;
+		gb_nt_free_mdl(mdl);
+	}
+	if (irp->Flags & IRP_DEALLOCATE_BUFFER)
+		nt_ExFreePool(irp->AssociatedIrp.SystemBuffer);
+	nt_IoFreeIrp(irp);
+}
+
+/* The driver below works in a copy of the caller's buffer. */
+static bool gb_irp_give_copy(PIRP irp, const void *in, size_t in_len, size_t out_len)
+{
+	const size_t size = max(in_len, out_len);
+	void *copy;
+
+	if (!size)
+		return true;
+	copy = gb_pool_alloc_common(size, SYSTEM_BUFFER_TAG, true);
+	if (!copy)
+		return false;
+	if (in && in_len)
+		memcpy(copy, in, in_len);
+	irp->AssociatedIrp.SystemBuffer = copy;
+	irp->Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | (out_len ? IRP_INPUT_OPERATION : 0);
+	return true;
+}
+
+/* It works in the buffer itself, by its pages. */
+static bool gb_irp_give_pages(PIRP irp, PVOID buffer, ULONG length, bool driver_writes)
+{
+	PMDL mdl;
+
+	if (!buffer || !length)
+		return true;
+	mdl = nt_IoAllocateMdl(buffer, length, 0, 0, irp);
+	return mdl && NT_SUCCESS(gb_mdl_lock(mdl, NULL, KernelMode, driver_writes));
+}
+
+static PIRP gb_irp_build(PDEVICE_OBJECT device, PKEVENT event, PIO_STATUS_BLOCK iosb, bool of_system)
+{
+	PIRP irp = nt_IoAllocateIrp(device && device->StackSize > 0 ? device->StackSize : 1, 0);
 
 	if (!irp)
 		return NULL;
 	irp->UserEvent = event;
 	irp->UserIosb = iosb;
+	irp->Tail.Thread = gb_ps_current_thread();
+	if (of_system)
+		irp->AllocationFlags |= GB_IRP_OF_SYSTEM;
+	return irp;
+}
+
+/* No completion routine has kept the request. The caller hears of its end, and then its memory may be gone. */
+static void gb_irp_over(PIRP irp)
+{
+	const PIO_STACK_LOCATION first = (PIO_STACK_LOCATION)(irp + 1) + irp->StackCount - 1;
+	const bool read = first->MajorFunction == IRP_MJ_READ;
+	const size_t room = read ? first->Parameters.ReadWrite.Length : first->Parameters.DeviceIoControl.OutputBufferLength;
+	PKEVENT event = irp->UserEvent;
+
+	/* A warning such as STATUS_BUFFER_OVERFLOW comes with data as well. */
+	if ((irp->Flags & IRP_BUFFERED_IO) && (irp->Flags & IRP_INPUT_OPERATION) && irp->UserBuffer &&
+	    irp->AssociatedIrp.SystemBuffer && (u32)irp->IoStatus.Status < GB_FIRST_ERROR)
+		memcpy(irp->UserBuffer, irp->AssociatedIrp.SystemBuffer, min_t(size_t, irp->IoStatus.Information, room));
+	if (irp->UserIosb)
+		*irp->UserIosb = irp->IoStatus;
+	if (irp->AllocationFlags & GB_IRP_OF_SYSTEM)
+		gb_irp_free_built(irp);
+	if (event)
+		nt_KeSetEvent(event, 0, 0);
+}
+
+static PIRP NTAPI nt_IoBuildDeviceIoControlRequest(ULONG ioctl_code, PDEVICE_OBJECT dev_obj, PVOID in_buf, ULONG in_len,
+						   PVOID out_buf, ULONG out_len, BOOLEAN internal_ioctl, PKEVENT event,
+						   PIO_STATUS_BLOCK iosb)
+{
+	const ULONG method = METHOD_OF(ioctl_code);
+	PIRP irp = gb_irp_build(dev_obj, event, iosb, true);
+	PIO_STACK_LOCATION sl;
+	bool good = true;
+
+	if (!irp)
+		return NULL;
 	irp->UserBuffer = out_buf;
-
-	if (method == 0 /* METHOD_BUFFERED */) {
-		size_t sz = max((size_t)in_len, (size_t)out_len);
-
-		if (sz > 0) {
-			void *sb = gb_pool_alloc_common(sz, 0x66426F49U, true);
-
-			if (!sb) {
-				nt_IoFreeIrp(irp);
-				return NULL;
-			}
-			if (in_buf && in_len > 0)
-				memcpy(sb, in_buf, in_len);
-			irp->AssociatedIrp.SystemBuffer = sb;
-			irp->Flags |= 0x00000010U /* IRP_BUFFERED_IO */ |
-				      0x00000020U /* IRP_DEALLOCATE_BUFFER */;
-			if (out_buf && out_len > 0)
-				irp->Flags |= 0x00000040U /* IRP_INPUT_OPERATION */;
-		}
-	} else if (method == 1 /* METHOD_IN_DIRECT */ || method == 2 /* METHOD_OUT_DIRECT */) {
-		if (in_buf && in_len > 0) {
-			void *sb = gb_pool_alloc_common(in_len, 0x66426F49U, false);
-
-			if (!sb) {
-				nt_IoFreeIrp(irp);
-				return NULL;
-			}
-			memcpy(sb, in_buf, in_len);
-			irp->AssociatedIrp.SystemBuffer = sb;
-			irp->Flags |= 0x00000010U | 0x00000020U;
-		}
-		if (out_buf && out_len > 0) {
-			PMDL mdl = nt_IoAllocateMdl(out_buf, out_len, 0, 0, NULL);
-
-			if (mdl) {
-				mdl->MappedSystemVa = out_buf;
-				mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED;
-				irp->MdlAddress = mdl;
-				irp->Flags |= 0x00000080U /* GB_IRP_FREE_MDL */;
-			}
-		}
+	if (method == 0)
+		good = gb_irp_give_copy(irp, in_buf, in_len, out_buf ? out_len : 0);
+	else if (method != 3)
+		good = gb_irp_give_copy(irp, in_buf, in_len, 0) && gb_irp_give_pages(irp, out_buf, out_len, method == 2);
+	if (!good) {
+		gb_irp_free_built(irp);
+		return NULL;
 	}
-
-	next_sl = irp->Tail.CurrentStackLocation - 1;
-	next_sl->MajorFunction = internal_ioctl ? IRP_MJ_INTERNAL_DEVICE_CONTROL : IRP_MJ_DEVICE_CONTROL;
-	next_sl->Parameters.DeviceIoControl.IoControlCode = ioctl_code;
-	next_sl->Parameters.DeviceIoControl.InputBufferLength = in_len;
-	next_sl->Parameters.DeviceIoControl.OutputBufferLength = out_len;
-	next_sl->Parameters.DeviceIoControl.Type3InputBuffer = in_buf;
+	sl = irp->Tail.CurrentStackLocation - 1;
+	sl->MajorFunction = internal_ioctl ? IRP_MJ_INTERNAL_DEVICE_CONTROL : IRP_MJ_DEVICE_CONTROL;
+	sl->Parameters.DeviceIoControl.IoControlCode = ioctl_code;
+	sl->Parameters.DeviceIoControl.InputBufferLength = in_len;
+	sl->Parameters.DeviceIoControl.OutputBufferLength = out_len;
+	sl->Parameters.DeviceIoControl.Type3InputBuffer = in_buf;
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: IoBuildDeviceIoControlRequest(ioctl=0x%08x dev=%px in=%u out=%u int=%u)\n",
 			ioctl_code, dev_obj, in_len, out_len, internal_ioctl);
 	return irp;
 }
 
-static PIRP NTAPI nt_IoBuildSynchronousFsdRequest(ULONG major_fn,
-						  PDEVICE_OBJECT dev_obj,
-						  PVOID buffer,
-						  ULONG length,
-						  PLARGE_INTEGER starting_offset,
-						  PKEVENT event,
-						  PIO_STATUS_BLOCK iosb)
+/* Reading, writing, and requests without a buffer. The device says how it wants the buffer. */
+static PIRP gb_irp_build_fsd(ULONG major_fn, PDEVICE_OBJECT dev_obj, PVOID buffer, ULONG length, PLARGE_INTEGER offset,
+			     PKEVENT event, PIO_STATUS_BLOCK iosb, bool of_system)
 {
-	CCHAR stack_sz = (dev_obj && dev_obj->StackSize > 0) ? dev_obj->StackSize : 1;
-	PIRP irp = nt_IoAllocateIrp(stack_sz, 0);
-	PIO_STACK_LOCATION next_sl;
+	const bool read = major_fn == IRP_MJ_READ, moves = read || major_fn == IRP_MJ_WRITE;
+	PIRP irp = gb_irp_build(dev_obj, event, iosb, of_system);
+	PIO_STACK_LOCATION sl;
+	bool good = true;
 
 	if (!irp)
 		return NULL;
-	irp->UserEvent = event;
-	irp->UserIosb = iosb;
-	irp->AssociatedIrp.SystemBuffer = buffer;
 	irp->UserBuffer = buffer;
-
-	next_sl = irp->Tail.CurrentStackLocation - 1;
-	next_sl->MajorFunction = (uint8_t)major_fn;
-	next_sl->Parameters.ReadWrite.Length = length;
-	next_sl->Parameters.ReadWrite.ByteOffset = starting_offset ? starting_offset->QuadPart : 0;
+	if (moves && dev_obj && (dev_obj->Flags & DO_BUFFERED_IO))
+		good = gb_irp_give_copy(irp, buffer, read ? 0 : length, read ? length : 0);
+	else if (moves && dev_obj && (dev_obj->Flags & DO_DIRECT_IO))
+		good = gb_irp_give_pages(irp, buffer, length, read);
+	if (!good) {
+		gb_irp_free_built(irp);
+		return NULL;
+	}
+	sl = irp->Tail.CurrentStackLocation - 1;
+	sl->MajorFunction = (uint8_t)major_fn;
+	if (moves) {
+		sl->Parameters.ReadWrite.Length = length;
+		sl->Parameters.ReadWrite.ByteOffset = offset ? offset->QuadPart : 0;
+	}
 	return irp;
+}
+
+static PIRP NTAPI nt_IoBuildSynchronousFsdRequest(ULONG major_fn, PDEVICE_OBJECT dev_obj, PVOID buffer, ULONG length,
+						  PLARGE_INTEGER offset, PKEVENT event, PIO_STATUS_BLOCK iosb)
+{
+	return gb_irp_build_fsd(major_fn, dev_obj, buffer, length, offset, event, iosb, true);
 }
 
 /* Device Stack Helpers */
@@ -1354,29 +1325,11 @@ static PIO_STACK_LOCATION NTAPI nt_IoGetCurrentIrpStackLocation(PIRP irp)
 	return irp ? irp->Tail.CurrentStackLocation : NULL;
 }
 
-static PIRP NTAPI nt_IoBuildAsynchronousFsdRequest(ULONG major_fn,
-						   PDEVICE_OBJECT dev_obj,
-						   PVOID buffer,
-						   ULONG length,
-						   PLARGE_INTEGER start_off,
-						   PIO_STATUS_BLOCK iosb)
+/* The driver has a completion routine that frees this one. */
+static PIRP NTAPI nt_IoBuildAsynchronousFsdRequest(ULONG major_fn, PDEVICE_OBJECT dev_obj, PVOID buffer, ULONG length,
+						   PLARGE_INTEGER offset, PIO_STATUS_BLOCK iosb)
 {
-	CCHAR stack_sz = (dev_obj && dev_obj->StackSize > 0) ? dev_obj->StackSize : 1;
-	PIRP irp;
-	PIO_STACK_LOCATION sl;
-
-	(void)start_off;
-	irp = nt_IoAllocateIrp(stack_sz, 0);
-	if (!irp)
-		return NULL;
-	sl = irp->Tail.CurrentStackLocation - 1;
-	irp->AssociatedIrp.SystemBuffer = buffer;
-	irp->UserBuffer = buffer;
-	irp->UserIosb = iosb;
-	sl->MajorFunction = (uint8_t)major_fn;
-	sl->DeviceObject = dev_obj;
-	sl->Parameters.DeviceIoControl.OutputBufferLength = length;
-	return irp;
+	return gb_irp_build_fsd(major_fn, dev_obj, buffer, length, offset, NULL, iosb, false);
 }
 
 static NTSTATUS NTAPI nt_IoRegisterFsRegistrationChange(PDRIVER_OBJECT drv_obj, PVOID notify_fn)

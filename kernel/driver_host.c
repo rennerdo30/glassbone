@@ -3343,17 +3343,13 @@ static void gb_pnp_init_root_driver(void)
 	gb_pnp_root_drv_ready = true;
 }
 
+static NTSTATUS gb_pnp_send_sync_irp(PDEVICE_OBJECT top, UCHAR minor, PVOID arg1, PIO_STATUS_BLOCK iosb_out);
+
 static void gb_pnp_start_root_device(struct gb_loaded_driver *drv)
 {
 	PDRIVER_ADD_DEVICE add_dev;
 	DEVICE_OBJECT *pdo, *top;
-	PIRP irp;
-	PIO_STACK_LOCATION next_sl;
-	struct {
-		KEVENT          ev;
-		IO_STATUS_BLOCK iosb;
-	} *sync_ctx;
-	NTSTATUS st, wst = STATUS_SUCCESS;
+	NTSTATUS st;
 
 	if (!drv || !drv->drv_obj || !drv->drv_obj->DriverExtension)
 		return;
@@ -3383,44 +3379,9 @@ static void gb_pnp_start_root_device(struct gb_loaded_driver *drv)
 	while (top->AttachedDevice)
 		top = top->AttachedDevice;
 
-	sync_ctx = kzalloc(sizeof(*sync_ctx), GFP_KERNEL);
-	if (!sync_ctx)
-		return;
-	irp = gb_nt_alloc_irp((CCHAR)(top->StackSize + 1));
-	if (!irp) {
-		kfree(sync_ctx);
-		return;
-	}
-
-	sync_ctx->ev.Header.Type = NotificationEvent;
-	sync_ctx->ev.Header.Size = sizeof(KEVENT) / sizeof(ULONG);
-	sync_ctx->ev.Header.SignalState = 0;
-	sync_ctx->ev.Header.WaitListHead.Flink = &sync_ctx->ev.Header.WaitListHead;
-	sync_ctx->ev.Header.WaitListHead.Blink = &sync_ctx->ev.Header.WaitListHead;
-	sync_ctx->iosb.Status = STATUS_NOT_SUPPORTED;
-
-	irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
-	irp->UserEvent = &sync_ctx->ev;
-	irp->UserIosb = &sync_ctx->iosb;
-	irp->RequestorMode = KernelMode;
-	next_sl = irp->Tail.CurrentStackLocation - 1;
-	next_sl->MajorFunction = IRP_MJ_PNP;
-	next_sl->MinorFunction = IRP_MN_START_DEVICE;
-
 	pr_info("glassbone: PnP START_DEVICE('%s', fdo=%px)\n", drv->name, top);
-	st = gb_nt_call_driver(top, irp);
-	if (st == STATUS_PENDING) {
-		PVOID wait_obj = &sync_ctx->ev;
-		s64 to = -50000000LL; /* 5s safety bound */
-
-		wst = gb_ke_wait(1, &wait_obj, WaitAny, KernelMode, false, &to);
-		st = (wst == STATUS_TIMEOUT) ? STATUS_TIMEOUT : sync_ctx->iosb.Status;
-	}
+	st = gb_pnp_send_sync_irp(top, IRP_MN_START_DEVICE, NULL, NULL);
 	pr_info("glassbone: PnP START_DEVICE('%s') -> 0x%08x\n", drv->name, (u32)st);
-	if (wst != STATUS_TIMEOUT) {
-		gb_nt_free_irp(irp);
-		kfree(sync_ctx);
-	}
 }
 
 struct gb_pnp_child_rec {
@@ -3475,65 +3436,28 @@ bool gb_host_pnp_wait_idle(unsigned int timeout_ms)
 		msecs_to_jiffies(timeout_ms)) > 0;
 }
 
+/* Nobody limits how long a driver takes to start a device. */
 static NTSTATUS gb_pnp_send_sync_irp(PDEVICE_OBJECT top, UCHAR minor, PVOID arg1,
 				     PIO_STATUS_BLOCK iosb_out)
 {
-	PIRP irp;
 	PIO_STACK_LOCATION next_sl;
-	struct {
-		KEVENT          ev;
-		IO_STATUS_BLOCK iosb;
-	} *sync_ctx;
-	NTSTATUS st, wst = STATUS_SUCCESS;
+	NTSTATUS st;
+	PIRP irp;
 
 	if (!top)
 		return STATUS_INVALID_PARAMETER;
-	sync_ctx = kzalloc(sizeof(*sync_ctx), GFP_KERNEL);
-	if (!sync_ctx)
-		return STATUS_INSUFFICIENT_RESOURCES;
 	irp = gb_nt_alloc_irp((CCHAR)(top->StackSize + 1));
-	if (!irp) {
-		kfree(sync_ctx);
+	if (!irp)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	}
-
-	sync_ctx->ev.Header.Type = NotificationEvent;
-	sync_ctx->ev.Header.Size = sizeof(KEVENT) / sizeof(ULONG);
-	sync_ctx->ev.Header.SignalState = 0;
-	sync_ctx->ev.Header.WaitListHead.Flink = &sync_ctx->ev.Header.WaitListHead;
-	sync_ctx->ev.Header.WaitListHead.Blink = &sync_ctx->ev.Header.WaitListHead;
-	sync_ctx->iosb.Status = STATUS_NOT_SUPPORTED;
-
 	irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
-	irp->IoStatus.Information = 0;
-	irp->UserEvent = &sync_ctx->ev;
-	irp->UserIosb = &sync_ctx->iosb;
-	irp->RequestorMode = KernelMode;
 	next_sl = irp->Tail.CurrentStackLocation - 1;
 	next_sl->MajorFunction = IRP_MJ_PNP;
 	next_sl->MinorFunction = minor;
 	next_sl->Parameters.Others.Arg1 = arg1;
-
-	st = gb_nt_call_driver(top, irp);
-	if (st == STATUS_PENDING) {
-		PVOID wait_obj = &sync_ctx->ev;
-		s64 to = -50000000LL; /* 5s safety bound */
-
-		wst = gb_ke_wait(1, &wait_obj, WaitAny, KernelMode, false, &to);
-		st = (wst == STATUS_TIMEOUT) ? STATUS_TIMEOUT : sync_ctx->iosb.Status;
-	}
-	if (iosb_out) {
-		if (wst == STATUS_TIMEOUT) {
-			iosb_out->Status = STATUS_TIMEOUT;
-			iosb_out->Information = 0;
-		} else {
-			*iosb_out = sync_ctx->iosb;
-		}
-	}
-	if (wst != STATUS_TIMEOUT) {
-		gb_nt_free_irp(irp);
-		kfree(sync_ctx);
-	}
+	st = gb_nt_call_driver_and_wait(top, irp);
+	if (iosb_out)
+		*iosb_out = irp->IoStatus;
+	gb_nt_free_irp(irp);
 	return st;
 }
 
@@ -4379,7 +4303,7 @@ struct gb_host_io {
 	struct gb_driver_request request;
 	struct gb_nt_file_object *file;
 	PIRP irp;
-	MDL mdl;
+	PMDL mdl;
 	void *deferred_buffer;
 };
 
@@ -4407,6 +4331,8 @@ static void gb_host_io_release(struct gb_driver_request *request)
 			pr_warn_ratelimited("glassbone: late CREATE cleanup=0x%08x\n",
 					    (u32)cleanup);
 	}
+	if (io->mdl)
+		gb_nt_free_mdl(io->mdl);
 	kfree(io->deferred_buffer);
 	gb_nt_free_irp(io->irp);
 	gb_file_obj_put(io->file);
@@ -4459,16 +4385,12 @@ static NTSTATUS gb_dispatch_single_irp(struct gb_loaded_driver *drv,
 			 (dev_obj->Flags & DO_DIRECT_IO)) ||
 			(major_fn == IRP_MJ_DEVICE_CONTROL &&
 			 ((ioctl_code & 3U) == 1U || (ioctl_code & 3U) == 2U)))) {
-		MDL *mdl = &io->mdl;
-
-		mdl->Size = sizeof(*mdl);
-		mdl->MdlFlags = MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED |
-				MDL_SOURCE_IS_NONPAGED_POOL;
-		mdl->MappedSystemVa = sys_buf;
-		mdl->StartVa = (PVOID)((uintptr_t)sys_buf & PAGE_MASK);
-		mdl->ByteOffset = (ULONG)((uintptr_t)sys_buf & ~PAGE_MASK);
-		mdl->ByteCount = (major_fn == IRP_MJ_WRITE) ? in_len : out_len;
-		irp->MdlAddress = mdl;
+		io->mdl = gb_nt_describe_memory(sys_buf, major_fn == IRP_MJ_WRITE ? in_len : out_len);
+		if (!io->mdl) {
+			st = STATUS_INSUFFICIENT_RESOURCES;
+			goto release;
+		}
+		irp->MdlAddress = io->mdl;
 	}
 	stack = irp->Tail.CurrentStackLocation - 1;
 	stack->MajorFunction = major_fn;

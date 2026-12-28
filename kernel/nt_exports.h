@@ -108,6 +108,8 @@ NTSTATUS gb_nt_guid_from_string(const UNICODE_STRING *text, GUID *guid);
 NTSTATUS gb_nt_open_device(const char *name, ACCESS_MASK access, PVOID *out_file, PDEVICE_OBJECT *out_device);
 void     gb_nt_free_irp(PIRP irp);
 NTSTATUS gb_nt_call_driver(PDEVICE_OBJECT dev_obj, PIRP irp);
+/* Waits for the end of the request, however long that takes. The request stays the caller's. IoSynchronousCallDriver */
+NTSTATUS NTAPI gb_nt_call_driver_and_wait(PDEVICE_OBJECT device, PIRP irp);
 void     gb_nt_cancel_irp(PIRP irp);
 void     gb_nt_release_cancel_lock(KIRQL irql); /* for cancel routines, with the IRP's CancelIrql */
 void     gb_nt_complete_request(PIRP irp, CCHAR priority_boost);
@@ -168,8 +170,11 @@ NTSTATUS gb_nt_zw_allocate_virtual_memory(HANDLE proc_h, PVOID *base_addr,
 /* Map an NT MDL into kernel virtual address space (for clean-room Ring-0 drivers like gbwddm). */
 PVOID gb_nt_mdl_map_kernel(PMDL mdl);
 /* Direct I/O: a driver works in the program's own pages, which stay where they are until the list is freed. */
-PMDL gb_nt_lock_program_buffer(u64 buffer, u32 bytes, bool driver_writes);
+PMDL gb_nt_lock_buffer(u64 buffer, u32 bytes, bool driver_writes, KPROCESSOR_MODE mode);
 void gb_nt_free_mdl(PMDL mdl);
+/* A mapping of the caller's own. Drivers can end the one that the descriptor has. */
+void *gb_nt_mdl_vmap(PMDL mdl);
+void gb_nt_mdl_vunmap(void *mapping);
 PMDL gb_nt_describe_memory(void *memory, u32 bytes); /* of the kernel */
 
 /* Drain boot-queued ExQueueWorkItem / PoRegisterPowerSettingCallback / DPC work. */
