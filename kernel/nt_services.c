@@ -268,6 +268,8 @@ static const struct gb_service gb_services[] = {
 	{ "NtDeviceIoControlFile",      gb_svc_NtDeviceIoControlFile, .file_io = true },
 	{ "NtFsControlFile",            gb_svc_NtFsControlFile, .file_io = true },
 	{ "NtLockFile",                 gb_svc_NtLockFile, .file_io = true },
+	{ "NtNotifyChangeDirectoryFile", gb_svc_NtNotifyChangeDirectoryFile, .file_io = true },
+	{ "NtNotifyChangeDirectoryFileEx", gb_svc_NtNotifyChangeDirectoryFileEx, .file_io = true },
 	{ "NtUnlockFile",               gb_svc_NtUnlockFile },
 	{ "NtCancelIoFile",             gb_svc_NtCancelIoFile },
 	{ "NtCancelIoFileEx",           gb_svc_NtCancelIoFileEx },

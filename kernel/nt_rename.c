@@ -14,6 +14,7 @@
 #include <linux/string.h>
 #include <linux/version.h>
 
+#include "nt_folder_watch.h"
 #include "nt_rename.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
@@ -31,6 +32,7 @@ static int rename_dentry(struct dentry *from, const struct path *folder, const c
 	if (err)
 		return err;
 	rd.flags = 0; /* nothing is there, and both folders are locked; not every file system knows the flag */
+	gb_folder_file_replaced(folder->dentry, rd.new_dentry);
 	err = vfs_rename(&rd);
 	end_renaming(&rd);
 	return err;
@@ -87,6 +89,7 @@ static int rename_dentry(struct dentry *from, const struct path *folder, const c
 	rd.old_dir = d_inode(parent);
 	rd.new_dir = d_inode(folder->dentry);
 #endif
+	gb_folder_file_replaced(folder->dentry, target);
 	err = vfs_rename(&rd);
 put:
 	dput(target);

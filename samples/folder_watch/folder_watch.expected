@@ -1,0 +1,113 @@
+asked: 00000103
+new file: 1:a.txt
+written: nothing
+renamed: 4:a.txt 5:b.txt
+moved below: 2:b.txt
+moved back: 1:c.txt
+another file: 1:d.txt
+takes the place of the other: 2:d.txt 4:c.txt 5:d.txt
+new folder: 1:dir
+folder deleted: 2:dir
+file deleted: 2:d.txt
+file below: nothing
+handle closed: 0000010b, 0
+files only, new folder: nothing
+folders only, new file, folder deleted: 2:dir
+filter 3, same size written: nothing
+filter 3, longer: nothing
+filter 3, read: nothing
+filter 3, time of writing: nothing
+filter 3, time of creation: nothing
+filter 3, shorter: nothing
+filter 3, attributes: nothing
+filter 3, security: nothing
+filter 4, same size written: nothing
+filter 4, longer: nothing
+filter 4, read: nothing
+filter 4, time of writing: nothing
+filter 4, time of creation: nothing
+filter 4, shorter: nothing
+filter 4, attributes: 3:f.txt
+filter 4, security: nothing
+filter 8, same size written: nothing
+filter 8, longer: 3:f.txt
+filter 8, read: nothing
+filter 8, time of writing: nothing
+filter 8, time of creation: nothing
+filter 8, shorter: 3:f.txt
+filter 8, attributes: nothing
+filter 8, security: nothing
+filter 10, same size written: 3:f.txt
+filter 10, longer: 3:f.txt
+filter 10, read: nothing
+filter 10, time of writing: 3:f.txt
+filter 10, time of creation: nothing
+filter 10, shorter: 3:f.txt
+filter 10, attributes: nothing
+filter 10, security: nothing
+filter 40, same size written: nothing
+filter 40, longer: nothing
+filter 40, read: nothing
+filter 40, time of writing: nothing
+filter 40, time of creation: 3:f.txt
+filter 40, shorter: nothing
+filter 40, attributes: nothing
+filter 40, security: nothing
+filter 100, same size written: nothing
+filter 100, longer: nothing
+filter 100, read: nothing
+filter 100, time of writing: nothing
+filter 100, time of creation: nothing
+filter 100, shorter: nothing
+filter 100, attributes: nothing
+filter 100, security: 3:f.txt
+filter fff, same size written: 3:f.txt
+filter fff, longer: 3:f.txt
+filter fff, read: nothing
+filter fff, time of writing: 3:f.txt
+filter fff, time of creation: 3:f.txt
+filter fff, shorter: 3:f.txt
+filter fff, attributes: 3:f.txt
+filter fff, security: 3:f.txt
+with folders below: 00000103
+new file: 1:sub\u.txt 3:sub\u.txt
+new folder, new file in it: 1:sub\deep 1:sub\deep\v.txt 3:sub\deep\v.txt
+moved between folders: 2:sub\deep\v.txt 1:sub\w.txt
+renamed: 4:sub\w.txt 5:sub\x.txt
+all deleted: 2:sub\x.txt 2:sub\deep 2:sub\u.txt
+no room for the name: (0000010c, 0)
+cancelled: c0000120, 0
+too much while nobody asked: 00000103, then 0000010c, 0
+again: nothing
+two questions: 00000103
+00000103
+one change: 16 and 0
+two: 16 and 16
+form 0: c0000003
+form 1: 00000000, 14
+form 2: 00000000, 86
+    next 0, action 1, times 1 1 1 1, size 0 of 0, attributes 20, tag 0, name 2: 67
+    has numbers 1 1
+form 3: 00000000, 86
+    next 0, action 1, times 1 1 1 1, size 0 of 0, attributes 20, tag 0, name 2: 67
+    has numbers 1 1
+form 4: c0000003
+no filter: c000000d
+every bit: c000000d
+bit 1000: c000000d
+odd buffer: 80000002
+wrong buffer: c0000005
+wrong handle: c0000008
+no buffer: 00000103
+then: 0000010c, 0
+without the right to list: c0000022
+a file: c000000d
+asked: 00000103, the folder's handle: 00000102
+packet for the folder: 00000000, already 0
+after a change: 00000000, 10 20 30
+the folder is deleted: 00000000
+told: 1, c0000056, 0
+asked again: c0000056
+the folder is renamed: 00000000
+told: nothing
+new file in it: 1:y

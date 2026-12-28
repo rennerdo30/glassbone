@@ -672,6 +672,16 @@ the moment of the question. The layouts and the refusals are measured on Windows
   - What is in the Windows image is copied first. The original stays visible, because the image is not changed.
 - One more name for a file (`CreateHardLink`) is a hard link in Linux. It needs no rights to the file. What has the
   name already goes under the conditions of a rename. The setup program of Office makes thousands of them.
+- Changes in folders (`nt_folder_watch.c`, `samples/folder_watch`): `NtNotifyChangeDirectoryFile` listens to Linux's
+  fsnotify, so Explorer also sees what Linux programs do.
+  - The first question of a handle decides the filter, whether folders below count, and how much is kept between two
+    questions. More than that is answered with STATUS_NOTIFY_ENUM_DIR: look yourself.
+  - A new name in the same folder is told as a pair in one answer, into another folder as removed and added.
+  - Linux tells every write. A program hears of the first one, and of the rest when the file is closed.
+  - One call of Windows can be several changes for Linux, or one that Windows does not have (the archive attribute, a file
+    of the image that is copied to the drive). `gb_folder_meaning_begin` says what the thread's changes mean.
+  - Not told: that the time of a folder changes because of what happens inside. NTFS tells that at some later time.
+  - The thread pool waits for the handle of the folder with a wait completion packet, which works for all files.
 - Console windows (`nt_condrv.c`, `samples/console_driver`): the driver only stands between programs and the
   console's server, which is the real `conhost.exe`. It has no idea of a screen or a keyboard.
   - A program that needs a console opens `\Server` and has the driver start `conhost.exe` with that handle

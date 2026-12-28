@@ -42,6 +42,7 @@
 #include "nt_file.h"
 #include "nt_image.h"
 #include "nt_links.h"
+#include "nt_folder_watch.h"
 #include "nt_lock.h"
 #include "nt_nls.h"
 #include "nt_pagefile.h"
@@ -308,6 +309,7 @@ struct gb_file {
 	struct timespec64 written;        /* which then is this one */
 	struct gb_share *share;           /* with the others that have the file open */
 	struct list_head share_link;
+	struct gb_folder_watch *watch;    /* of a folder whose changes a program waits for */
 	struct llist_head old_names;      /* somebody may still be reading them */
 	u8 share_access, share_mode;      /* GB_SHARE_* */
 	bool sync_io;
@@ -434,6 +436,8 @@ static int gb_vfs_mkdir_p(const char *path)
 /* Remove a name from its folder. It may have been renamed or removed since @p was looked up. */
 static int gb_vfs_remove(const struct path *p)
 {
+	struct inode *inode = d_inode(p->dentry); /* only compared after the removal */
+	const bool is_dir = d_is_dir(p->dentry);
 	struct dentry *parent;
 	int err;
 
@@ -456,6 +460,8 @@ static int gb_vfs_remove(const struct path *p)
 	inode_unlock(d_inode(parent));
 	dput(parent);
 	mnt_drop_write(p->mnt);
+	if (!err && is_dir)
+		gb_folder_removed(inode);
 	return err;
 }
 
@@ -730,7 +736,7 @@ static bool gb_file_is_path_dir(const char *linux_path)
 	return is_dir;
 }
 
-static int gb_file_copy_up_if_needed(const char *src_path, char *dst_path)
+static int gb_file_copy_up_now(const char *src_path, char *dst_path)
 {
 	struct file *src = NULL, *dst = NULL;
 	struct path existing;
@@ -814,6 +820,18 @@ static int gb_file_copy_up_if_needed(const char *src_path, char *dst_path)
 	if (rc != 0)
 		(void)gb_vfs_unlink_or_rmdir(dst_path);
 	mutex_unlock(&gb_file_copyup_lock);
+	return rc;
+}
+
+/* For Windows the file was there before. */
+static int gb_file_copy_up_if_needed(const char *src_path, char *dst_path)
+{
+	struct gb_folder_meaning nothing;
+	int rc;
+
+	gb_folder_meaning_begin(&nothing, 0);
+	rc = gb_file_copy_up_now(src_path, dst_path);
+	gb_folder_meaning_end(&nothing);
 	return rc;
 }
 
@@ -2674,6 +2692,7 @@ static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 	if (handle_count <= 1) {
 		if (f->filp)
 			gb_unlock_all(f, NULL);
+		gb_folder_watch_close(xchg(&f->watch, NULL));
 		if (f->dev_kind == GB_FILE_DEV_NSI)
 			gb_nsi_close(f);
 		if (f->dev_kind == GB_FILE_DEV_DRIVER)
@@ -2715,6 +2734,7 @@ static void gb_file_delete(PVOID obj)
 		gb_ob_dereference(f->held_device);
 		gb_host_release_request(&f->driver_pin);
 	}
+	gb_folder_watch_close(f->watch);
 	gb_file_free_dir_cache(f);
 	gb_share_leave(f, false, &gone); /* it never got a handle */
 	gb_file_put_entry(&gone);
@@ -2953,14 +2973,17 @@ NTSTATUS gb_file_load_security(PVOID object, u8 **out_sd, u32 *out_len)
 NTSTATUS gb_file_store_security(PVOID object, const u8 *sd, u32 len)
 {
 	struct file *filp = gb_file_ref_secured(object);
+	struct gb_folder_meaning security;
 	int err;
 
 	if (!filp)
 		return STATUS_SUCCESS;
 	err = mnt_want_write_file(filp);
 	if (!err) {
+		gb_folder_meaning_begin(&security, GB_CHANGE_SECURITY);
 		err = vfs_setxattr(mnt_idmap(filp->f_path.mnt), file_dentry(filp),
 				   GB_FILE_SD_XATTR, sd, len, 0);
+		gb_folder_meaning_end(&security);
 		mnt_drop_write_file(filp);
 	}
 	fput(filp);
@@ -3262,8 +3285,32 @@ static void gb_file_start_attributes(struct gb_file *f, u32 attrs, bool existed)
 	dos.attrs = attrs & GB_FILE_ATTRS_AT_CREATE;
 	if (!f->is_dir)
 		dos.attrs |= GB_FILE_ATTR_ARCHIVE;
-	if (existed || dos.attrs != (f->is_dir ? 0U : GB_FILE_ATTR_ARCHIVE))
+	if (existed || dos.attrs != (f->is_dir ? 0U : GB_FILE_ATTR_ARCHIVE)) {
+		struct gb_folder_meaning nothing;
+
+		gb_folder_meaning_begin(&nothing, 0);
 		(void)gb_file_dos_write(&f->filp->f_path, &dos);
+		gb_folder_meaning_end(&nothing);
+	}
+}
+
+void gb_file_change_details(const struct path *file, struct gb_change_details *d)
+{
+	const struct inode *inode = d_inode(file->dentry);
+	struct gb_file_view v;
+
+	if (!inode)
+		return;
+	gb_file_look(file, false, &v);
+	d->created = v.created;
+	d->written = v.written;
+	d->changed = v.changed;
+	d->accessed = v.accessed;
+	d->allocated = (u64)inode->i_blocks << 9;
+	d->size = S_ISREG(inode->i_mode) ? i_size_read(inode) : 0;
+	d->id = inode->i_ino;
+	d->attributes = v.attrs;
+	d->tag = v.tag;
 }
 
 static int gb_file_set_times(struct gb_file *f, struct iattr *times)
@@ -3280,7 +3327,7 @@ static int gb_file_set_times(struct gb_file *f, struct iattr *times)
 }
 
 /* Writing sets the archive attribute, and the time unless the handle must not change it. */
-static void gb_file_was_written(struct gb_file *f)
+static void gb_file_note_written(struct gb_file *f)
 {
 	struct gb_file_dos dos;
 
@@ -3299,6 +3346,15 @@ static void gb_file_was_written(struct gb_file *f)
 		return;
 	dos.attrs = (dos.attrs & ~GB_FILE_ATTR_NORMAL) | GB_FILE_ATTR_ARCHIVE;
 	(void)gb_file_dos_write(&f->filp->f_path, &dos);
+}
+
+static void gb_file_was_written(struct gb_file *f)
+{
+	struct gb_folder_meaning nothing; /* the write itself is told */
+
+	gb_folder_meaning_begin(&nothing, 0);
+	gb_file_note_written(f);
+	gb_folder_meaning_end(&nothing);
 }
 
 static struct timespec64 gb_filetime_to_ts(u64 filetime)
@@ -3328,8 +3384,8 @@ static bool gb_file_time_given(const LARGE_INTEGER *time)
 
 
 /* FileBasicInformation, as measured on NTFS. Linux has no way to set the time of the last change. */
-static NTSTATUS gb_file_set_basic(struct gb_file *f, ACCESS_MASK granted,
-				  const FILE_BASIC_INFORMATION *bi)
+static NTSTATUS gb_file_set_basic_now(struct gb_file *f, ACCESS_MASK granted,
+				      const FILE_BASIC_INFORMATION *bi)
 {
 	const u32 attrs = bi->FileAttributes;
 	struct gb_file_dos dos;
@@ -3378,6 +3434,31 @@ static NTSTATUS gb_file_set_basic(struct gb_file *f, ACCESS_MASK granted,
 		f->written = times.ia_mtime;
 	}
 	return times.ia_valid ? gb_reparse_errno(gb_file_set_times(f, &times)) : STATUS_SUCCESS;
+}
+
+/* One change for those who watch the folder, whatever it takes in Linux */
+static NTSTATUS gb_file_set_basic(struct gb_file *f, ACCESS_MASK granted, const FILE_BASIC_INFORMATION *bi)
+{
+	struct gb_folder_meaning nothing;
+	u32 kinds = 0;
+	NTSTATUS st;
+
+	gb_folder_meaning_begin(&nothing, 0);
+	st = gb_file_set_basic_now(f, granted, bi);
+	gb_folder_meaning_end(&nothing);
+	if (!NT_SUCCESS(st) || !f->filp || f->is_volume || !f->linux_path)
+		return st;
+	if (bi->FileAttributes)
+		kinds |= GB_CHANGE_ATTRIBUTES;
+	if (gb_file_time_given(&bi->CreationTime))
+		kinds |= GB_CHANGE_CREATED;
+	if (gb_file_time_given(&bi->LastAccessTime))
+		kinds |= GB_CHANGE_ACCESSED;
+	if (gb_file_time_given(&bi->LastWriteTime))
+		kinds |= GB_CHANGE_WRITTEN;
+	if (kinds)
+		gb_folder_file_changed(&f->filp->f_path, kinds);
+	return st;
 }
 
 struct gb_dir_any {
@@ -5403,6 +5484,8 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, ACCESS_MASK granted, u32
 		f->delete_on_close = (buf[0] != 0);
 		f->delete_posix = false;
 		f->fo.delete_pending = f->delete_on_close ? 1 : 0;
+		if (f->delete_on_close && f->is_dir && f->filp)
+			gb_folder_removed(file_inode(f->filp));
 		return gb_share_doom(f, f->delete_on_close);
 	case 64: { /* FileDispositionInformationEx */
 		u32 flags;
@@ -6318,7 +6401,7 @@ static bool gb_file_io_is_locked(struct gb_file *f, u64 key_ptr, loff_t pos, u64
  * Between a file and the memory of the caller. Linux moves less than 2 GiB at a time, so go on until
  * everything is there or the file ends: a program takes a short count for the end of the file.
  */
-static ssize_t gb_file_move_user(struct file *filp, u64 user, u32 len, loff_t *pos, bool write)
+static ssize_t gb_file_move_bytes(struct file *filp, u64 user, u32 len, loff_t *pos, bool write)
 {
 	size_t done = 0;
 
@@ -6337,6 +6420,20 @@ static ssize_t gb_file_move_user(struct file *filp, u64 user, u32 len, loff_t *p
 			break;
 	}
 	return (ssize_t)done;
+}
+
+static ssize_t gb_file_move_user(struct file *filp, u64 user, u32 len, loff_t *pos, bool write)
+{
+	const bool grows = *pos + len > i_size_read(file_inode(filp));
+	struct gb_folder_meaning writing;
+	ssize_t moved;
+
+	if (!write)
+		return gb_file_move_bytes(filp, user, len, pos, false);
+	gb_folder_meaning_begin(&writing, GB_CHANGE_WRITTEN | GB_CHANGE_ACCESSED | (grows ? GB_CHANGE_SIZE : 0));
+	moved = gb_file_move_bytes(filp, user, len, pos, true);
+	gb_folder_meaning_end(&writing);
+	return moved;
 }
 
 #define GB_READ_ACCESS  1U
@@ -9394,6 +9491,7 @@ struct gb_io_request {
 		struct gb_afd_request afd;
 		struct gb_condrv_request console;
 		struct gb_device_request device;
+		struct gb_folder_request folder;
 	};
 	bool socket;
 };
@@ -9486,6 +9584,11 @@ static void gb_io_request_device_done(struct gb_device_request *p, NTSTATUS st, 
 	gb_io_request_ends(container_of(p, struct gb_io_request, device), st, info);
 }
 
+static void gb_io_request_folder_done(struct gb_folder_request *p, NTSTATUS st, u64 info)
+{
+	gb_io_request_ends(container_of(p, struct gb_io_request, folder), st, info);
+}
+
 struct gb_io_cancel_arg {
 	const struct gb_io_request *one; /* or all of a thread, or with a status block */
 	PETHREAD thread;
@@ -9502,10 +9605,32 @@ static bool gb_io_request_matches(void *ctx, void *arg)
 	return (!c->thread || r->thread == c->thread) && (!c->iosb || gb_iosb_address(r->iosb) == c->iosb);
 }
 
+struct gb_folder_match {
+	gb_lock_match_fn match;
+	void *arg;
+};
+
+static bool gb_folder_request_matches(struct gb_folder_request *p, void *arg)
+{
+	const struct gb_folder_match *m = arg;
+
+	return m->match(container_of(p, struct gb_io_request, folder), m->arg);
+}
+
+static unsigned int gb_folder_request_cancel(PVOID file, gb_lock_match_fn match, void *arg)
+{
+	struct gb_folder_match m = { .match = match, .arg = arg };
+	struct gb_file *f = file;
+
+	return gb_folder_watch_cancel(f->watch, gb_folder_request_matches, &m);
+}
+
 static unsigned int gb_file_cancel_locks(struct gb_file *f, PETHREAD thread, u64 iosb)
 {
 	struct gb_io_cancel_arg arg = { .thread = thread, .iosb = iosb };
 
+	if (f->watch)
+		return gb_folder_request_cancel(f, gb_io_request_matches, &arg);
 	if (f->dev_kind == GB_FILE_DEV_NSI)
 		return gb_nsi_cancel(f, gb_io_request_matches, &arg);
 	return gb_lock_cancel(f, gb_io_request_matches, &arg);
@@ -9739,6 +9864,95 @@ NTSTATUS gb_svc_NtLockFile(const u64 *a)
 	st = gb_lock_range(&owner, offset, length, exclusive,
 			   no_wait ? NULL : gb_io_request_done, r);
 	return gb_waiting_request_begun(r, a, st, sync);
+}
+
+/*
+ * Where the changes of a folder happen. The image of Windows is read-only: what changes below it is written to a folder
+ * of the same name on the drive.
+ */
+static NTSTATUS gb_file_watched_folder(struct gb_file *f, struct path *folder)
+{
+	char *own = gb_file_in_image(f->linux_path) ? kmalloc(PATH_MAX, GFP_KERNEL) : NULL;
+	struct gb_folder_meaning nothing;
+	bool found = false;
+
+	if (own && gb_file_ro_to_overlay(f->linux_path, own, PATH_MAX)) {
+		gb_folder_meaning_begin(&nothing, 0); /* the folder is not new */
+		gb_file_spell_parents(own);
+		found = !gb_vfs_mkdir_p(own) && !kern_path(own, LOOKUP_FOLLOW, folder);
+		gb_folder_meaning_end(&nothing);
+	}
+	kfree(own);
+	if (!found) {
+		*folder = f->filp->f_path;
+		path_get(folder);
+	}
+	return STATUS_SUCCESS;
+}
+
+/* (FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, CompletionFilter, WatchTree[, Class]) */
+static NTSTATUS gb_file_watch_folder(const u64 *a, u32 form)
+{
+	const u32 room = (u32)a[6], filter = (u32)a[7];
+	struct gb_io_request *r = gb_io_request_resumed(a);
+	ACCESS_MASK granted = 0;
+	struct gb_file *f;
+	PVOID obj = NULL;
+	struct path folder;
+	bool sync;
+	NTSTATUS st;
+
+	if (r)
+		return gb_io_request_waited(r);
+	if (form < GB_CHANGE_FORM_NAME || form > GB_CHANGE_FORM_FULL)
+		return STATUS_INVALID_INFO_CLASS;
+	if (!a[4])
+		return STATUS_ACCESS_VIOLATION;
+	if (room && (a[5] & 3))
+		return STATUS_DATATYPE_MISALIGNMENT;
+	if (room && fault_in_safe_writeable(u64_to_user_ptr(a[5]), room))
+		return STATUS_ACCESS_VIOLATION;
+	if (!filter || (filter & ~GB_CHANGE_ALL))
+		return STATUS_INVALID_PARAMETER;
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_io_file_object_type, &obj, &granted);
+	if (!NT_SUCCESS(st))
+		return st;
+	f = obj;
+	if (!(granted & GB_FILE_READ_DATA)) /* FILE_LIST_DIRECTORY */
+		st = STATUS_ACCESS_DENIED;
+	else if (!f->is_dir || !f->filp || !f->linux_path)
+		st = STATUS_INVALID_PARAMETER;
+	else if (f->delete_on_close || gb_share_is_doomed(f))
+		st = STATUS_DELETE_PENDING;
+	else
+		st = gb_file_watched_folder(f, &folder);
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(obj);
+		return st;
+	}
+	sync = f->sync_io;
+	st = gb_waiting_request(f, a, gb_folder_request_cancel, &r);
+	if (NT_SUCCESS(st)) {
+		r->folder = (struct gb_folder_request){ .mm = r->mm, .task = r->task, .buffer = a[5], .room = room,
+							.form = form, .done = gb_io_request_folder_done };
+		st = gb_folder_watch_ask(&f->watch, &folder, filter, (u8)a[8] != 0, &r->folder);
+		if (st == STATUS_PENDING)
+			st = gb_waiting_request_begun(r, a, st, sync);
+		else
+			gb_io_request_free(r); /* refused: the event and the status block stay as they are */
+	}
+	path_put(&folder);
+	return st;
+}
+
+NTSTATUS gb_svc_NtNotifyChangeDirectoryFile(const u64 *a)
+{
+	return gb_file_watch_folder(a, GB_CHANGE_FORM_NAME);
+}
+
+NTSTATUS gb_svc_NtNotifyChangeDirectoryFileEx(const u64 *a)
+{
+	return gb_file_watch_folder(a, (u32)a[9]);
 }
 
 /* NtUnlockFile(FileHandle, IoStatusBlock, ByteOffset, Length, Key) */
@@ -10822,6 +11036,7 @@ void gb_file_exit(void)
 	gb_pipe_exit();
 	gb_echo_exit();
 	gb_nsi_exit();
+	gb_folder_watch_exit();
 	gb_lock_exit();
 	gb_pagefile_exit();
 	gb_umd_files_exit();

@@ -298,6 +298,8 @@ NTSTATUS gb_svc_NtDeleteFile(const u64 *a);
 NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a);
 NTSTATUS gb_svc_NtFsControlFile(const u64 *a);
 NTSTATUS gb_svc_NtLockFile(const u64 *a);
+NTSTATUS gb_svc_NtNotifyChangeDirectoryFile(const u64 *a);
+NTSTATUS gb_svc_NtNotifyChangeDirectoryFileEx(const u64 *a);
 NTSTATUS gb_svc_NtUnlockFile(const u64 *a);
 NTSTATUS gb_svc_NtCancelIoFile(const u64 *a);
 NTSTATUS gb_svc_NtCancelIoFileEx(const u64 *a);

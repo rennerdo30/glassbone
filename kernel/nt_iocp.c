@@ -27,6 +27,7 @@
 #include "nt_exports.h"
 #include "nt_iocp.h"
 #include "nt_alpc.h"
+#include "nt_file.h"
 #include "nt_ke.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
@@ -159,6 +160,7 @@ struct gb_wait_pkt_obj {
 	bool armed;                   /* waiting for target_obj to signal */
 	bool in_iocp_queue;           /* inline_pkt currently sits in iocp->packets */
 	PVOID target_obj;             /* referenced waitable object */
+	PVOID signal;                 /* what is signaled for it: the object, or the event in a file */
 	PVOID iocp_obj;               /* referenced gb_iocp_obj */
 	struct gb_iocp_packet inline_pkt;
 };
@@ -734,7 +736,7 @@ void gb_iocp_on_object_signaled(DISPATCHER_HEADER *hdr)
 	hlist_for_each_entry_safe(wp, tmp, waiting, global_node) {
 		struct gb_iocp_obj *iocp;
 
-		if (wp->target_obj != (PVOID)hdr)
+		if (wp->signal != (PVOID)hdr)
 			continue;
 		if (!gb_ke_try_consume(hdr))
 			break;
@@ -762,7 +764,7 @@ static bool gb_iocp_is_waitable_target(PVOID obj)
 	POBJECT_TYPE t = gb_ob_type_of(obj);
 
 	return t == gb_ke_event_type || t == gb_ke_semaphore_type || t == gb_ke_timer_type ||
-	       t == gb_ps_process_type || t == gb_ps_thread_type || t == gb_alpc_port_type;
+	       t == gb_ps_process_type || t == gb_ps_thread_type || t == gb_alpc_port_type || gb_file_event(obj);
 }
 
 /* Lets the packet wait for the target. Takes over the references to iocp and target on success. */
@@ -770,11 +772,12 @@ static NTSTATUS gb_wait_pkt_associate(struct gb_wait_pkt_obj *wp, struct gb_iocp
 				      PVOID target, const struct gb_iocp_entry_u *entry, bool *fired)
 {
 	struct hlist_node *before, *last = NULL;
-	PVOID old_target, old_iocp;
+	PVOID old_target, old_iocp, signal;
 	unsigned long flags;
 
 	if (!gb_iocp_is_waitable_target(target))
 		return GB_STATUS_NO_PACKET_FOR_TYPE;
+	signal = gb_file_event(target) ?: target;
 
 	spin_lock_irqsave(&gb_wait_pkt_lock, flags);
 	/* Armed, or fired and not yet taken out of the queue */
@@ -786,20 +789,21 @@ static NTSTATUS gb_wait_pkt_associate(struct gb_wait_pkt_obj *wp, struct gb_iocp
 	old_target = wp->target_obj;
 	old_iocp = wp->iocp_obj;
 	wp->target_obj = target;
+	wp->signal = signal;
 	wp->iocp_obj = iocp;
 	wp->inline_pkt.key_ctx = entry->key_context;
 	wp->inline_pkt.apc_ctx = entry->apc_context;
 	wp->inline_pkt.status = entry->io_status;
 	wp->inline_pkt.info = entry->io_info;
 
-	hlist_for_each(before, gb_wait_pkts_of(target)) /* the first one that waits is the first one served */
+	hlist_for_each(before, gb_wait_pkts_of(signal)) /* the first one that waits is the first one served */
 		last = before;
 	if (last)
 		hlist_add_behind(&wp->global_node, last);
 	else
-		hlist_add_head(&wp->global_node, gb_wait_pkts_of(target));
+		hlist_add_head(&wp->global_node, gb_wait_pkts_of(signal));
 	smp_mb(); /* an object that is signaled from now on finds the packet, one from before is seen here */
-	*fired = gb_ke_try_consume((DISPATCHER_HEADER *)target);
+	*fired = gb_ke_try_consume((DISPATCHER_HEADER *)signal);
 	if (*fired) {
 		hlist_del_init(&wp->global_node);
 		spin_lock(&iocp->lock);

@@ -172,6 +172,8 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         | "NtCancelIoFile"
         | "NtCancelIoFileEx"
         | "NtLockFile"
+        | "NtNotifyChangeDirectoryFile"
+        | "NtNotifyChangeDirectoryFileEx"
         | "NtUnlockFile" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
                 return None;
