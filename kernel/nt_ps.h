@@ -463,7 +463,25 @@ struct gb_ps_proc_attrs {
 	u32 leap_second_flags;
 	u64 policy_paid_until; /* see gb_sysinfo_refuse_policy() */
 	u64 maker; /* process ID of the creator until NtCreateUserProcess is done, then 0 */
+	u64 affinity; /* 0: every processor */
+	bool affinity_used; /* also by one of its threads: a new thread does not keep that of its creator */
+	u32 alt_prefetch;
+	u32 resource_management;
+	u32 sixty_seconds; /* PROCESS_LEAP_SECOND_INFO_FLAG_ENABLE_SIXTY_SECOND */
 };
+
+/* What NtSetInformationThread keeps (nt_info_classes.c) */
+struct gb_ps_thread_attrs {
+	u64 affinity; /* 0: that of the process */
+	u64 cpu_sets;
+	u32 io_priority, page_priority;
+	bool io_priority_set, page_priority_set; /* else those of the process count */
+	bool no_boost, critical, case_sensitive, reports_error, stronger_badge;
+	u8 ideal_processor;
+	u32 throttling_control, throttling_state;
+};
+
+struct gb_ps_thread_attrs *gb_ps_thread_attrs(PETHREAD thread);
 struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process);
 NTSTATUS gb_ps_query_mitigation(PEPROCESS process, u32 policy, u32 *flags);
 NTSTATUS gb_ps_set_mitigation(PEPROCESS process, u32 policy, u32 flags);

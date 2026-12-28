@@ -621,6 +621,8 @@ static const struct { const char *file; const WCHAR *nt; } gb_boot_hives[] = {
 /* The privileged boot ioctl mounts these before the first NT process runs.
  * A later user hive must never make a partial installation look complete.
  */
+#define GB_MOST_CONTROL_SET 999U
+
 NTSTATUS gb_svc_NtInitializeRegistry(const u64 *a)
 {
 	u16 condition = (u16)a[0];
@@ -629,8 +631,11 @@ NTSTATUS gb_svc_NtInitializeRegistry(const u64 *a)
 
 	if (!gb_se_single_privilege_check(7, UserMode)) /* SeTcbPrivilege */
 		return STATUS_PRIVILEGE_NOT_HELD;
+	/* The services run: this set of settings (its number is behind the 2) is a good one. Windows keeps no copy of it. */
+	if (condition > 2 && condition <= 2 + GB_MOST_CONTROL_SET)
+		return STATUS_SUCCESS;
 	if (condition != 0 && condition != 2)
-		return STATUS_NOT_IMPLEMENTED;
+		return STATUS_INVALID_PARAMETER;
 	down_read(&gb_cm_lock);
 	for (i = 0; i < ARRAY_SIZE(gb_boot_hives); i++) {
 		const WCHAR *path = gb_boot_hives[i].nt;

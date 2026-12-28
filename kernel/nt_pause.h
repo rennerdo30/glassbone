@@ -42,10 +42,10 @@ NTSTATUS gb_pause_process(PEPROCESS process, bool pause);
 NTSTATUS gb_pause_end(PETHREAD thread, NTSTATUS status);
 
 /*
- * ThreadWow64Context: the registers of a thread that was stopped in 32-bit code, as WOW64_CONTEXT at @user.
- * STATUS_NOT_IMPLEMENTED for others. Their 32-bit registers are where wow64cpu.dll has saved them.
+ * ThreadWow64Context: the 32-bit registers of a thread as WOW64_CONTEXT at @user. They come from where the thread was
+ * stopped if that is 32-bit code, else from where wow64cpu.dll has saved them.
  */
-NTSTATUS gb_pause_context32(PETHREAD thread, u64 user, u32 bytes, bool write);
+NTSTATUS gb_pause_context32(PETHREAD thread, u64 user, bool write);
 
 NTSTATUS gb_svc_NtSuspendProcess(const u64 *a);
 NTSTATUS gb_svc_NtResumeProcess(const u64 *a);

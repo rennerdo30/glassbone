@@ -113,6 +113,10 @@ When the driver has none or declines, the request becomes an IRP. Some requests 
 fast path: lsass gives memory to protected processes through ksecdd's. `samples/driver_io` tests
 both ways.
 
+A loaded driver has a named object, `\Driver\<name>`, or `\FileSystem\<name>` if the registry calls it one. The service
+manager looks there before it says whether a driver runs, and calls it stopped with error 31 otherwise. Drivers whose
+work glassbone.ko does itself, such as `Null`, `mountmgr`, `disk` or `Npfs`, have such an object, too.
+
 A program's file on the device of a driver is a File object of the kernel like any other (`nt_devfile.c`).
 Drivers count on that: `pcw.sys` takes such a file by its handle, looks up the completion port that the program
 bound to it (`CompletionContext`) and sends its messages there. The driver hears of the last handle's end.
@@ -280,6 +284,17 @@ on it. The rules are measured on Windows 11, and `samples/transactions` checks t
   `NtDuplicateObject`. `lsass.exe`, `services.exe`, and all 7 running Windows 11 services run
   on it.
 
+#### Kinds of information about processes and threads
+
+`nt_ps_svc.c` has the usual kinds, `nt_info_classes.c` all others that Windows 11 knows. Each one has the answer that
+was measured there, also when that is a refusal (`samples/info_classes`, 357 lines). None says "success" without doing
+anything: a loader that did so hid that a freed TLS slot kept its value in other threads.
+
+- What a program sets is kept and can be asked for. Affinities are real: the Linux thread gets them, and a new thread
+  gets those of its process.
+- `ThreadZeroTlsCell` clears the slot in every thread of the program, also of a 32-bit one.
+- Only kept, without effect: priorities of input and output and of memory pages, power throttling, and boosts.
+
 #### Pausing threads
 
 `NtSuspendThread`, the registers of other threads and `NtTerminateThread` for another thread are one mechanism
@@ -296,7 +311,9 @@ on it. The rules are measured on Windows 11, and `samples/transactions` checks t
 - A thread that is created suspended waits in the kernel, whoever created it. The CONTEXT with which it will begin is in
   its memory (`GB_HANDLE_OP_FIRST_CONTEXT`), and `NtSetContextThread` changes it there.
 - `ThreadWow64Context` of a thread in 32-bit code comes from the signal frame, too (`nt_context32.c`). In 64-bit code
-  `wow64cpu.dll` has saved the 32-bit registers itself.
+  `wow64cpu.dll` has saved the 32-bit registers itself, and the kernel reads and writes that area, also of the calling
+  thread and of one that has not started. Windows copies the parts that are asked for without a look at the values. A
+  32-bit program that handles an exception needs this for its own thread.
 - `samples/thread_pause` plays the part of the loader and tests all this. Under load a pause with a look at the registers
   takes 17 us, on Windows 11 14 us. Not done: hardware breakpoints in the debug registers.
 
@@ -805,3 +822,7 @@ links the buffers it holds inside of their headers, so a page in use must never 
 - `NtSerializeBoot` (`driver_host.c`) returns at once: ntoskrnl waits until Plug and Play has
   enumerated the system devices, and the driver host has no enumeration in flight once user
   mode runs. Its SeTcbPrivilege check waits for K4.
+- Firmware variables (`nt_firmware.c`) are those of the machine, for programs with SeSystemEnvironmentPrivilege. They can
+  be read but not changed: they belong to the Linux system. Text for the boot screen goes to the kernel log.
+- `NtGetCachedSigningLevel` and `NtSetCachedSigningLevel` answer as for a volume that keeps no levels (ReFS on Windows
+  11), so the caller checks the signature itself. `samples/privileged_calls` has these and the audit calls.

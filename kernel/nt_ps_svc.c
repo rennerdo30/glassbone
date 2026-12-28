@@ -30,6 +30,7 @@
 #include "../include/glassbone_uapi.h"
 #include "nt_file.h"
 #include "nt_job.h"
+#include "nt_info_classes.h"
 #include "nt_ps.h"
 #include "nt_pause.h"
 #include "nt_ke.h"
@@ -171,11 +172,13 @@ static_assert(sizeof(struct gb_process_priority_ex_u) == 4);
 #define GB_THRD_INFO_WIN32_START_ADDR    9U
 #define GB_THRD_INFO_AM_I_LAST_THREAD    12U
 #define GB_THRD_INFO_IDEAL_PROCESSOR     13U
+#define GB_ONLY_ASK_FOR_PROCESSOR        64U /* MAXIMUM_PROCESSORS */
 #define GB_THRD_INFO_IS_IO_PENDING       16U
 #define GB_THRD_INFO_HIDE_FROM_DEBUGGER  17U
 #define GB_THRD_INFO_IS_TERMINATED       20U
 #define GB_THRD_INFO_SUSPEND_COUNT       35U
 #define GB_THRD_INFO_WOW64_CONTEXT       29U
+#define GB_WOW64_CONTEXT_BYTES           0x2ccU
 #define GB_THRD_INFO_NAME                38U
 #define GB_THRD_INFO_SCHEDULER_SLOT      57U
 
@@ -386,6 +389,39 @@ static NTSTATUS gb_ps_append_row(struct gb_ps_snapshot *s, const struct gb_ps_lo
 	return gb_ps_append(s, row, s->extended ? sizeof(*row) : sizeof(row->thread));
 }
 
+static void gb_ps_fill_thread(SYSTEM_THREAD_INFORMATION *ti, PETHREAD thread, struct task_struct *t)
+{
+	const struct gb_ps_layout *l = &gb_ps_layout;
+	u32 paused;
+
+	ti->ClientId.UniqueProcess = gb_ps_process_id(gb_ps_thread_process(thread));
+	ti->ClientId.UniqueThread = gb_ps_thread_id(thread);
+	ti->CreateTime.QuadPart = READ_ONCE(*(u64 *)gb_ps_field(thread, l->ethread_create_time));
+	ti->Priority = READ_ONCE(*(s8 *)gb_ps_field(thread, l->kthread_priority));
+	ti->BasePriority = READ_ONCE(*(s8 *)gb_ps_field(thread, l->kthread_base_priority));
+	ti->UserTime.QuadPart = READ_ONCE(t->utime) / GB_NS_PER_100NS;
+	ti->KernelTime.QuadPart = READ_ONCE(t->stime) / GB_NS_PER_100NS;
+	ti->ContextSwitches = (u32)(READ_ONCE(t->nvcsw) + READ_ONCE(t->nivcsw));
+	ti->ThreadState = task_is_running(t) ? GB_THREAD_RUNNING : GB_THREAD_WAITING;
+	ti->WaitReason = task_is_running(t) ? GB_WAIT_EXECUTIVE : GB_WAIT_USER_REQUEST;
+	if (NT_SUCCESS(gb_ps_suspend_count(thread, &paused)) && paused) {
+		ti->ThreadState = GB_THREAD_WAITING;
+		ti->WaitReason = GB_WAIT_SUSPENDED;
+	}
+}
+
+bool gb_ps_describe_thread(PETHREAD thread, void *row)
+{
+	struct task_struct *t = gb_ps_get_task(thread);
+
+	if (!t)
+		return false;
+	memset(row, 0, sizeof(SYSTEM_THREAD_INFORMATION));
+	gb_ps_fill_thread(row, thread, t);
+	put_task_struct(t);
+	return true;
+}
+
 static NTSTATUS gb_ps_append_thread(struct gb_ps_snapshot *s, SYSTEM_PROCESS_INFORMATION *pi,
 				    PETHREAD thread)
 {
@@ -393,7 +429,6 @@ static NTSTATUS gb_ps_append_thread(struct gb_ps_snapshot *s, SYSTEM_PROCESS_INF
 	struct gb_ps_long_thread row = { };
 	SYSTEM_THREAD_INFORMATION *ti = &row.thread;
 	struct task_struct *t;
-	u32 paused;
 
 	if (gb_ps_is_system_thread(thread) ||
 	    (READ_ONCE(*(u32 *)gb_ps_field(thread, l->ethread_cross_thread_flags)) &
@@ -408,20 +443,7 @@ static NTSTATUS gb_ps_append_thread(struct gb_ps_snapshot *s, SYSTEM_PROCESS_INF
 		put_task_struct(t);
 		return STATUS_SUCCESS;
 	}
-	ti->ClientId.UniqueProcess = pi->UniqueProcessId;
-	ti->ClientId.UniqueThread = gb_ps_thread_id(thread);
-	ti->CreateTime.QuadPart = READ_ONCE(*(u64 *)gb_ps_field(thread, l->ethread_create_time));
-	ti->Priority = READ_ONCE(*(s8 *)gb_ps_field(thread, l->kthread_priority));
-	ti->BasePriority = READ_ONCE(*(s8 *)gb_ps_field(thread, l->kthread_base_priority));
-	ti->UserTime.QuadPart = READ_ONCE(t->utime) / GB_NS_PER_100NS;
-	ti->KernelTime.QuadPart = READ_ONCE(t->stime) / GB_NS_PER_100NS;
-	ti->ContextSwitches = (u32)(READ_ONCE(t->nvcsw) + READ_ONCE(t->nivcsw));
-	ti->ThreadState = task_is_running(t) ? GB_THREAD_RUNNING : GB_THREAD_WAITING;
-	ti->WaitReason = task_is_running(t) ? GB_WAIT_EXECUTIVE : GB_WAIT_USER_REQUEST;
-	if (NT_SUCCESS(gb_ps_suspend_count(thread, &paused)) && paused) {
-		ti->ThreadState = GB_THREAD_WAITING;
-		ti->WaitReason = GB_WAIT_SUSPENDED;
-	}
+	gb_ps_fill_thread(ti, thread, t);
 	put_task_struct(t);
 	row.teb = READ_ONCE(*(u64 *)gb_ps_field(thread, l->kthread_teb));
 	if (s->open)
@@ -856,17 +878,12 @@ NTSTATUS gb_ps_query_basic_processes(const u64 *a)
 static NTSTATUS gb_ps_put_fixed_info(u64 buf_ptr, u32 buf_len, u64 ret_ptr,
 				     const void *data, u32 data_len)
 {
-	NTSTATUS st;
-
-	st = gb_ps_write_u32_user(ret_ptr, data_len);
-	if (!NT_SUCCESS(st))
-		return st;
+	/* Windows does not tell the right size. */
 	if (buf_len != data_len)
 		return STATUS_INFO_LENGTH_MISMATCH;
-	if (!buf_ptr)
+	if (!buf_ptr || copy_to_user((void __user *)(uintptr_t)buf_ptr, data, data_len))
 		return STATUS_ACCESS_VIOLATION;
-	return copy_to_user((void __user *)(uintptr_t)buf_ptr, data, data_len) ?
-		STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+	return gb_ps_write_u32_user(ret_ptr, data_len);
 }
 
 static NTSTATUS gb_ps_resolve_process_handle(HANDLE h, PEPROCESS *out_proc,
@@ -944,13 +961,6 @@ static NTSTATUS gb_ps_resolve_thread_handle(HANDLE h, PETHREAD *out_thread,
 		*out_access = granted;
 	*need_deref = true;
 	return STATUS_SUCCESS;
-}
-
-static u64 gb_ps_default_affinity(void)
-{
-	u64 mask = (u64)cpumask_bits(cpu_online_mask)[0];
-
-	return mask ? mask : 1ULL;
 }
 
 /* ---- Protected processes ---- */
@@ -1389,7 +1399,7 @@ NTSTATUS gb_svc_NtTerminateThread(u64 *a)
 #define GB_PS_PATH_CHARS 1024
 
 /* The program file as UTF-16, as a path of the volume or of its drive. The caller frees it. */
-static WCHAR *gb_ps_image_path(PEPROCESS proc, bool win32_fmt, u32 *chars)
+WCHAR *gb_ps_image_path(PEPROCESS proc, bool win32_fmt, u32 *chars)
 {
 	char *raw = kmalloc(GB_PS_PATH_CHARS, GFP_KERNEL), *formatted = kmalloc(GB_PS_PATH_CHARS, GFP_KERNEL);
 	WCHAR *wide = kcalloc(GB_PS_PATH_CHARS + 1, sizeof(WCHAR), GFP_KERNEL);
@@ -1627,6 +1637,19 @@ static NTSTATUS gb_ps_read_remote_exact(struct gb_ps_vm_target *target,
  * CommandLine from the registered NT target's PEB->ProcessParameters, never
  * from Linux /proc, host argv, or registration strings.
  */
+NTSTATUS gb_ps_read_process(PEPROCESS process, u64 address, void *to, size_t size)
+{
+	struct gb_ps_vm_target target;
+	NTSTATUS st = gb_ps_get_vm_target(process, &target);
+
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ps_is_registered_target(target.task) ? gb_ps_read_remote_exact(&target, address, to, size) :
+						       STATUS_ACCESS_DENIED;
+	gb_ps_put_vm_target(&target);
+	return st;
+}
+
 static NTSTATUS gb_ps_query_command_line(PEPROCESS proc, ACCESS_MASK granted, bool need_deref,
 					 u64 buf_ptr, u32 buf_len, u64 ret_ptr)
 {
@@ -1985,6 +2008,10 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		st = gb_ps_write_u32_user(ret_ptr, sizeof(group));
 		if (!NT_SUCCESS(st))
 			break;
+		if (buf_len % sizeof(group)) {
+			st = STATUS_INVALID_PARAMETER;
+			break;
+		}
 		if (buf_len < sizeof(group)) {
 			st = STATUS_BUFFER_TOO_SMALL;
 			break;
@@ -2004,7 +2031,7 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		memset(&pbi, 0, sizeof(pbi));
 		pbi.exit_status = READ_ONCE(*(s32 *)gb_ps_field(proc, l->eprocess_exit_status));
 		pbi.peb_base_address = READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_peb));
-		pbi.affinity_mask = gb_ps_default_affinity();
+		pbi.affinity_mask = gb_info_process_affinity(proc);
 		pbi.base_priority = READ_ONCE(*(s8 *)gb_ps_field(proc, l->kprocess_base_priority));
 		pbi.unique_process_id =
 			READ_ONCE(*(u64 *)gb_ps_field(proc, l->eprocess_unique_process_id));
@@ -2078,8 +2105,9 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 			break;
 		}
 		count = gb_ob_process_handle_values(proc, values, capacity);
-		st = gb_ps_write_u32_user(ret_ptr, count * (u32)sizeof(*values));
-		if (NT_SUCCESS(st) && count > capacity)
+		count = min(count, capacity);
+		st = capacity ? gb_ps_write_u32_user(ret_ptr, count * (u32)sizeof(*values)) : STATUS_SUCCESS;
+		if (NT_SUCCESS(st) && !capacity)
 			st = STATUS_INFO_LENGTH_MISMATCH;
 		else if (NT_SUCCESS(st) && count &&
 			 (!buf_ptr || copy_to_user((void __user *)(uintptr_t)buf_ptr, values,
@@ -2095,7 +2123,7 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 			st = STATUS_ACCESS_DENIED;
 			break;
 		}
-		mask = gb_ps_default_affinity();
+		mask = gb_info_process_affinity(proc);
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &mask, sizeof(mask));
 		break;
 	}
@@ -2269,7 +2297,7 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		break;
 	}
 	case GB_PROC_INFO_DEBUG_OBJECT_HANDLE:
-		st = STATUS_PORT_NOT_SET;
+		st = buf_len == sizeof(HANDLE) ? STATUS_PORT_NOT_SET : STATUS_INFO_LENGTH_MISMATCH;
 		break;
 	case GB_PROC_INFO_HANDLE_CHECKING:
 	case GB_PROC_INFO_RAISE_UM_EXCEPTION:
@@ -2293,7 +2321,9 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 			flags = READ_ONCE(attrs->handle_checking);
 		else
 			flags = READ_ONCE(attrs->raise_um_exception);
-		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &flags, sizeof(flags));
+		/* Of two of them the size is not told. */
+		st = gb_ps_put_fixed_info(buf_ptr, buf_len, info_class == GB_PROC_INFO_DEBUG_FLAGS ? ret_ptr : 0,
+					  &flags, sizeof(flags));
 		break;
 	}
 	case GB_PROC_INFO_COOKIE: {
@@ -2408,7 +2438,7 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		break;
 	}
 	default:
-		st = STATUS_NOT_IMPLEMENTED;
+		st = gb_info_query_process(proc, &(struct gb_info_call){ granted, info_class, buf_ptr, buf_len, ret_ptr });
 		break;
 	}
 
@@ -2515,6 +2545,8 @@ static NTSTATUS gb_ps_set_priority_user(PEPROCESS proc, ACCESS_MASK granted,
 			change.valid |= GB_PS_PRIORITY_CLASS_VALID;
 		change.foreground = pc[0];
 		change.priority_class = pc[1];
+		if (!pc[1]) /* no class: it stays as it is */
+			change.valid &= ~GB_PS_PRIORITY_CLASS_VALID;
 	}
 	if ((change.valid & GB_PS_PRIORITY_CLASS_VALID) &&
 	    change.priority_class == GB_PS_PRIORITY_REALTIME &&
@@ -2915,7 +2947,7 @@ static NTSTATUS gb_ps_set_io_priority(PEPROCESS proc, struct gb_ps_proc_attrs *a
 {
 	u32 iop = 0;
 
-	if (buf_len != sizeof(iop))
+	if (buf_len != sizeof(iop) && buf_len != 2 * sizeof(iop))
 		return STATUS_INFO_LENGTH_MISMATCH;
 	if (!(granted & GB_PROCESS_SET_INFORMATION))
 		return STATUS_ACCESS_DENIED;
@@ -3031,7 +3063,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			st = STATUS_ACCESS_DENIED;
 		} else if (!buf_ptr ||
 			   copy_from_user(&dft, (const void __user *)(uintptr_t)buf_ptr,
-					  sizeof(dft))) {
+					  sizeof(dft)) || !dft.table) {
 			st = STATUS_ACCESS_VIOLATION;
 		} else if (!attrs || gb_ps_signaled(proc)) {
 			st = STATUS_PROCESS_IS_TERMINATING;
@@ -3044,9 +3076,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 		st = gb_ps_set_exception_port(proc, granted, buf_ptr, buf_len);
 		break;
 	case GB_PROC_INFO_SUBSYSTEM_PROCESS:
-		if (buf_len)
-			st = STATUS_INFO_LENGTH_MISMATCH;
-		else if (!(granted & 0x200U))
+		if (!(granted & 0x200U))
 			st = STATUS_ACCESS_DENIED;
 		else if (!gb_se_single_privilege_check(7, UserMode))
 			st = STATUS_PRIVILEGE_NOT_HELD;
@@ -3181,6 +3211,8 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			   copy_from_user(&host, (const void __user *)(uintptr_t)buf_ptr,
 					  sizeof(host))) {
 			st = STATUS_ACCESS_VIOLATION;
+		} else if (!host) {
+			st = STATUS_INVALID_PARAMETER;
 		} else if (!attrs || gb_ps_signaled(proc)) {
 			st = STATUS_PROCESS_IS_TERMINATING;
 		} else {
@@ -3331,7 +3363,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 	case GB_PROC_INFO_LEAP_SECOND: {
 		u32 ls[2];
 
-		if (buf_len != sizeof(ls)) {
+		if (buf_len < sizeof(ls)) {
 			st = STATUS_INFO_LENGTH_MISMATCH;
 		} else if (!(granted & (GB_PROCESS_SET_INFORMATION | GB_PROCESS_SET_LIMITED))) {
 			st = STATUS_ACCESS_DENIED;
@@ -3366,7 +3398,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			st = gb_scheduler_create(proc, buf_ptr);
 		break;
 	default:
-		st = STATUS_NOT_IMPLEMENTED;
+		st = gb_info_set_process(proc, &(struct gb_info_call){ granted, info_class, buf_ptr, buf_len, 0 });
 		break;
 	}
 
@@ -3539,8 +3571,9 @@ NTSTATUS gb_svc_NtQueryInformationThread(const u64 *a)
 		break;
 	}
 	case GB_THRD_INFO_WOW64_CONTEXT:
-		st = !(granted & GB_THREAD_GET_CONTEXT) ? STATUS_ACCESS_DENIED :
-							  gb_pause_context32(thread, buf_ptr, buf_len, false);
+		st = buf_len != GB_WOW64_CONTEXT_BYTES ? STATUS_INFO_LENGTH_MISMATCH :
+		     !(granted & GB_THREAD_GET_CONTEXT) ? STATUS_ACCESS_DENIED :
+							  gb_pause_context32(thread, buf_ptr, false);
 		if (NT_SUCCESS(st) && ret_ptr)
 			st = gb_ps_write_u32_user(ret_ptr, buf_len);
 		break;
@@ -3566,7 +3599,7 @@ NTSTATUS gb_svc_NtQueryInformationThread(const u64 *a)
 		tbi.teb_base_address = READ_ONCE(*(u64 *)gb_ps_field(thread, l->kthread_teb));
 		tbi.unique_process = (u64)(uintptr_t)cid->UniqueProcess;
 		tbi.unique_thread = (u64)(uintptr_t)cid->UniqueThread;
-		tbi.affinity_mask = gb_ps_default_affinity();
+		tbi.affinity_mask = gb_info_thread_affinity(thread);
 		tbi.priority = (s32)(*(s8 *)gb_ps_field(thread, l->kthread_priority));
 		tbi.base_priority = (s32)(*(s8 *)gb_ps_field(thread, l->kthread_base_priority));
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &tbi, sizeof(tbi));
@@ -3650,7 +3683,7 @@ NTSTATUS gb_svc_NtQueryInformationThread(const u64 *a)
 		break;
 	}
 	default:
-		st = STATUS_NOT_IMPLEMENTED;
+		st = gb_info_query_thread(thread, &(struct gb_info_call){ granted, info_class, buf_ptr, buf_len, ret_ptr });
 		break;
 	}
 
@@ -3672,22 +3705,6 @@ NTSTATUS gb_svc_NtSetInformationThread(const u64 *a)
 	bool need_deref = false;
 	NTSTATUS st;
 
-	/* Fast-reject classes gbexec handles locally without resolving handles. */
-	switch (info_class) {
-	case GB_THRD_INFO_PRIORITY:
-	case GB_THRD_INFO_BASE_PRIORITY:
-	case GB_THRD_INFO_IMPERSONATION_TOKEN:
-	case GB_THRD_INFO_WIN32_START_ADDR:
-	case GB_THRD_INFO_IDEAL_PROCESSOR:
-	case GB_THRD_INFO_HIDE_FROM_DEBUGGER:
-	case GB_THRD_INFO_NAME:
-	case GB_THRD_INFO_SCHEDULER_SLOT:
-	case GB_THRD_INFO_WOW64_CONTEXT:
-		break;
-	default:
-		return STATUS_NOT_IMPLEMENTED;
-	}
-
 	st = gb_ps_resolve_thread_handle(thread_h, &thread, &granted, &need_deref);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -3698,8 +3715,9 @@ NTSTATUS gb_svc_NtSetInformationThread(const u64 *a)
 			gb_scheduler_set(thread, info_ptr, len) : STATUS_ACCESS_DENIED;
 		break;
 	case GB_THRD_INFO_WOW64_CONTEXT:
-		st = !(granted & GB_THREAD_SET_CONTEXT) ? STATUS_ACCESS_DENIED :
-							  gb_pause_context32(thread, info_ptr, len, true);
+		st = len != GB_WOW64_CONTEXT_BYTES ? STATUS_INFO_LENGTH_MISMATCH :
+		     !(granted & GB_THREAD_SET_CONTEXT) ? STATUS_ACCESS_DENIED :
+							  gb_pause_context32(thread, info_ptr, true);
 		break;
 	case GB_THRD_INFO_IMPERSONATION_TOKEN:
 		st = gb_se_set_thread_impersonation_token(thread, info_ptr, len);
@@ -3715,10 +3733,10 @@ NTSTATUS gb_svc_NtSetInformationThread(const u64 *a)
 			st = STATUS_ACCESS_VIOLATION;
 			break;
 		}
-		if (prio < 0)
-			prio = 0;
-		if (prio > 31)
-			prio = 31;
+		if (prio < 1 || prio > 31) {
+			st = STATUS_INVALID_PARAMETER;
+			break;
+		}
 		WRITE_ONCE(*(s8 *)gb_ps_field(thread, l->kthread_priority), (s8)prio);
 		st = STATUS_SUCCESS;
 		break;
@@ -3757,12 +3775,25 @@ NTSTATUS gb_svc_NtSetInformationThread(const u64 *a)
 		st = STATUS_SUCCESS;
 		break;
 	}
-	case GB_THRD_INFO_IDEAL_PROCESSOR:
-		if (!info_ptr || len != sizeof(u32))
+	case GB_THRD_INFO_IDEAL_PROCESSOR: { /* the answer is the one before; 64 only asks */
+		struct gb_ps_thread_attrs *own = gb_ps_thread_attrs(thread);
+		u32 wanted;
+
+		if (len != sizeof(wanted))
 			st = STATUS_INFO_LENGTH_MISMATCH;
-		else
-			st = STATUS_SUCCESS;
+		else if (!info_ptr || get_user(wanted, (u32 __user *)(uintptr_t)info_ptr))
+			st = STATUS_ACCESS_VIOLATION;
+		else if (!(granted & GB_THREAD_SET_INFO))
+			st = STATUS_ACCESS_DENIED;
+		else if (wanted > GB_ONLY_ASK_FOR_PROCESSOR)
+			st = STATUS_INVALID_PARAMETER;
+		else {
+			st = (NTSTATUS)READ_ONCE(own->ideal_processor);
+			if (wanted < num_online_cpus())
+				WRITE_ONCE(own->ideal_processor, (u8)wanted);
+		}
 		break;
+	}
 	case GB_THRD_INFO_HIDE_FROM_DEBUGGER:
 		if (len != 0) {
 			st = STATUS_INFO_LENGTH_MISMATCH;
@@ -3810,7 +3841,7 @@ NTSTATUS gb_svc_NtSetInformationThread(const u64 *a)
 		break;
 	}
 	default:
-		st = STATUS_NOT_IMPLEMENTED;
+		st = gb_info_set_thread(thread, &(struct gb_info_call){ granted, info_class, info_ptr, len, 0 });
 		break;
 	}
 

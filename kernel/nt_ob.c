@@ -32,6 +32,7 @@
 #include <linux/sched/signal.h>
 
 #include "nt_system_info.h"
+#include "nt_info_classes.h"
 #include "nt_ob.h"
 #include "../include/glassbone_uapi.h"
 #include "nt_services.h"
@@ -2522,6 +2523,36 @@ u32 gb_ob_process_handle_count(PEPROCESS process)
 	for (i = 0; i < t->count; i++) {
 		if (t->entries[i].object)
 			n++;
+	}
+	spin_unlock_irqrestore(&t->lock, flags);
+	return n;
+}
+
+u32 gb_ob_process_handle_rows(PEPROCESS process, struct gb_handle_row *rows, u32 room)
+{
+	struct gb_ob_handle_table *t = gb_ps_process_handle_table(process, NULL);
+	unsigned long flags;
+	size_t i;
+	u32 n = 0;
+
+	if (!t)
+		return 0;
+	spin_lock_irqsave(&t->lock, flags);
+	for (i = 0; i < t->count; i++) {
+		const struct gb_ob_handle_entry *e = &t->entries[i];
+		const u8 *header;
+
+		if (!e->object || n++ >= room)
+			continue;
+		header = (const u8 *)e->object - GB_OB_HEADER_SIZE;
+		rows[n - 1] = (struct gb_handle_row){
+			.handle = (u64)(uintptr_t)gb_ob_handle_value(i, false),
+			.handle_count = (u64)atomic64_read((const atomic64_t *)(header + GB_OB_HEADER_HANDLES)),
+			.pointer_count = (u64)atomic64_read((const atomic64_t *)(header + GB_OB_HEADER_POINTERS)),
+			.access = e->access,
+			.type_index = (u32)(gb_ob_rec_any(e->object) - gb_ob_types),
+			.attributes = e->attributes,
+		};
 	}
 	spin_unlock_irqrestore(&t->lock, flags);
 	return n;

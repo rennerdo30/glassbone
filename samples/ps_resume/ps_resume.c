@@ -227,7 +227,7 @@ int main(void)
 	CHECK(change(original, 0, NULL) == INVALID);
 	CHECK(change(thread | 0xffffffff80000000ULL, 0, NULL) == INVALID);
 	CHECK(count_of(thread) == 1 && count_of(query_only) == 1);
-	CHECK(query(thread, &old, 3, &len) == MISMATCH && len == 4 && old == 99);
+	CHECK(query(thread, &old, 3, &len) == MISMATCH && len == 0 && old == 99); /* the right size is not told */
 	CHECK(query(control, &old, 4, NULL) == DENIED && old == 99);
 	CHECK(query(zero, &old, 4, NULL) == DENIED);
 	CHECK(change(zero, 0, NULL) == DENIED);

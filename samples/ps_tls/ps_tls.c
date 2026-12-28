@@ -365,6 +365,44 @@ static void check_wow64(void)
 	CHECK(set_tls(SELF, narrow, sizeof(narrow)) == FAULT);
 }
 
+/* The 32-bit registers of a thread in 64-bit code are where wow64cpu.dll keeps them. A freed slot is zero again. */
+static void check_registers32(void)
+{
+	enum { KIND = 29, FREE_SLOT = 10, BYTES = 0x2cc, CONTROL = 0x10001, INTEGER = 0x10002, SEGMENTS = 0x10004 };
+	enum { AT_FS = 0x90, AT_SI = 0xa0, AT_BP = 0xb4, AT_IP = 0xb8 };
+	const uint64_t self = UINT64_MAX - 1;
+	uint8_t *area = teb + 0x7000, *slots32 = teb + 0x2000 + 0xe10;
+	uint32_t context[BYTES / 4], told = 0, slot = 3;
+
+#define FIELD32(p, at) (*(uint32_t *)((uint8_t *)(p) + (at)))
+#define ASK(wanted) (memset(context, 0xcc, sizeof(context)), context[0] = (wanted), \
+		     CALL("NtQueryInformationThread", self, KIND, PTR(context), BYTES, PTR(&told)))
+#define SET() CALL("NtSetInformationThread", self, KIND, PTR(context), BYTES)
+
+	store64(teb + 0x1488, PTR(area));
+	FIELD32(area, 4 + AT_FS) = 0x0f; /* of the LDT, as the loader does it */
+	FIELD32(area, 4 + AT_SI) = 5;
+	FIELD32(area, 4 + AT_BP) = 6;
+	FIELD32(area, 4 + AT_IP) = 7;
+	CHECK(ASK(CONTROL) == 0 && told == BYTES && context[0] == CONTROL);
+	CHECK(FIELD32(context, AT_BP) == 6 && FIELD32(context, AT_IP) == 7 && FIELD32(context, AT_SI) == 0xcccccccc);
+	CHECK(ASK(0x100002) == 0 && context[0] == INTEGER && FIELD32(context, AT_SI) == 5 && FIELD32(context, AT_BP) == 0xcccccccc);
+	CHECK(ASK(SEGMENTS) == 0 && FIELD32(context, AT_FS) == 0x53);
+	CHECK(SET() == 0 && FIELD32(area, 4 + AT_FS) == 0x0f && FIELD32(area, 0) == 1);
+	CHECK(ASK(0xc0010001) == 0 && context[0] == 0xd0010001); /* in a service */
+	CHECK(ASK(0) == 0 && context[0] == 0x10000 && ASK(0x10040) == INVALID);
+	CHECK(CALL("NtQueryInformationThread", self, KIND, PTR(context), BYTES - 4, 0) == BAD_LENGTH);
+	context[0] = INTEGER;
+	FIELD32(context, AT_SI) = 8;
+	FIELD32(context, AT_BP) = 9;
+	CHECK(SET() == 0 && FIELD32(area, 4 + AT_SI) == 8 && FIELD32(area, 4 + AT_BP) == 6);
+	store64(teb + 0x1488, 0);
+
+	memset(slots32, 0x55, 5 * 4);
+	CHECK(CALL("NtSetInformationThread", self, FREE_SLOT, PTR(&slot), sizeof(slot)) == 0);
+	CHECK(FIELD32(slots32, 8) == 0x55555555 && !FIELD32(slots32, 12) && FIELD32(slots32, 16) == 0x55555555);
+}
+
 int main(void)
 {
 	alarm(15);
@@ -379,7 +417,8 @@ int main(void)
 	check_exiting_worker();
 	check_result_pages();
 	check_wow64();
+	check_registers32();
 	close(fd);
-	puts("PASS ps_tls: permissions, lifecycle, slot and vector exchange, result pages and WoW64");
+	puts("PASS ps_tls: permissions, lifecycle, slot and vector exchange, result pages, WoW64 and its registers");
 	return 0;
 }

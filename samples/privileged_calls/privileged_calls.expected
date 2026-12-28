@@ -1,0 +1,17 @@
+read a firmware variable: c0000061
+change one: c0000061
+list them: c0000061
+log the use of a privilege: c0000061
+log it for an object: c0000061
+draw text: c0000061
+display text: c0000061
+signing level of a file: c00000bb
+set it with flags 0: c0000022
+set it with flags 1: c0000022
+set it with flags 2: c00000ef
+set it with flags 8: c0000022
+set it without sources: c00000f2
+set it without a target: c00000f3
+without the right to read: c0000022
+of a closed handle: c0000008
+of an event: c0000024

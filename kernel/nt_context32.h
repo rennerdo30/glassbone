@@ -19,6 +19,7 @@ static_assert(sizeof(struct gb_signal_frame) == 40 + 24 * 8);
 #define GB_FXSAVE_BYTES    512
 #define GB_SETTABLE_EFLAGS 0x0DD5U /* arithmetic, trap and direction */
 #define GB_SELECTOR_CODE32 0x23U
+#define GB_SELECTOR_TEB32  0x53U /* what Windows says; here it is an entry of the LDT */
 
 /* WOW64_CONTEXT */
 struct gb_context32 {

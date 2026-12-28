@@ -55,6 +55,7 @@
 #define GB_SE_TAKE_OWNERSHIP_PRIVILEGE 9ULL
 #define GB_SE_BACKUP_PRIVILEGE         17ULL
 #define GB_SE_CHANGE_NOTIFY_PRIVILEGE  23ULL
+#define GB_SE_AUDIT_PRIVILEGE         21U
 
 /* Standard / generic / special access mask bits */
 #define GB_DELETE                 0x00010000U
@@ -6717,10 +6718,16 @@ NTSTATUS gb_svc_NtAccessCheckByTypeResultListAndAuditAlarmByHandle(const u64 *a)
 	return st;
 }
 
+/* Both write to the security log if the policy says so. The policy is not to; the right to do it is needed anyway. */
 NTSTATUS gb_svc_NtPrivilegedServiceAuditAlarm(const u64 *a)
 {
 	(void)a;
-	return STATUS_SUCCESS;
+	return gb_se_caller_has_priv(GB_SE_AUDIT_PRIVILEGE) ? STATUS_SUCCESS : STATUS_PRIVILEGE_NOT_HELD;
+}
+
+NTSTATUS gb_svc_NtPrivilegeObjectAuditAlarm(const u64 *a)
+{
+	return gb_svc_NtPrivilegedServiceAuditAlarm(a);
 }
 
 NTSTATUS gb_svc_NtQuerySecurityAttributesToken(const u64 *a)
@@ -6791,7 +6798,7 @@ NTSTATUS gb_se_set_process_access_token(PEPROCESS proc, u64 info_ptr, u32 len)
 
 	if (!proc)
 		return STATUS_INVALID_HANDLE;
-	if (!info_ptr || len < sizeof(pat))
+	if (!info_ptr || len != sizeof(pat))
 		return STATUS_INFO_LENGTH_MISMATCH;
 
 	if (copy_from_user(pat, (const void __user *)(uintptr_t)info_ptr, sizeof(pat)))

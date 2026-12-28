@@ -1860,21 +1860,82 @@ out_unlock:
 	return found;
 }
 
-static DRIVER_OBJECT *gb_alloc_driver_object(void)
-{
-	DRIVER_OBJECT *drv_obj = kzalloc(sizeof(*drv_obj), GFP_KERNEL);
-	DRIVER_EXTENSION *ext;
+static void gb_image_base_name(const char *module, char *out, size_t out_sz);
 
-	if (!drv_obj)
+#define GB_SERVICE_FILE_SYSTEM   2U /* SERVICE_FILE_SYSTEM_DRIVER */
+#define GB_SERVICE_RECOGNIZER    8U
+#define GB_KEY_VALUE_PARTIAL     2U
+
+/* Whether the registry calls a driver a file system: then its object is in \\FileSystem. */
+static bool gb_driver_is_file_system(const char *base)
+{
+	static const WCHAR value[] = { 'T', 'y', 'p', 'e' };
+	char path[GLASSBONE_MAX_NAME + 64];
+	WCHAR wide[GLASSBONE_MAX_NAME + 64];
+	u32 found[4] = { 0 }; /* title, type, size, data */
+	HANDLE key = NULL;
+	u32 needed = 0;
+	bool is = false;
+	int n;
+
+	snprintf(path, sizeof(path), "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\%s", base);
+	n = gb_ascii_to_utf16(path, wide, ARRAY_SIZE(wide));
+	if (!NT_SUCCESS(gb_cm_open_key(NULL, wide, n, GB_OBJ_KERNEL_HANDLE, &key)))
+		return false;
+	if (NT_SUCCESS(gb_cm_query_value(key, value, ARRAY_SIZE(value), GB_KEY_VALUE_PARTIAL, (u8 *)found, sizeof(found), &needed)))
+		is = found[3] == GB_SERVICE_FILE_SYSTEM || found[3] == GB_SERVICE_RECOGNIZER;
+	gb_ob_close_handle(key);
+	return is;
+}
+
+static PVOID gb_new_driver_body(const char *name)
+{
+	const ULONG attributes = GB_OBJ_KERNEL_HANDLE | GB_OBJ_CASE_INSENSITIVE | GB_OBJ_PERMANENT;
+	char base[GLASSBONE_MAX_NAME], path[GLASSBONE_MAX_NAME + 16];
+	WCHAR wide[GLASSBONE_MAX_NAME + 16];
+	UNICODE_STRING us;
+	PVOID body = NULL;
+	int n;
+
+	if (!gb_ob_driver_type)
 		return NULL;
-	ext = kzalloc(sizeof(*ext), GFP_KERNEL);
-	if (!ext) {
-		kfree(drv_obj);
+	if (name) {
+		gb_image_base_name(name, base, sizeof(base));
+		snprintf(path, sizeof(path), "%s\\%s", gb_driver_is_file_system(base) ? "\\FileSystem" : "\\Driver", base);
+		n = gb_ascii_to_utf16(path, wide, ARRAY_SIZE(wide));
+		us = (UNICODE_STRING){ .Length = (USHORT)(n * sizeof(WCHAR)),
+				       .MaximumLength = (USHORT)((n + 1) * sizeof(WCHAR)), .Buffer = wide };
+		if (NT_SUCCESS(gb_ob_create_object(gb_ob_driver_type, &us, attributes, NULL, sizeof(DRIVER_OBJECT), &body)) &&
+		    NT_SUCCESS(gb_ob_insert(body, 0, 0, &body, NULL)))
+			return body;
+	}
+	/* Without a name, or somebody else has it */
+	body = NULL;
+	(void)gb_ob_create_object(gb_ob_driver_type, NULL, GB_OBJ_KERNEL_HANDLE, NULL, sizeof(DRIVER_OBJECT), &body);
+	return body;
+}
+
+/* The object of a driver, by its name in \\Driver or \\FileSystem: there the service manager sees which ones run. */
+static DRIVER_OBJECT *gb_alloc_driver_object(const char *name)
+{
+	DRIVER_EXTENSION *ext = kzalloc(sizeof(*ext), GFP_KERNEL);
+	DRIVER_OBJECT *drv_obj = ext ? gb_new_driver_body(name) : NULL;
+
+	if (!drv_obj) {
+		kfree(ext);
 		return NULL;
 	}
 	ext->DriverObject = drv_obj;
 	drv_obj->DriverExtension = ext;
 	return drv_obj;
+}
+
+static void gb_free_driver_object(DRIVER_OBJECT *drv_obj)
+{
+	kfree(drv_obj->DriverName.Buffer);
+	kfree(drv_obj->DriverExtension);
+	gb_ob_unpublish_object(drv_obj);
+	gb_ob_dereference(drv_obj);
 }
 
 NTSTATUS gb_host_create_driver(PUNICODE_STRING drv_name,
@@ -1888,12 +1949,11 @@ NTSTATUS gb_host_create_driver(PUNICODE_STRING drv_name,
 	if (!init_fn)
 		return STATUS_INVALID_PARAMETER;
 
-	drv_obj = gb_alloc_driver_object();
+	drv_obj = gb_alloc_driver_object(NULL); /* the one of the image has the name */
 	if (!drv_obj)
 		return STATUS_INSUFFICIENT_RESOURCES;
 	if (!gb_driver_callback_enter(&scope, init_fn)) {
-		kfree(drv_obj->DriverExtension);
-		kfree(drv_obj);
+		gb_free_driver_object(drv_obj);
 		return STATUS_NO_SUCH_DEVICE;
 	}
 	owner = scope.owner;
@@ -1926,9 +1986,7 @@ NTSTATUS gb_host_create_driver(PUNICODE_STRING drv_name,
 	if (!NT_SUCCESS(st)) {
 		while (drv_obj->DeviceObject)
 			gb_host_unregister_device(drv_obj->DeviceObject);
-		kfree(drv_obj->DriverName.Buffer);
-		kfree(drv_obj->DriverExtension);
-		kfree(drv_obj);
+		gb_free_driver_object(drv_obj);
 		gb_driver_scope_leave(&scope);
 		return st;
 	}
@@ -2259,11 +2317,8 @@ static void free_driver_locked(struct gb_loaded_driver *drv)
 
 	gb_pool_free_all_for_driver(drv);
 
-	if (drv->drv_obj) {
-		kfree(drv->drv_obj->DriverName.Buffer);
-		kfree(drv->drv_obj->DriverExtension);
-		kfree(drv->drv_obj);
-	}
+	if (drv->drv_obj)
+		gb_free_driver_object(drv->drv_obj);
 	if (drv->pnp_pdo) {
 		gb_host_unregister_device(drv->pnp_pdo);
 		drv->pnp_pdo = NULL;
@@ -2307,13 +2362,11 @@ int gb_host_load_driver(const char *name, const u8 *raw, size_t raw_size,
 	}
 
 	drv = kzalloc(sizeof(*drv), GFP_KERNEL);
-	drv_obj = gb_alloc_driver_object();
+	drv_obj = gb_alloc_driver_object(name);
 	if (!drv || !drv_obj) {
 		kfree(drv);
-		if (drv_obj) {
-			kfree(drv_obj->DriverExtension);
-			kfree(drv_obj);
-		}
+		if (drv_obj)
+			gb_free_driver_object(drv_obj);
 		mutex_unlock(&gb_host_lock);
 		return -ENOMEM;
 	}
@@ -2575,7 +2628,7 @@ static struct gb_loaded_driver *gb_map_set_image(const struct gb_image_set_entry
 	drv = kzalloc(sizeof(*drv), GFP_KERNEL);
 	if (!drv)
 		return NULL;
-	drv->drv_obj = gb_alloc_driver_object();
+	drv->drv_obj = gb_alloc_driver_object(ent->name);
 	INIT_LIST_HEAD(&drv->devices);
 	INIT_LIST_HEAD(&drv->allocs);
 	spin_lock_init(&drv->alloc_lock);

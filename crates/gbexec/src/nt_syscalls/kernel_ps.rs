@@ -265,9 +265,6 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
                 adj[0] = CURRENT_THREAD;
             }
             let st = call_kernel(name, &adj)?;
-            if st == STATUS_NOT_IMPLEMENTED {
-                return None;
-            }
             let class = args[1] as u32;
             let len = args[3] as u32;
             let out = args[2] as *mut u8;
@@ -313,11 +310,7 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             if is_self {
                 adj[0] = CURRENT_THREAD;
             }
-            let st = call_kernel(name, &adj)?;
-            if st == STATUS_NOT_IMPLEMENTED {
-                return None;
-            }
-            Some(st)
+            call_kernel(name, &adj)
         }
         _ => None,
     }

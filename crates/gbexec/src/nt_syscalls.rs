@@ -284,45 +284,7 @@ pub fn unregister_thread_teb(tid: u32) {
         st.thread_tebs.retain(|(t, _)| *t != tid);
         st.thread_sync.remove(&tid);
         st.thread_dr.remove(&tid);
-        st.thread_wow64_ctx.remove(&tid);
     });
-}
-
-/// `WOW64_CONTEXT` size, and the byte range each `CONTEXT_i386` section flag selects.
-const WOW64_CONTEXT_SIZE: usize = 0x2CC;
-const WOW64_CONTEXT_SECTIONS: [(u32, usize, usize); 6] = [
-    (0x01, 0xB4, 0xCC),  // CONTROL: Ebp, Eip, SegCs, EFlags, Esp, SegSs
-    (0x02, 0x9C, 0xB4),  // INTEGER: Edi, Esi, Ebx, Edx, Ecx, Eax
-    (0x04, 0x8C, 0x9C),  // SEGMENTS: SegGs, SegFs, SegEs, SegDs
-    (0x08, 0x1C, 0x8C),  // FLOATING_POINT: FloatSave
-    (0x10, 0x04, 0x1C),  // DEBUG_REGISTERS: Dr0-Dr3, Dr6, Dr7
-    (0x20, 0xCC, 0x2CC), // EXTENDED_REGISTERS: FXSAVE image
-];
-
-/// The thread's `WOW64_CPURESERVED` (TEB64->TlsSlots[WOW64_TLS_CPURESERVED]); its live
-/// `WOW64_CONTEXT` sits at +4.
-fn wow64_cpu_reserved(tid: u32) -> Option<*mut u8> {
-    let teb64 = with_nt(|st| {
-        st.thread_tebs
-            .iter()
-            .find(|(t, _)| *t == tid)
-            .map(|(_, teb)| *teb)
-    })?;
-    if teb64 == 0 {
-        return None;
-    }
-    let cpu = unsafe { ptr::read_unaligned((teb64 as *const u8).add(0x1488).cast::<u64>()) };
-    (cpu != 0).then_some(cpu as *mut u8)
-}
-
-/// Copy the `WOW64_CONTEXT` sections `flags` selects, as the NT kernel does for
-/// ThreadWow64Context. A section that does not fit in `len` bytes is left alone.
-unsafe fn copy_wow64_context(dst: *mut u8, src: *const u8, len: usize, flags: u32) {
-    for (bit, start, end) in WOW64_CONTEXT_SECTIONS {
-        if flags & bit != 0 && end <= len {
-            unsafe { ptr::copy_nonoverlapping(src.add(start), dst.add(start), end - start) };
-        }
-    }
 }
 
 /// Resolve a thread handle (`-2` / `NtCurrentThread`, or `NtObject::Thread`) into
@@ -816,7 +778,6 @@ struct NtState {
     reg_subkeys: HashMap<String, Vec<String>>,
     keyed_waiters: HashMap<usize, Arc<(Mutex<bool>, Condvar)>>,
     thread_tebs: Vec<(u32, u64)>,
-    thread_wow64_ctx: HashMap<u32, Vec<u8>>,
     thread_dr: HashMap<u32, [u64; 6]>,
     thread_sync: HashMap<u32, ThreadDone>,
     file_iocps: HashMap<u64, (IocpQueue, u64)>,
@@ -951,7 +912,6 @@ impl NtState {
             reg_subkeys: HashMap::new(),
             keyed_waiters: HashMap::new(),
             thread_tebs: Vec::new(),
-            thread_wow64_ctx: HashMap::new(),
             thread_dr: HashMap::new(),
             thread_sync: HashMap::new(),
             file_iocps: HashMap::new(),
@@ -7824,41 +7784,8 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 crate::runtime::kernel_service_call(id, args)
             }),
         "NtSetInformationProcess" => nt_set_information_process(args),
-        "NtSetInformationThread" => {
-            let h = args[0];
-            let class = args[1] as u32;
-            let info = args[2] as *const u8;
-            let len = (args[3] as u32) as usize;
-            if class == 0x1D && !info.is_null() && len >= 4 {
-                // ThreadWow64Context (29 / 0x1D): apply the sections the buffer's ContextFlags
-                // select to the live WOW64_CONTEXT in WOW64_CPURESERVED (TEB64->TlsSlots[1] + 4)
-                // and flag WOW64_CPURESERVED_FLAG_RESET_STATE so wow64cpu reloads all of it.
-                let target_tid = resolve_thread_handle_tid(h)
-                    .map(|(tid, _)| tid)
-                    .unwrap_or_else(crate::runtime::current_win_tid);
-                let n = len.min(WOW64_CONTEXT_SIZE);
-                let flags = unsafe { ptr::read_unaligned(info.cast::<u32>()) };
-                if let Some(cpu) = wow64_cpu_reserved(target_tid) {
-                    let live = unsafe {
-                        copy_wow64_context(cpu.add(4), info, n, flags);
-                        let cpu_flags = cpu.cast::<u16>();
-                        ptr::write_unaligned(cpu_flags, ptr::read_unaligned(cpu_flags) | 1);
-                        core::slice::from_raw_parts(cpu.add(4), WOW64_CONTEXT_SIZE).to_vec()
-                    };
-                    with_nt(|st| st.thread_wow64_ctx.insert(target_tid, live));
-                } else {
-                    with_nt(|st| {
-                        let saved = st
-                            .thread_wow64_ctx
-                            .entry(target_tid)
-                            .or_insert_with(|| vec![0u8; WOW64_CONTEXT_SIZE]);
-                        saved.resize(WOW64_CONTEXT_SIZE, 0);
-                        unsafe { copy_wow64_context(saved.as_mut_ptr(), info, n, flags) };
-                    });
-                }
-            }
-            STATUS_SUCCESS
-        }
+        // Threads are kernel objects.
+        "NtSetInformationThread" => STATUS_INVALID_HANDLE,
         "NtTestAlert" => {
             crate::runtime::test_alert();
             STATUS_SUCCESS
@@ -7921,29 +7848,9 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             } else {
                 (crate::runtime::current_win_tid(), 0x0000_0103)
             };
-            if class == 0x1D && !out.is_null() && len >= 4 {
-                // ThreadWow64Context (29 / 0x1D): read the thread's live WOW64_CONTEXT, never
-                // an earlier Set, copying only the sections the caller's ContextFlags select.
-                let n = len.min(WOW64_CONTEXT_SIZE);
-                let mut flags = unsafe { ptr::read_unaligned(out.cast::<u32>()) };
-                if flags & 0x3F == 0 {
-                    flags |= 0x3F;
-                }
-                let src = if let Some(cpu) = wow64_cpu_reserved(target_tid) {
-                    let live =
-                        unsafe { core::slice::from_raw_parts(cpu.add(4), WOW64_CONTEXT_SIZE) };
-                    Some(live.to_vec())
-                } else {
-                    with_nt(|st| st.thread_wow64_ctx.get(&target_tid).cloned())
-                        .filter(|b| b.len() >= WOW64_CONTEXT_SIZE)
-                };
-                if let Some(src) = src {
-                    unsafe { copy_wow64_context(out, src.as_ptr(), n, flags) };
-                    if !ret.is_null() {
-                        unsafe { *ret = n as u32 };
-                    }
-                    return STATUS_SUCCESS;
-                }
+            if !(class == 0 && len >= 48 || class == 9 && len >= 8) {
+                // Threads are kernel objects; only these two are completed here.
+                return STATUS_INVALID_HANDLE;
             }
             if !out.is_null() && len > 0 {
                 unsafe { ptr::write_bytes(out, 0, len) };
@@ -8813,7 +8720,16 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             }
         }
         // The kernel owns the configuration and PnP managers.
-        "NtInitializeRegistry" | "NtSerializeBoot" => match crate::runtime::kernel_service(name) {
+        "NtInitializeRegistry"
+        | "NtSerializeBoot"
+        | "NtGetCachedSigningLevel"
+        | "NtSetCachedSigningLevel"
+        | "NtPrivilegeObjectAuditAlarm"
+        | "NtQuerySystemEnvironmentValueEx"
+        | "NtSetSystemEnvironmentValueEx"
+        | "NtEnumerateSystemEnvironmentValuesEx"
+        | "NtDisplayString"
+        | "NtDrawText" => match crate::runtime::kernel_service(name) {
             Some(id) => crate::runtime::kernel_service_call(id, args),
             None => STATUS_NOT_IMPLEMENTED,
         },

@@ -637,22 +637,117 @@ out:
 	return st;
 }
 
-NTSTATUS gb_pause_context32(PETHREAD thread, u64 user, u32 bytes, bool write)
+/* Where wow64cpu.dll has the 32-bit registers of a thread while it is in 64-bit code */
+#define TEB_CPU_AREA         0x1488 /* TlsSlots[WOW64_TLS_CPURESERVED] */
+#define CPU_AREA_CONTEXT     4
+#define SELECTOR_LOCAL       BIT(2) /* of the LDT */
+#define CPU_AREA_RELOAD      BIT(0) /* of the 16-bit flags at its start: take all registers from there */
+#define CONTEXT32_PARTS      0x3FU
+#define CONTEXT32_SEGMENTS   0x04U
+#define CONTEXT32_XSTATE     0x40U
+#define CONTEXT32_I386       0x10000U
+#define CONTEXT32_REPORTED   0xC0000000U
+#define CONTEXT32_ASKS       0x40000000U /* for the state of the thread: */
+#define CONTEXT32_IN_SERVICE 0x10000000U
+#define CONTEXT32_IN_START   0x08000000U
+
+static const struct {
+	u32 flag, from, to;
+} context32_parts[] = {
+	{ 0x01, offsetof(struct gb_context32, bp), offsetof(struct gb_context32, fxsave) },
+	{ 0x02, offsetof(struct gb_context32, di), offsetof(struct gb_context32, bp) },
+	{ CONTEXT32_SEGMENTS, offsetof(struct gb_context32, gs), offsetof(struct gb_context32, di) },
+	{ 0x08, offsetof(struct gb_context32, x87), offsetof(struct gb_context32, gs) },
+	{ 0x10, offsetof(struct gb_context32, dr), offsetof(struct gb_context32, x87) },
+	{ 0x20, offsetof(struct gb_context32, fxsave), sizeof(struct gb_context32) },
+};
+
+/*
+ * The parts are copied as they are, also selectors and flags no processor would take: wow64cpu.dll looks at them. Only
+ * the selector of the TEB is another one here, and nobody is told.
+ */
+static NTSTATUS saved_registers32(PETHREAD thread, struct gb_context32 *c, bool write)
 {
+	const u64 teb = READ_ONCE(*(u64 *)gb_ps_field(thread, gb_ps_layout.kthread_teb));
+	const bool own = thread == gb_ps_current_thread();
+	struct gb_ps_vm_target vm;
+	NTSTATUS st = STATUS_SUCCESS;
+	u64 area = 0;
+	u16 flags;
+	u32 i, fs;
+
+	if (!teb)
+		return STATUS_UNSUCCESSFUL;
+	if (!own)
+		st = gb_ps_get_vm_target(gb_ps_thread_process(thread), &vm);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = STATUS_UNSUCCESSFUL;
+	if (!copy_frame(own ? NULL : &vm, teb + TEB_CPU_AREA, &area, sizeof(area), false) || !area)
+		goto out;
+	if (write && (c->flags & CONTEXT32_SEGMENTS) && (u16)c->fs == GB_SELECTOR_TEB32) {
+		if (!copy_frame(own ? NULL : &vm, area + CPU_AREA_CONTEXT + offsetof(struct gb_context32, fs), &fs, sizeof(fs), false))
+			goto out;
+		c->fs = fs;
+	}
+	for (i = 0; i < ARRAY_SIZE(context32_parts); i++) {
+		const u32 from = context32_parts[i].from, bytes = context32_parts[i].to - from;
+
+		if ((c->flags & context32_parts[i].flag) &&
+		    !copy_frame(own ? NULL : &vm, area + CPU_AREA_CONTEXT + from, (u8 *)c + from, bytes, write))
+			goto out;
+	}
+	if (!write && (c->flags & CONTEXT32_SEGMENTS) && ((u16)c->fs & SELECTOR_LOCAL))
+		c->fs = GB_SELECTOR_TEB32;
+	if (write) {
+		if (!copy_frame(own ? NULL : &vm, area, &flags, sizeof(flags), false))
+			goto out;
+		flags |= CPU_AREA_RELOAD;
+		if (!copy_frame(own ? NULL : &vm, area, &flags, sizeof(flags), true))
+			goto out;
+	}
+	st = STATUS_SUCCESS;
+out:
+	if (!own)
+		gb_ps_put_vm_target(&vm);
+	return st;
+}
+
+NTSTATUS gb_pause_context32(PETHREAD thread, u64 user, bool write)
+{
+	const bool waits_for_start = gb_ps_waits_for_start(thread);
 	struct gb_ps_pause *p = gb_ps_pause_of(thread);
 	struct gb_context32 *c;
+	u32 state = 0, wanted;
 	NTSTATUS st;
 
-	if (thread == gb_ps_current_thread() || !p || !READ_ONCE(p->slot) || gb_ps_waits_for_start(thread) || bytes != sizeof(*c))
-		return STATUS_NOT_IMPLEMENTED;
+	if (!READ_ONCE(*(u64 *)gb_ps_field(gb_ps_thread_process(thread), gb_ps_layout.eprocess_wow64_process)))
+		return STATUS_INVALID_PARAMETER;
+	if (gb_ps_signaled(thread))
+		return STATUS_UNSUCCESSFUL;
 	c = kmalloc(sizeof(*c), GFP_KERNEL);
 	if (!c)
 		return STATUS_INSUFFICIENT_RESOURCES;
 	st = STATUS_ACCESS_VIOLATION;
 	if (copy_from_user(c, u64_to_user_ptr(user), sizeof(*c)))
 		goto out;
-	st = with_registers(thread, NULL, c, write);
-	if (NT_SUCCESS(st) && !write && copy_to_user(u64_to_user_ptr(user), c, sizeof(*c)))
+	st = STATUS_INVALID_PARAMETER;
+	wanted = c->flags;
+	if (wanted & CONTEXT32_XSTATE)
+		goto out;
+	st = STATUS_NOT_IMPLEMENTED; /* that is: it is in 64-bit code */
+	if (thread != gb_ps_current_thread() && p && READ_ONCE(p->slot) && !waits_for_start)
+		st = with_registers(thread, NULL, c, write);
+	if (st == STATUS_NOT_IMPLEMENTED) {
+		state = waits_for_start ? CONTEXT32_IN_START : CONTEXT32_IN_SERVICE;
+		st = saved_registers32(thread, c, write);
+	}
+	if (!NT_SUCCESS(st) || write)
+		goto out;
+	c->flags = CONTEXT32_I386 | (wanted & CONTEXT32_PARTS);
+	if (wanted & CONTEXT32_ASKS)
+		c->flags |= (wanted & CONTEXT32_REPORTED) | state;
+	if (copy_to_user(u64_to_user_ptr(user), c, sizeof(*c)))
 		st = STATUS_ACCESS_VIOLATION;
 out:
 	kfree(c);

@@ -6680,6 +6680,8 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 
 #define GB_FILE_SECTOR_SIZE   512U
 #define GB_SEGMENT_PAGES      32U /* moved at once */
+#define STATUS_INVALID_PARAMETER_1 ((NTSTATUS)0xC00000EFL)
+#define STATUS_INVALID_PARAMETER_4 ((NTSTATUS)0xC00000F2L)
 #define GB_STATUS_MISALIGNED  ((NTSTATUS)0xC00002C5L) /* STATUS_DATATYPE_MISALIGNMENT_ERROR */
 
 /* The list of pages of a scattered transfer, checked before anything is moved */
@@ -9955,6 +9957,42 @@ NTSTATUS gb_svc_NtNotifyChangeDirectoryFileEx(const u64 *a)
 	return gb_file_watch_folder(a, (u32)a[9]);
 }
 
+/*
+ * NtGetCachedSigningLevel(File, PULONG Flags, PUCHAR Level, PUCHAR Thumbprint, PULONG Size, PULONG Algorithm): NTFS can
+ * keep with a file how well it is signed, once Windows has checked that. This volume cannot; the answers are those of
+ * Windows 11 for such a volume.
+ */
+NTSTATUS gb_svc_NtGetCachedSigningLevel(const u64 *a)
+{
+	ACCESS_MASK granted = 0;
+	const struct gb_file *f;
+	PVOID obj = NULL;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_io_file_object_type, &obj, &granted);
+	if (!NT_SUCCESS(st))
+		return st;
+	f = obj;
+	st = !(granted & GB_FILE_READ_DATA) ? STATUS_ACCESS_DENIED :
+	     !f->filp || f->dev_kind != GB_FILE_DEV_NONE ? STATUS_INVALID_INFO_CLASS : STATUS_NOT_SUPPORTED;
+	gb_ob_dereference(obj);
+	return st;
+}
+
+/* NtSetCachedSigningLevel(ULONG Flags, UCHAR Level, PHANDLE Sources, ULONG Count, HANDLE Target) */
+NTSTATUS gb_svc_NtSetCachedSigningLevel(const u64 *a)
+{
+	const u32 flags = (u32)a[0], ask_the_code_check = 4;
+
+	if (flags == 2)
+		return STATUS_INVALID_PARAMETER_1;
+	if (flags != ask_the_code_check)
+		return STATUS_ACCESS_DENIED;
+	if (!a[2] || !(u32)a[3])
+		return STATUS_INVALID_PARAMETER_4;
+	return a[4] ? STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER_5;
+}
+
 /* NtUnlockFile(FileHandle, IoStatusBlock, ByteOffset, Length, Key) */
 NTSTATUS gb_svc_NtUnlockFile(const u64 *a)
 {
@@ -11002,11 +11040,17 @@ bool gb_file_query_object_name(PVOID object, char *out, size_t cap)
 
 /* ---- Module init / exit ---- */
 
+/* What the module itself does under the names of Windows' drivers: files, pipes, the null device, volumes, consoles, input */
+static const char *const gb_own_file_systems[] = { "Ntfs", "Npfs" };
+static const char *const gb_own_drivers[] = { "Null", "mountmgr", "volmgr", "volume", "partmgr", "disk", "condrv", "kbdclass",
+					      "mouclass" };
+
 int gb_file_init(void)
 {
 	static const WCHAR file_name[] = { 'F', 'i', 'l', 'e', 0 };
 	struct gb_object_type_initializer init;
 	NTSTATUS st;
+	unsigned int i;
 
 	memset(&init, 0, sizeof(init));
 	init.Length = sizeof(init);
@@ -11024,6 +11068,10 @@ int gb_file_init(void)
 	gb_lock_init();
 	gb_host_register_builtin_fs_driver("Mup");
 	gb_host_register_builtin_driver("nsiproxy"); /* \Device\Nsi, see nt_nsi.c */
+	for (i = 0; i < ARRAY_SIZE(gb_own_file_systems); i++)
+		gb_host_register_builtin_fs_driver(gb_own_file_systems[i]);
+	for (i = 0; i < ARRAY_SIZE(gb_own_drivers); i++)
+		gb_host_register_builtin_driver(gb_own_drivers[i]);
 	if (gb_pipe_init() || gb_echo_init())
 		return -ENOMEM;
 	return gb_afd_init();
@@ -11031,6 +11079,8 @@ int gb_file_init(void)
 
 void gb_file_exit(void)
 {
+	unsigned int i;
+
 	gb_dirindex_forget();
 	gb_parked_requests_sweep();
 	gb_pipe_exit();
@@ -11044,6 +11094,10 @@ void gb_file_exit(void)
 	gb_condrv_stop();
 	gb_cmnotify_exit();
 	gb_afd_exit();
+	for (i = 0; i < ARRAY_SIZE(gb_own_drivers); i++)
+		gb_host_unregister_builtin_driver(gb_own_drivers[i]);
+	for (i = 0; i < ARRAY_SIZE(gb_own_file_systems); i++)
+		gb_host_unregister_builtin_driver(gb_own_file_systems[i]);
 	gb_host_unregister_builtin_driver("nsiproxy");
 	gb_host_unregister_builtin_driver("Mup");
 	gb_io_file_object_type = NULL;

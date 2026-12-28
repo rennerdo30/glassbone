@@ -16,7 +16,6 @@
 #define CONTEXT_EXTENDED  0x20U
 #define CONTEXT_PARTS     0x3FU
 #define SELECTOR_DATA     0x2BU
-#define SELECTOR_TEB      0x53U /* what Windows says; here it is an entry of the LDT */
 
 /* FXSAVE */
 #define FX_CONTROL        0
@@ -93,7 +92,7 @@ void gb_context32_read(struct gb_context32 *c, const struct gb_signal_frame *f, 
 	}
 	if (c->flags & CONTEXT_SEGMENTS) {
 		c->gs = c->es = c->ds = SELECTOR_DATA;
-		c->fs = SELECTOR_TEB;
+		c->fs = GB_SELECTOR_TEB32;
 	}
 	if (c->flags & CONTEXT_X87) {
 		c->x87.control = UPPER_ONES | word_at(fxsave, FX_CONTROL);

@@ -45,6 +45,7 @@
 #include "nt_thread.h"
 #include "nt_scheduler.h"
 #include "nt_child.h"
+#include "nt_info_classes.h"
 #include "nt_ke.h"
 #include "win_fpu.h"
 #include "nt_ob.h"
@@ -246,6 +247,7 @@ struct gb_ps_object {
 	u32                  exception_port_flags;
 	struct gb_ps_term_port *term_ports; /* threads: NtRegisterThreadTerminatePort */
 	struct gb_ps_proc_attrs attrs; /* processes: Nt{Query,Set}InformationProcess state */
+	struct gb_ps_thread_attrs thread_attrs; /* threads: the same for them */
 	u32                  dep_policy;
 	u32                  aslr_policy;
 	u32                  dynamic_code_policy;
@@ -1582,6 +1584,7 @@ NTSTATUS gb_ps_register_user_thread(u64 teb)
 	struct gb_ps_object *thread, *proc;
 	unsigned long flags;
 	NTSTATUS st = STATUS_SUCCESS;
+	bool is_new = false;
 	u8 probe;
 
 	if (!teb || copy_from_user(&probe, (void __user *)(uintptr_t)teb, sizeof(probe)))
@@ -1607,9 +1610,12 @@ NTSTATUS gb_ps_register_user_thread(u64 teb)
 		thread->user_thread = true;
 		WRITE_ONCE(*(u64 *)gb_ps_at(thread, L.kthread_teb), teb);
 		WRITE_ONCE(proc->registered_threads, proc->registered_threads + 1);
+		is_new = true;
 	}
 out:
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	if (is_new)
+		gb_info_new_thread(gb_ps_current_thread());
 	return st;
 }
 
@@ -2267,6 +2273,13 @@ NTSTATUS gb_ps_set_base_priority(PEPROCESS process, s32 base, bool may_raise)
 	}
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 	return st;
+}
+
+struct gb_ps_thread_attrs *gb_ps_thread_attrs(PETHREAD thread)
+{
+	struct gb_ps_object *obj = gb_ps_from_body(thread);
+
+	return obj && !obj->is_process ? &obj->thread_attrs : NULL;
 }
 
 struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process)
