@@ -225,8 +225,21 @@ of the device's interfaces and its registry key come from it.
 - Renaming a key (`NtRenameKey`) copies everything below it to the new name and deletes the old one, because the hives
   are never written to. The log has both as one record. Open handles follow (`gb_cm_move_objects`), and so does who waits
   for changes. The setup program of Office gives its registry the final name this way. Not done: in a transaction.
-- Most of a journal is void after a while. When it is read at the start and its state fits into half of it, it is written
-  anew, whole, and then takes the old one's place (`cm_journal.c`). A write that changes nothing is not written down.
+- The journal (`cm_journal.c`, "GBREG002") and the logs of hives have the same form: records with a mark and a checksum. A
+  damaged record costs what it says and nothing behind it. A file that is no journal, or that cannot be read, ends the start of
+  Windows: with half of its registry it would go on from old settings. Files of the first version are read and written anew.
+- Changes go into memory, and a kernel worker writes them a few milliseconds later, in order, so nobody waits for the disk while
+  the registry is locked. `NtFlushKey` waits until they are on the disk, and says so when that fails. After an error the worker
+  tries again, and when changes were lost it writes the whole state. It does that, too, when most of the file is void.
+- What a key means is found out once: a key object keeps its place in the hive, until some key or hive goes away
+  (`gb_cm_generation`). Lists are made once for each change of them: the subkeys sorted as Windows has them, and the values in
+  the order in which they were made. A changed value keeps its place, so programs can change values while they go through them.
+- A handle can do what it was opened for, call by call as on Windows 11 (`registry_files` has the table). Writing the value that
+  is there already changes nothing: the key keeps its time and nobody is told. Deleting a deleted key is a success.
+- `NtNotifyChangeKey`: the first request on a key object says for good of which changes it wants to hear. A change while nobody
+  waits is remembered, and the next request ends at once. A change looks only at the objects of the key and of those above it.
+  Not done: the second key of `NtNotifyChangeMultipleKeys`.
+- Names of values can have 16,383 characters, a value 16 MB, and a key's whole path 1,959 characters.
 - Users' hives and others that are loaded later (`NtLoadKey`): the real profile service loads
   them at logon. Until they are unloaded, their changes are in a log next to the file
   (`NTUSER.DAT.gblog`). Unloading writes a complete new version beside the file

@@ -121,13 +121,10 @@ void gb_nls_exit(void)
 	nls = NULL;
 }
 
-WCHAR gb_upcase_wchar(WCHAR c)
+WCHAR gb_upcase_other(WCHAR c)
 {
-	const struct gb_nls_table *t;
+	const struct gb_nls_table *t = smp_load_acquire(&nls);
 
-	if (c < 0x80U)
-		return c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c;
-	t = smp_load_acquire(&nls);
 	return t ? t->upper[c] : c;
 }
 

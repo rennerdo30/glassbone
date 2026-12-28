@@ -12,8 +12,15 @@
 void gb_nls_load(const char *windows_dir);
 void gb_nls_exit(void);
 
-WCHAR gb_upcase_wchar(WCHAR c);
+WCHAR gb_upcase_other(WCHAR c); /* one that is not ASCII */
 WCHAR gb_downcase_wchar(WCHAR c);
+
+static inline WCHAR gb_upcase_wchar(WCHAR c)
+{
+	if (likely(c < 0x80U))
+		return c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c;
+	return gb_upcase_other(c);
+}
 
 /* The bytes that a name of @chars units needs at most, with the NUL */
 #define GB_NAME_BYTES(chars) ((size_t)(chars) * 3U + 1U)

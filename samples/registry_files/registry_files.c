@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -36,6 +37,9 @@
 #define LENGTH_MISMATCH    0xC0000004U
 #define ACCESS_VIOLATION   0xC0000005U
 #define INVALID_HANDLE     0xC0000008U
+#define NOTIFY_CLEANUP     0x10BU
+#define NOTIFY_ENUM_DIR    0x10CU /* something has changed, look yourself */
+#define KEY_DELETED        0xC000017CU
 #define TYPE_MISMATCH      0xC0000024U
 
 #define APP_HIVE           0x10U
@@ -53,6 +57,24 @@
 #define WATCHED_KEYS       40U
 #define WATCHES            100U   /* of each: a desktop has thousands in all */
 #define MAX_CHARS          300
+#define LONGEST_NAME       16383U /* of a value */
+#define LARGE_BYTES        (3U * 1024 * 1024)
+#define DEPTH              44U    /* keys in each other, each with a name of 40 characters */
+#define MERGED             600U
+#define LOGGED             30U
+
+/* KEY_* */
+#define QUERY_VALUE        0x01U
+#define SET_VALUE          0x02U
+#define CREATE_SUB_KEY     0x04U
+#define ENUMERATE          0x08U
+#define NOTIFY             0x10U
+#define DELETE_ACCESS      0x10000U
+#define READ_CONTROL       0x20000U
+
+/* REG_NOTIFY_CHANGE_* */
+#define CHANGE_NAME        1U
+#define CHANGE_LAST_SET    4U
 
 struct ustr { uint16_t length, maximum; uint32_t pad; uint64_t text; };
 struct object { uint64_t length, root, name, attributes, security, quality; };
@@ -328,7 +350,7 @@ static void test_life(void)
 	check(has_value(child, "", 4, &number, 4) && has_value(child, "NA~ME", 3, big, 5) &&
 	      has_value(child, "late", 4, &number, 4), "and the small ones");
 	check(count_keys(child) == 20, "volatile keys were not written");
-	check_status(open_key(child, "KEY 38", &k), SUCCESS, "a subkey is found by name");
+	check_status(key_call("NtOpenKey", child, "KEY 38", KEY_ALL, 0, &k), SUCCESS, "a subkey is found by name");
 	CALL("NtDeleteKey", k);
 	release(k);
 	{
@@ -619,6 +641,7 @@ static void test_named(void)
 	set_value(k, "x", 4, &number, 4);
 	CALL("NtDeleteKey", k);
 	release(k);
+	check_status(CALL("NtFlushKey", child), SUCCESS, "have the changes written");
 	check(size_of("named.dat.gblog") > BIG_BYTES, "the changes are in the log");
 	/* As the disk looks when the machine stops now */
 	copy_file("named.dat", "crash.dat", "");
@@ -843,6 +866,404 @@ static uint32_t rename_key(uint64_t key, const char *name)
 	return CALL("NtRenameKey", key, PTR(&u));
 }
 
+static struct iosb told[2];
+
+static uint32_t ask(uint64_t key, uint64_t event, uint32_t filter, uint32_t tree, int slot)
+{
+	told[slot].status = 0x5555;
+	return CALL("NtNotifyChangeKey", key, event, 0, 0, PTR(&told[slot]), filter, tree, 0, 0, 1);
+}
+
+static int is_told(uint64_t event, int slot)
+{
+	int64_t now = 0;
+
+	return !CALL("NtWaitForSingleObject", event, 0, PTR(&now)) && (uint32_t)told[slot].status == NOTIFY_ENUM_DIR;
+}
+
+static int is_waiting(uint64_t event, int slot)
+{
+	int64_t now = 0;
+
+	return CALL("NtWaitForSingleObject", event, 0, PTR(&now)) == TIMEOUT && (uint32_t)told[slot].status == PENDING;
+}
+
+static uint64_t copy_of(uint64_t root, const char *name, uint32_t access)
+{
+	uint64_t h;
+
+	key_call("NtOpenKey", root, name, access, 0, &h);
+	return h;
+}
+
+/* What those who watch hear between two requests, and what counts of a later request */
+static void test_told(void)
+{
+	uint64_t root, key, k, sub, event = 0;
+	uint32_t n = 1;
+
+	unlink(path_of("told.dat"));
+	check_status(load("told", "told.dat", APP_HIVE, KEY_ALL, &root), SUCCESS, "a hive to hear of");
+	CALL("NtCreateEvent", PTR(&event), 0x1F0003, 0, 0, 0);
+	k = create_key(root, "Key", 0);
+#define SET(key) (n++, set_value(key, "Number", 4, &n, sizeof(n)))
+	SET(k);
+	key = copy_of(root, "Key", KEY_ALL);
+	SET(k);
+	check_status(ask(key, event, CHANGE_LAST_SET, 0, 0), PENDING, "what was before the first request does not count");
+	check(is_waiting(event, 0), "the block says that it waits");
+	SET(k);
+	check(is_told(event, 0), "a change is told");
+	SET(k);
+	check_status(ask(key, event, CHANGE_LAST_SET, 0, 0), SUCCESS, "a change between two requests is not lost");
+	check(is_told(event, 0), "it ends the second one at once");
+	check_status(ask(key, event, CHANGE_LAST_SET, 0, 0), PENDING, "but only this one");
+	set_value(k, "Number", 4, &n, sizeof(n));
+	check(is_waiting(event, 0), "the same value once more is no change");
+	sub = create_key(k, "Sub", 0);
+	SET(sub);
+	check(is_waiting(event, 0), "nor are the keys below");
+	SET(k);
+	check(is_told(event, 0), "the key's own value is");
+	release(key);
+
+	key = copy_of(root, "Key", KEY_ALL);
+	check_status(ask(key, event, CHANGE_LAST_SET, 0, 0), PENDING, "ask for values");
+	SET(k);
+	check_status(ask(key, event, CHANGE_NAME, 1, 0), PENDING, "then for names");
+	SET(k);
+	check(is_told(event, 0), "the first filter stays");
+	check_status(ask(key, event, CHANGE_NAME, 1, 0), PENDING, "and once more");
+	check_status(CALL("NtDeleteKey", sub), SUCCESS, "delete a subkey");
+	check(is_waiting(event, 0), "names were never watched");
+	release(key);
+	check((uint32_t)told[0].status == NOTIFY_CLEANUP, "the end of the handle is told in the block");
+	release(sub);
+
+	key = copy_of(root, "Key", KEY_ALL);
+	check_status(ask(key, event, CHANGE_NAME | CHANGE_LAST_SET, 1, 0), PENDING, "everything below");
+	check_status(ask(key, event, CHANGE_NAME | CHANGE_LAST_SET, 1, 1), PENDING, "twice");
+	sub = create_key(k, "Sub", 0);
+	check(is_told(event, 0) && is_told(event, 1), "a new subkey ends both");
+	ask(key, event, CHANGE_NAME, 1, 0);
+	SET(sub);
+	check(is_told(event, 0), "so does a value of it");
+	release(key);
+	release(sub);
+
+	key = copy_of(root, "Key", KEY_ALL);
+	told[0].status = 0x5555;
+	check_status(CALL("NtNotifyChangeMultipleKeys", key, 0, 0, event, 0, 0, PTR(&told[0]), CHANGE_LAST_SET, 0, 0, 0), PENDING,
+		     "the call for many keys, with one");
+	SET(k);
+	check(is_told(event, 0), "says the same");
+#undef SET
+	release(key);
+	release(k);
+	release(event);
+	release(root);
+}
+
+/* What a handle was opened for is all that it can do. */
+static void test_rights(void)
+{
+	static const struct { uint32_t access; const char *name; } rights[] = {
+		{ QUERY_VALUE, "query" }, { SET_VALUE, "set" }, { CREATE_SUB_KEY, "create" }, { ENUMERATE, "enumerate" },
+		{ NOTIFY, "notify" }, { READ_CONTROL, "read control" }, { DELETE_ACCESS, "delete" },
+	};
+	uint16_t wide[MAX_CHARS], none[MAX_CHARS];
+	struct ustr number = name_of(wide, "Number"), missing = name_of(none, "None");
+	const uint32_t n = 1;
+	uint32_t need, i;
+	uint64_t root, k, h, event = 0;
+
+	unlink(path_of("rights.dat"));
+	check_status(load("rights", "rights.dat", APP_HIVE, KEY_ALL, &root), SUCCESS, "a hive for rights");
+	CALL("NtCreateEvent", PTR(&event), 0x1F0003, 0, 0, 0);
+	k = create_key(root, "Key", 0);
+	set_value(k, "Number", 4, &n, sizeof(n));
+	release(create_key(k, "Sub", 0));
+#define WANTED(right, st) (rights[i].access == (right) ? (st) : ACCESS_DENIED)
+	for (i = 0; i < sizeof(rights) / sizeof(rights[0]); i++) {
+		h = copy_of(root, "Key", rights[i].access);
+		check(h != 0, rights[i].name);
+		check_status(CALL("NtQueryKey", h, 0, PTR(got), sizeof(got), PTR(&need)), WANTED(QUERY_VALUE, SUCCESS), "NtQueryKey");
+		check_status(CALL("NtQueryKey", h, 3, PTR(got), sizeof(got), PTR(&need)), SUCCESS, "the name is for everybody");
+		check_status(CALL("NtEnumerateKey", h, 0, 0, PTR(got), sizeof(got), PTR(&need)), WANTED(ENUMERATE, SUCCESS), "NtEnumerateKey");
+		check_status(CALL("NtQueryValueKey", h, PTR(&number), 2, PTR(got), sizeof(got), PTR(&need)), WANTED(QUERY_VALUE, SUCCESS),
+			     "NtQueryValueKey");
+		check_status(CALL("NtEnumerateValueKey", h, 0, 1, PTR(got), sizeof(got), PTR(&need)), WANTED(QUERY_VALUE, SUCCESS),
+			     "NtEnumerateValueKey");
+		check_status(CALL("NtSetValueKey", h, PTR(&number), 0, 4, PTR(&n), 4), WANTED(SET_VALUE, SUCCESS), "NtSetValueKey");
+		check_status(CALL("NtDeleteValueKey", h, PTR(&missing)), WANTED(SET_VALUE, NAME_NOT_FOUND), "NtDeleteValueKey");
+		check_status(CALL("NtFlushKey", h), SUCCESS, "NtFlushKey is for everybody");
+		check_status(ask(h, event, CHANGE_NAME, 0, 0), WANTED(NOTIFY, PENDING), "NtNotifyChangeKey");
+		check_status(rename_key(h, "Other"), ACCESS_DENIED, "NtRenameKey");
+		check_status(CALL("NtDeleteKey", h), WANTED(DELETE_ACCESS, CANNOT_DELETE), "NtDeleteKey");
+		release(h);
+	}
+#undef WANTED
+	release(event);
+	release(k);
+	release(root);
+}
+
+/* The same value once more, and a key that is deleted while others have it open */
+static void test_unchanged(void)
+{
+	const uint32_t n = 1;
+	uint64_t root, k, other, before;
+
+	unlink(path_of("same.dat"));
+	check_status(load("same", "same.dat", APP_HIVE, KEY_ALL, &root), SUCCESS, "a hive for the same");
+	k = create_key(root, "Key", 0);
+	set_value(k, "Number", 4, &n, sizeof(n));
+	before = time_of(k);
+	usleep(20000);
+	check(!set_value(k, "number", 4, &n, sizeof(n)) && time_of(k) == before, "the same value leaves the key's time alone");
+	check(!set_value(k, "Number", 3, &n, sizeof(n)) && time_of(k) > before, "another type does not");
+	other = copy_of(root, "Key", KEY_ALL);
+	check_status(CALL("NtDeleteKey", k), SUCCESS, "delete it");
+	check_status(CALL("NtDeleteKey", other), SUCCESS, "once more is no error");
+	check_status(set_value(other, "Number", 4, &n, sizeof(n)), KEY_DELETED, "the other handle's key is gone, too");
+	release(k);
+	k = create_key(root, "Key", 0);
+	check(k && !has_value(k, "Number", 3, &n, sizeof(n)), "a new one of this name is empty");
+	check_status(set_value(other, "Number", 4, &n, sizeof(n)), KEY_DELETED, "and is another key");
+	release(other);
+	release(k);
+	release(root);
+}
+
+/* The largest things, before and after they were in a file */
+static void test_large(void)
+{
+	static uint16_t name[LONGEST_NAME + 1];
+	static uint8_t large[LARGE_BYTES], back[LARGE_BYTES + 64];
+	const struct ustr longest = { 2 * LONGEST_NAME, 2 * LONGEST_NAME, 0, PTR(name) };
+	const struct ustr longer = { 2 * LONGEST_NAME + 2, 2 * LONGEST_NAME + 2, 0, PTR(name) };
+	uint16_t wide[MAX_CHARS];
+	const struct ustr lu = name_of(wide, "Large");
+	const uint32_t n = 77;
+	char deep[50];
+	uint64_t root, k, next;
+	uint32_t i, need, round, head[3];
+
+	for (i = 0; i <= LONGEST_NAME; i++)
+		name[i] = 'a' + i % 26;
+	for (i = 0; i < LARGE_BYTES; i++)
+		large[i] = (uint8_t)(i * 13 + i / 509);
+	unlink(path_of("large.dat"));
+	for (round = 0; round < 2; round++) {
+		check_status(load("large", "large.dat", APP_HIVE, KEY_ALL, &root), SUCCESS, "a hive for large things");
+		if (!round) {
+			check_status(CALL("NtSetValueKey", root, PTR(&longest), 0, 4, PTR(&n), 4), SUCCESS, "the longest name of a value");
+			check_status(CALL("NtSetValueKey", root, PTR(&longer), 0, 4, PTR(&n), 4), INVALID_PARAMETER, "there is none longer");
+			check_status(CALL("NtSetValueKey", root, PTR(&lu), 0, 3, PTR(large), LARGE_BYTES), SUCCESS, "a large value");
+		}
+		check_status(CALL("NtQueryValueKey", root, PTR(&longest), 2, PTR(got), sizeof(got), PTR(&need)), SUCCESS, "the long name is found");
+		memcpy(head, got + 12, 4);
+		check(head[0] == n, "with its data");
+		check_status(CALL("NtQueryValueKey", root, PTR(&longer), 2, PTR(got), sizeof(got), PTR(&need)), NAME_NOT_FOUND, "a longer one is not");
+		check_status(CALL("NtQueryValueKey", root, PTR(&lu), 2, PTR(back), sizeof(back), PTR(&need)), SUCCESS, "read the large value");
+		check(need == LARGE_BYTES + 12 && !memcmp(back + 12, large, LARGE_BYTES), "all of it");
+		CALL("NtQueryKey", root, 2, PTR(got), sizeof(got), PTR(&need));
+		memcpy(head, got + 32, 12); /* values, the longest name, the most data */
+		check(head[0] == 2 && head[1] == 2 * LONGEST_NAME && head[2] == LARGE_BYTES, "the key knows how large they are");
+		for (i = 0, k = root; i < DEPTH && k; i++, k = next) {
+			snprintf(deep, sizeof(deep), "%02u-34567890123456789012345678901234567890", i);
+			if (round)
+				open_key(k, deep, &next);
+			else
+				next = create_key(k, deep, 0);
+			if (k != root)
+				release(k);
+		}
+		check(k != 0, "keys far below each other");
+		if (!round)
+			check_status(set_value(k, "Number", 4, &n, sizeof(n)), SUCCESS, "a value there");
+		check(has_value(k, "Number", 4, &n, sizeof(n)), "which can be read");
+		release(k);
+		release(root);
+	}
+}
+
+static const char *subkey_at(uint64_t key, uint32_t i)
+{
+	static char text[MAX_CHARS];
+	uint8_t raw[16 + 2 * MAX_CHARS];
+	uint32_t need, bytes = 0, c;
+
+	if (CALL("NtEnumerateKey", key, i, 0, PTR(raw), sizeof(raw), PTR(&need)))
+		return "";
+	memcpy(&bytes, raw + 12, sizeof(bytes));
+	for (c = 0; c < bytes / 2; c++)
+		text[c] = (char)raw[16 + 2 * c];
+	text[c] = 0;
+	return text;
+}
+
+/* Keys of the file, new ones between them, and some of both deleted: one list, sorted */
+static void test_merged(void)
+{
+	uint64_t root, k, sub;
+	uint32_t i, n = 0, wrong = 0;
+	char name[20];
+
+	unlink(path_of("merged.dat"));
+	load("merged", "merged.dat", APP_HIVE, KEY_ALL, &root);
+	k = create_key(root, "Key", 0);
+	for (i = 0; i < MERGED; i += 2) {
+		snprintf(name, sizeof(name), "Name%04u", i);
+		release(create_key(k, name, 0));
+	}
+	release(k);
+	release(root);
+	check_status(load("merged", "merged.dat", APP_HIVE, KEY_ALL, &root), SUCCESS, "a hive with every second key");
+	k = copy_of(root, "Key", KEY_ALL);
+	for (i = 1; i < MERGED; i += 2) {
+		snprintf(name, sizeof(name), "name%04u", i);
+		release(create_key(k, name, 0));
+	}
+	for (i = 0; i < MERGED; i += 5) {
+		snprintf(name, sizeof(name), "NAME%04u", i);
+		sub = copy_of(k, name, KEY_ALL);
+		wrong += CALL("NtDeleteKey", sub) != SUCCESS;
+		release(sub);
+	}
+	check(!wrong, "delete every fifth");
+	for (i = 0; i < MERGED; i++) {
+		if (i % 5 == 0)
+			continue;
+		snprintf(name, sizeof(name), i % 2 ? "name%04u" : "Name%04u", i);
+		wrong += !!strcmp(subkey_at(k, n++), name);
+	}
+	check(!wrong && !*subkey_at(k, n), "the others are there, in their order");
+	check(count_keys(k) == n, "each of them once");
+	/* As programs delete a tree: always the first */
+	for (i = 0; *subkey_at(k, 0) && i <= n; i++) {
+		sub = copy_of(k, subkey_at(k, 0), KEY_ALL);
+		CALL("NtDeleteKey", sub);
+		release(sub);
+	}
+	check(i == n, "delete the first one until there is none");
+	release(k);
+	release(root);
+}
+
+static uint32_t delete_value(uint64_t key, const char *name)
+{
+	uint16_t wide[MAX_CHARS];
+	struct ustr u = name_of(wide, name);
+
+	return CALL("NtDeleteValueKey", key, PTR(&u));
+}
+
+/* The names of a key's values, in the order in which a program gets them */
+static const char *values_of(uint64_t key)
+{
+	static char text[MAX_CHARS];
+	uint8_t raw[12 + 2 * MAX_CHARS];
+	uint32_t i, c, need, bytes, n = 0;
+
+	for (i = 0; !CALL("NtEnumerateValueKey", key, i, 0, PTR(raw), sizeof(raw), PTR(&need)); i++) {
+		memcpy(&bytes, raw + 8, sizeof(bytes));
+		for (c = 0; c < bytes / 2 && n + 2 < sizeof(text); c++)
+			text[n++] = (char)raw[12 + 2 * c];
+		text[n++] = ' ';
+	}
+	text[n] = 0;
+	return text;
+}
+
+/* Changed values keep their places, new ones go to the end (measured on Windows 11); whether the first ones are in the file or not */
+static void test_value_order(int from_file)
+{
+	uint64_t root, k;
+	uint32_t sizes[9], need, i;
+
+	unlink(path_of("order.dat"));
+	check_status(load("order", "order.dat", APP_HIVE, KEY_ALL, &root), SUCCESS, "a hive for the order of values");
+	k = create_key(root, "Key", 0);
+	set_value(k, "delta", 3, big, 4);
+	set_value(k, "alpha", 3, big, 4);
+	set_value(k, "charlie", 3, big, 4);
+	set_value(k, "bravo", 3, big, 4);
+	if (from_file) {
+		release(k);
+		release(root);
+		load("order", "order.dat", APP_HIVE, KEY_ALL, &root);
+		k = copy_of(root, "Key", KEY_ALL);
+	}
+	check(!strcmp(values_of(k), "delta alpha charlie bravo "), "values come as they were made");
+	set_value(k, "alpha", 3, big + 1, 4);
+	set_value(k, "DELTA", 3, big, 3000);
+	for (i = 0; values_of(k)[i]; i++)
+		;
+	check(i == 26 && !strncasecmp(values_of(k), "delta alpha charlie bravo ", i), "a changed one stays where it is");
+	check(has_value(k, "delta", 3, big, 3000), "with its new data");
+	delete_value(k, "alpha");
+	check(!strncasecmp(values_of(k), "delta charlie bravo ", 21), "one less");
+	set_value(k, "alpha", 3, big, 4);
+	set_value(k, "echo", 3, big, 4);
+	check(!strncasecmp(values_of(k), "delta charlie bravo alpha echo ", 32), "a value that was deleted comes back at the end");
+	CALL("NtQueryKey", k, 2, PTR(got), sizeof(got), PTR(&need));
+	memcpy(sizes, got + 8, sizeof(sizes));
+	check(sizes[6] == 5 && sizes[7] == 14 && sizes[8] == 3000, "the key knows how many there are, and how long");
+	for (i = 0; *values_of(k) && i < 9; i++) {
+		char first[MAX_CHARS];
+
+		snprintf(first, sizeof(first), "%s", values_of(k));
+		*strchr(first, ' ') = 0;
+		delete_value(k, first);
+	}
+	check(i == 5, "delete the first one until there is none");
+	release(k);
+	release(root);
+}
+
+/* A damaged place in the log costs what was there, and nothing behind it. */
+static void test_damage(void)
+{
+	static const char *const names[] = { "damage.dat", "damage.dat.gblog", "hurt.dat", "hurt.dat.gblog" };
+	static const char top[] = "\\REGISTRY\\USER\\gb-damage", other[] = "\\REGISTRY\\USER\\gb-hurt";
+	uint64_t root;
+	uint32_t i, round, found;
+	char name[20];
+	FILE *f;
+
+	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+		unlink(path_of(names[i]));
+	check_status(load_named(top, "damage.dat"), SUCCESS, "a hive whose log gets damaged");
+	root = create_key(0, top, 0);
+	for (i = 0; i < LOGGED; i++) {
+		snprintf(name, sizeof(name), "Value%02u", i);
+		set_value(root, name, 3, big + i, 100);
+	}
+	check_status(CALL("NtFlushKey", root), SUCCESS, "write it");
+	copy_file("damage.dat", "hurt.dat", "");
+	copy_file("damage.dat.gblog", "hurt.dat.gblog", "");
+	release(root);
+	check_status(unload(top, 0), SUCCESS, "unload it");
+	f = fopen(path_of("hurt.dat.gblog"), "r+");
+	if (f) {
+		fseek(f, size_of("hurt.dat.gblog") / 2, SEEK_SET);
+		fputs("damaged", f);
+		fclose(f);
+	}
+	for (round = 0; round < 2; round++) {
+		check_status(load_named(other, "hurt.dat"), SUCCESS, "load the damaged copy");
+		root = create_key(0, other, 0);
+		for (i = found = 0; i < LOGGED; i++) {
+			snprintf(name, sizeof(name), "Value%02u", i);
+			found += has_value(root, name, 3, big + i, 100);
+		}
+		check(found == LOGGED - 1, "one value is lost, the others are not");
+		release(root);
+		check_status(unload(other, 0), SUCCESS, "unload it");
+	}
+}
+
 /* NtRenameKey: the setup program of Office gives its whole registry another name this way. */
 static void test_rename(void)
 {
@@ -959,6 +1380,14 @@ int main(int argc, char **argv)
 	test_security();
 	test_save();
 	test_watches();
+	test_told();
+	test_rights();
+	test_unchanged();
+	test_large();
+	test_merged();
+	test_value_order(0);
+	test_value_order(1);
+	test_damage();
 	test_rename();
 	printf("registry_files: %d passed, %d failed\n", passed, failed);
 	return failed != 0;

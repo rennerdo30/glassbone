@@ -161,7 +161,7 @@ static int32_t create_key(const char *path, uint64_t *h, uint32_t *disposition)
 		return -1;
 	call.service = (uint32_t)lk.service;
 	call.args[0] = (uint64_t)(uintptr_t)h;
-	call.args[1] = KEY_READ;
+	call.args[1] = KEY_ALL_ACCESS;
 	call.args[2] = (uint64_t)(uintptr_t)&oa;
 	call.args[6] = (uint64_t)(uintptr_t)disposition;
 	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &call))
@@ -213,6 +213,19 @@ static uint64_t key_time(uint64_t key)
 #define FILETIME_PER_SEC 10000000ULL
 #define CLOCK_SLACK_SEC 60
 
+static int32_t open_key_opts(const char *path, uint64_t root, uint32_t attrs, uint64_t *h)
+{
+	uint16_t buf[NAME_CHARS];
+	struct ustr u;
+	struct oattr oa = { .length = sizeof(oa), .root = root, .name = &u,
+			    .attributes = OBJ_CASE_INSENSITIVE | attrs };
+
+	*h = 0;
+	make_ustr(&u, buf, path);
+	return service("NtOpenKey", (uint64_t)(uintptr_t)h, KEY_ALL_ACCESS,
+		       (uint64_t)(uintptr_t)&oa, 0, 0, 0);
+}
+
 static uint64_t filetime_now(void)
 {
 	return (uint64_t)time(NULL) * FILETIME_PER_SEC + NT_EPOCH_100NS;
@@ -256,7 +269,7 @@ static void check_writes(const char *phase)
 		close_handle(key);
 		return;
 	}
-	st = open_key(TEST_KEY, 0, &key);
+	st = open_key_opts(TEST_KEY, 0, 0, &key);
 	check(st == STATUS_SUCCESS, "the created key survives a reboot (journal)");
 	check(key_time(key) != 0, "a replayed key has a LastWriteTime");
 	check(get_dword(key, "Answer", &data) == STATUS_SUCCESS && data == TEST_DWORD,
@@ -267,19 +280,6 @@ static void check_writes(const char *phase)
 	close_handle(key);
 	check(open_key(TEST_KEY, 0, &key) == STATUS_OBJECT_NAME_NOT_FOUND,
 	      "a deleted key is gone");
-}
-
-static int32_t open_key_opts(const char *path, uint64_t root, uint32_t attrs, uint64_t *h)
-{
-	uint16_t buf[NAME_CHARS];
-	struct ustr u;
-	struct oattr oa = { .length = sizeof(oa), .root = root, .name = &u,
-			    .attributes = OBJ_CASE_INSENSITIVE | attrs };
-
-	*h = 0;
-	make_ustr(&u, buf, path);
-	return service("NtOpenKey", (uint64_t)(uintptr_t)h, KEY_ALL_ACCESS,
-		       (uint64_t)(uintptr_t)&oa, 0, 0, 0);
 }
 
 static int32_t create_key_opts(const char *path, uint32_t attrs, uint32_t options,

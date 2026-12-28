@@ -7,6 +7,7 @@
 
 #include <linux/types.h>
 #include "nt_abi.h"
+#include "nt_nls.h"
 
 #define GB_HCELL_NIL         0xFFFFFFFFU
 #define GB_HIVE_KEY_SYM_LINK 0x0010U /* nk cell flag: KEY_SYM_LINK */
@@ -68,8 +69,7 @@ static inline int gb_cm_name_cmp(const WCHAR *a, size_t an, const WCHAR *b, size
 	size_t i;
 
 	for (i = 0; i < an && i < bn; i++) {
-		WCHAR x = a[i] >= 'a' && a[i] <= 'z' ? a[i] - ('a' - 'A') : a[i];
-		WCHAR y = b[i] >= 'a' && b[i] <= 'z' ? b[i] - ('a' - 'A') : b[i];
+		const WCHAR x = gb_upcase_wchar(a[i]), y = gb_upcase_wchar(b[i]);
 
 		if (x != y)
 			return x < y ? -1 : 1;

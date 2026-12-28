@@ -17,6 +17,7 @@
 #include <linux/ctype.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/hashtable.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/sched.h>
@@ -35,19 +36,24 @@
 #include "nt_etw.h"
 #include "cm_hive.h"
 #include "cm_hive_write.h"
+#include "cm_journal.h"
 #include "cm_overlay.h"
 #include "nt_tm.h"
 #include "nt_file.h"
 #include "nt_ke.h"
 #include "nt_nls.h"
 #include "nt_ob.h"
+#include "nt_ps.h"
 #include "nt_services.h"
 #include "nt_se.h"
 #include "nt_exports.h"
+#include "nt_wow64.h"
 #include "driver_host.h"
 #include "../include/glassbone_uapi.h"
 
-#define GB_CM_MAX_PATH   512
+#define GB_CM_MAX_PATH   GB_CMO_PATH_CHARS
+#define GB_CM_MOUNT_PATH 512 /* the longest path of a hive's root */
+#define GB_CM_MAX_VALUE_NAME 16383
 #define GB_CM_MAX_NAME   256
 #define GB_CM_MAX_MOUNTS 256 /* most of them app hives */
 #define GB_CM_LINUX_PATH 640
@@ -95,6 +101,9 @@
 #ifndef STATUS_NOTIFY_CLEANUP
 #define STATUS_NOTIFY_CLEANUP      ((NTSTATUS)0x0000010BL)
 #endif
+#ifndef STATUS_NOTIFY_ENUM_DIR
+#define STATUS_NOTIFY_ENUM_DIR     ((NTSTATUS)0x0000010CL)
+#endif
 #ifndef STATUS_ALERTED
 #define STATUS_ALERTED             ((NTSTATUS)0x00000101L)
 #endif
@@ -131,6 +140,7 @@
 #define GB_CM_FILE_WRITE_DATA      0x00000002U
 #define GB_CM_NEW_FILE_MODE        0644
 
+#define STATUS_REGISTRY_CORRUPT    ((NTSTATUS)0xC000014CL)
 #define STATUS_REGISTRY_IO_FAILED  ((NTSTATUS)0xC000014DL)
 #define STATUS_NOT_REGISTRY_FILE   ((NTSTATUS)0xC000015CL)
 
@@ -160,7 +170,7 @@ static const char gb_cm_next_done[8] = { 'G', 'B', 'S', 'A', 'V', 'E', 'D', '1' 
 
 struct gb_cm_mount {
 	struct gb_cm_loaded *from; /* NULL for the hives of the boot */
-	WCHAR           path[GB_CM_MAX_PATH];
+	WCHAR           path[GB_CM_MOUNT_PATH];
 	size_t          chars;
 	struct gb_hive *hive;
 	u32             control_set;        /* SYSTEM: cell CurrentControlSet links to */
@@ -169,7 +179,10 @@ struct gb_cm_mount {
 	bool            dynamic;
 };
 
-/* Body of a Key object, and what a path means at some moment */
+/*
+ * Body of a Key object, and what a path means at some moment. An object remembers what was found out about its path, so that a
+ * question about an open key needs no search. That holds until a key or a hive goes away (gb_cm_generation).
+ */
 struct gb_cm_key {
 	struct gb_tx   *tx;      /* of an object: the transaction it belongs to, referenced */
 	struct gb_cmo_layer *layer; /* of a resolved path: whose changes it was found with */
@@ -178,10 +191,21 @@ struct gb_cm_key {
 	struct gb_cm_loaded *from; /* the mount's */
 	bool            is_volatile;
 	bool            is_link; /* opened/created as the symbolic link key itself */
-	bool            watched; /* somebody has waited for a change through this object */
-	struct list_head objects; /* of an object: in gb_cm_key_objects */
 	size_t          chars;
-	WCHAR           path[GB_CM_MAX_PATH];
+	WCHAR          *path;
+
+	/* Of an object: */
+	u64             generation; /* when this was found out */
+	bool            is_dead;    /* the key was deleted. A new one of the same name is another key. */
+	struct list_head objects;   /* in gb_cm_key_objects */
+	struct hlist_node by_path;  /* in gb_cm_objects */
+	/* Who wants to hear of changes (under gb_cm_watch_lock). The first request says of which, for good. */
+	struct list_head watches;
+	u32             watch_filter;
+	bool            watch_tree;
+	bool            changed;    /* since the last request, while nobody waited */
+
+	WCHAR           room[];     /* of one that is no object: for the path */
 };
 
 static DECLARE_RWSEM(gb_cm_lock);
@@ -196,6 +220,43 @@ static POBJECT_TYPE gb_cm_key_type;
  */
 static DEFINE_SPINLOCK(gb_cm_path_lock);
 static LIST_HEAD(gb_cm_key_objects);
+#define GB_CM_OBJECT_BITS 12
+static DEFINE_HASHTABLE(gb_cm_objects, GB_CM_OBJECT_BITS); /* by the path */
+static u64 gb_cm_generation = 1; /* under gb_cm_lock */
+
+/* Under gb_cm_lock (write): something is not where it was. */
+static void gb_cm_forget_places(void)
+{
+	gb_cm_generation++;
+}
+
+/* For working with a path, with room for the longest one. Free it with kfree. */
+static struct gb_cm_key *gb_cm_scratch(void)
+{
+	struct gb_cm_key *k = kmalloc(struct_size(k, room, GB_CM_MAX_PATH), GFP_KERNEL);
+
+	BUILD_BUG_ON(sizeof(*k) + GB_CM_MAX_PATH * sizeof(WCHAR) > SZ_4K);
+	if (k) {
+		memset(k, 0, sizeof(*k));
+		k->cell = GB_HCELL_NIL;
+		k->path = k->room;
+	}
+	return k;
+}
+
+/* What @from means, in a scratch key */
+static void gb_cm_copy(struct gb_cm_key *to, const struct gb_cm_key *from)
+{
+	to->tx = NULL;
+	to->layer = from->layer;
+	to->hive = from->hive;
+	to->cell = from->cell;
+	to->from = from->from;
+	to->is_volatile = from->is_volatile;
+	to->is_link = from->is_link;
+	to->chars = from->chars;
+	memcpy(to->path, from->path, from->chars * sizeof(WCHAR));
+}
 
 const char *gb_cm_get_system_root(void)
 {
@@ -216,11 +277,6 @@ static size_t gb_wlen(const WCHAR *s)
 	return n;
 }
 
-static WCHAR gb_up(WCHAR c)
-{
-	return (c >= 'a' && c <= 'z') ? c - ('a' - 'A') : c;
-}
-
 /* Whether `prefix` is `s` or a leading run of whole components of it */
 static bool gb_prefix_ci(const WCHAR *s, size_t n, const WCHAR *prefix, size_t pn)
 {
@@ -229,7 +285,7 @@ static bool gb_prefix_ci(const WCHAR *s, size_t n, const WCHAR *prefix, size_t p
 	if (pn > n || (pn < n && s[pn] != '\\'))
 		return false;
 	for (i = 0; i < pn; i++)
-		if (gb_up(s[i]) != gb_up(prefix[i]))
+		if (gb_upcase_wchar(s[i]) != gb_upcase_wchar(prefix[i]))
 			return false;
 	return true;
 }
@@ -254,14 +310,6 @@ static bool gb_cm_canonicalize_virtual(WCHAR *p, size_t n)
 		}
 	}
 	return false;
-}
-
-static bool gb_cm_key_is_link(const struct gb_cmo_layer *layer, const WCHAR *path, size_t chars,
-			      const struct gb_hive *hive, u32 cell)
-{
-	if (gb_cmo_key_is_link(layer, path, chars))
-		return true;
-	return hive && cell != GB_HCELL_NIL && gb_hive_key_is_link(hive, cell);
 }
 
 static bool gb_cm_read_link_target(const struct gb_cmo_layer *layer, const WCHAR *path,
@@ -322,40 +370,38 @@ static NTSTATUS gb_cm_resolve_opts(struct gb_cmo_layer *layer, const WCHAR *in, 
 	static const WCHAR ccs[] = L"CurrentControlSet";
 	static const WCHAR s1518[] = L"\\REGISTRY\\USER\\S-1-5-18";
 	static const WCHAR def_u[] = L"\\REGISTRY\\USER\\.DEFAULT";
-	WCHAR *buf, *cur_in, *next_in, *target;
-	size_t cur_len = chars;
+	WCHAR *const p = key->path; /* the path is worked on in place: without a link it never gets longer */
+	WCHAR *target = NULL;
+	size_t len = chars, tchars, rem, pos, start, out, n;
+	struct gb_cmo_look found;
 	unsigned int depth;
+	bool is_final;
 	NTSTATUS st;
+	u32 hash;
 
 	key->tx = NULL;
 	key->layer = layer;
-	key->watched = false;
+	key->chars = 0;
 	if (chars >= GB_CM_MAX_PATH)
 		return STATUS_OBJECT_NAME_INVALID;
-	buf = kmalloc_array(GB_CM_MAX_PATH * 3, sizeof(WCHAR), GFP_KERNEL);
-	if (!buf)
-		return STATUS_INSUFFICIENT_RESOURCES;
-	cur_in = buf;
-	next_in = buf + GB_CM_MAX_PATH;
-	target = buf + GB_CM_MAX_PATH * 2;
 	if (chars)
-		memcpy(cur_in, in, chars * sizeof(WCHAR));
+		memmove(p, in, chars * sizeof(WCHAR));
 
 	for (depth = 0; ; depth++) {
 		struct gb_cm_mount *m = NULL;
-		size_t i, pos, best = 0, out;
 		bool followed = false;
+		size_t i;
 		u32 cell;
 
-		while (cur_len > 1 && cur_in[cur_len - 1] == '\\')
-			cur_len--;
-		if (!cur_len || cur_len >= GB_CM_MAX_PATH) {
+		while (len > 1 && p[len - 1] == '\\')
+			len--;
+		if (!len || len >= GB_CM_MAX_PATH) {
 			st = STATUS_OBJECT_NAME_INVALID;
 			goto done;
 		}
 		/* On Windows, HKU\S-1-5-18 (LocalSystem) is an alias for HKU\.DEFAULT (23 WCHARs). */
-		if (gb_prefix_ci(cur_in, cur_len, s1518, ARRAY_SIZE(s1518) - 1))
-			memcpy(cur_in, def_u, (ARRAY_SIZE(def_u) - 1) * sizeof(WCHAR));
+		if (gb_prefix_ci(p, len, s1518, ARRAY_SIZE(s1518) - 1))
+			memcpy(p, def_u, (ARRAY_SIZE(def_u) - 1) * sizeof(WCHAR));
 
 		key->hive = NULL;
 		key->from = NULL;
@@ -363,108 +409,71 @@ static NTSTATUS gb_cm_resolve_opts(struct gb_cmo_layer *layer, const WCHAR *in, 
 		key->is_volatile = false;
 		key->is_link = false;
 
-		for (i = 0; i < gb_cm_mount_count; i++) {
-			if (gb_cm_mounts[i].chars > best &&
-			    gb_prefix_ci(cur_in, cur_len, gb_cm_mounts[i].path,
-					 gb_cm_mounts[i].chars)) {
+		for (i = 0; i < gb_cm_mount_count; i++)
+			if ((!m || gb_cm_mounts[i].chars > m->chars) &&
+			    gb_prefix_ci(p, len, gb_cm_mounts[i].path, gb_cm_mounts[i].chars))
 				m = &gb_cm_mounts[i];
-				best = m->chars;
-			}
-		}
 
 		if (!m) {
 			pos = 0;
-			while (pos < cur_len) {
-				size_t rem, tchars = 0;
-				bool is_final;
-
-				if (cur_in[pos] == '\\')
+			hash = 0;
+			start = 0;
+			while (pos < len) {
+				if (p[pos] == '\\')
 					pos++;
-				while (pos < cur_len && cur_in[pos] != '\\')
+				while (pos < len && p[pos] != '\\')
 					pos++;
 				rem = pos;
-				while (rem < cur_len && cur_in[rem] == '\\')
+				while (rem < len && p[rem] == '\\')
 					rem++;
-				is_final = (rem >= cur_len);
-				if (gb_cmo_key_created(layer, cur_in, pos) &&
-				    !gb_cmo_key_masked(layer, cur_in, pos) &&
-				    gb_cmo_key_is_link(layer, cur_in, pos) &&
-				    (!is_final || !open_link)) {
-					if (depth >= GB_CM_MAX_LINK_DEPTH) {
-						st = STATUS_OBJECT_PATH_INVALID;
-						goto done;
-					}
-					if (!gb_cm_read_link_target(layer, cur_in, pos, NULL,
-								    GB_HCELL_NIL, target,
-								    &tchars)) {
-						memcpy(key->path, cur_in, pos * sizeof(WCHAR));
-						key->chars = pos;
-						st = STATUS_OBJECT_NAME_NOT_FOUND;
-						goto done;
-					}
-					if (!is_final) {
-						size_t tail = cur_len - rem;
-
-						if (tchars + 1 + tail >= GB_CM_MAX_PATH) {
-							st = STATUS_OBJECT_NAME_INVALID;
-							goto done;
-						}
-						memcpy(next_in, target, tchars * sizeof(WCHAR));
-						next_in[tchars] = '\\';
-						memcpy(next_in + tchars + 1, cur_in + rem,
-						       tail * sizeof(WCHAR));
-						cur_len = tchars + 1 + tail;
-					} else {
-						memcpy(next_in, target, tchars * sizeof(WCHAR));
-						cur_len = tchars;
-					}
-					memcpy(cur_in, next_in, cur_len * sizeof(WCHAR));
+				is_final = rem >= len;
+				gb_cmo_look(layer, p, start, pos, &hash, &found);
+				start = pos;
+				if (found.created && !found.hidden && found.is_link && (!is_final || !open_link)) {
 					followed = true;
+					out = pos;
+					cell = GB_HCELL_NIL;
 					break;
 				}
 			}
-			if (followed)
-				continue;
-			memcpy(key->path, cur_in, cur_len * sizeof(WCHAR));
-			key->chars = cur_len;
-			if (gb_cm_canonicalize_virtual(key->path, cur_len)) {
-				st = STATUS_SUCCESS;
+			if (!followed) {
+				key->chars = len;
+				if (gb_cm_canonicalize_virtual(p, len)) {
+					st = STATUS_SUCCESS;
+				} else if (found.created && !found.hidden) { /* e.g. \REGISTRY\USER\<sid> keys the overlay created */
+					key->is_volatile = found.is_volatile;
+					key->is_link = found.is_link;
+					st = STATUS_SUCCESS;
+				} else {
+					st = STATUS_OBJECT_NAME_NOT_FOUND;
+				}
 				goto done;
 			}
-			/* e.g. \REGISTRY\USER\<sid> keys the overlay created */
-			if (gb_cmo_key_created(layer, key->path, cur_len) &&
-			    !gb_cmo_key_masked(layer, key->path, cur_len)) {
-				key->is_volatile = gb_cmo_key_volatile(layer, key->path, cur_len);
-				key->is_link = gb_cmo_key_is_link(layer, key->path, cur_len);
-				st = STATUS_SUCCESS;
-				goto done;
-			}
-			st = STATUS_OBJECT_NAME_NOT_FOUND;
-			goto done;
+		} else {
+			memcpy(p, m->path, m->chars * sizeof(WCHAR));
+			out = m->chars;
+			key->hive = m->hive;
+			key->from = m->from;
+			cell = m->hive->root;
+			pos = m->chars;
+			hash = 0;
+			gb_cmo_look(layer, p, 0, out, &hash, &found);
 		}
-
-		memcpy(key->path, m->path, m->chars * sizeof(WCHAR));
-		out = m->chars;
-		key->hive = m->hive;
-		key->from = m->from;
-		cell = m->hive->root;
-		pos = m->chars;
-		while (pos < cur_len) {
-			size_t start = ++pos, n, rem;
+		while (!followed && pos < len) {
 			const WCHAR *comp;
 			WCHAR canon[GB_CM_MAX_NAME];
-			bool is_final;
 
-			while (pos < cur_len && cur_in[pos] != '\\')
+			start = ++pos;
+			while (pos < len && p[pos] != '\\')
 				pos++;
 			n = pos - start;
 			if (!n)
 				continue;
 			rem = pos;
-			while (rem < cur_len && cur_in[rem] == '\\')
+			while (rem < len && p[rem] == '\\')
 				rem++;
-			is_final = (rem >= cur_len);
-			comp = cur_in + start;
+			is_final = rem >= len;
+			comp = p + start;
 			if (cell == m->hive->root && m->control_set != GB_HCELL_NIL &&
 			    gb_eq_ci(comp, n, ccs, ARRAY_SIZE(ccs) - 1)) {
 				comp = m->ccs_name;
@@ -472,77 +481,59 @@ static NTSTATUS gb_cm_resolve_opts(struct gb_cmo_layer *layer, const WCHAR *in, 
 				cell = m->control_set;
 			} else if (cell != GB_HCELL_NIL) {
 				cell = gb_hive_find_subkey(m->hive, cell, comp, n);
-				if (cell != GB_HCELL_NIL) {
-					size_t cn = gb_hive_key_name(m->hive, cell, canon,
-								     ARRAY_SIZE(canon));
-					if (cn > 0) {
-						comp = canon;
-						n = cn;
-					}
-				}
+				if (cell != GB_HCELL_NIL && gb_hive_key_name(m->hive, cell, canon, ARRAY_SIZE(canon)) == n)
+					comp = canon;
 			}
-			if (out + 1 + n >= GB_CM_MAX_PATH) {
-				st = STATUS_OBJECT_NAME_INVALID;
-				goto done;
-			}
-			key->path[out++] = '\\';
-			memcpy(key->path + out, comp, n * sizeof(WCHAR));
+			start = out;
+			p[out++] = '\\';
+			memmove(p + out, comp, n * sizeof(WCHAR));
 			out += n;
-			if (cell != GB_HCELL_NIL && gb_cmo_key_masked(layer, key->path, out))
+			/* What is above was looked at on the way: it is not hidden, or the cell is gone already. */
+			gb_cmo_look(layer, p, start, out, &hash, &found);
+			if (found.hidden)
 				cell = GB_HCELL_NIL;
-			if (cell == GB_HCELL_NIL && !gb_cmo_key_created(layer, key->path, out)) {
+			if (cell == GB_HCELL_NIL && !found.created) {
 				key->chars = out;
 				st = is_final ? STATUS_OBJECT_NAME_NOT_FOUND :
 						STATUS_OBJECT_PATH_NOT_FOUND;
 				goto done;
 			}
-			if (gb_cm_key_is_link(layer, key->path, out, m->hive, cell) &&
-			    (!is_final || !open_link)) {
-				size_t tchars = 0;
-
-				if (depth >= GB_CM_MAX_LINK_DEPTH) {
-					st = STATUS_OBJECT_PATH_INVALID;
-					goto done;
-				}
-				if (!gb_cm_read_link_target(layer, key->path, out, m->hive, cell,
-							    target, &tchars)) {
-					key->chars = out;
-					st = STATUS_OBJECT_NAME_NOT_FOUND;
-					goto done;
-				}
-				if (!is_final) {
-					size_t tail = cur_len - rem;
-
-					if (tchars + 1 + tail >= GB_CM_MAX_PATH) {
-						st = STATUS_OBJECT_NAME_INVALID;
-						goto done;
-					}
-					memcpy(next_in, target, tchars * sizeof(WCHAR));
-					next_in[tchars] = '\\';
-					memcpy(next_in + tchars + 1, cur_in + rem,
-					       tail * sizeof(WCHAR));
-					cur_len = tchars + 1 + tail;
-				} else {
-					memcpy(next_in, target, tchars * sizeof(WCHAR));
-					cur_len = tchars;
-				}
-				memcpy(cur_in, next_in, cur_len * sizeof(WCHAR));
-				followed = true;
-				break;
-			}
+			found.is_link |= cell != GB_HCELL_NIL && gb_hive_key_is_link(m->hive, cell);
+			followed = found.is_link && (!is_final || !open_link);
 		}
-		if (followed)
-			continue;
+		if (!followed) {
+			key->chars = out;
+			key->cell = cell;
+			key->is_volatile = found.is_volatile;
+			key->is_link = found.is_link;
+			st = STATUS_SUCCESS;
+			goto done;
+		}
+		/* The path goes on where the link leads. */
 		key->chars = out;
-		key->cell = cell;
-		key->is_volatile = gb_cmo_key_volatile(layer, key->path, key->chars);
-		key->is_link = gb_cm_key_is_link(layer, key->path, key->chars, key->hive,
-						 key->cell);
-		st = STATUS_SUCCESS;
-		goto done;
+		st = STATUS_OBJECT_PATH_INVALID;
+		if (depth >= GB_CM_MAX_LINK_DEPTH)
+			goto done;
+		if (!target)
+			target = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
+		st = STATUS_INSUFFICIENT_RESOURCES;
+		if (!target)
+			goto done;
+		st = STATUS_OBJECT_NAME_NOT_FOUND;
+		if (!gb_cm_read_link_target(layer, p, out, key->hive, cell, target, &tchars))
+			goto done;
+		if (!is_final) {
+			st = STATUS_OBJECT_NAME_INVALID;
+			if (tchars + 1 + len - rem >= GB_CM_MAX_PATH)
+				goto done;
+			memmove(p + tchars + 1, p + rem, (len - rem) * sizeof(WCHAR));
+			p[tchars] = '\\';
+		}
+		memcpy(p, target, tchars * sizeof(WCHAR));
+		len = is_final ? tchars : tchars + 1 + len - rem;
 	}
 done:
-	kfree(buf);
+	kfree(target);
 	return st;
 }
 
@@ -722,7 +713,7 @@ static void gb_cm_seed_boot_links(void)
 	struct gb_cm_key *tmp;
 	unsigned int i;
 
-	tmp = kmalloc(sizeof(*tmp), GFP_KERNEL);
+	tmp = gb_cm_scratch();
 	if (!tmp)
 		return;
 
@@ -791,6 +782,8 @@ static bool gb_cm_in_hive(const WCHAR *path, size_t chars)
 	return cell != GB_HCELL_NIL;
 }
 
+static void gb_cm_remove_mount(u32 index);
+
 int gb_cm_boot(struct gb_boot *req)
 {
 	char *journal;
@@ -836,11 +829,22 @@ int gb_cm_boot(struct gb_boot *req)
 	snprintf(journal, GB_CM_LINUX_PATH, "%s/System32/config/GLASSBONE.journal",
 		 req->system_root);
 	rc = gb_cmo_attach_journal(journal, &req->records_replayed);
-	if (rc)
-		pr_warn("glassbone: registry journal %s: %d (changes are not persisted)\n",
-			journal, rc);
+	if (rc) {
+		/* Half a registry is worse than none: Windows would start with old settings and change them. */
+		pr_err("glassbone: the registry's journal %s cannot be read (%d). Windows does not start without it.\n",
+		       journal, rc);
+		while (gb_cm_mount_count) {
+			gb_cmo_forget(gb_cm_mounts[gb_cm_mount_count - 1].path, gb_cm_mounts[gb_cm_mount_count - 1].chars);
+			gb_cm_remove_mount(gb_cm_mount_count - 1);
+		}
+		up_write(&gb_cm_lock);
+		kfree(journal);
+		req->hives_loaded = 0;
+		req->nt_status = STATUS_REGISTRY_IO_FAILED;
+		return 0;
+	}
 	/* Imported once: a journal that has records already carries the import */
-	if (!rc && req->import_journal[0] && !req->records_replayed) {
+	if (req->import_journal[0] && !req->records_replayed) {
 		rc = gb_cmo_import_journal(req->import_journal, &req->records_imported);
 		if (rc)
 			pr_warn("glassbone: importing %s: %d\n", req->import_journal, rc);
@@ -925,24 +929,50 @@ static void gb_cm_loaded_hold(struct gb_cm_loaded *from)
  */
 static NTSTATUS gb_cm_new_key_object(const struct gb_cm_key *key, struct gb_tx *tx, PVOID *out)
 {
+	WCHAR *path = kmemdup(key->path, key->chars * sizeof(WCHAR), GFP_KERNEL);
 	struct gb_cm_key *body;
 	unsigned long flags;
-	NTSTATUS st = gb_ob_create_object(gb_cm_key_type, NULL, 0, NULL, sizeof(*key),
-					  (PVOID *)&body);
+	NTSTATUS st = path ? gb_ob_create_object(gb_cm_key_type, NULL, 0, NULL, sizeof(*key), (PVOID *)&body) :
+			     STATUS_INSUFFICIENT_RESOURCES;
 
-	if (st)
+	if (st) {
+		kfree(path);
 		return st;
-	memcpy(body, key, sizeof(*key));
+	}
+	memset(body, 0, sizeof(*body));
+	body->path = path;
+	gb_cm_copy(body, key);
 	body->layer = NULL;
 	body->tx = tx;
+	body->generation = tx ? 0 : gb_cm_generation;
+	INIT_LIST_HEAD(&body->watches);
 	if (tx)
 		gb_ob_reference(tx);
 	gb_cm_loaded_hold(key->from);
 	spin_lock_irqsave(&gb_cm_path_lock, flags);
 	list_add(&body->objects, &gb_cm_key_objects);
+	hash_add(gb_cm_objects, &body->by_path, gb_cmo_path_hash(path, body->chars, 0));
 	spin_unlock_irqrestore(&gb_cm_path_lock, flags);
 	*out = body;
 	return STATUS_SUCCESS;
+}
+
+/* Under gb_cm_lock (write): the key at `path` is gone, with `below` everything below it as well. Who has it open notices. */
+static void gb_cm_kill_objects(const WCHAR *path, size_t chars, const struct gb_tx *tx, bool below)
+{
+	struct gb_cm_key *k;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_cm_path_lock, flags);
+	if (below) {
+		list_for_each_entry(k, &gb_cm_key_objects, objects)
+			k->is_dead |= gb_prefix_ci(k->path, k->chars, path, chars);
+	} else {
+		hash_for_each_possible(gb_cm_objects, k, by_path, gb_cmo_path_hash(path, chars, 0))
+			k->is_dead |= k->tx == tx && gb_eq_ci(k->path, k->chars, path, chars);
+	}
+	spin_unlock_irqrestore(&gb_cm_path_lock, flags);
+	gb_cm_forget_places();
 }
 
 /*
@@ -1007,15 +1037,35 @@ static NTSTATUS gb_cm_compose_plain(HANDLE root, const WCHAR *name, size_t chars
 	return st;
 }
 
+/* Under gb_cm_lock: the object itself says what its key is. */
+static bool gb_cm_is_known(const struct gb_cm_key *object)
+{
+	return smp_load_acquire(&object->generation) == gb_cm_generation && !object->is_dead;
+}
+
 /* Under gb_cm_lock: what the key behind an object is now. A transaction that ended has no changes. */
-static NTSTATUS gb_cm_resolve_object(const struct gb_cm_key *object, bool open_link,
+static NTSTATUS gb_cm_resolve_object(struct gb_cm_key *object, bool open_link,
 				     struct gb_cm_key *cur)
 {
 	struct gb_cmo_layer *layer = object->tx ? object->tx->layer : NULL;
 
-	if (gb_cm_resolve_opts(layer, object->path, object->chars, open_link, cur))
+	if (gb_cm_is_known(object)) {
+		gb_cm_copy(cur, object);
+		return STATUS_SUCCESS;
+	}
+	if (object->is_dead || gb_cm_resolve_opts(layer, object->path, object->chars, open_link, cur))
 		return STATUS_KEY_DELETED;
-	return object->tx && !layer ? STATUS_TRANSACTION_NOT_ACTIVE : STATUS_SUCCESS;
+	if (object->tx)
+		return layer ? STATUS_SUCCESS : STATUS_TRANSACTION_NOT_ACTIVE;
+	if (cur->chars == object->chars && !memcmp(cur->path, object->path, cur->chars * sizeof(WCHAR)) &&
+	    cur->from == object->from) {
+		/* Several may do this at the same time, with the same result. */
+		WRITE_ONCE(object->hive, cur->hive);
+		WRITE_ONCE(object->cell, cur->cell);
+		WRITE_ONCE(object->is_volatile, cur->is_volatile);
+		smp_store_release(&object->generation, gb_cm_generation);
+	}
+	return STATUS_SUCCESS;
 }
 
 /* ---- Merged views of the hive and the overlay ---- */
@@ -1070,23 +1120,16 @@ static u32 gb_cm_virtual_child_count(const struct gb_cm_key *k)
 	return i;
 }
 
-/* Whether the hive copy of child `name` of key `k` is visible; `scratch` holds GB_CM_MAX_PATH */
-static bool gb_cm_hive_child_visible(const struct gb_cm_key *k, const WCHAR *name, size_t n,
-				     WCHAR *scratch)
+/* Whether the hive copy of child `name` of key `k` is visible */
+static bool gb_cm_hive_child_visible(const struct gb_cm_key *k, const WCHAR *name, size_t n)
 {
-	if (k->chars + 1 + n >= GB_CM_MAX_PATH)
-		return false;
-	memcpy(scratch, k->path, k->chars * sizeof(WCHAR));
-	scratch[k->chars] = '\\';
-	memcpy(scratch + k->chars + 1, name, n * sizeof(WCHAR));
 	/* k resolved through the hive, so neither it nor an ancestor is deleted */
-	return !gb_cmo_key_masked_self(k->layer, scratch, k->chars + 1 + n);
+	return !gb_cmo_child_hidden(k->layer, k->path, k->chars, name, n);
 }
 
 /* One pass over the hive subkeys of a key some of whose children were deleted */
 struct gb_cm_visible_walk {
 	const struct gb_cm_key *k;
-	WCHAR                  *scratch;
 	WCHAR                  *name;      /* out: the name of subkey `want` */
 	size_t                  chars;
 	u32                     want;      /* U32_MAX: count only */
@@ -1099,7 +1142,7 @@ static bool gb_cm_visit_visible(const struct gb_hive *h, u32 sub, u32 index, voi
 	struct gb_cm_visible_walk *w = ctx;
 
 	w->chars = gb_hive_key_name(h, sub, w->name, GB_CM_MAX_NAME);
-	if (!gb_cm_hive_child_visible(w->k, w->name, w->chars, w->scratch))
+	if (!gb_cm_hive_child_visible(w->k, w->name, w->chars))
 		return false;
 	w->max_name = max_t(u32, w->max_name, (u32)(w->chars * sizeof(WCHAR)));
 	return w->seen++ == w->want;
@@ -1107,10 +1150,10 @@ static bool gb_cm_visit_visible(const struct gb_hive *h, u32 sub, u32 index, voi
 
 /* Hive subkeys of `k` that a deletion does not hide; with `name`, finds the `index`th */
 static u32 gb_cm_hive_children(const struct gb_cm_key *k, u32 index, WCHAR *name,
-			       size_t *chars, u32 *max_name, WCHAR *scratch, bool *found)
+			       size_t *chars, u32 *max_name, bool *found)
 {
 	u32 n = k->cell != GB_HCELL_NIL ? gb_hive_subkey_count(k->hive, k->cell) : 0;
-	struct gb_cm_visible_walk w = { .k = k, .scratch = scratch, .name = name, .want = index };
+	struct gb_cm_visible_walk w = { .k = k, .name = name, .want = index };
 
 	*found = false;
 	if (!n)
@@ -1137,40 +1180,37 @@ static u32 gb_cm_hive_children(const struct gb_cm_key *k, u32 index, WCHAR *name
 }
 
 /* The key's hive has this subkey, and no deletion hides it. */
-static bool gb_cm_hive_has_child(const struct gb_cm_key *k, const WCHAR *name, size_t chars,
-				 WCHAR *scratch)
+static bool gb_cm_hive_has_child(const struct gb_cm_key *k, const WCHAR *name, size_t chars)
 {
 	return k->cell != GB_HCELL_NIL &&
 	       gb_hive_find_subkey(k->hive, k->cell, name, chars) != GB_HCELL_NIL &&
-	       gb_cm_hive_child_visible(k, name, chars, scratch);
+	       gb_cm_hive_child_visible(k, name, chars);
 }
 
 /* The next child from `*pos` on that only the overlay has, in name order */
-static bool gb_cm_next_added(const struct gb_cm_key *k, u32 *pos, WCHAR *name, size_t *chars,
-			     WCHAR *scratch)
+static bool gb_cm_next_added(const struct gb_cm_key *k, u32 *pos, WCHAR *name, size_t *chars)
 {
 	while (gb_cmo_child_at(k->layer, k->path, k->chars, (*pos)++, name, chars)) {
-		if (!gb_cm_hive_has_child(k, name, *chars, scratch))
+		if (!gb_cm_hive_has_child(k, name, *chars))
 			return true;
 	}
 	return false;
 }
 
 /* As above, for the children that exist in the key's transaction only */
-static bool gb_cm_next_pending(const struct gb_cm_key *k, u32 *pos, WCHAR *name, size_t *chars,
-			       WCHAR *scratch)
+static bool gb_cm_next_pending(const struct gb_cm_key *k, u32 *pos, WCHAR *name, size_t *chars)
 {
 	while (gb_cmo_new_child_at(k->layer, k->path, k->chars, (*pos)++, name, chars)) {
-		if (!gb_cm_hive_has_child(k, name, *chars, scratch))
+		if (!gb_cm_hive_has_child(k, name, *chars))
 			return true;
 	}
 	return false;
 }
 
-/* How many of the hive's n sorted subkeys come before `name`; `other` is scratch space */
-static u32 gb_cm_hive_rank(const struct gb_cm_key *k, u32 n, const WCHAR *name, size_t chars,
-			   WCHAR *other)
+/* How many of the hive's n sorted subkeys come before `name` */
+static u32 gb_cm_hive_rank(const struct gb_cm_key *k, u32 n, const WCHAR *name, size_t chars)
 {
+	WCHAR other[GB_CM_MAX_NAME];
 	u32 lo = 0, hi = n;
 
 	while (lo < hi) {
@@ -1189,7 +1229,6 @@ static u32 gb_cm_hive_rank(const struct gb_cm_key *k, u32 n, const WCHAR *name, 
 /* Merges the visible hive subkeys, met in order, with the keys only the overlay has */
 struct gb_cm_merge_walk {
 	const struct gb_cm_key *k;
-	WCHAR                  *scratch;
 	WCHAR                  *name;      /* out: subkey `want` */
 	size_t                  chars;
 	WCHAR                   added[GB_CM_MAX_NAME]; /* the next added key */
@@ -1201,6 +1240,8 @@ struct gb_cm_merge_walk {
 	bool                    found;
 };
 
+static u32 gb_cm_common_subkey_count(const struct gb_cm_key *k, u32 *max_name, WCHAR *name);
+
 static bool gb_cm_merge_take_added(struct gb_cm_merge_walk *w)
 {
 	if (w->seen++ == w->want) {
@@ -1209,7 +1250,7 @@ static bool gb_cm_merge_take_added(struct gb_cm_merge_walk *w)
 		w->found = true;
 		return true;
 	}
-	w->have_added = gb_cm_next_added(w->k, &w->pos, w->added, &w->added_chars, w->scratch);
+	w->have_added = gb_cm_next_added(w->k, &w->pos, w->added, &w->added_chars);
 	return false;
 }
 
@@ -1218,7 +1259,7 @@ static bool gb_cm_visit_merge(const struct gb_hive *h, u32 sub, u32 index, void 
 	struct gb_cm_merge_walk *w = ctx;
 	size_t n = gb_hive_key_name(h, sub, w->name, GB_CM_MAX_NAME);
 
-	if (!gb_cm_hive_child_visible(w->k, w->name, n, w->scratch))
+	if (!gb_cm_hive_child_visible(w->k, w->name, n))
 		return false;
 	while (w->have_added && gb_cm_name_cmp(w->added, w->added_chars, w->name, n) < 0)
 		if (gb_cm_merge_take_added(w))
@@ -1228,8 +1269,7 @@ static bool gb_cm_visit_merge(const struct gb_hive *h, u32 sub, u32 index, void 
 	return w->found;
 }
 
-static bool gb_cm_merged_subkey_at(const struct gb_cm_key *k, u32 index, WCHAR *name,
-				   size_t *chars, WCHAR *scratch)
+static bool gb_cm_merged_subkey_at(const struct gb_cm_key *k, u32 index, WCHAR *name, size_t *chars)
 {
 	struct gb_cm_merge_walk *w = kzalloc(sizeof(*w), GFP_KERNEL);
 	bool found;
@@ -1237,10 +1277,9 @@ static bool gb_cm_merged_subkey_at(const struct gb_cm_key *k, u32 index, WCHAR *
 	if (!w)
 		return false;
 	w->k = k;
-	w->scratch = scratch;
 	w->name = name;
 	w->want = index;
-	w->have_added = gb_cm_next_added(k, &w->pos, w->added, &w->added_chars, scratch);
+	w->have_added = gb_cm_next_added(k, &w->pos, w->added, &w->added_chars);
 	if (k->cell != GB_HCELL_NIL)
 		gb_hive_walk_subkeys(k->hive, k->cell, gb_cm_visit_merge, w);
 	while (!w->found && w->have_added)
@@ -1251,56 +1290,10 @@ static bool gb_cm_merged_subkey_at(const struct gb_cm_key *k, u32 index, WCHAR *
 	return found;
 }
 
-/*
- * Subkey `index` of a key: hive subkeys and added keys as one list sorted by
- * name, as NT keeps it. SAM relies on that order to find its first account.
- * `scratch` holds GB_CM_MAX_PATH characters. Without the new keys of a transaction.
- */
-static bool gb_cm_common_subkey_at(const struct gb_cm_key *k, u32 index, WCHAR *name,
-				size_t *chars, WCHAR *scratch)
-{
-	u32 i, seen, n;
-	bool found;
+/* Without the new ones of a transaction. `name` holds GB_CM_MAX_NAME characters */
+static bool gb_cm_top_subkey_at(const struct gb_cm_key *k, u32 index, WCHAR *name, size_t *chars);
 
-	if (!k->hive) {
-		u32 virt = gb_cm_virtual_child_count(k), j;
-		WCHAR other[GB_CM_MAX_NAME];
-		size_t on;
-
-		if (index < virt)
-			return gb_cm_virtual_child(k, index, name, chars);
-		seen = virt;
-		for (i = 0; gb_cmo_child_at(k->layer, k->path, k->chars, i, name, chars); i++) {
-			bool dup = false;
-
-			/* the overlay indexes mounts too when it holds keys below them */
-			for (j = 0; j < virt && !dup; j++)
-				dup = gb_cm_virtual_child(k, j, other, &on) &&
-				      gb_eq_ci(other, on, name, *chars);
-			if (!dup && seen++ == index)
-				return true;
-		}
-		return false;
-	}
-	if (gb_cmo_children_masked(k->layer, k->path, k->chars))
-		return gb_cm_merged_subkey_at(k, index, name, chars, scratch);
-	/* Added key number `seen` sits after the hive keys that sort before it */
-	n = k->cell != GB_HCELL_NIL ? gb_hive_subkey_count(k->hive, k->cell) : 0;
-	for (i = 0, seen = 0; gb_cm_next_added(k, &i, name, chars, scratch); seen++) {
-		u32 at = seen + gb_cm_hive_rank(k, n, name, *chars, scratch);
-
-		if (at == index)
-			return true;
-		if (at > index)
-			break;
-	}
-	gb_cm_hive_children(k, index - seen, name, chars, NULL, scratch, &found);
-	return found;
-}
-
-/* `name` holds GB_CM_MAX_NAME characters */
-static u32 gb_cm_common_subkey_count(const struct gb_cm_key *k, u32 *max_name, WCHAR *name,
-				     WCHAR *scratch)
+static u32 gb_cm_common_subkey_count(const struct gb_cm_key *k, u32 *max_name, WCHAR *name)
 {
 	size_t chars;
 	u32 n = 0, i = 0;
@@ -1308,82 +1301,208 @@ static u32 gb_cm_common_subkey_count(const struct gb_cm_key *k, u32 *max_name, W
 
 	*max_name = 0;
 	if (!k->hive) {
-		while (gb_cm_common_subkey_at(k, n, name, &chars, scratch)) {
+		while (gb_cm_top_subkey_at(k, n, name, &chars)) {
 			*max_name = max_t(u32, *max_name, (u32)(chars * sizeof(WCHAR)));
 			n++;
 		}
 		return n;
 	}
 	/* One pass over the hive's subkeys, then the keys only the overlay has */
-	n = gb_cm_hive_children(k, U32_MAX, name, &chars, max_name, scratch, &found);
-	while (gb_cm_next_added(k, &i, name, &chars, scratch)) {
+	n = gb_cm_hive_children(k, U32_MAX, name, &chars, max_name, &found);
+	while (gb_cm_next_added(k, &i, name, &chars)) {
 		*max_name = max_t(u32, *max_name, (u32)(chars * sizeof(WCHAR)));
 		n++;
 	}
 	return n;
 }
 
-/* The new subkeys of a transaction come after the others, in the order of their names (measured). */
+/* What the overlay asks to make one list of the hive's subkeys and the added ones (gb_cmo_merge_fns) */
+static bool gb_cm_place_is_hidden(void *ctx, u32 place)
+{
+	const struct gb_cm_key *k = ctx;
+	const u32 sub = gb_hive_subkey_at(k->hive, k->cell, place);
+	WCHAR name[GB_CM_MAX_NAME];
+
+	return sub == GB_HCELL_NIL ||
+	       !gb_cm_hive_child_visible(k, name, gb_hive_key_name(k->hive, sub, name, GB_CM_MAX_NAME));
+}
+
+static bool gb_cm_name_is_in_hive(void *ctx, const WCHAR *name, size_t chars)
+{
+	return gb_cm_hive_has_child(ctx, name, chars);
+}
+
+static u32 gb_cm_rank_in_hive(void *ctx, const WCHAR *name, size_t chars)
+{
+	const struct gb_cm_key *k = ctx;
+
+	return k->cell == GB_HCELL_NIL ? 0 : gb_cm_hive_rank(k, gb_hive_subkey_count(k->hive, k->cell), name, chars);
+}
+
+static const struct gb_cmo_merge_fns gb_cm_merge_fns = {
+	.is_hidden = gb_cm_place_is_hidden,
+	.is_in_hive = gb_cm_name_is_in_hive,
+	.rank = gb_cm_rank_in_hive,
+};
+
+/* As gb_cm_subkey_at, for the keys above the hives. The overlay indexes mounts too when it holds keys below them. */
+static bool gb_cm_top_subkey_at(const struct gb_cm_key *k, u32 index, WCHAR *name, size_t *chars)
+{
+	const u32 virt = gb_cm_virtual_child_count(k);
+	u32 i, j, seen = virt;
+
+	if (index < virt)
+		return gb_cm_virtual_child(k, index, name, chars);
+	for (i = 0; gb_cmo_child_at(k->layer, k->path, k->chars, i, name, chars); i++) {
+		WCHAR other[GB_CM_MAX_NAME];
+		bool dup = false;
+		size_t on;
+
+		for (j = 0; j < virt && !dup; j++)
+			dup = gb_cm_virtual_child(k, j, other, &on) && gb_eq_ci(other, on, name, *chars);
+		if (!dup && seen++ == index)
+			return true;
+	}
+	return false;
+}
+
+/* As gb_cm_subkey_at, in a transaction: it sees other keys. Its new ones come after the others, sorted by name (measured). */
+static bool gb_cm_tx_subkey_at(const struct gb_cm_key *k, u32 index, WCHAR *name, size_t *chars)
+{
+	u32 i = 0, max_name, n;
+	bool found = k->hive ? gb_cm_merged_subkey_at(k, index, name, chars) : gb_cm_top_subkey_at(k, index, name, chars);
+
+	if (found)
+		return true;
+	n = gb_cm_common_subkey_count(k, &max_name, name);
+	do
+		found = index >= n && gb_cm_next_pending(k, &i, name, chars);
+	while (found && n++ != index);
+	return found;
+}
+
+/*
+ * Subkey `index` of a key: hive subkeys and added keys as one list sorted by name, as NT keeps it. SAM relies on that order to
+ * find its first account. `name` holds GB_CM_MAX_NAME characters. `cell`: the hive's copy of it, or GB_HCELL_NIL
+ */
+static bool gb_cm_subkey_cell_at(const struct gb_cm_key *k, u32 index, WCHAR *name, size_t *chars, u32 *cell)
+{
+	const u32 n = k->cell != GB_HCELL_NIL ? gb_hive_subkey_count(k->hive, k->cell) : 0;
+	struct gb_cmo_subkey found;
+
+	*cell = GB_HCELL_NIL;
+	if (k->layer)
+		return gb_cm_tx_subkey_at(k, index, name, chars);
+	if (!k->hive)
+		return gb_cm_top_subkey_at(k, index, name, chars);
+	if (gb_cmo_subkey_at(k->path, k->chars, index, n, &gb_cm_merge_fns, (void *)k, &found))
+		return false;
+	if (found.name) {
+		memcpy(name, found.name, found.chars * sizeof(WCHAR));
+		*chars = found.chars;
+		return true;
+	}
+	*cell = gb_hive_subkey_at(k->hive, k->cell, found.place);
+	*chars = *cell == GB_HCELL_NIL ? 0 : gb_hive_key_name(k->hive, *cell, name, GB_CM_MAX_NAME);
+	return *chars;
+}
+
 static bool gb_cm_subkey_at(const struct gb_cm_key *k, u32 index, WCHAR *name, size_t *chars)
 {
-	WCHAR *scratch = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
-	bool found = scratch && gb_cm_common_subkey_at(k, index, name, chars, scratch);
-	u32 i = 0, max_name, n;
+	u32 cell;
 
-	if (scratch && !found && k->layer) {
-		n = gb_cm_common_subkey_count(k, &max_name, name, scratch);
-		do
-			found = index >= n && gb_cm_next_pending(k, &i, name, chars, scratch);
-		while (found && n++ != index);
-	}
-	kfree(scratch);
-	return found;
+	return gb_cm_subkey_cell_at(k, index, name, chars, &cell);
 }
 
 static u32 gb_cm_subkey_count(const struct gb_cm_key *k, u32 *max_name)
 {
-	WCHAR *scratch = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
+	struct gb_hive_key info = {};
 	WCHAR name[GB_CM_MAX_NAME];
 	size_t chars;
 	u32 n, i = 0;
 
-	*max_name = 0;
-	if (!scratch)
-		return 0;
-	n = gb_cm_common_subkey_count(k, max_name, name, scratch);
-	while (k->layer && gb_cm_next_pending(k, &i, name, &chars, scratch)) {
+	if (k->hive && !k->layer) {
+		if (k->cell != GB_HCELL_NIL && !gb_hive_key_info(k->hive, k->cell, &info))
+			return 0;
+		n = k->cell != GB_HCELL_NIL ? gb_hive_subkey_count(k->hive, k->cell) : 0;
+		if (gb_cmo_count_subkeys(k->path, k->chars, n, &gb_cm_merge_fns, (void *)k, &n, max_name))
+			return 0;
+		*max_name = max_t(u32, *max_name * sizeof(WCHAR), n ? info.max_name : 0);
+		return n;
+	}
+	n = gb_cm_common_subkey_count(k, max_name, name);
+	while (k->layer && gb_cm_next_pending(k, &i, name, &chars)) {
 		*max_name = max_t(u32, *max_name, (u32)(chars * sizeof(WCHAR)));
 		n++;
 	}
-	kfree(scratch);
 	return n;
+}
+
+/* The key's subkey `name`. `cell` is the hive's copy, if it has one that is not hidden. */
+static NTSTATUS gb_cm_go_down(const struct gb_cm_key *k, const WCHAR *name, size_t chars, u32 cell, struct gb_cm_key *sub)
+{
+	struct gb_cmo_look found;
+	u32 hash = 0;
+
+	if (k->chars + 1 + chars >= GB_CM_MAX_PATH)
+		return STATUS_NAME_TOO_LONG;
+	memcpy(sub->path, k->path, k->chars * sizeof(WCHAR));
+	sub->path[k->chars] = '\\';
+	memcpy(sub->path + k->chars + 1, name, chars * sizeof(WCHAR));
+	if (!k->hive || k->layer)
+		return gb_cm_resolve_opts(k->layer, sub->path, k->chars + 1 + chars, true, sub);
+	sub->tx = NULL;
+	sub->layer = NULL;
+	sub->chars = k->chars + 1 + chars;
+	sub->hive = k->hive;
+	sub->from = k->from;
+	sub->cell = cell;
+	gb_cmo_look(NULL, sub->path, 0, sub->chars, &hash, &found);
+	sub->is_volatile = found.is_volatile;
+	sub->is_link = found.is_link || (cell != GB_HCELL_NIL && gb_hive_key_is_link(k->hive, cell));
+	return STATUS_SUCCESS;
 }
 
 /* A value seen through the overlay */
 struct gb_cm_value {
-	WCHAR                name[GB_CM_MAX_NAME];
+	const WCHAR         *name;
 	size_t               name_chars;
+	WCHAR                own_name[GB_CM_MAX_NAME];
+	WCHAR               *long_name;     /* when that is too short */
 	u32                  type;
 	u32                  len;
 	const u8            *data;          /* overlay data, or NULL: read from the hive */
 	struct gb_hive_value hv;
 };
 
+static struct gb_cm_value *gb_cm_new_value(void)
+{
+	return kzalloc(sizeof(struct gb_cm_value), GFP_KERNEL);
+}
+
+static void gb_cm_free_value(struct gb_cm_value *v)
+{
+	if (v)
+		kvfree(v->long_name);
+	kfree(v);
+}
+
 static void gb_cm_value_from_hive(struct gb_cm_value *out, const struct gb_hive_value *hv)
 {
-	size_t i, n = hv->name_ascii ? hv->name_len : hv->name_len / 2u;
+	const size_t n = hv->name_ascii ? hv->name_len : hv->name_len / 2u;
+	WCHAR *to = out->own_name;
+	size_t i;
 
-	n = min_t(size_t, n, GB_CM_MAX_NAME);
-	for (i = 0; i < n; i++) {
-		if (hv->name_ascii) {
-			out->name[i] = hv->name[i];
-		} else {
-			u16 w;
-
-			memcpy(&w, hv->name + 2 * i, 2);
-			out->name[i] = w;
-		}
-	}
+	kvfree(out->long_name);
+	out->long_name = NULL;
+	if (n > GB_CM_MAX_NAME) /* at most 32 KB */
+		to = out->long_name = kvmalloc_array(n, sizeof(WCHAR), GFP_KERNEL | __GFP_NOFAIL);
+	if (hv->name_ascii)
+		for (i = 0; i < n; i++)
+			to[i] = hv->name[i];
+	else
+		memcpy(to, hv->name, n * sizeof(WCHAR));
+	out->name = to;
 	out->name_chars = n;
 	out->type = hv->type;
 	out->len = hv->data_len;
@@ -1391,10 +1510,11 @@ static void gb_cm_value_from_hive(struct gb_cm_value *out, const struct gb_hive_
 	out->hv = *hv;
 }
 
+/* The name stays where it is, as long as the registry is locked. */
 static void gb_cm_value_from_overlay(struct gb_cm_value *out, const struct gb_cmo_value_ref *r)
 {
-	out->name_chars = min_t(size_t, r->name_chars, GB_CM_MAX_NAME);
-	memcpy(out->name, r->name, out->name_chars * sizeof(WCHAR));
+	out->name = r->name;
+	out->name_chars = r->name_chars;
 	out->type = r->type;
 	out->len = r->len;
 	out->data = r->data;
@@ -1403,15 +1523,16 @@ static void gb_cm_value_from_overlay(struct gb_cm_value *out, const struct gb_cm
 static u32 gb_cm_value_data(const struct gb_cm_key *k, const struct gb_cm_value *v, u8 *dst,
 			    u32 cap)
 {
-	u32 n = min(cap, v->len);
+	u32 n = min(cap, v->len), got;
 
 	if (v->data) {
 		memcpy(dst, v->data, n);
 		return n;
 	}
-	if (!k->hive)
-		return 0;
-	return gb_hive_value_data(k->hive, &v->hv, dst, n);
+	got = k->hive ? gb_hive_value_data(k->hive, &v->hv, dst, n) : 0;
+	if (got < n) /* a damaged hive */
+		memset(dst + got, 0, n - got);
+	return n;
 }
 
 static bool gb_cm_find_value(const struct gb_cm_key *k, const WCHAR *name, size_t n,
@@ -1436,38 +1557,64 @@ static bool gb_cm_find_value(const struct gb_cm_key *k, const WCHAR *name, size_
 	return true;
 }
 
-/* Value `index`: the overlay's values, then the hive's the overlay does not override. */
+static bool gb_cm_value_is(const struct gb_cm_key *k, const struct gb_cm_value *v, u32 type, const u8 *data, u32 len)
+{
+	u8 *now;
+	bool same;
+
+	if (v->type != type || v->len != len)
+		return false;
+	if (!len || v->data)
+		return !len || !memcmp(v->data, data, len);
+	now = kvmalloc(len, GFP_KERNEL);
+	same = now && gb_cm_value_data(k, v, now, len) == len && !memcmp(now, data, len);
+	kvfree(now);
+	return same;
+}
+
+/* What the overlay asks to make one list of the hive's values and the changes (gb_cmo_hive_value_fn) */
+struct gb_cm_hive_values {
+	const struct gb_cm_key *k;
+	struct gb_cm_value     *room;
+};
+
+static const WCHAR *gb_cm_hive_value(void *ctx, u32 place, size_t *chars, u32 *len)
+{
+	const struct gb_cm_hive_values *c = ctx;
+	struct gb_hive_value hv;
+
+	if (!gb_hive_value_at(c->k->hive, c->k->cell, place, &hv))
+		return NULL;
+	gb_cm_value_from_hive(c->room, &hv);
+	*chars = c->room->name_chars;
+	*len = c->room->len;
+	return c->room->name;
+}
+
+static u32 gb_cm_values_in_hive(const struct gb_cm_key *k)
+{
+	struct gb_hive_key info;
+
+	return k->hive && k->cell != GB_HCELL_NIL && gb_hive_key_info(k->hive, k->cell, &info) ? info.values : 0;
+}
+
 static bool gb_cm_value_at(const struct gb_cm_key *k, u32 index, struct gb_cm_value *out)
 {
+	struct gb_cm_hive_values ctx = { k, out };
 	struct gb_cmo_value_ref r;
 	struct gb_hive_value hv;
-	u32 own, i, seen;
+	u32 place;
 
-	/* The overlay leaves the key's values alone: the hive's list is the answer, by index */
-	if (!gb_cmo_value_entries(k->layer, k->path, k->chars)) {
-		if (!k->hive || k->cell == GB_HCELL_NIL ||
-		    !gb_hive_value_at(k->hive, k->cell, index, &hv))
-			return false;
-		gb_cm_value_from_hive(out, &hv);
-		return true;
-	}
-	own = gb_cmo_value_count(k->layer, k->path, k->chars);
-	seen = own;
-	if (index < own && gb_cmo_value_at(k->layer, k->path, k->chars, index, &r)) {
+	if (gb_cmo_value_at(k->layer, k->path, k->chars, index, gb_cm_values_in_hive(k), gb_cm_hive_value, &ctx, &r, &place))
+		return false;
+	if (r.name) {
 		gb_cm_value_from_overlay(out, &r);
 		return true;
 	}
-	if (!k->hive || k->cell == GB_HCELL_NIL)
+	if (!gb_hive_value_at(k->hive, k->cell, place, &hv))
 		return false;
-	for (i = 0; gb_hive_value_at(k->hive, k->cell, i, &hv); i++) {
-		gb_cm_value_from_hive(out, &hv);
-		if (gb_cmo_get_value(k->layer, k->path, k->chars, out->name, out->name_chars,
-				     &r) != GB_CMO_ABSENT)
-			continue;
-		if (seen++ == index)
-			return true;
-	}
-	return false;
+	gb_cm_value_from_hive(out, &hv);
+	return true;
 }
 
 /* ---- Information records ---- */
@@ -1510,12 +1657,12 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 				 u32 *needed)
 {
 	struct gb_hive_key info = { 0 };
-	struct gb_cm_value *v;
 	const WCHAR *leaf;
 	const u8 *class_bytes;
 	u16 class_len;
-	u32 hdr, size, nb, max_name, values = 0, max_vname = 0, max_vdata = 0;
+	u32 hdr, size, nb, max_name;
 	size_t leaf_chars;
+	NTSTATUS st;
 
 	if (k->cell != GB_HCELL_NIL && !gb_hive_key_info(k->hive, k->cell, &info))
 		return STATUS_INTERNAL_ERROR;
@@ -1527,20 +1674,22 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 		info.subkeys = gb_cm_subkey_count(k, &max_name);
 		info.max_name = max_name;
 	}
+	/* The hive's record has the numbers, too, unless values were changed since. */
 	if (klass == GB_KEY_FULL || klass == GB_KEY_CACHED) {
-		v = kmalloc(sizeof(*v), GFP_KERNEL);
-		if (!v)
-			return STATUS_INSUFFICIENT_RESOURCES;
-		while (gb_cm_value_at(k, values, v)) {
-			max_vname = max_t(u32, max_vname, (u32)(v->name_chars * sizeof(WCHAR)));
-			max_vdata = max(max_vdata, v->len);
-			values++;
+		struct gb_cm_hive_values ctx = { k, gb_cm_new_value() };
+		struct gb_cmo_values values;
+
+		st = ctx.room ? gb_cmo_count_values(k->layer, k->path, k->chars, gb_cm_values_in_hive(k), gb_cm_hive_value, &ctx, &values) :
+				STATUS_INSUFFICIENT_RESOURCES;
+		gb_cm_free_value(ctx.room);
+		if (st)
+			return st;
+		info.values = values.count;
+		if (values.is_changed) {
+			info.max_value_name = values.max_name * sizeof(WCHAR);
+			info.max_value_data = values.max_data;
 		}
-		kfree(v);
 	}
-	info.values = values;
-	info.max_value_name = max_vname;
-	info.max_value_data = max_vdata;
 	leaf = gb_cm_leaf(k, &leaf_chars);
 	nb = (u32)(leaf_chars * sizeof(WCHAR));
 
@@ -1685,60 +1834,62 @@ static NTSTATUS gb_cm_value_record(const struct gb_cm_key *k, const struct gb_cm
 
 /* ---- Operations (kernel pointers) ---- */
 
+/* What a handle has to be good for (KEY_*) */
+#define GB_KEY_QUERY_VALUE 0x01U
+#define GB_KEY_SET_VALUE   0x02U
+#define GB_KEY_ENUMERATE   0x08U
+#define GB_KEY_NOTIFY      0x10U
+#define GB_KEY_DELETE      0x00010000U
+
+/* Somebody who waits for a change of a key */
 struct gb_cm_watch {
-	struct list_head   node;
-	struct gb_cm_key  *key_obj;
-	const struct gb_tx *tx;    /* the key's, which stays while the key does */
-	u32                filter;
-	bool               watch_tree;
-	bool               sync_wait;
-	bool               active;
-	struct completion *sync_done;
-	NTSTATUS          *sync_status;
-	PVOID              ev_obj;
-	u64                iosb_ptr;
-	struct mm_struct  *wait_mm;
-	struct task_struct *wait_task;
+	struct list_head   node;    /* in the key's watches, under gb_cm_watch_lock */
+	struct completion *over;    /* a caller that waits here; else the rest: */
+	struct mm_struct  *mm;
+	PETHREAD           thread;
+	PVOID              event;
+	u64                iosb, apc_routine, apc_context;
 };
 
 /* A session has thousands of these, so there is no limit besides the memory of who asks. */
 static DEFINE_SPINLOCK(gb_cm_watch_lock);
-static LIST_HEAD(gb_cm_watches);
 static bool gb_cm_stopping;
 
-/* `tx`: the transaction that made the change; until its commit only its own watches see it. */
+/* Dispatches outside the registry lock, always on the committed path. */
 static void gb_cm_notify_watches(const struct gb_tx *tx, const WCHAR *path, size_t chars,
 				 u32 event_bits);
 
-/* Runs `fn` on the current state of the key behind a handle. */
-static NTSTATUS gb_cm_with_key_notify(HANDLE h, bool write, u32 notify_bits,
-				      NTSTATUS (*fn)(struct gb_cm_key *cur, void *ctx), void *ctx)
+/* `changes`: what to tell those who watch, GB_REG_NOTIFY_*. `fn` can still say that nothing changed. NULL: it only reads. */
+static NTSTATUS gb_cm_change_key(HANDLE h, ACCESS_MASK access, const u32 *changes,
+				 NTSTATUS (*fn)(struct gb_cm_key *cur, void *ctx), void *ctx)
 {
-	struct gb_cm_key *cur, *k;
+	const bool write = changes;
+	struct gb_cm_key *cur = NULL, *k;
 	PVOID obj;
-	NTSTATUS st = gb_ob_reference_by_handle(h, gb_cm_key_type, &obj, NULL);
+	NTSTATUS st = gb_ob_is_kernel_handle(h) ? gb_ob_reference_by_handle(h, gb_cm_key_type, &obj, NULL) :
+						  gb_ob_reference_user_granted(h, gb_cm_key_type, access, &obj);
 
 	if (st)
 		return st;
 	k = obj;
-	cur = kmalloc(sizeof(*cur), GFP_KERNEL);
-	if (!cur) {
-		gb_ob_dereference(obj);
-		return STATUS_INSUFFICIENT_RESOURCES;
-	}
 	if (write)
 		down_write(&gb_cm_lock);
 	else
 		down_read(&gb_cm_lock);
-	st = gb_cm_resolve_object(k, k->is_link, cur);
-	if (!st)
-		st = fn(cur, ctx);
+	if (!write && gb_cm_is_known(k)) {
+		st = fn(k, ctx); /* reading changes nothing in it */
+	} else {
+		cur = gb_cm_scratch();
+		st = cur ? gb_cm_resolve_object(k, k->is_link, cur) : STATUS_INSUFFICIENT_RESOURCES;
+		if (!st)
+			st = fn(cur, ctx);
+	}
 	if (write)
 		up_write(&gb_cm_lock);
 	else
 		up_read(&gb_cm_lock);
-	if (write && NT_SUCCESS(st) && notify_bits)
-		gb_cm_notify_watches(k->tx, cur->path, cur->chars, notify_bits);
+	if (write && NT_SUCCESS(st) && *changes)
+		gb_cm_notify_watches(k->tx, cur->path, cur->chars, *changes);
 	kfree(cur);
 	gb_ob_dereference(obj);
 	if (write)
@@ -1746,10 +1897,10 @@ static NTSTATUS gb_cm_with_key_notify(HANDLE h, bool write, u32 notify_bits,
 	return st;
 }
 
-static NTSTATUS gb_cm_with_key(HANDLE h, bool write,
+static NTSTATUS gb_cm_with_key(HANDLE h, ACCESS_MASK access,
 			       NTSTATUS (*fn)(struct gb_cm_key *cur, void *ctx), void *ctx)
 {
-	return gb_cm_with_key_notify(h, write, 0, fn, ctx);
+	return gb_cm_change_key(h, access, NULL, fn, ctx);
 }
 
 /*
@@ -1781,153 +1932,107 @@ static ACCESS_MASK gb_cm_map_key_access(ACCESS_MASK desired)
 	return m ? m : 0x00020019U;
 }
 
-static void gb_cm_trace_audio_path(const WCHAR *path, size_t chars, const char *op,
-				   const WCHAR *val, size_t val_chars, u32 desired, NTSTATUS st)
+static void gb_cm_free_watch(struct gb_cm_watch *w)
 {
-	static atomic_t audio_reg_logs = ATOMIC_INIT(0);
-	char abuf[256];
-	size_t i, lim;
-
-	if (!path || !chars || (current->flags & PF_KTHREAD))
-		return;
-	lim = min_t(size_t, chars, sizeof(abuf) - 1);
-	for (i = 0; i < lim; i++)
-		abuf[i] = path[i] < 0x80U ? (char)tolower((unsigned char)path[i]) : '?';
-	abuf[lim] = '\0';
-	if (!strstr(abuf, "mmdevices\\audio") && !strstr(abuf, "deviceinstall") &&
-	    !strstr(abuf, "\\rpc\\") && !strstr(abuf, "ubpm"))
-		return;
-	if (atomic_inc_return(&audio_reg_logs) > 600)
-		return;
-	if (val) {
-		char vbuf[96];
-		size_t vlim = min_t(size_t, val_chars, sizeof(vbuf) - 1);
-
-		for (i = 0; i < vlim; i++)
-			vbuf[i] = val[i] < 0x80U ? (char)val[i] : '?';
-		vbuf[vlim] = '\0';
-		pr_info("glassbone[cm-audio]: pid=%d op=%s path='%s' val='%s' st=0x%08x\n",
-			current->tgid, op, abuf, vbuf, (u32)st);
-	} else {
-		pr_info("glassbone[cm-audio]: pid=%d op=%s path='%s' desired=0x%x st=0x%08x\n",
-			current->tgid, op, abuf, desired, (u32)st);
-	}
-}
-
-static void gb_cm_complete_watch(struct gb_cm_watch *w, NTSTATUS st)
-{
-	struct {
-		u64 status;
-		u64 information;
-	} iosb;
-
-	if (w->iosb_ptr) {
-		iosb.status = (u64)(u32)st;
-		iosb.information = 0;
-		if (w->wait_mm && current->mm == w->wait_mm) {
-			if (copy_to_user(u64_to_user_ptr(w->iosb_ptr), &iosb, sizeof(iosb))) {
-				/* User buffer unmapped; still signal event below */
-			}
-		} else if (w->wait_task) {
-			access_process_vm(w->wait_task, (unsigned long)w->iosb_ptr,
-					  &iosb, sizeof(iosb), FOLL_WRITE);
-		}
-	}
-	if (w->ev_obj) {
-		gb_ke_signal_object((DISPATCHER_HEADER *)w->ev_obj);
-		gb_ob_dereference(w->ev_obj);
-		w->ev_obj = NULL;
-	}
-	if (w->wait_task) {
-		put_task_struct(w->wait_task);
-		w->wait_task = NULL;
-	}
-	if (w->sync_done) {
-		if (w->sync_status)
-			*w->sync_status = st;
-		complete(w->sync_done);
-		return;
-	}
+	if (w->event)
+		gb_ob_dereference(w->event);
+	if (w->thread)
+		gb_ps_dereference(w->thread);
+	if (w->mm)
+		mmdrop(w->mm);
 	kfree(w);
 }
 
-/* Under gb_cm_path_lock: a watch follows its key when that is renamed. */
-static bool gb_cm_watch_matches(const struct gb_cm_watch *w, const WCHAR *path, size_t chars,
-				u32 event_bits)
+/* The wait is over. The caller has taken it out of its list. */
+static void gb_cm_end_watch(struct gb_cm_watch *w, NTSTATUS st)
 {
-	const struct gb_cm_key *k = w->key_obj;
-
-	if (!(w->filter & event_bits))
-		return false;
-	if (w->watch_tree)
-		return gb_prefix_ci(path, chars, k->path, k->chars);
-	if (gb_eq_ci(path, chars, k->path, k->chars))
-		return true;
-	if (event_bits & GB_REG_NOTIFY_CHANGE_NAME) {
-		size_t pn = chars;
-
-		while (pn > 0 && path[pn - 1] != '\\')
-			pn--;
-		if (pn > 1 && gb_eq_ci(path, pn - 1, k->path, k->chars))
-			return true;
+	if (w->over) {
+		complete(w->over);
+		return;
 	}
-	return false;
+	(void)gb_iosb_put_in(w->mm, w->iosb, st, 0);
+	if (w->event)
+		gb_ke_signal_object((DISPATCHER_HEADER *)w->event);
+	if (w->apc_routine)
+		gb_ke_queue_user_apc(w->thread, w->apc_routine, w->apc_context, gb_iosb_address(w->iosb), 0, false);
+	gb_cm_free_watch(w);
 }
 
+static void gb_cm_end_watches(struct list_head *ended, NTSTATUS st)
+{
+	struct gb_cm_watch *w, *tmp;
+
+	list_for_each_entry_safe(w, tmp, ended, node) {
+		list_del_init(&w->node);
+		gb_cm_end_watch(w, st);
+	}
+}
+
+/*
+ * A key has changed. Only the objects of this key and of those above it can want to know, and these are found by their paths.
+ * Who has asked once hears of every change: when nobody waits right now, the next request is answered at once.
+ */
 static void gb_cm_notify_watches(const struct gb_tx *tx, const WCHAR *path, size_t chars,
 				 u32 event_bits)
 {
-	struct gb_cm_watch *w, *tmp;
-	LIST_HEAD(fired);
+	size_t parent = chars, end, from = 0;
+	struct gb_cm_key *k;
+	LIST_HEAD(ended);
 	unsigned long flags;
+	u32 hash = 0;
 
 	if (!path || !chars || !event_bits)
 		return;
+	while (parent > 0 && path[parent - 1] != '\\')
+		parent--;
+	parent = parent ? parent - 1 : 0;
 	spin_lock_irqsave(&gb_cm_watch_lock, flags);
 	spin_lock(&gb_cm_path_lock);
-	list_for_each_entry_safe(w, tmp, &gb_cm_watches, node) {
-		if ((!tx || w->tx == tx) && gb_cm_watch_matches(w, path, chars, event_bits)) {
-			w->active = false;
-			list_move_tail(&w->node, &fired);
+	for (end = 1; end <= chars; end++) {
+		if (end < chars && path[end] != '\\')
+			continue;
+		hash = gb_cmo_path_hash(path + from, end - from, hash);
+		from = end;
+		hash_for_each_possible(gb_cm_objects, k, by_path, hash) {
+			if (!(k->watch_filter & event_bits) || (tx && k->tx != tx) || !gb_eq_ci(k->path, k->chars, path, end))
+				continue;
+			if (!k->watch_tree && end != chars && !(end == parent && (event_bits & GB_REG_NOTIFY_CHANGE_NAME)))
+				continue;
+			k->changed = list_empty(&k->watches);
+			list_splice_tail_init(&k->watches, &ended);
 		}
 	}
 	spin_unlock(&gb_cm_path_lock);
 	spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
-
-	list_for_each_entry_safe(w, tmp, &fired, node) {
-		list_del_init(&w->node);
-		gb_cm_complete_watch(w, STATUS_SUCCESS);
-	}
+	gb_cm_end_watches(&ended, STATUS_NOTIFY_ENUM_DIR);
 }
 
+/* The key's last handle is closed, or, without one, everything ends. */
 static void gb_cm_cancel_watches_for_key(struct gb_cm_key *key_obj)
 {
-	struct gb_cm_watch *w, *tmp;
-	LIST_HEAD(dead);
+	struct gb_cm_key *k;
+	LIST_HEAD(ended);
 	unsigned long flags;
 
 	spin_lock_irqsave(&gb_cm_watch_lock, flags);
-	list_for_each_entry_safe(w, tmp, &gb_cm_watches, node) {
-		if (!key_obj || w->key_obj == key_obj) {
-			w->active = false;
-			list_move_tail(&w->node, &dead);
-		}
+	if (key_obj) {
+		key_obj->watch_filter = 0;
+		list_splice_tail_init(&key_obj->watches, &ended);
+	} else {
+		spin_lock(&gb_cm_path_lock);
+		list_for_each_entry(k, &gb_cm_key_objects, objects)
+			list_splice_tail_init(&k->watches, &ended);
+		spin_unlock(&gb_cm_path_lock);
 	}
 	spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
-
-	list_for_each_entry_safe(w, tmp, &dead, node) {
-		list_del_init(&w->node);
-		gb_cm_complete_watch(w, STATUS_NOTIFY_CLEANUP);
-	}
+	gb_cm_end_watches(&ended, STATUS_NOTIFY_CLEANUP);
 }
 
 static void gb_cm_key_close_proc(PEPROCESS process, PVOID object, ULONG handle_count)
 {
-	struct gb_cm_key *key = object;
-
 	(void)process;
-	if (key && handle_count <= 1U && READ_ONCE(key->watched))
-		gb_cm_cancel_watches_for_key(key);
+	if (object && handle_count <= 1U)
+		gb_cm_cancel_watches_for_key(object);
 }
 
 /* Runs without gb_cm_lock: the last key of an app hive unloads it. */
@@ -1936,11 +2041,12 @@ static void gb_cm_key_delete_proc(PVOID object)
 	struct gb_cm_key *key = object;
 	unsigned long flags;
 
-	if (READ_ONCE(key->watched)) /* one that began while the last handle was closed */
-		gb_cm_cancel_watches_for_key(key);
+	gb_cm_cancel_watches_for_key(key); /* one that began while the last handle was closed */
 	spin_lock_irqsave(&gb_cm_path_lock, flags);
 	list_del(&key->objects);
+	hash_del(&key->by_path);
 	spin_unlock_irqrestore(&gb_cm_path_lock, flags);
+	kfree(key->path);
 	gb_cm_loaded_release(key->from);
 	if (key->tx)
 		gb_ob_dereference(key->tx);
@@ -1977,7 +2083,7 @@ static const u8 *gb_cm_key_sd(const struct gb_cm_key *k, u32 *len)
 
 	if (sd || !k->hive)
 		return sd;
-	up = kmalloc(sizeof(*up), GFP_KERNEL);
+	up = gb_cm_scratch();
 	while (up && !sd) {
 		while (n && k->path[n - 1] != '\\')
 			n--;
@@ -1996,8 +2102,7 @@ bool gb_cm_is_key_object(PVOID object)
 
 NTSTATUS gb_cm_load_security(PVOID object, u8 **out, u32 *out_len)
 {
-	const struct gb_cm_key *key = object;
-	struct gb_cm_key *cur = kzalloc(sizeof(*cur), GFP_KERNEL);
+	struct gb_cm_key *key = object, *cur = gb_cm_scratch();
 	const u8 *sd = NULL;
 	NTSTATUS st;
 	u32 len = 0;
@@ -2023,8 +2128,7 @@ NTSTATUS gb_cm_load_security(PVOID object, u8 **out, u32 *out_len)
 
 NTSTATUS gb_cm_store_security(PVOID object, const u8 *sd, u32 len)
 {
-	const struct gb_cm_key *key = object;
-	struct gb_cm_key *cur = kzalloc(sizeof(*cur), GFP_KERNEL);
+	struct gb_cm_key *key = object, *cur = gb_cm_scratch();
 	NTSTATUS st;
 
 	if (!cur)
@@ -2103,7 +2207,7 @@ static NTSTATUS gb_cm_open_any_key(HANDLE root, const WCHAR *name, size_t chars,
 				   PHANDLE out)
 {
 	struct gb_cmo_layer *layer;
-	struct gb_cm_key *key = kzalloc(sizeof(*key), GFP_KERNEL);
+	struct gb_cm_key *key = gb_cm_scratch();
 	PVOID obj = NULL;
 	size_t n = 0;
 	NTSTATUS st;
@@ -2123,9 +2227,6 @@ static NTSTATUS gb_cm_open_any_key(HANDLE root, const WCHAR *name, size_t chars,
 	if (!st)
 		st = gb_cm_new_key_object(key, tx, &obj);
 	up_read(&gb_cm_lock);
-	if (unlikely(gb_trace_session) && !(attributes & GB_OBJ_KERNEL_HANDLE))
-		gb_cm_trace_audio_path(key->path, key->chars ? key->chars : n, "open",
-				       NULL, 0, (u32)desired_access, st);
 	kfree(key);
 	if (tx)
 		gb_ob_dereference(tx);
@@ -2160,8 +2261,7 @@ static NTSTATUS gb_cm_create_key_access(HANDLE root, const WCHAR *name, size_t c
 					const struct gb_se_creator *creator)
 {
 	struct gb_cmo_layer *layer;
-	struct gb_cm_key *key = kzalloc(sizeof(*key), GFP_KERNEL);
-	struct gb_cm_key *parent = kmalloc(sizeof(*parent), GFP_KERNEL);
+	struct gb_cm_key *key = gb_cm_scratch(), *parent = gb_cm_scratch();
 	const bool with_sd = gb_se_creator_has_sd(creator);
 	PVOID obj = NULL;
 	size_t n, pn;
@@ -2216,6 +2316,8 @@ static NTSTATUS gb_cm_create_key_access(HANDLE root, const WCHAR *name, size_t c
 								open_link || is_link, key);
 				if (!st)
 					st = gb_cm_new_key_security(key, parent, creator);
+				if (is_link)
+					gb_cm_forget_places();
 				if (!st) {
 					created_new = true;
 					if (disposition)
@@ -2231,9 +2333,6 @@ static NTSTATUS gb_cm_create_key_access(HANDLE root, const WCHAR *name, size_t c
 	if (created_new && !st)
 		gb_cm_notify_watches(tx, key->path, key->chars, GB_REG_NOTIFY_CHANGE_NAME);
 	st = gb_cm_service_status(st);
-	if (unlikely(gb_trace_session) && !(attributes & GB_OBJ_KERNEL_HANDLE))
-		gb_cm_trace_audio_path(key->path, key->chars ? key->chars : n, "create",
-				       NULL, 0, (u32)desired_access, st);
 	if (tx)
 		gb_ob_dereference(tx);
 	if (!st)
@@ -2268,7 +2367,7 @@ struct gb_cm_op {
 	u32          type;
 	const u8    *data;
 	u32          len;
-	bool         is_kernel_h;
+	u32          changes; /* GB_REG_NOTIFY_* */
 };
 
 static NTSTATUS gb_cm_do_query_key(struct gb_cm_key *k, void *p)
@@ -2282,27 +2381,23 @@ NTSTATUS gb_cm_query_key(HANDLE h, u32 klass, u8 *buf, u32 cap, u32 *needed)
 {
 	struct gb_cm_op c = { .klass = klass, .buf = buf, .cap = cap, .needed = needed };
 
-	return gb_cm_with_key(h, false, gb_cm_do_query_key, &c);
+	/* The name is for everybody who has the key open (as on Windows). */
+	return gb_cm_with_key(h, klass == GB_KEY_NAME || klass == GB_KEY_HANDLE_TAGS ? 0 : GB_KEY_QUERY_VALUE, gb_cm_do_query_key, &c);
 }
 
 static NTSTATUS gb_cm_do_enumerate_key(struct gb_cm_key *k, void *p)
 {
 	struct gb_cm_op *c = p;
-	struct gb_cm_key *sub = kmalloc(sizeof(*sub), GFP_KERNEL);
+	struct gb_cm_key *sub = gb_cm_scratch();
 	WCHAR name[GB_CM_MAX_NAME];
+	NTSTATUS st = STATUS_NO_MORE_ENTRIES;
 	size_t n;
-	NTSTATUS st;
+	u32 cell;
 
 	if (!sub)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	if (!gb_cm_subkey_at(k, c->index, name, &n) || k->chars + 1 + n >= GB_CM_MAX_PATH) {
-		kfree(sub);
-		return STATUS_NO_MORE_ENTRIES;
-	}
-	memcpy(sub->path, k->path, k->chars * sizeof(WCHAR));
-	sub->path[k->chars] = '\\';
-	memcpy(sub->path + k->chars + 1, name, n * sizeof(WCHAR));
-	st = gb_cm_resolve_opts(k->layer, sub->path, k->chars + 1 + n, true, sub);
+	if (gb_cm_subkey_cell_at(k, c->index, name, &n, &cell))
+		st = gb_cm_go_down(k, name, n, cell, sub);
 	if (!st)
 		st = gb_cm_key_record(sub, c->klass, c->buf, c->cap, c->needed);
 	kfree(sub);
@@ -2317,13 +2412,13 @@ NTSTATUS gb_cm_enumerate_key(HANDLE h, u32 index, u32 klass, u8 *buf, u32 cap, u
 	/* Windows NT NtEnumerateKey only supports Basic (0), Node (1), and Full (2). */
 	if (klass > GB_KEY_FULL)
 		return STATUS_INVALID_PARAMETER;
-	return gb_cm_with_key(h, false, gb_cm_do_enumerate_key, &c);
+	return gb_cm_with_key(h, GB_KEY_ENUMERATE, gb_cm_do_enumerate_key, &c);
 }
 
 static NTSTATUS gb_cm_do_query_value(struct gb_cm_key *k, void *p)
 {
 	struct gb_cm_op *c = p;
-	struct gb_cm_value *v = kmalloc(sizeof(*v), GFP_KERNEL);
+	struct gb_cm_value *v = gb_cm_new_value();
 	NTSTATUS st;
 
 	if (!v)
@@ -2332,9 +2427,7 @@ static NTSTATUS gb_cm_do_query_value(struct gb_cm_key *k, void *p)
 		st = STATUS_OBJECT_NAME_NOT_FOUND;
 	else
 		st = gb_cm_value_record(k, v, c->klass, c->buf, c->cap, c->needed);
-	if (unlikely(gb_trace_session) && !c->is_kernel_h)
-		gb_cm_trace_audio_path(k->path, k->chars, "qval", c->name, c->chars, 0, st);
-	kfree(v);
+	gb_cm_free_value(v);
 	return st;
 }
 
@@ -2342,16 +2435,15 @@ NTSTATUS gb_cm_query_value(HANDLE h, const WCHAR *name, size_t chars, u32 klass,
 			   u32 cap, u32 *needed)
 {
 	struct gb_cm_op c = { .klass = klass, .buf = buf, .cap = cap, .needed = needed,
-			      .name = name, .chars = chars,
-			      .is_kernel_h = gb_ob_is_kernel_handle(h) };
+			      .name = name, .chars = chars };
 
-	return gb_cm_with_key(h, false, gb_cm_do_query_value, &c);
+	return gb_cm_with_key(h, GB_KEY_QUERY_VALUE, gb_cm_do_query_value, &c);
 }
 
 static NTSTATUS gb_cm_do_enumerate_value(struct gb_cm_key *k, void *p)
 {
 	struct gb_cm_op *c = p;
-	struct gb_cm_value *v = kmalloc(sizeof(*v), GFP_KERNEL);
+	struct gb_cm_value *v = gb_cm_new_value();
 	NTSTATUS st;
 
 	if (!v)
@@ -2360,7 +2452,7 @@ static NTSTATUS gb_cm_do_enumerate_value(struct gb_cm_key *k, void *p)
 		st = STATUS_NO_MORE_ENTRIES;
 	else
 		st = gb_cm_value_record(k, v, c->klass, c->buf, c->cap, c->needed);
-	kfree(v);
+	gb_cm_free_value(v);
 	return st;
 }
 
@@ -2369,41 +2461,44 @@ NTSTATUS gb_cm_enumerate_value(HANDLE h, u32 index, u32 klass, u8 *buf, u32 cap,
 	struct gb_cm_op c = { .klass = klass, .buf = buf, .cap = cap, .needed = needed,
 			      .index = index };
 
-	return gb_cm_with_key(h, false, gb_cm_do_enumerate_value, &c);
+	return gb_cm_with_key(h, GB_KEY_QUERY_VALUE, gb_cm_do_enumerate_value, &c);
 }
 
 static NTSTATUS gb_cm_do_set_value(struct gb_cm_key *k, void *p)
 {
 	struct gb_cm_op *c = p;
+	struct gb_cm_value *v;
 	NTSTATUS st;
 
 	if (!k->hive && !gb_cmo_key_created(k->layer, k->path, k->chars))
-		st = STATUS_ACCESS_DENIED;
-	else
+		return STATUS_ACCESS_DENIED;
+	v = gb_cm_new_value();
+	if (!v)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_cmo_touch_key(k->layer, k->path, k->chars);
+	/* The same once more is a success and changes nothing: the key keeps its time, and nobody is told (measured on Windows 11). */
+	if (!st && gb_cm_find_value(k, c->name, c->chars, v) && gb_cm_value_is(k, v, c->type, c->data, c->len))
+		c->changes = 0;
+	else if (!st)
 		st = gb_cmo_set_value(k->layer, k->path, k->chars, c->name, c->chars, c->type,
 				      c->data, c->len, k->is_volatile);
-	if (unlikely(gb_trace_session) && !c->is_kernel_h) {
-		gb_cm_trace_audio_path(k->path, k->chars, "sval", c->name, c->chars,
-				       (c->len == sizeof(u32) && c->data) ?
-				       *(const u32 *)c->data : c->type, st);
-	}
+	gb_cm_free_value(v);
 	return st;
 }
 
 NTSTATUS gb_cm_set_value(HANDLE h, const WCHAR *name, size_t chars, u32 type, const u8 *data,
 			 u32 len)
 {
-	struct gb_cm_op c = { .name = name, .chars = chars, .type = type, .data = data,
-			      .len = len, .is_kernel_h = gb_ob_is_kernel_handle(h) };
+	struct gb_cm_op c = { .name = name, .chars = chars, .type = type, .data = data, .len = len,
+			      .changes = GB_REG_NOTIFY_CHANGE_LAST_SET };
 
-	return gb_cm_with_key_notify(h, true, GB_REG_NOTIFY_CHANGE_LAST_SET, gb_cm_do_set_value,
-				     &c);
+	return gb_cm_change_key(h, GB_KEY_SET_VALUE, &c.changes, gb_cm_do_set_value, &c);
 }
 
 static NTSTATUS gb_cm_do_delete_value(struct gb_cm_key *k, void *p)
 {
 	struct gb_cm_op *c = p;
-	struct gb_cm_value *v = kmalloc(sizeof(*v), GFP_KERNEL);
+	struct gb_cm_value *v = gb_cm_new_value();
 	NTSTATUS st;
 
 	if (!v)
@@ -2414,21 +2509,21 @@ static NTSTATUS gb_cm_do_delete_value(struct gb_cm_key *k, void *p)
 	if (!st)
 		st = gb_cmo_delete_value(k->layer, k->path, k->chars, c->name, c->chars,
 					 k->is_volatile);
-	kfree(v);
+	gb_cm_free_value(v);
 	return st;
 }
 
 NTSTATUS gb_cm_delete_value(HANDLE h, const WCHAR *name, size_t chars)
 {
-	struct gb_cm_op c = { .name = name, .chars = chars };
+	struct gb_cm_op c = { .name = name, .chars = chars, .changes = GB_REG_NOTIFY_CHANGE_LAST_SET };
 
-	return gb_cm_with_key_notify(h, true, GB_REG_NOTIFY_CHANGE_LAST_SET,
-				     gb_cm_do_delete_value, &c);
+	return gb_cm_change_key(h, GB_KEY_SET_VALUE, &c.changes, gb_cm_do_delete_value, &c);
 }
 
 static NTSTATUS gb_cm_do_delete_key(struct gb_cm_key *k, void *p)
 {
 	WCHAR name[GB_CM_MAX_NAME];
+	NTSTATUS st;
 	size_t n;
 
 	/* Hive roots and the keys above them stay */
@@ -2437,19 +2532,31 @@ static NTSTATUS gb_cm_do_delete_key(struct gb_cm_key *k, void *p)
 		return STATUS_ACCESS_DENIED;
 	if (gb_cm_subkey_at(k, 0, name, &n))
 		return STATUS_CANNOT_DELETE;
-	return gb_cmo_delete_key(k->layer, k->path, k->chars);
+	st = gb_cmo_delete_key(k->layer, k->path, k->chars);
+	if (!st)
+		gb_cm_kill_objects(k->path, k->chars, p, false);
+	return st;
 }
 
 NTSTATUS gb_cm_delete_key(HANDLE h)
 {
-	return gb_cm_with_key_notify(h, true, GB_REG_NOTIFY_CHANGE_NAME, gb_cm_do_delete_key,
-				     NULL);
+	static const u32 changes = GB_REG_NOTIFY_CHANGE_NAME;
+	struct gb_tx *tx = NULL;
+	NTSTATUS st;
+	PVOID obj;
+
+	if (!gb_ob_reference_by_handle(h, gb_cm_key_type, &obj, NULL)) {
+		tx = ((struct gb_cm_key *)obj)->tx; /* only compared */
+		gb_ob_dereference(obj);
+	}
+	st = gb_cm_change_key(h, GB_KEY_DELETE, &changes, gb_cm_do_delete_key, tx);
+	return st == STATUS_KEY_DELETED ? STATUS_SUCCESS : st; /* measured on Windows 11 */
 }
 
 /* ---- Renaming ---- */
 
 struct gb_cm_tree_walk {
-	struct gb_cm_key   key;
+	struct gb_cm_key  *key;
 	struct gb_cm_value value;
 	WCHAR              name[GB_CM_MAX_NAME];
 	WCHAR              copy[GB_CM_MAX_PATH]; /* path of the key's copy */
@@ -2475,13 +2582,13 @@ static void gb_cm_pop_name(const WCHAR *path, size_t *chars)
 
 static NTSTATUS gb_cm_walk_to(struct gb_cm_tree_walk *w, struct gb_cmo_layer *layer)
 {
-	return gb_cm_resolve_opts(layer, w->key.path, w->key.chars, true, &w->key);
+	return gb_cm_resolve_opts(layer, w->key->path, w->key->chars, true, w->key);
 }
 
 /* One key with its class, security and values */
 static NTSTATUS gb_cm_copy_key(struct gb_cm_tree_walk *w)
 {
-	const struct gb_cm_key *k = &w->key;
+	const struct gb_cm_key *k = w->key;
 	const struct gb_cm_value *v = &w->value;
 	u32 sd_len = 0;
 	u16 class_len;
@@ -2508,7 +2615,7 @@ static NTSTATUS gb_cm_copy_key(struct gb_cm_tree_walk *w)
 /* Copies w->key and everything below it to w->copy. */
 static NTSTATUS gb_cm_copy_tree(struct gb_cm_tree_walk *w)
 {
-	struct gb_cmo_layer *layer = w->key.layer;
+	struct gb_cmo_layer *layer = w->key->layer;
 	NTSTATUS st = gb_cm_copy_key(w);
 	u32 depth = 0;
 	size_t n;
@@ -2517,8 +2624,8 @@ static NTSTATUS gb_cm_copy_tree(struct gb_cm_tree_walk *w)
 	while (!st) {
 		struct gb_hive_key info = { 0 };
 
-		if (gb_cm_subkey_at(&w->key, w->next[depth]++, w->name, &n)) {
-			if (!gb_cm_push_name(w->key.path, &w->key.chars, w->name, n) ||
+		if (gb_cm_subkey_at(w->key, w->next[depth]++, w->name, &n)) {
+			if (!gb_cm_push_name(w->key->path, &w->key->chars, w->name, n) ||
 			    !gb_cm_push_name(w->copy, &w->copy_chars, w->name, n) ||
 			    ++depth >= ARRAY_SIZE(w->next))
 				return STATUS_NAME_TOO_LONG;
@@ -2528,13 +2635,13 @@ static NTSTATUS gb_cm_copy_tree(struct gb_cm_tree_walk *w)
 				st = gb_cm_copy_key(w);
 			continue;
 		}
-		if (w->key.cell != GB_HCELL_NIL)
-			gb_hive_key_info(w->key.hive, w->key.cell, &info);
+		if (w->key->cell != GB_HCELL_NIL)
+			gb_hive_key_info(w->key->hive, w->key->cell, &info);
 		gb_cmo_set_key_time(layer, w->copy, w->copy_chars,
-				    max(info.last_write, gb_cmo_key_time(layer, w->key.path, w->key.chars)));
+				    max(info.last_write, gb_cmo_key_time(layer, w->key->path, w->key->chars)));
 		if (!depth--)
 			break;
-		gb_cm_pop_name(w->key.path, &w->key.chars);
+		gb_cm_pop_name(w->key->path, &w->key->chars);
 		gb_cm_pop_name(w->copy, &w->copy_chars);
 		st = gb_cm_walk_to(w, layer);
 	}
@@ -2548,21 +2655,22 @@ static NTSTATUS gb_cm_delete_tree(struct gb_cm_tree_walk *w, struct gb_cmo_layer
 	NTSTATUS st;
 	size_t n;
 
-	memcpy(w->key.path, path, chars * sizeof(WCHAR));
-	w->key.chars = chars;
+	memcpy(w->key->path, path, chars * sizeof(WCHAR));
+	w->key->chars = chars;
 	for (;;) {
 		st = gb_cm_walk_to(w, layer);
 		if (st)
 			return st;
-		if (gb_cm_subkey_at(&w->key, 0, w->name, &n)) {
-			if (!gb_cm_push_name(w->key.path, &w->key.chars, w->name, n))
+		if (gb_cm_subkey_at(w->key, 0, w->name, &n)) {
+			if (!gb_cm_push_name(w->key->path, &w->key->chars, w->name, n))
 				return STATUS_NAME_TOO_LONG;
 			continue;
 		}
-		st = gb_cmo_delete_key(layer, w->key.path, w->key.chars);
-		if (st || w->key.chars <= chars)
+		st = gb_cmo_delete_key(layer, w->key->path, w->key->chars);
+		gb_cm_forget_places();
+		if (st || w->key->chars <= chars)
 			return st;
-		gb_cm_pop_name(w->key.path, &w->key.chars);
+		gb_cm_pop_name(w->key->path, &w->key->chars);
 	}
 }
 
@@ -2575,16 +2683,25 @@ static void gb_cm_move_objects(const struct gb_cm_key *from, const WCHAR *to, si
 	spin_lock_irqsave(&gb_cm_path_lock, flags);
 	list_for_each_entry(k, &gb_cm_key_objects, objects) {
 		const size_t rest = k->chars - from->chars;
+		WCHAR *path;
 
-		if (!gb_prefix_ci(k->path, k->chars, from->path, from->chars) ||
-		    to_chars + rest >= GB_CM_MAX_PATH)
+		if (k->is_dead || !gb_prefix_ci(k->path, k->chars, from->path, from->chars))
 			continue;
-		memmove(k->path + to_chars, k->path + from->chars, rest * sizeof(WCHAR));
-		memcpy(k->path, to, to_chars * sizeof(WCHAR));
+		path = kmalloc_array(to_chars + rest, sizeof(WCHAR), GFP_ATOMIC);
+		if (!path) {
+			k->is_dead = true;
+			continue;
+		}
+		memcpy(path, to, to_chars * sizeof(WCHAR));
+		memcpy(path + to_chars, k->path + from->chars, rest * sizeof(WCHAR));
+		kfree(k->path);
+		k->path = path;
 		k->chars = to_chars + rest;
-		k->cell = GB_HCELL_NIL;
+		hash_del(&k->by_path);
+		hash_add(gb_cm_objects, &k->by_path, gb_cmo_path_hash(path, k->chars, 0));
 	}
 	spin_unlock_irqrestore(&gb_cm_path_lock, flags);
+	gb_cm_forget_places();
 }
 
 /*
@@ -2606,8 +2723,10 @@ static NTSTATUS gb_cm_do_rename_key(struct gb_cm_key *k, void *p)
 		return STATUS_NOT_SUPPORTED;
 	w = kvzalloc(sizeof(*w), GFP_KERNEL);
 	to = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
+	if (w)
+		w->key = gb_cm_scratch();
 	st = STATUS_INSUFFICIENT_RESOURCES;
-	if (!w || !to)
+	if (!w || !w->key || !to)
 		goto out;
 	memcpy(to, k->path, k->chars * sizeof(WCHAR));
 	gb_cm_pop_name(to, &to_chars);
@@ -2615,16 +2734,16 @@ static NTSTATUS gb_cm_do_rename_key(struct gb_cm_key *k, void *p)
 	if (!gb_cm_push_name(to, &to_chars, c->name, c->chars))
 		goto out;
 	st = STATUS_CANNOT_DELETE; /* also when only the case is another */
-	if (!gb_cm_resolve_opts(k->layer, to, to_chars, true, &w->key))
+	if (!gb_cm_resolve_opts(k->layer, to, to_chars, true, w->key))
 		goto out;
-	memcpy(&w->key, k, sizeof(*k));
+	gb_cm_copy(w->key, k);
 	memcpy(w->copy, to, to_chars * sizeof(WCHAR));
 	w->copy_chars = to_chars;
 	gb_cmo_begin_group();
 	st = gb_cm_copy_tree(w);
 	if (!st)
 		st = gb_cm_delete_tree(w, k->layer, k->path, k->chars);
-	else if (!gb_cm_resolve_opts(k->layer, to, to_chars, true, &w->key))
+	else if (!gb_cm_resolve_opts(k->layer, to, to_chars, true, w->key))
 		gb_cm_delete_tree(w, k->layer, to, to_chars);
 	gb_cmo_commit_group();
 	if (!st) {
@@ -2634,21 +2753,32 @@ static NTSTATUS gb_cm_do_rename_key(struct gb_cm_key *k, void *p)
 	}
 out:
 	kfree(to);
+	if (w) {
+		kvfree(w->value.long_name);
+		kfree(w->key);
+	}
 	kvfree(w);
 	return st;
 }
 
-/* Every change is in a log already. */
 static NTSTATUS gb_cm_do_flush(struct gb_cm_key *key, void *arg)
 {
-	(void)arg;
-	gb_cmo_flush(key->path, key->chars);
+	*(struct gb_cmj **)arg = gb_cmo_journal_of(key->path, key->chars);
 	return STATUS_SUCCESS;
 }
 
+/* Every change is on its way to a journal already. Nobody else waits while the disk is busy. */
 NTSTATUS gb_cm_flush_key(HANDLE h)
 {
-	return gb_cm_with_key(h, false, gb_cm_do_flush, NULL);
+	struct gb_cmj *journal = NULL;
+	NTSTATUS st = gb_cm_with_key(h, 0, gb_cm_do_flush, &journal);
+
+	if (journal) {
+		if (gb_cmj_flush(journal))
+			st = STATUS_REGISTRY_IO_FAILED;
+		gb_cmj_put_ref(journal);
+	}
+	return st;
 }
 
 /* ---- Writing registry files ---- */
@@ -2720,8 +2850,8 @@ struct gb_cm_save {
 	struct list_head       todo;
 	const u8              *sd;      /* for keys that have none of their own */
 	u32                    sd_len;
-	struct gb_cm_key       key;     /* the key being written */
-	struct gb_cm_key       child;
+	struct gb_cm_key      *key;     /* the key being written */
+	struct gb_cm_key      *child;
 	struct gb_cm_value     value;
 };
 
@@ -2770,14 +2900,14 @@ static NTSTATUS gb_cm_save_values(struct gb_cm_save *s, u32 cell)
 	u32 count = 0, i, max_name = 0, max_data = 0, *cells;
 	struct gb_cm_value *v = &s->value;
 
-	while (gb_cm_value_at(&s->key, count, v))
+	while (gb_cm_value_at(s->key, count, v))
 		count++;
 	if (!count)
 		return STATUS_SUCCESS;
 	cells = kvmalloc_array(count, sizeof(*cells), GFP_KERNEL);
 	if (!cells)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	for (i = 0; i < count && gb_cm_value_at(&s->key, i, v); i++) {
+	for (i = 0; i < count && gb_cm_value_at(s->key, i, v); i++) {
 		u8 *copy = NULL;
 
 		if (!v->data && v->len) {
@@ -2786,7 +2916,7 @@ static NTSTATUS gb_cm_save_values(struct gb_cm_save *s, u32 cell)
 				kvfree(cells);
 				return STATUS_INSUFFICIENT_RESOURCES;
 			}
-			v->len = gb_cm_value_data(&s->key, v, copy, v->len);
+			v->len = gb_cm_value_data(s->key, v, copy, v->len);
 		}
 		cells[i] = gb_hive_write_value(s->w, v->name, v->name_chars, v->type,
 					       copy ? copy : v->data, v->len);
@@ -2806,27 +2936,30 @@ static NTSTATUS gb_cm_save_children(struct gb_cm_save *s, u32 cell)
 	NTSTATUS st = STATUS_SUCCESS;
 	bool hinted = true;
 
-	count = gb_cm_subkey_count(&s->key, &max_name);
+	count = gb_cm_subkey_count(s->key, &max_name);
 	if (!count)
 		return STATUS_SUCCESS;
 	children = kvmalloc_array(count, sizeof(*children), GFP_KERNEL);
 	if (!children)
 		return STATUS_INSUFFICIENT_RESOURCES;
 	max_name = 0;
+	/* Whatever cannot be written ends the save: its caller deletes the changes when this succeeds. */
 	for (i = 0; i < count && !st; i++) {
-		struct gb_cm_key *c = &s->child;
-		const size_t at = s->key.chars + 1;
+		struct gb_cm_key *c = s->child;
+		const size_t at = s->key->chars + 1;
+		WCHAR name[GB_CM_MAX_NAME];
 		u16 class_len;
 		size_t chars;
+		u32 from;
 
-		if (at + GB_CM_MAX_NAME >= GB_CM_MAX_PATH ||
-		    !gb_cm_subkey_at(&s->key, i, c->path + at, &chars))
+		if (!gb_cm_subkey_cell_at(s->key, i, name, &chars, &from))
+			st = STATUS_REGISTRY_CORRUPT;
+		if (!st)
+			st = gb_cm_go_down(s->key, name, chars, from, c);
+		if (st)
 			break;
-		memcpy(c->path, s->key.path, s->key.chars * sizeof(WCHAR));
-		c->path[at - 1] = '\\';
 		/* A volatile key and everything below it stays in memory only. */
-		if (gb_cm_resolve_opts(s->key.layer, c->path, at + chars, true, c) ||
-		    c->is_volatile)
+		if (c->is_volatile)
 			continue;
 		children[n].cell = gb_cm_save_new_key(s, c, cell, true, &class_len);
 		if (children[n].cell == GB_HCELL_NIL) {
@@ -2859,18 +2992,20 @@ static NTSTATUS gb_cm_save_tree(const struct gb_cm_key *root, bool latest, struc
 
 	if (!s)
 		return STATUS_INSUFFICIENT_RESOURCES;
+	s->key = gb_cm_scratch();
+	s->child = gb_cm_scratch();
 	INIT_LIST_HEAD(&s->todo);
 	s->w = gb_hive_writer_new(latest, ktime_get_real_ns() / GB_CM_NS_PER_TICK +
 				  GB_CM_FILETIME_1970);
 	security = gb_cm_file_security(gb_cm_key_sd(root, &s->sd_len), &s->sd_len);
 	s->sd = security;
-	if (!s->w || !s->sd ||
+	if (!s->w || !s->sd || !s->key || !s->child ||
 	    gb_cm_save_new_key(s, root, GB_HCELL_NIL, false, &class_len) == GB_HCELL_NIL)
 		st = STATUS_INSUFFICIENT_RESOURCES;
 	while (!st && !list_empty(&s->todo)) {
 		item = list_first_entry(&s->todo, struct gb_cm_save_item, link);
 		list_del(&item->link);
-		st = gb_cm_resolve_opts(root->layer, item->path, item->chars, true, &s->key);
+		st = gb_cm_resolve_opts(root->layer, item->path, item->chars, true, s->key);
 		if (!st)
 			st = gb_cm_save_values(s, item->cell);
 		if (!st)
@@ -2887,6 +3022,9 @@ static NTSTATUS gb_cm_save_tree(const struct gb_cm_key *root, bool latest, struc
 	}
 	gb_hive_writer_free(s->w);
 	kfree(security);
+	kvfree(s->value.long_name);
+	kfree(s->child);
+	kfree(s->key);
 	kvfree(s);
 	return st;
 }
@@ -2895,7 +3033,7 @@ static NTSTATUS gb_cm_save_tree(const struct gb_cm_key *root, bool latest, struc
 static NTSTATUS gb_cm_write_new_hive(const WCHAR *path, size_t chars, bool is_app,
 				     struct file *file)
 {
-	struct gb_cm_key *root = kzalloc(sizeof(*root), GFP_KERNEL);
+	struct gb_cm_key *root = gb_cm_scratch();
 	struct gb_hive_new_key n = { 0 };
 	struct gb_hive_writer *w;
 	NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
@@ -2935,6 +3073,7 @@ static void gb_cm_remove_mount(u32 index)
 	struct gb_cm_mount *m = &gb_cm_mounts[index];
 
 	gb_cmo_break_below(m->path, m->chars);
+	gb_cm_kill_objects(m->path, m->chars, NULL, true);
 	gb_hive_free(m->hive);
 	gb_cm_loaded_put(m->from);
 	if (index + 1 < gb_cm_mount_count)
@@ -2946,7 +3085,7 @@ static void gb_cm_remove_mount(u32 index)
 static void gb_cm_unload_app_hive(u32 index)
 {
 	struct gb_cm_mount *m = &gb_cm_mounts[index];
-	struct gb_cm_key *root = kzalloc(sizeof(*root), GFP_KERNEL);
+	struct gb_cm_key *root = gb_cm_scratch();
 
 	if (!m->from->read_only && gb_cmo_changed_below(m->path, m->chars) &&
 	    (!root || gb_cm_resolve_opts(NULL, m->path, m->chars, true, root) ||
@@ -3014,7 +3153,7 @@ static void gb_cm_end_save(const struct gb_cm_loaded *from)
 /* Under gb_cm_lock (write): the hive's file gets all changes. */
 static int gb_cm_save_loaded(struct gb_cm_mount *m)
 {
-	struct gb_cm_key *root = kzalloc(sizeof(*root), GFP_KERNEL);
+	struct gb_cm_key *root = gb_cm_scratch();
 	char *path = gb_cm_beside(m->from, GB_CM_NEXT_SUFFIX);
 	struct file *next;
 	loff_t end;
@@ -3121,7 +3260,7 @@ static NTSTATUS gb_cm_save_key(HANDLE key_h, HANDLE file_h, u32 format)
 		st = gb_ob_reference_user_granted(key_h, gb_cm_key_type, 0, &key_obj);
 	if (NT_SUCCESS(st)) {
 		file = gb_file_ref_object_filp(file_obj, NULL);
-		cur = kzalloc(sizeof(*cur), GFP_KERNEL);
+		cur = gb_cm_scratch();
 		st = !file ? STATUS_OBJECT_TYPE_MISMATCH :
 		     !cur ? STATUS_INSUFFICIENT_RESOURCES : STATUS_SUCCESS;
 	}
@@ -3147,7 +3286,8 @@ static NTSTATUS gb_cm_save_key(HANDLE key_h, HANDLE file_h, u32 format)
 
 /* ---- System services (user-mode pointers) ---- */
 
-#define GB_CM_RECORD_MAX (1024U * 1024U)
+#define GB_CM_RECORD_MAX (GB_CM_DATA_MAX + SZ_64K)
+#define GB_CM_RECORD_TRY 1024U /* bytes: most answers are shorter */
 #define GB_CM_DATA_MAX   (16U * 1024U * 1024U)
 
 static NTSTATUS gb_cm_user_ustr(u64 uptr, WCHAR *buf, size_t cap, size_t *chars)
@@ -3183,9 +3323,60 @@ static NTSTATUS gb_cm_to_user(NTSTATUS st, const u8 *kbuf, u32 cap, u32 needed, 
 	return st;
 }
 
-static u8 *gb_cm_kbuf(u32 cap)
+/*
+ * Asks for a record and gives the program as much of it as its buffer takes. Programs offer large buffers for small answers, so
+ * the first try has a small one; when that was too short, the next has the right size.
+ */
+static NTSTATUS gb_cm_ask(NTSTATUS (*ask)(const u64 *a, const struct gb_cm_op *op, u8 *buf, u32 cap, u32 *needed), const u64 *a,
+			  const struct gb_cm_op *op, u32 room, u64 ubuf, u64 uret)
 {
-	return kvzalloc(max(cap, 1U), GFP_KERNEL);
+	u32 cap, needed = 0;
+	NTSTATUS st;
+	u8 *buf;
+
+	room = min(room, GB_CM_RECORD_MAX);
+	cap = min(room, GB_CM_RECORD_TRY);
+	for (;;) {
+		buf = kvmalloc(max(cap, 1U), GFP_KERNEL);
+		if (!buf)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		st = ask(a, op, buf, cap, &needed);
+		if ((st != STATUS_BUFFER_OVERFLOW && st != STATUS_BUFFER_TOO_SMALL) || cap >= min(room, needed))
+			break;
+		kvfree(buf);
+		cap = min(room, needed);
+	}
+	st = gb_cm_to_user(st, buf, cap, needed, ubuf, uret);
+	kvfree(buf);
+	return st;
+}
+
+/* The name of a value. Most fit into @room, which has GB_CM_MAX_NAME characters; free others with gb_cm_free_name. */
+static NTSTATUS gb_cm_user_value_name(u64 uptr, WCHAR *room, struct gb_cm_op *op)
+{
+	UNICODE_STRING us;
+	WCHAR *name = room;
+	NTSTATUS st;
+
+	op->name = room;
+	if (uptr && copy_from_user(&us, (const void __user *)(uintptr_t)uptr, sizeof(us)))
+		return STATUS_ACCESS_VIOLATION;
+	if (uptr && us.Length > GB_CM_MAX_NAME * sizeof(WCHAR)) {
+		if (us.Length > GB_CM_MAX_VALUE_NAME * sizeof(WCHAR))
+			return STATUS_NAME_TOO_LONG;
+		name = kvmalloc(us.Length, GFP_KERNEL);
+		if (!name)
+			return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	st = gb_cm_user_ustr(uptr, name, name == room ? GB_CM_MAX_NAME : us.Length / sizeof(WCHAR), &op->chars);
+	op->name = name;
+	return st;
+}
+
+static void gb_cm_free_name(const struct gb_cm_op *op, const WCHAR *room)
+{
+	if (op->name != room)
+		kvfree(op->name);
 }
 
 static NTSTATUS gb_cm_put_handle(u64 uptr, HANDLE h)
@@ -3373,6 +3564,7 @@ enum gb_tx_outcome gb_cm_end_transaction(struct gb_tx *tx, bool commit)
 	layer = tx->layer;
 	tx->layer = NULL;
 	if (layer) {
+		gb_cm_forget_places();
 		if (commit)
 			gb_cmo_commit_layer(layer);
 		else
@@ -3389,106 +3581,93 @@ enum gb_tx_outcome gb_cm_end_transaction(struct gb_tx *tx, bool commit)
 	return before;
 }
 
+static NTSTATUS gb_cm_ask_key(const u64 *a, const struct gb_cm_op *op, u8 *buf, u32 cap, u32 *needed)
+{
+	return gb_cm_query_key((HANDLE)(uintptr_t)a[0], (u32)a[1], buf, cap, needed);
+}
+
 /* NtQueryKey(HANDLE, KEY_INFORMATION_CLASS, PVOID, ULONG, PULONG) */
 NTSTATUS gb_svc_NtQueryKey(const u64 *a)
 {
-	u32 cap = min_t(u32, (u32)a[3], GB_CM_RECORD_MAX), needed = 0;
-	u8 *kbuf = gb_cm_kbuf(cap);
-	NTSTATUS st;
+	return gb_cm_ask(gb_cm_ask_key, a, NULL, (u32)a[3], a[2], a[4]);
+}
 
-	if (!kbuf)
-		return STATUS_INSUFFICIENT_RESOURCES;
-	st = gb_cm_query_key((HANDLE)(uintptr_t)a[0], (u32)a[1], kbuf, cap, &needed);
-	st = gb_cm_to_user(st, kbuf, cap, needed, a[2], a[4]);
-	kvfree(kbuf);
-	return st;
+static NTSTATUS gb_cm_ask_subkey(const u64 *a, const struct gb_cm_op *op, u8 *buf, u32 cap, u32 *needed)
+{
+	return gb_cm_enumerate_key((HANDLE)(uintptr_t)a[0], (u32)a[1], (u32)a[2], buf, cap, needed);
 }
 
 /* NtEnumerateKey(HANDLE, ULONG Index, KEY_INFORMATION_CLASS, PVOID, ULONG, PULONG) */
 NTSTATUS gb_svc_NtEnumerateKey(const u64 *a)
 {
-	u32 cap = min_t(u32, (u32)a[4], GB_CM_RECORD_MAX), needed = 0;
-	u8 *kbuf = gb_cm_kbuf(cap);
-	NTSTATUS st;
+	return gb_cm_ask(gb_cm_ask_subkey, a, NULL, (u32)a[4], a[3], a[5]);
+}
 
-	if (!kbuf)
-		return STATUS_INSUFFICIENT_RESOURCES;
-	st = gb_cm_enumerate_key((HANDLE)(uintptr_t)a[0], (u32)a[1], (u32)a[2], kbuf, cap,
-				 &needed);
-	st = gb_cm_to_user(st, kbuf, cap, needed, a[3], a[5]);
-	kvfree(kbuf);
-	return st;
+static NTSTATUS gb_cm_ask_value(const u64 *a, const struct gb_cm_op *op, u8 *buf, u32 cap, u32 *needed)
+{
+	return gb_cm_query_value((HANDLE)(uintptr_t)a[0], op->name, op->chars, (u32)a[2], buf, cap, needed);
 }
 
 /* NtQueryValueKey(HANDLE, PUNICODE_STRING, KEY_VALUE_INFORMATION_CLASS, PVOID, ULONG, PULONG) */
 NTSTATUS gb_svc_NtQueryValueKey(const u64 *a)
 {
-	u32 cap = min_t(u32, (u32)a[4], GB_CM_RECORD_MAX), needed = 0;
-	WCHAR name[GB_CM_MAX_NAME];
-	size_t chars;
-	u8 *kbuf;
-	NTSTATUS st = gb_cm_user_ustr(a[1], name, ARRAY_SIZE(name), &chars);
+	WCHAR room[GB_CM_MAX_NAME];
+	struct gb_cm_op op = {};
+	NTSTATUS st = gb_cm_user_value_name(a[1], room, &op);
 
-	if (st)
-		return st;
-	kbuf = gb_cm_kbuf(cap);
-	if (!kbuf)
-		return STATUS_INSUFFICIENT_RESOURCES;
-	st = gb_cm_query_value((HANDLE)(uintptr_t)a[0], name, chars, (u32)a[2], kbuf, cap,
-			       &needed);
-	st = gb_cm_to_user(st, kbuf, cap, needed, a[3], a[5]);
-	kvfree(kbuf);
-	return st;
+	if (!st)
+		st = gb_cm_ask(gb_cm_ask_value, a, &op, (u32)a[4], a[3], a[5]);
+	gb_cm_free_name(&op, room);
+	return st == STATUS_NAME_TOO_LONG ? STATUS_OBJECT_NAME_NOT_FOUND : st;
+}
+
+static NTSTATUS gb_cm_ask_value_at(const u64 *a, const struct gb_cm_op *op, u8 *buf, u32 cap, u32 *needed)
+{
+	return gb_cm_enumerate_value((HANDLE)(uintptr_t)a[0], (u32)a[1], (u32)a[2], buf, cap, needed);
 }
 
 /* NtEnumerateValueKey(HANDLE, ULONG Index, KEY_VALUE_INFORMATION_CLASS, PVOID, ULONG, PULONG) */
 NTSTATUS gb_svc_NtEnumerateValueKey(const u64 *a)
 {
-	u32 cap = min_t(u32, (u32)a[4], GB_CM_RECORD_MAX), needed = 0;
-	u8 *kbuf = gb_cm_kbuf(cap);
-	NTSTATUS st;
-
-	if (!kbuf)
-		return STATUS_INSUFFICIENT_RESOURCES;
-	st = gb_cm_enumerate_value((HANDLE)(uintptr_t)a[0], (u32)a[1], (u32)a[2], kbuf, cap,
-				   &needed);
-	st = gb_cm_to_user(st, kbuf, cap, needed, a[3], a[5]);
-	kvfree(kbuf);
-	return st;
+	return gb_cm_ask(gb_cm_ask_value_at, a, NULL, (u32)a[4], a[3], a[5]);
 }
 
 /* NtSetValueKey(HANDLE, PUNICODE_STRING, ULONG TitleIndex, ULONG Type, PVOID, ULONG) */
 NTSTATUS gb_svc_NtSetValueKey(const u64 *a)
 {
-	WCHAR name[GB_CM_MAX_NAME];
+	WCHAR room[GB_CM_MAX_NAME];
+	struct gb_cm_op op = {};
 	u32 len = (u32)a[5];
-	size_t chars;
-	u8 *data;
-	NTSTATUS st = gb_cm_user_ustr(a[1], name, ARRAY_SIZE(name), &chars);
+	u8 *data = NULL;
+	NTSTATUS st = gb_cm_user_value_name(a[1], room, &op);
 
-	if (st)
-		return st;
-	if (len > GB_CM_DATA_MAX)
-		return STATUS_INVALID_PARAMETER;
-	data = kvmalloc(max(len, 1U), GFP_KERNEL);
-	if (!data)
-		return STATUS_INSUFFICIENT_RESOURCES;
-	if (len && copy_from_user(data, (const void __user *)(uintptr_t)a[4], len))
-		st = STATUS_ACCESS_VIOLATION;
-	else
-		st = gb_cm_set_value((HANDLE)(uintptr_t)a[0], name, chars, (u32)a[3], data, len);
+	if (st == STATUS_NAME_TOO_LONG || (!st && len > GB_CM_DATA_MAX))
+		st = STATUS_INVALID_PARAMETER;
+	if (!st) {
+		data = kvmalloc(max(len, 1U), GFP_KERNEL);
+		if (!data)
+			st = STATUS_INSUFFICIENT_RESOURCES;
+		else if (len && copy_from_user(data, (const void __user *)(uintptr_t)a[4], len))
+			st = STATUS_ACCESS_VIOLATION;
+	}
+	if (!st)
+		st = gb_cm_set_value((HANDLE)(uintptr_t)a[0], op.name, op.chars, (u32)a[3], data, len);
 	kvfree(data);
+	gb_cm_free_name(&op, room);
 	return st;
 }
 
 /* NtDeleteValueKey(HANDLE, PUNICODE_STRING) */
 NTSTATUS gb_svc_NtDeleteValueKey(const u64 *a)
 {
-	WCHAR name[GB_CM_MAX_NAME];
-	size_t chars;
-	NTSTATUS st = gb_cm_user_ustr(a[1], name, ARRAY_SIZE(name), &chars);
+	WCHAR room[GB_CM_MAX_NAME];
+	struct gb_cm_op op = {};
+	NTSTATUS st = gb_cm_user_value_name(a[1], room, &op);
 
-	return st ? st : gb_cm_delete_value((HANDLE)(uintptr_t)a[0], name, chars);
+	if (!st)
+		st = gb_cm_delete_value((HANDLE)(uintptr_t)a[0], op.name, op.chars);
+	gb_cm_free_name(&op, room);
+	return st;
 }
 
 /* NtDeleteKey(HANDLE) */
@@ -3502,7 +3681,7 @@ NTSTATUS gb_svc_NtRenameKey(const u64 *a)
 {
 	const HANDLE h = (HANDLE)(uintptr_t)a[0];
 	WCHAR name[GB_CM_MAX_NAME];
-	struct gb_cm_op c = { .name = name };
+	struct gb_cm_op c = { .name = name, .changes = GB_REG_NOTIFY_CHANGE_NAME };
 	PVOID key;
 	NTSTATUS st = gb_ob_reference_user_granted(h, gb_cm_key_type, gb_cm_key_mapping.generic_write, &key);
 
@@ -3519,7 +3698,7 @@ NTSTATUS gb_svc_NtRenameKey(const u64 *a)
 	for (size_t i = 0; i < c.chars; i++)
 		if (name[i] == '\\')
 			return STATUS_INVALID_PARAMETER;
-	return gb_cm_with_key_notify(h, true, GB_REG_NOTIFY_CHANGE_NAME, gb_cm_do_rename_key, &c);
+	return gb_cm_change_key(h, gb_cm_key_mapping.generic_write, &c.changes, gb_cm_do_rename_key, &c);
 }
 
 /* NtFlushKey(HANDLE) */
@@ -3528,136 +3707,130 @@ NTSTATUS gb_svc_NtFlushKey(const u64 *a)
 	return gb_cm_flush_key((HANDLE)(uintptr_t)a[0]);
 }
 
-static NTSTATUS gb_cm_notify_common(HANDLE key_h, HANDLE ev_h, u64 iosb_ptr, u32 filter,
-				    bool watch_tree, bool async_mode)
+/* What a program wants to hear, and how */
+struct gb_cm_notify_args {
+	HANDLE key, event;
+	u64    apc_routine, apc_context, iosb;
+	u32    filter;
+	bool   tree, asynchronous;
+};
+
+/* The request waits, or there was a change since the last one: then this is false. */
+static NTSTATUS gb_cm_begin_watch(struct gb_cm_key *k, struct gb_cm_watch *w, const struct gb_cm_notify_args *a, bool *waits)
 {
-	HANDLE clean_ev = (HANDLE)((uintptr_t)ev_h & ~(uintptr_t)1U);
-	PVOID key_obj = NULL, ev_obj = NULL;
-	struct gb_cm_key *k;
-	struct gb_cm_watch *w;
+	const u32 filter = a->filter & GB_REG_NOTIFY_CHANGE_MASK;
+	NTSTATUS st = STATUS_SUCCESS;
 	unsigned long flags;
+
+	*waits = false;
+	spin_lock_irqsave(&gb_cm_watch_lock, flags);
+	/* The first request counts for as long as the key is open (measured on Windows 11). */
+	if (!k->watch_filter) {
+		k->watch_filter = filter ? filter : GB_REG_NOTIFY_CHANGE_MASK;
+		k->watch_tree = a->tree;
+		k->changed = false;
+	}
+	if (gb_cm_stopping) {
+		st = STATUS_NOTIFY_CLEANUP;
+	} else if (k->changed) {
+		k->changed = false;
+	} else {
+		*waits = true;
+		list_add_tail(&w->node, &k->watches);
+	}
+	spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
+	return st;
+}
+
+static NTSTATUS gb_cm_wait_for_change(struct gb_cm_key *k, struct gb_cm_watch *w, const struct gb_cm_notify_args *a)
+{
+	DECLARE_COMPLETION_ONSTACK(over);
+	unsigned long flags;
+	bool waits, taken;
 	NTSTATUS st;
 
-	if (gb_ob_is_kernel_handle(key_h))
+	w->over = &over;
+	st = gb_cm_begin_watch(k, w, a, &waits);
+	if (waits && wait_for_completion_interruptible(&over)) {
+		spin_lock_irqsave(&gb_cm_watch_lock, flags);
+		taken = !list_empty(&w->node);
+		list_del_init(&w->node);
+		spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
+		if (taken) {
+			gb_cm_free_watch(w);
+			return STATUS_ALERTED;
+		}
+		wait_for_completion(&over);
+	}
+	if (!st)
+		st = READ_ONCE(k->watch_filter) ? STATUS_NOTIFY_ENUM_DIR : STATUS_NOTIFY_CLEANUP;
+	(void)gb_iosb_put_in(w->mm, w->iosb, st, 0);
+	gb_cm_free_watch(w);
+	return st;
+}
+
+static NTSTATUS gb_cm_notify_common(const struct gb_cm_notify_args *a)
+{
+	const HANDLE event = (HANDLE)((uintptr_t)a->event & ~(uintptr_t)1U);
+	struct gb_cm_watch *w;
+	PVOID key;
+	bool waits;
+	NTSTATUS st;
+
+	if (gb_ob_is_kernel_handle(a->key) || (event && gb_ob_is_kernel_handle(event)))
 		return STATUS_INVALID_HANDLE;
-	if (!iosb_ptr)
+	if (!a->iosb)
 		return STATUS_INVALID_PARAMETER;
-	st = gb_ob_reference_by_handle(key_h, gb_cm_key_type, &key_obj, NULL);
+	st = gb_ob_reference_user_granted(a->key, gb_cm_key_type, GB_KEY_NOTIFY, &key);
 	if (!NT_SUCCESS(st))
 		return st;
-	if (clean_ev) {
-		if (gb_ob_is_kernel_handle(clean_ev)) {
-			gb_ob_dereference(key_obj);
-			return STATUS_INVALID_HANDLE;
-		}
-		st = gb_ob_reference_by_handle(clean_ev, gb_ke_event_type, &ev_obj, NULL);
-		if (!NT_SUCCESS(st)) {
-			gb_ob_dereference(key_obj);
-			return st;
-		}
-		gb_ke_reset_event((PKEVENT)ev_obj);
-	}
-
-	k = key_obj;
 	w = kzalloc(sizeof(*w), GFP_KERNEL_ACCOUNT);
 	if (!w) {
-		if (ev_obj)
-			gb_ob_dereference(ev_obj);
-		gb_ob_dereference(key_obj);
+		gb_ob_dereference(key);
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
 	INIT_LIST_HEAD(&w->node);
-	w->key_obj = k;
-	w->tx = k->tx;
-	w->filter = (filter & GB_REG_NOTIFY_CHANGE_MASK) ? (filter & GB_REG_NOTIFY_CHANGE_MASK) :
-							   GB_REG_NOTIFY_CHANGE_MASK;
-	w->watch_tree = watch_tree;
-	w->sync_wait = !async_mode;
-	w->ev_obj = ev_obj;
-	/* Async Win32 RegNotifyChangeKeyValue passes a stack-local IO_STATUS_BLOCK
-	 * (or REG_NOTIFY_THREAD_AGNOSTIC) and returns immediately after STATUS_PENDING;
-	 * writing iosb_ptr cross-process later would corrupt the caller's stack. */
-	w->iosb_ptr = (!async_mode || (!ev_obj && !(filter & 0x10000000U))) ? iosb_ptr : 0;
-	w->wait_mm = current->mm;
-	get_task_struct(current);
-	w->wait_task = current;
-
-	if (async_mode) {
-		spin_lock_irqsave(&gb_cm_watch_lock, flags);
-		if (gb_cm_stopping) {
-			spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
-			put_task_struct(w->wait_task);
-			if (w->ev_obj)
-				gb_ob_dereference(w->ev_obj);
-			kfree(w);
-			gb_ob_dereference(key_obj);
-			return STATUS_NOTIFY_CLEANUP;
-		}
-		w->active = true;
-		if (w->key_obj)
-			WRITE_ONCE(w->key_obj->watched, true);
-		list_add_tail(&w->node, &gb_cm_watches);
-		spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
-		gb_ob_dereference(key_obj);
-		return STATUS_PENDING;
+	w->iosb = a->iosb;
+	w->mm = current->mm;
+	mmgrab(w->mm);
+	w->apc_routine = a->apc_routine;
+	w->apc_context = a->apc_context;
+	w->thread = gb_ps_current_thread();
+	if (w->thread && !gb_ps_reference(w->thread))
+		w->thread = NULL;
+	if (event)
+		st = gb_ob_reference_by_handle(event, gb_ke_event_type, &w->event, NULL);
+	if (!NT_SUCCESS(st)) {
+		w->event = NULL;
+		gb_cm_free_watch(w);
+	} else if (!a->asynchronous) {
+		st = gb_cm_wait_for_change(key, w, a);
+	} else {
+		if (w->event)
+			gb_ke_reset_event(w->event);
+		(void)gb_iosb_put_in(w->mm, w->iosb, STATUS_PENDING, 0);
+		st = gb_cm_begin_watch(key, w, a, &waits);
+		if (waits)
+			st = STATUS_PENDING;
+		else if (st)
+			gb_cm_free_watch(w);
+		else
+			gb_cm_end_watch(w, STATUS_NOTIFY_ENUM_DIR);
 	}
-
-	{
-		DECLARE_COMPLETION_ONSTACK(done);
-		NTSTATUS done_st = STATUS_NOTIFY_CLEANUP;
-		int rc;
-
-		w->sync_done = &done;
-		w->sync_status = &done_st;
-
-		spin_lock_irqsave(&gb_cm_watch_lock, flags);
-		if (gb_cm_stopping) {
-			spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
-			put_task_struct(w->wait_task);
-			if (w->ev_obj)
-				gb_ob_dereference(w->ev_obj);
-			kfree(w);
-			gb_ob_dereference(key_obj);
-			return STATUS_NOTIFY_CLEANUP;
-		}
-		w->active = true;
-		if (w->key_obj)
-			WRITE_ONCE(w->key_obj->watched, true);
-		list_add_tail(&w->node, &gb_cm_watches);
-		spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
-		gb_ob_dereference(key_obj);
-
-		rc = wait_for_completion_interruptible(&done);
-		if (rc) {
-			bool removed = false;
-
-			spin_lock_irqsave(&gb_cm_watch_lock, flags);
-			if (w->active) {
-				w->active = false;
-				list_del_init(&w->node);
-				removed = true;
-			}
-			spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
-			if (removed) {
-				put_task_struct(w->wait_task);
-				if (w->ev_obj)
-					gb_ob_dereference(w->ev_obj);
-				kfree(w);
-				return STATUS_ALERTED;
-			}
-			wait_for_completion(&done);
-		}
-		kfree(w);
-		return done_st;
-	}
+	gb_ob_dereference(key);
+	return st;
 }
 
 /* NtNotifyChangeKey(KeyHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
  *                   CompletionFilter, WatchTree, Buffer, BufferSize, Asynchronous) */
 NTSTATUS gb_svc_NtNotifyChangeKey(const u64 *a)
 {
-	return gb_cm_notify_common((HANDLE)(uintptr_t)a[0], (HANDLE)(uintptr_t)a[1],
-				   a[4], (u32)a[5], a[6] != 0, a[9] != 0);
+	const struct gb_cm_notify_args args = {
+		.key = (HANDLE)(uintptr_t)a[0], .event = (HANDLE)(uintptr_t)a[1], .apc_routine = a[2], .apc_context = a[3], .iosb = a[4],
+		.filter = (u32)a[5], .tree = (u8)a[6], .asynchronous = (u8)a[9],
+	};
+
+	return gb_cm_notify_common(&args);
 }
 
 /* NtNotifyChangeMultipleKeys(MasterKeyHandle, Count, SubordinateObjects, Event,
@@ -3665,12 +3838,15 @@ NTSTATUS gb_svc_NtNotifyChangeKey(const u64 *a)
  *                            WatchTree, Buffer, BufferSize, Asynchronous) */
 NTSTATUS gb_svc_NtNotifyChangeMultipleKeys(const u64 *a)
 {
-	/* Note: gb_svc_call forwards a[0..10] (11 slots); never index a[11].
-	 * RegNotifyChangeKeyValue passes Event!=NULL or ApcRoutine!=NULL when async. */
-	bool async_mode = (a[3] != 0 || a[4] != 0);
+	/* Only a[0..10] get here, not the last argument. Who wants to be told has said how. */
+	const struct gb_cm_notify_args args = {
+		.key = (HANDLE)(uintptr_t)a[0], .event = (HANDLE)(uintptr_t)a[3], .apc_routine = a[4], .apc_context = a[5], .iosb = a[6],
+		.filter = (u32)a[7], .tree = (u8)a[8], .asynchronous = a[3] || a[4],
+	};
 
-	return gb_cm_notify_common((HANDLE)(uintptr_t)a[0], (HANDLE)(uintptr_t)a[3],
-				   a[6], (u32)a[7], a[8] != 0, async_mode);
+	if ((u32)a[1])
+		return STATUS_NOT_IMPLEMENTED; /* a second key: nobody asked for it so far */
+	return gb_cm_notify_common(&args);
 }
 
 /*
@@ -3730,6 +3906,8 @@ static NTSTATUS gb_cm_mount_file(const char *linux_path, WCHAR *target, size_t *
 	u32 i;
 	int rc;
 
+	if (*chars >= GB_CM_MOUNT_PATH)
+		return STATUS_OBJECT_NAME_INVALID;
 	for (i = 0; !is_app && i < gb_cm_mount_count; i++)
 		if (gb_eq_ci(gb_cm_mounts[i].path, gb_cm_mounts[i].chars, target, *chars))
 			return STATUS_SUCCESS;
@@ -3783,6 +3961,7 @@ static NTSTATUS gb_cm_mount_file(const char *linux_path, WCHAR *target, size_t *
 	m->control_set = GB_HCELL_NIL;
 	m->dynamic = true;
 	m->from = from;
+	gb_cm_forget_places();
 	if (is_app) {
 		gb_cm_loaded_hold(from);
 		*held = from;
@@ -3799,7 +3978,7 @@ static NTSTATUS gb_cm_load_key_common(u64 target_oa_ptr, u64 file_oa_ptr, u32 fl
 	WCHAR *target_raw = NULL, *target_full = NULL, *file_raw = NULL;
 	char *nt_file_utf8 = NULL, *linux_path = NULL;
 	OBJECT_ATTRIBUTES target_oa, file_oa;
-	size_t t_chars = 0, full_chars = 0, f_chars = 0, i;
+	size_t t_chars = 0, full_chars = 0, f_chars = 0;
 	struct gb_cm_loaded *held = NULL;
 	NTSTATUS st;
 
@@ -3830,15 +4009,8 @@ static NTSTATUS gb_cm_load_key_common(u64 target_oa_ptr, u64 file_oa_ptr, u32 fl
 	st = gb_cm_user_oa(file_oa_ptr, &file_oa, file_raw, &f_chars);
 	if (!NT_SUCCESS(st))
 		goto out;
-	if (f_chars >= GB_CM_LINUX_PATH) {
-		st = STATUS_OBJECT_NAME_INVALID;
-		goto out;
-	}
-	for (i = 0; i < f_chars; i++)
-		nt_file_utf8[i] = (file_raw[i] < 0x80) ? (char)file_raw[i] : '_';
-	nt_file_utf8[f_chars] = '\0';
-
-	if (!gb_file_resolve_nt_path(file_oa.RootDirectory, nt_file_utf8,
+	if (gb_name_from_wide(file_raw, f_chars, nt_file_utf8, GB_CM_LINUX_PATH) < 0 ||
+	    !gb_file_resolve_nt_path(file_oa.RootDirectory, nt_file_utf8,
 				     linux_path, GB_CM_LINUX_PATH)) {
 		st = STATUS_OBJECT_NAME_INVALID;
 		goto out;
@@ -3998,33 +4170,6 @@ static NTSTATUS NTAPI cm_ZwOpenKey(PHANDLE out, ACCESS_MASK access, POBJECT_ATTR
 				   oa->ObjectName ? oa->ObjectName->Buffer : NULL,
 				   oa->ObjectName ? oa->ObjectName->Length / sizeof(WCHAR) : 0,
 				   access, oa->Attributes, NULL, out);
-	if (unlikely(gb_trace_session && oa->ObjectName && oa->ObjectName->Buffer)) {
-		bool log_gbctl = !strcmp(current->comm, "gbctl") && !NT_SUCCESS(st);
-		bool log_w32 = false;
-
-		if (!log_gbctl && !strcmp(current->comm, "gb_w32/1")) {
-			static atomic_t gb_cm_w32_open_cnt = ATOMIC_INIT(0);
-
-			if (atomic_inc_return(&gb_cm_w32_open_cnt) <= 60)
-				log_w32 = true;
-		}
-		if (log_gbctl || log_w32) {
-			char asc[160];
-			size_t n = min_t(size_t, oa->ObjectName->Length / sizeof(WCHAR),
-					 sizeof(asc) - 1);
-			size_t k;
-
-			for (k = 0; k < n; k++) {
-				WCHAR c = oa->ObjectName->Buffer[k];
-
-				asc[k] = (c >= 32 && c < 127) ? (char)c : '?';
-			}
-			asc[n] = '\0';
-			pr_info("glassbone[cm-k]: open comm=%s root=%px h=%px '%s' -> 0x%08x\n",
-				current->comm, oa->RootDirectory,
-				NT_SUCCESS(st) ? *out : NULL, asc, (u32)st);
-		}
-	}
 	return st;
 }
 
@@ -4090,37 +4235,6 @@ static NTSTATUS NTAPI cm_ZwQueryValueKey(HANDLE h, PUNICODE_STRING name, ULONG k
 
 	if (ret)
 		*ret = needed;
-	if (unlikely(gb_trace_session && name && name->Buffer)) {
-		bool log_gbctl = !strcmp(current->comm, "gbctl") &&
-				 !NT_SUCCESS(st) &&
-				 st != STATUS_BUFFER_OVERFLOW &&
-				 st != STATUS_BUFFER_TOO_SMALL;
-		bool log_w32 = false;
-
-		if (!log_gbctl && strncmp(current->comm, "gb_w32", 6) == 0) {
-			static atomic_t gb_cm_w32_qval_cnt = ATOMIC_INIT(0);
-
-			if (atomic_inc_return(&gb_cm_w32_qval_cnt) <= 60)
-				log_w32 = true;
-		}
-		if (log_gbctl || log_w32) {
-			char asc[96];
-			size_t n = min_t(size_t, name->Length / sizeof(WCHAR), sizeof(asc) - 1);
-			size_t k;
-			u32 vtype = 0;
-
-			for (k = 0; k < n; k++) {
-				WCHAR c = name->Buffer[k];
-
-				asc[k] = (c >= 32 && c < 127) ? (char)c : '?';
-			}
-			asc[n] = '\0';
-			if (NT_SUCCESS(st) && buf && len >= 8 && klass <= 2)
-				vtype = *(const u32 *)((const u8 *)buf + 4);
-			pr_info("glassbone[cm-k]: qval comm=%s h=%px cls=%u len=%u need=%u vtype=%u '%s' -> 0x%08x\n",
-				current->comm, h, klass, len, needed, vtype, asc, (u32)st);
-		}
-	}
 	return st;
 }
 
@@ -4295,13 +4409,17 @@ int gb_cm_init(void)
 	gb_cm_stopping = false;
 	spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
 
-	gb_cmo_init(gb_cm_in_hive);
+	rc = gb_cmo_init(&gb_cm_lock, gb_cm_in_hive);
+	if (rc)
+		return rc;
 	rc = gb_ob_create_type(L"Key", &gb_cm_key_type_init, &key_procs, &gb_cm_key_type) ? -ENOMEM
 											  : 0;
 	if (!rc)
 		rc = gb_tm_init();
 	if (!rc)
 		gb_cm_seed_hardware_keys();
+	else
+		gb_cmo_exit();
 	return rc;
 }
 
@@ -4317,12 +4435,12 @@ void gb_cm_exit(void)
 	gb_tm_exit();
 
 	down_write(&gb_cm_lock);
+	gb_cmo_exit(); /* what the journals still have to say can need the hives */
 	for (i = 0; i < gb_cm_mount_count; i++) {
 		gb_hive_free(gb_cm_mounts[i].hive);
 		gb_cm_loaded_put(gb_cm_mounts[i].from);
 	}
 	gb_cm_mount_count = 0;
 	gb_cm_key_type = NULL;
-	gb_cmo_exit();
 	up_write(&gb_cm_lock);
 }
