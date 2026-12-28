@@ -143,7 +143,7 @@ $ ./samples/hello_app/hello_nt.exe
   │  ┌───────────────────────────┐    ┌───────────────────────────┐  │
   │  │ NT 10.0 executive         │    │ Ring-0 PE64 driver host   │  │
   │  │ objects, handles, sync,   │    │ relocs / IAT / ms_abi,    │  │
-  │  │ files, sections, registry │    │ 1,700+ ntoskrnl/HAL        │  │
+  │  │ files, sections, registry │    │ 1,700+ ntoskrnl/HAL       │  │
   │  │ D3DKMT / WDDM kernel ABI  │    │ exports, WDM IRP dispatch │  │
   │  └─────────────┬─────────────┘    └─────────────┬─────────────┘  │
   └────────────────┼────────────────────────────────┼────────────────┘
