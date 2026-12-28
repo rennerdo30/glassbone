@@ -41,6 +41,7 @@
 #include "nt_devfile.h"
 #include "nt_file.h"
 #include "nt_image.h"
+#include "nt_links.h"
 #include "nt_lock.h"
 #include "nt_nls.h"
 #include "nt_pagefile.h"
@@ -131,6 +132,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_STATUS_REPARSE_TAG_MISMATCH ((NTSTATUS)0xC0000277L)
 #define GB_STATUS_REPARSE_DATA_INVALID ((NTSTATUS)0xC0000278L)
 #define GB_STATUS_REPARSE_NOT_HANDLED ((NTSTATUS)0xC0000279L)
+#define GB_STATUS_LINKS_NOT_RESOLVED  ((NTSTATUS)0xC0000280L)
 #define GB_STATUS_REPARSE_CONFLICT    ((NTSTATUS)0xC00002B2L)
 #define GB_STATUS_DIRECTORY_NOT_EMPTY ((NTSTATUS)0xC0000101L)
 #define GB_STATUS_WRITE_PROTECTED     ((NTSTATUS)0xC00000A2L)
@@ -3120,28 +3122,19 @@ static NTSTATUS gb_file_read_oa_user(u64 oa_ptr, HANDLE *out_root, char **out_na
 
 /*
  * A file or folder with a tag and data for whoever handles that tag: app execution aliases and the
- * like. The data is in an extended attribute, laid out as REPARSE_DATA_BUFFER. Every status below
- * was measured on Windows 11. Links (mount points and symbolic links) are refused when they are set:
- * following them is not implemented.
+ * like, junctions and symbolic links (nt_links.c). The data is in an extended attribute, laid out as
+ * REPARSE_DATA_BUFFER. Every status below was measured on Windows 11.
  */
 #define GB_FILE_RP_XATTR "user.glassbone.reparse"
 
 #define GB_FILE_WRITE_DATA        0x0002U
 #define GB_FILE_WRITE_ATTRIBUTES  0x0100U
 
-struct gb_reparse_header {
-	u32 tag;
-	u16 length; /* of the data behind the header */
-	u16 reserved;
-};
-
 #define GB_REPARSE_GUID_LEN       16U
 #define GB_REPARSE_MAX            0x4000U     /* MAXIMUM_REPARSE_DATA_BUFFER_SIZE */
 #define GB_REPARSE_TAG_MICROSOFT  0x80000000U /* others have a GUID behind the header */
 #define GB_REPARSE_TAG_DIRECTORY  0x10000000U /* allowed on folders that are not empty */
 #define GB_REPARSE_TAG_LAST_BAD   1U
-#define GB_REPARSE_TAG_MOUNT      0xA0000003U
-#define GB_REPARSE_TAG_SYMLINK    0xA000000CU
 
 static u32 gb_reparse_header_len(u32 tag)
 {
@@ -3455,6 +3448,29 @@ static NTSTATUS gb_reparse_check(const struct gb_reparse_header *want, u32 len, 
 	return STATUS_SUCCESS;
 }
 
+#define GB_SE_CREATE_SYMBOLIC_LINK 35U
+
+/* Symbolic links are for administrators, or for everybody in developer mode. */
+static bool gb_link_is_allowed(void)
+{
+	static const WCHAR key[] = L"\\Registry\\Machine\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock";
+	static const WCHAR value[] = L"AllowDevelopmentWithoutDevLicense";
+	struct { u32 index, type, size, data; } info = { };
+	const u32 partial = 2; /* KeyValuePartialInformation */
+	HANDLE h = NULL;
+	u32 needed = 0;
+	bool on;
+
+	if (gb_se_single_privilege_check(GB_SE_CREATE_SYMBOLIC_LINK, UserMode))
+		return true;
+	if (!NT_SUCCESS(gb_cm_open_key(NULL, key, ARRAY_SIZE(key) - 1, GB_OBJ_KERNEL_HANDLE | GB_OBJ_CASE_INSENSITIVE, &h)))
+		return false;
+	on = NT_SUCCESS(gb_cm_query_value(h, value, ARRAY_SIZE(value) - 1, partial, (u8 *)&info, sizeof(info), &needed)) &&
+	     info.size == sizeof(info.data) && info.data;
+	gb_ob_close_handle(h);
+	return on;
+}
+
 static NTSTATUS gb_reparse_change(struct gb_file *f, ACCESS_MASK granted, bool remove, u64 in,
 				  u32 in_len)
 {
@@ -3480,9 +3496,18 @@ static NTSTATUS gb_reparse_change(struct gb_file *f, ACCESS_MASK granted, bool r
 	kfree(have);
 	if (st)
 		goto out;
-	if (want->tag == GB_REPARSE_TAG_MOUNT || want->tag == GB_REPARSE_TAG_SYMLINK) {
-		st = GB_STATUS_INVALID_DEV_REQ;
-		goto out;
+	if (!remove && gb_link_is_tag(want->tag)) {
+		bool relative;
+		u32 chars;
+
+		if (!gb_link_name(want, in_len, &chars, &relative))
+			st = GB_STATUS_REPARSE_DATA_INVALID;
+		else if (want->tag == GB_REPARSE_TAG_MOUNT && !f->is_dir)
+			st = GB_STATUS_NOT_A_DIRECTORY;
+		else if (want->tag == GB_REPARSE_TAG_SYMLINK && !gb_link_is_allowed())
+			st = STATUS_PRIVILEGE_NOT_HELD;
+		if (st)
+			goto out;
 	}
 	if (!remove && f->is_dir && !(want->tag & GB_REPARSE_TAG_DIRECTORY) &&
 	    gb_dir_has_entries(f->linux_path)) {
@@ -3754,6 +3779,148 @@ PVOID gb_file_event(PVOID object)
 	return (f->condrv ? gb_condrv_event(f->condrv) : NULL) ?: &f->fo.event;
 }
 
+/* ---- Paths through links ---- */
+
+struct gb_way {
+	char *path; /* where the links lead so far: an NT path */
+	unsigned int links;
+};
+
+/*
+ * @path is an NT path, and what it names is not there, or it is the link @itself. If a link is in the way, @way->path is
+ * where it goes on, and the caller tries again with that. Only empty folders can be links, so whatever is behind one is
+ * missing, and the link is the last thing on the path that is there.
+ *
+ * @own: so much of the path is that of an open folder; it does not lead anywhere anymore.
+ * STATUS_OBJECT_NAME_NOT_FOUND, or _PATH_ if it is not only the last name that is missing: there is no link.
+ */
+static NTSTATUS gb_file_next_link(struct gb_way *way, const char *path, bool itself, size_t own)
+{
+	const struct gb_volume *volume;
+	struct gb_reparse_header *data = NULL;
+	char *part, *linux_path, *found, *target = NULL;
+	NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
+	const char *rest;
+	unsigned int missing = 0;
+	size_t end, root;
+	u32 size = 0;
+
+	volume = gb_volume_of_path(path, &rest);
+	if (!volume)
+		return st;
+	root = rest - path;
+	part = kstrdup(path, GFP_KERNEL);
+	linux_path = kmalloc(PATH_MAX, GFP_KERNEL);
+	found = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!part || !linux_path || !found) {
+		st = STATUS_NO_MEMORY;
+		goto out;
+	}
+	for (end = strlen(part); end > root && part[end - 1] == '\\'; end--)
+		;
+	for (;;) {
+		struct path p;
+
+		if (!itself) {
+			while (end > root && part[end - 1] != '\\')
+				end--;
+			while (end > root && part[end - 1] == '\\')
+				end--;
+			missing++;
+		}
+		itself = false;
+		if (end <= root)
+			break;
+		part[end] = '\0';
+		if (!gb_file_nt_to_linux(NULL, part, false, false, linux_path, PATH_MAX, NULL, 0) ||
+		    !gb_file_resolve_ci(linux_path, found, PATH_MAX, false) || kern_path(found, LOOKUP_FOLLOW, &p))
+			continue;
+		if (!gb_file_in_image(found))
+			data = gb_reparse_read(&p, &size);
+		if (missing && !data && !d_is_dir(p.dentry))
+			missing++; /* nothing can be in a file */
+		path_put(&p);
+		break;
+	}
+	if (missing > 1)
+		st = GB_STATUS_OBJECT_PATH_NOT_FND;
+	if (data && gb_link_is_tag(data->tag)) {
+		const WCHAR *name;
+		bool relative = false;
+		u32 chars = 0;
+
+		if (end <= own || ++way->links > GB_LINKS_MOST) {
+			st = GB_STATUS_LINKS_NOT_RESOLVED;
+			goto out;
+		}
+		name = gb_link_name(data, size, &chars, &relative);
+		st = name ? gb_file_name_alloc(name, chars, &target) : STATUS_OBJECT_NAME_INVALID;
+		if (!NT_SUCCESS(st))
+			goto out;
+		/* @path may be way->path itself */
+		st = gb_link_follow(path, end, target, relative, found, PATH_MAX);
+		if (!NT_SUCCESS(st))
+			goto out;
+		if (!way->path)
+			way->path = kmalloc(PATH_MAX, GFP_KERNEL);
+		if (way->path)
+			strscpy(way->path, found, PATH_MAX);
+		else
+			st = STATUS_NO_MEMORY;
+	}
+out:
+	kfree(target);
+	kfree(data);
+	kfree(part);
+	kfree(linux_path);
+	kfree(found);
+	return st;
+}
+
+/* The length of the folder's name in @path, which is @name in the folder @root */
+static size_t gb_file_own_length(HANDLE root, const char *name, const char *path)
+{
+	const size_t len = strlen(path), rel = strlen(name);
+
+	return root && len > rel ? len - rel - 1 : 0;
+}
+
+/* The Linux path of a file that exists, also behind links. Of a link itself. For the caller, PATH_MAX bytes. */
+static NTSTATUS gb_file_find(HANDLE root, const char *name, char *out)
+{
+	char *raw = kmalloc(PATH_MAX, GFP_KERNEL), *path = kmalloc(PATH_MAX, GFP_KERNEL);
+	struct gb_way way = { };
+	NTSTATUS st;
+
+	if (!raw || !path) {
+		st = STATUS_NO_MEMORY;
+		goto out;
+	}
+	for (;;) {
+		struct path p;
+
+		if (!gb_file_nt_to_linux(root, name, false, false, raw, PATH_MAX, path, PATH_MAX)) {
+			st = gb_file_unmapped_status(root, name);
+			break;
+		}
+		if (gb_file_resolve_ci(raw, out, PATH_MAX, false) && !kern_path(out, LOOKUP_FOLLOW, &p)) {
+			path_put(&p);
+			st = STATUS_SUCCESS;
+			break;
+		}
+		st = gb_file_next_link(&way, path, false, gb_file_own_length(root, name, path));
+		if (!NT_SUCCESS(st))
+			break;
+		root = NULL;
+		name = way.path;
+	}
+out:
+	kfree(way.path);
+	kfree(path);
+	kfree(raw);
+	return st;
+}
+
 /* With GB_STATUS_REPARSE_NOT_HANDLED, `out_info` is the tag of the reparse point. */
 static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_attrs,
 				    ACCESS_MASK desired_access, ULONG share_mode, ULONG create_disp,
@@ -3778,6 +3945,7 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 	u64 driver_info = 0;
 	const bool replace = create_disp == GB_FILE_SUPERSEDE || create_disp == GB_FILE_OVERWRITE ||
 			     create_disp == GB_FILE_OVERWRITE_IF;
+	struct gb_way way = { };
 	u32 had_attrs = 0;
 
 	raw_linux = kmalloc(PATH_MAX, GFP_KERNEL);
@@ -4025,6 +4193,7 @@ device_fail:
 		}
 	}
 
+follow:
 	is_volume = gb_file_parse_storage_device_path(root_h, nt_raw, &stor_info);
 
 	if (!is_volume) {
@@ -4098,12 +4267,8 @@ device_fail:
 			goto out_free;
 		}
 
-		if (!gb_file_resolve_ci(raw_linux, resolved, PATH_MAX, may_create)) {
-			st = STATUS_OBJECT_NAME_NOT_FOUND;
-			goto out_free;
-		}
-
-		if (kern_path(resolved, LOOKUP_FOLLOW, &existing_path) == 0) {
+		if (gb_file_resolve_ci(raw_linux, resolved, PATH_MAX, may_create) &&
+		    kern_path(resolved, LOOKUP_FOLLOW, &existing_path) == 0) {
 			struct gb_file_view view;
 			u32 tag;
 
@@ -4123,12 +4288,43 @@ device_fail:
 				share_st = gb_file_check_running(d_inode(existing_path.dentry), desired_access, create_disp,
 								 create_opts);
 			path_put(&existing_path);
+			if (gb_link_is_tag(tag)) {
+				/* What it leads to has to be of the same kind. */
+				if (create_disp == GB_FILE_CREATE)
+					st = STATUS_OBJECT_NAME_COLLISION;
+				else if (want_dir && !is_dir)
+					st = GB_STATUS_NOT_A_DIRECTORY;
+				else if (want_nondir && is_dir)
+					st = GB_STATUS_FILE_IS_A_DIRECTORY;
+				else
+					st = gb_file_next_link(&way, nt_full, true, 0);
+				if (!NT_SUCCESS(st))
+					goto out_free;
+				want_dir = is_dir;
+				want_nondir = !is_dir;
+				share_st = STATUS_SUCCESS;
+				had_attrs = 0;
+				existed = false;
+				is_dir = false;
+				nt_raw = way.path;
+				root_h = NULL;
+				goto follow;
+			}
 			if (tag) {
 				if (out_info)
 					*out_info = tag;
 				st = GB_STATUS_REPARSE_NOT_HANDLED;
 				goto out_free;
 			}
+		} else {
+			st = gb_file_next_link(&way, nt_full, false, gb_file_own_length(root_h, nt_raw, nt_full));
+			if (NT_SUCCESS(st)) {
+				nt_raw = way.path;
+				root_h = NULL;
+				goto follow;
+			}
+			if (st != STATUS_OBJECT_NAME_NOT_FOUND || !may_create)
+				goto out_free;
 		}
 		if (existed && !is_dir && gb_file_names_directory(nt_raw)) {
 			st = GB_STATUS_NOT_A_DIRECTORY;
@@ -4384,6 +4580,7 @@ open_have_filp:
 	st = STATUS_SUCCESS;
 
 out_free:
+	kfree(way.path);
 	kfree(raw_linux);
 	kfree(resolved);
 	kfree(nt_full);
@@ -4837,6 +5034,24 @@ static NTSTATUS gb_file_check_folder(HANDLE root)
 	return st;
 }
 
+/* The folder of the new name can be behind links. Other paths are left as they are. */
+static NTSTATUS gb_rename_through_links(HANDLE root, const char *name, struct gb_new_name *n)
+{
+	size_t own = gb_file_own_length(root, name, n->nt_path);
+	struct gb_way way = { };
+	NTSTATUS st;
+
+	while (NT_SUCCESS(st = gb_file_next_link(&way, n->nt_path, false, own))) {
+		own = 0;
+		if (!gb_file_nt_to_linux(NULL, way.path, false, false, n->linux_path, PATH_MAX, n->nt_path, PATH_MAX)) {
+			st = GB_STATUS_NOT_SAME_DEVICE;
+			break;
+		}
+	}
+	kfree(way.path);
+	return st == STATUS_OBJECT_NAME_NOT_FOUND || st == GB_STATUS_OBJECT_PATH_NOT_FND ? STATUS_SUCCESS : st;
+}
+
 /* Reads what the program asks for: a name alone, a whole path, or a path in the folder @root. */
 static NTSTATUS gb_rename_read_name(const struct gb_file *f, HANDLE root, const char *name, struct gb_new_name *n)
 {
@@ -4869,6 +5084,9 @@ static NTSTATUS gb_rename_read_name(const struct gb_file *f, HANDLE root, const 
 			return strncasecmp(name, "\\Device\\", 8) && strncasecmp(name, "\\??\\", 4) ? STATUS_OBJECT_NAME_NOT_FOUND :
 												     GB_STATUS_NOT_SAME_DEVICE;
 		}
+		st = gb_rename_through_links(root, name, n);
+		if (!NT_SUCCESS(st))
+			return st;
 	}
 	for (len = strlen(n->nt_path); len > 1 && n->nt_path[len - 1] == '\\'; len--)
 		n->nt_path[len - 1] = 0;
@@ -5957,9 +6175,9 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 			     gb_swdevice_is_path(nt_name));
 	kfree(nt_name);
 	if (!NT_SUCCESS(st)) {
-		if (st != STATUS_NOT_IMPLEMENTED && !socket)
-			gb_file_write_iosb_user(iosb_ptr, st,
-						st == GB_STATUS_REPARSE_NOT_HANDLED ? info : 0);
+		/* The status block stays as it is, but for whoever is to handle a tag. */
+		if (st == GB_STATUS_REPARSE_NOT_HANDLED)
+			gb_file_write_iosb_user(iosb_ptr, st, info);
 		return st;
 	}
 	if (is_create && info == GB_FILE_CREATED) {
@@ -6999,7 +7217,7 @@ NTSTATUS gb_svc_NtQueryDirectoryFileEx(const u64 *a)
 static NTSTATUS gb_file_stat_common(HANDLE root_h, const char *nt_name,
 				    bool full, void *out_buf)
 {
-	char *raw_linux = NULL, *resolved = NULL;
+	char *resolved = NULL;
 	struct path p;
 	struct inode *inode;
 	struct gb_file_view view;
@@ -7023,19 +7241,13 @@ static NTSTATUS gb_file_stat_common(HANDLE root_h, const char *nt_name,
 		goto fill_out;
 	}
 
-	raw_linux = kmalloc(PATH_MAX, GFP_KERNEL);
 	resolved = kmalloc(PATH_MAX, GFP_KERNEL);
-	if (!raw_linux || !resolved) {
-		kfree(raw_linux);
-		kfree(resolved);
+	if (!resolved)
 		return STATUS_NO_MEMORY;
-	}
-	if (!gb_file_nt_to_linux(root_h, nt_name, false, false, raw_linux, PATH_MAX, NULL, 0)) {
-		st = gb_file_unmapped_status(root_h, nt_name);
+	st = gb_file_find(root_h, nt_name, resolved);
+	if (!NT_SUCCESS(st))
 		goto out_free;
-	}
-	if (!gb_file_resolve_ci(raw_linux, resolved, PATH_MAX, false) ||
-	    kern_path(resolved, LOOKUP_FOLLOW, &p) != 0) {
+	if (kern_path(resolved, LOOKUP_FOLLOW, &p) != 0) {
 		st = STATUS_OBJECT_NAME_NOT_FOUND;
 		goto out_free;
 	}
@@ -7080,7 +7292,6 @@ fill_out:
 	st = STATUS_SUCCESS;
 
 out_free:
-	kfree(raw_linux);
 	kfree(resolved);
 	return st;
 }
@@ -7145,35 +7356,22 @@ NTSTATUS gb_svc_NtQueryFullAttributesFile(const u64 *a)
 NTSTATUS gb_svc_NtDeleteFile(const u64 *a)
 {
 	HANDLE root_h = NULL;
-	char *nt_name, *raw_linux, *resolved;
+	char *nt_name, *resolved;
 	int err;
 	NTSTATUS st;
 
 	st = gb_file_read_oa_user(a[0], &root_h, &nt_name);
 	if (!NT_SUCCESS(st))
 		return st;
-	raw_linux = kmalloc(PATH_MAX, GFP_KERNEL);
 	resolved = kmalloc(PATH_MAX, GFP_KERNEL);
-	if (!raw_linux || !resolved) {
-		kfree(nt_name);
-		kfree(raw_linux);
-		kfree(resolved);
-		return STATUS_NO_MEMORY;
-	}
-	if (!gb_file_nt_to_linux(root_h, nt_name, false, false, raw_linux, PATH_MAX, NULL, 0)) {
-		st = gb_file_unmapped_status(root_h, nt_name);
+	st = resolved ? gb_file_find(root_h, nt_name, resolved) : STATUS_NO_MEMORY;
+	if (!NT_SUCCESS(st))
 		goto out_free;
-	}
-	if (!gb_file_resolve_ci(raw_linux, resolved, PATH_MAX, false)) {
-		st = STATUS_OBJECT_NAME_NOT_FOUND;
-		goto out_free;
-	}
 	err = gb_vfs_unlink_or_rmdir(resolved);
 	st = (err == 0) ? STATUS_SUCCESS :
 	     (err == -ENOENT) ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_ACCESS_DENIED;
 out_free:
 	kfree(nt_name);
-	kfree(raw_linux);
 	kfree(resolved);
 	return st;
 }

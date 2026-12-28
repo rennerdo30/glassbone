@@ -1,0 +1,148 @@
+junction \j -> \real: 00000000
+junction \j -> \real: 00000000
+\j, 1 0: 00000000, info 1, is \real: attributes 10 tag 0 folder 1 size 0 []
+\j, 1 200000: 00000000, info 1, is \j: attributes 410 tag a0000003 folder 1 size 0 []
+\j, 1 1: 00000000, info 1, is \real: attributes 10 tag 0 folder 1 size 0 []
+\j, 1 40: c00000ba, info 5555
+\j\a.txt, 1 0: 00000000, info 1, is \real\a.txt: attributes 20 tag 0 folder 0 size 6 [file a]
+\J\SUB\b.txt, 1 0: 00000000, info 1, is \real\sub\b.txt: attributes 20 tag 0 folder 0 size 6 [file b]
+\j\a.txt, 1 200000: 00000000, info 1, is \real\a.txt: attributes 20 tag 0 folder 0 size 6 [file a]
+\j\none.txt, 1 0: c0000034, info 5555
+\j\none\none.txt, 1 0: c000003a, info 5555
+\j\a.txt\none.txt, 1 0: c000003a, info 5555
+\j\, 1 0: 00000000, info 1, is \real: attributes 10 tag 0 folder 1 size 0 []
+\j\, 1 200000: 00000000, info 1, is \j: attributes 410 tag a0000003 folder 1 size 0 []
+attributes of \j: 00000000 410, 00000000 410 size 0
+attributes of \j\a.txt: 00000000 20, 00000000 20 size 6
+attributes of \j\sub: 00000000 10, 00000000 10 size 0
+attributes of \j\none.txt: c0000034 0, c0000034 0 size 0
+list \j: 00000000
+  a.txt: attributes 20 size 6 tag 0
+  sub: attributes 10 size 0 tag 0
+\j\new.txt, 2 40: 00000000, info 2, is \real\new.txt: attributes 20 tag 0 folder 0 size 0 []
+attributes of \real\new.txt: 00000000 20, 00000000 20 size 0
+\j\more, 2 1: 00000000, info 2, is \real\more: attributes 10 tag 0 folder 1 size 0 []
+attributes of \real\more: 00000000 10, 00000000 10 size 0
+\j, 2 1: c0000035, info 5555
+\j, 3 1: 00000000, info 1, is \real: attributes 10 tag 0 folder 1 size 0 []
+@a.txt, 1 0: 00000000, info 1, is \real\a.txt: attributes 20 tag 0 folder 0 size 6 [file a]
+@sub\b.txt, 1 0: 00000000, info 1, is \real\sub\b.txt: attributes 20 tag 0 folder 0 size 6 [file b]
+@a.txt, 1 0: c0000280, info 5555
+@j\a.txt, 1 0: 00000000, info 1, is \real\a.txt: attributes 20 tag 0 folder 0 size 6 [file a]
+junction \lost -> \nowhere: 00000000
+\lost, 1 0: c0000034, info 5555
+\lost, 1 200000: 00000000, info 1, is \lost: attributes 410 tag a0000003 folder 1 size 0 []
+\lost, 1 1: c0000034, info 5555
+\lost, 1 40: c00000ba, info 5555
+\lost\a.txt, 1 0: c000003a, info 5555
+attributes of \lost: 00000000 410, 00000000 410 size 0
+attributes of \lost\a.txt: c000003a 0, c000003a 0 size 0
+\lost, 3 1: 00000000, info 2, is \nowhere: attributes 10 tag 0 folder 1 size 0 []
+attributes of \nowhere: 00000000 10, 00000000 10 size 0
+junction \tofile -> \real\a.txt: 00000000
+\tofile, 1 0: c0000103, info 5555
+\tofile\x, 1 0: c000003a, info 5555
+junction \loop -> \loop: 00000000
+\loop, 1 0: c0000280, info 5555
+\loop\x, 1 0: c0000280, info 5555
+\loop, 1 200000: 00000000, info 1, is \loop: attributes 410 tag a0000003 folder 1 size 0 []
+junction \jj -> \j: 00000000
+\jj\a.txt, 1 0: 00000000, info 1, is \real\a.txt: attributes 20 tag 0 folder 0 size 6 [file a]
+junction \slash -> \real\: 00000000
+\slash, 1 0: 00000000, info 1, is \real: attributes 10 tag 0 folder 1 size 0 []
+\slash\a.txt, 1 0: 00000000, info 1, is \real\a.txt: attributes 20 tag 0 folder 0 size 6 [file a]
+junction \bare -> C:\Windows: 00000000
+\bare, 1 0: c0000033, info 5555
+junction \nopath -> real: 00000000
+\nopath, 1 0: c0000033, info 5555
+junction \real -> \other: c0000101
+delete \j: 00000000
+attributes of \j: c0000034 0, c0000034 0 size 0
+attributes of \real\a.txt: 00000000 20, 00000000 20 size 6
+\jj\a.txt, 1 0: c000003a, info 5555
+file link \s.txt -> \real\a.txt: 00000000
+\s.txt, 1 0: 00000000, info 1, is \real\a.txt: attributes 20 tag 0 folder 0 size 6 [file a]
+\s.txt, 1 200000: 00000000, info 1, is \s.txt: attributes 420 tag a000000c folder 0 size 0 []
+\s.txt, 1 1: c0000103, info 5555
+\s.txt, 1 40: 00000000, info 1, is \real\a.txt: attributes 20 tag 0 folder 0 size 6 [file a]
+attributes of \s.txt: 00000000 420, 00000000 420 size 0
+\s.txt, 2 0: c0000035, info 5555
+\s.txt, 3 0: 00000000, info 1, is \real\a.txt: attributes 20 tag 0 folder 0 size 6 [file a]
+file link \r.txt -> real\a.txt: 00000000
+\r.txt, 1 0: 00000000, info 1, is \real\a.txt: attributes 20 tag 0 folder 0 size 6 [file a]
+file link \dots.txt -> .\other\..\real\.\a.txt: 00000000
+\dots.txt, 1 0: 00000000, info 1, is \real\a.txt: attributes 20 tag 0 folder 0 size 6 [file a]
+file link \real\up.txt -> ..\other\c.txt: 00000000
+\real\up.txt, 1 0: 00000000, info 1, is \other\c.txt: attributes 20 tag 0 folder 0 size 6 [file c]
+folder link \d -> \real: 00000000
+\d, 1 0: 00000000, info 1, is \real: attributes 10 tag 0 folder 1 size 0 []
+\d, 1 200000: 00000000, info 1, is \d: attributes 410 tag a000000c folder 1 size 0 []
+\d, 1 1: 00000000, info 1, is \real: attributes 10 tag 0 folder 1 size 0 []
+\d, 1 40: c00000ba, info 5555
+\d\a.txt, 1 0: 00000000, info 1, is \real\a.txt: attributes 20 tag 0 folder 0 size 6 [file a]
+\d\up.txt, 1 0: 00000000, info 1, is \other\c.txt: attributes 20 tag 0 folder 0 size 6 [file c]
+attributes of \d: 00000000 410, 00000000 410 size 0
+attributes of \d\up.txt: 00000000 420, 00000000 420 size 0
+file link \fd -> \real: 00000000
+\fd, 1 0: c00000ba, info 5555
+\fd, 1 200000: 00000000, info 1, is \fd: attributes 420 tag a000000c folder 0 size 0 []
+\fd, 1 1: c0000103, info 5555
+\fd, 1 40: c00000ba, info 5555
+\fd\a.txt, 1 0: 00000000, info 1, is \real\a.txt: attributes 20 tag 0 folder 0 size 6 [file a]
+folder link \df -> \real\a.txt: 00000000
+\df, 1 0: c0000103, info 5555
+\df, 1 200000: 00000000, info 1, is \df: attributes 410 tag a000000c folder 1 size 0 []
+\df, 1 1: c0000103, info 5555
+\df, 1 40: c00000ba, info 5555
+file link \n.txt -> \real\nothing.txt: 00000000
+\n.txt, 1 0: c0000034, info 5555
+\n.txt, 3 0: 00000000, info 2, is \real\nothing.txt: attributes 20 tag 0 folder 0 size 0 []
+attributes of \real\nothing.txt: 00000000 20, 00000000 20 size 0
+file link \over.txt -> \real\new.txt: 00000000
+\over.txt, 5 0: 00000000, info 3, is \real\new.txt: attributes 20 tag 0 folder 0 size 0 []
+folder link \root -> \gb no such folder: 00000000
+\root, 1 0: c0000034, info 5555
+\root\x, 1 0: c000003a, info 5555
+file link \la -> lb: 00000000
+file link \lb -> la: 00000000
+\la, 1 0: c0000280, info 5555
+list : 00000000
+  bare: attributes 410 size 0 tag a0000003
+  d: attributes 410 size 0 tag a000000c
+  df: attributes 410 size 0 tag a000000c
+  dots.txt: attributes 420 size 0 tag a000000c
+  fd: attributes 420 size 0 tag a000000c
+  jj: attributes 410 size 0 tag a0000003
+  la: attributes 420 size 0 tag a000000c
+  lb: attributes 420 size 0 tag a000000c
+  loop: attributes 410 size 0 tag a0000003
+  lost: attributes 410 size 0 tag a0000003
+  n.txt: attributes 420 size 0 tag a000000c
+  nopath: attributes 410 size 0 tag a0000003
+  nowhere: attributes 10 size 0 tag 0
+  other: attributes 10 size 0 tag 0
+  over.txt: attributes 420 size 0 tag a000000c
+  r.txt: attributes 420 size 0 tag a000000c
+  real: attributes 10 size 0 tag 0
+  root: attributes 410 size 0 tag a000000c
+  s.txt: attributes 420 size 0 tag a000000c
+  slash: attributes 410 size 0 tag a0000003
+  tofile: attributes 410 size 0 tag a0000003
+list \d: 00000000
+  a.txt: attributes 20 size 6 tag 0
+  more: attributes 10 size 0 tag 0
+  new.txt: attributes 20 size 0 tag 0
+  nothing.txt: attributes 20 size 0 tag 0
+  sub: attributes 10 size 0 tag 0
+  up.txt: attributes 420 size 0 tag a000000c
+its data: 00000000, 64 bytes, tag a000000c, 20 for the name, flags 1
+a plain file again: 00000000
+too little data: c0000278
+a name outside of the data: c0000278
+a file as junction: c0000103
+\r.txt, 1 0: 00000000, info 1, is \r.txt: attributes 20 tag 0 folder 0 size 0 []
+delete \s.txt: 00000000
+attributes of \s.txt: c0000034 0, c0000034 0 size 0
+attributes of \real\a.txt: 00000000 20, 00000000 20 size 6
+rename: 00000000
+attributes of \real\moved.txt: 00000000 20, 00000000 20 size 5

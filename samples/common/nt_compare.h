@@ -165,7 +165,7 @@ static size_t units(const uint16_t *s)
 #define SYNC_NONALERT 0x20U
 
 /* NtCreateFile for a path; the handle or 0, and the status in @status if wanted */
-static uint64_t open_path(const uint16_t *path, uint32_t access, uint32_t share, uint32_t disposition, uint32_t options,
+static inline uint64_t open_path(const uint16_t *path, uint32_t access, uint32_t share, uint32_t disposition, uint32_t options,
 			  uint32_t *status)
 {
 	struct nt_text us = { .length = (uint16_t)(units(path) * 2), .room = (uint16_t)(units(path) * 2), .text = PTR(path) };

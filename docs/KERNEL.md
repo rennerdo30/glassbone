@@ -564,9 +564,12 @@ the moment of the question. The layouts and the refusals are measured on Windows
   handles of a program that ends are closed by a worker, for which paths can mean something else.
   Reparse points (`FSCTL_SET_REPARSE_POINT` and the others) are in `user.glassbone.reparse`: tag
   and data for whoever handles the tag, for example app execution aliases, which `CreateProcess`
-  resolves when opening one is answered with `STATUS_IO_REPARSE_TAG_NOT_HANDLED`. Setting mount
-  points and symbolic links is refused, because following them is not implemented; a reparse point
-  in the middle of a path is not looked at.
+  resolves when opening one is answered with `STATUS_IO_REPARSE_TAG_NOT_HANDLED`. Junctions and
+  symbolic links are followed (`gb_file_next_link`, `nt_links.c`, `samples/file_links`). Only an empty
+  folder can be a link, so a path through one never exists on Linux: the kernel looks for links only
+  when it does not find a file, and starts again with the path that the link leads to. Linux programs
+  see an empty file or folder. Links of the Linux file system are followed by Linux and are none to
+  Windows programs.
 - **Named pipes (`nt_pipe.c`)** are File objects of the kernel, so a program can hand them to a child or
   another process, and they work between programs of any session. What every call answers was measured
   on Windows 11 and is in `samples/pipe_services`; `samples/pipe_waits` has the waits when threads and

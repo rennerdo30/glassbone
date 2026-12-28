@@ -763,7 +763,23 @@ fn await_registration(child: &mut Child, thread: u64) -> Result<(), i32> {
     }
 }
 
+/// The name of the file that is opened when a program asks for `path`
+fn file_name_behind_links(path: &str) -> Option<String> {
+    let file = open_image(path).ok()?;
+    let name = super::kernel_file::name(file.0);
+    (!name.is_empty()).then_some(name)
+}
+
 fn image_handles(image: &str) -> Result<(PendingHandle, PendingHandle), i32> {
+    let file = open_image(image)?;
+    let section = PendingHandle::open(
+        "NtCreateSection",
+        &mut [0, 0x000f_001f, 0, 0, 2, 0x0100_0000, file.0],
+    )?;
+    Ok((file, section))
+}
+
+fn open_image(image: &str) -> Result<PendingHandle, i32> {
     let units: Vec<u16> = image.encode_utf16().collect();
     let n = u16::try_from(units.len() * 2).map_err(|_| STATUS_INVALID_PARAMETER)?;
     let name = glassbone_uapi::UnicodeString {
@@ -779,7 +795,7 @@ fn image_handles(image: &str) -> Result<(PendingHandle, PendingHandle), i32> {
         ..Default::default()
     };
     let mut iosb = [0u64; 2];
-    let file = PendingHandle::open(
+    PendingHandle::open(
         "NtOpenFile",
         &mut [
             0,
@@ -789,12 +805,7 @@ fn image_handles(image: &str) -> Result<(PendingHandle, PendingHandle), i32> {
             7,
             0x60,
         ],
-    )?;
-    let section = PendingHandle::open(
-        "NtCreateSection",
-        &mut [0, 0x000f_001f, 0, 0, 2, 0x0100_0000, file.0],
-    )?;
-    Ok((file, section))
+    )
 }
 
 fn read_child(process: u64, address: u64, buf: &mut [u8]) -> Option<()> {
@@ -1089,7 +1100,13 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     if attr.image.is_empty() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let exe = nt_path_to_linux(0, &attr.image);
+    let mut exe = nt_path_to_linux(0, &attr.image);
+    // Links are the kernel's: the file behind them has another name.
+    if (!exe.is_file() || is_reparse_point(&exe))
+        && let Some(name) = file_name_behind_links(&attr.image)
+    {
+        exe = nt_path_to_linux(0, &name);
+    }
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         eprintln!(
             "[gbexec-nt] NtCreateUserProcess('{}' -> '{}', flags={flags:#x}, selected={}, token={:#x})",
