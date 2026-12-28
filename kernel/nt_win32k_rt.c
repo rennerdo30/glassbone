@@ -56,6 +56,7 @@
 #include "driver_host.h"
 #include "win_fpu.h"
 
+#define STATUS_MESSAGE_NOT_FOUND ((NTSTATUS)0xC0000109L)
 #ifndef STATUS_RESOURCE_DATA_NOT_FOUND
 #define STATUS_RESOURCE_DATA_NOT_FOUND ((NTSTATUS)0xC0000089L)
 #endif
@@ -5134,6 +5135,60 @@ static NTSTATUS NTAPI rt_LdrResFindResource(PVOID dll_handle, u64 type, u64 name
 	return STATUS_SUCCESS;
 }
 
+/* A message table: blocks of messages with consecutive numbers. The offsets are from its beginning. */
+struct gb_message_block {
+	u32 first, last;
+	u32 offset;
+};
+
+struct gb_message {
+	u16 bytes; /* with these two */
+	u16 is_wide;
+	u8  text[];
+};
+
+#define GB_MESSAGE_TABLE_NAME 1U
+
+/* win32k has the names of the user's settings in the registry in such a table. */
+static NTSTATUS NTAPI rt_RtlFindMessage(PVOID image, ULONG type, ULONG lang, ULONG id, PVOID *entry)
+{
+	struct gb_message_block block;
+	struct gb_message message;
+	PVOID table = NULL;
+	u32 count, i, at;
+	SIZE_T size = 0;
+	NTSTATUS st;
+
+	if (!entry)
+		return STATUS_INVALID_PARAMETER;
+	*entry = NULL;
+	st = rt_LdrResFindResource(image, type, GB_MESSAGE_TABLE_NAME, lang, &table, &size, NULL, NULL, 0);
+	if (st)
+		return st;
+	if (size < sizeof(count) || gb_rsrc_safe_read(table, &count, sizeof(count)))
+		return STATUS_RESOURCE_DATA_NOT_FOUND;
+	count = min_t(size_t, count, (size - sizeof(count)) / sizeof(block));
+	for (i = 0; i < count; i++) {
+		if (gb_rsrc_safe_read((u8 *)table + sizeof(count) + i * sizeof(block), &block, sizeof(block)))
+			return STATUS_RESOURCE_DATA_NOT_FOUND;
+		if (id >= block.first && id <= block.last)
+			break;
+	}
+	if (i == count)
+		return STATUS_MESSAGE_NOT_FOUND;
+	at = block.offset;
+	for (i = block.first; ; i++) {
+		if (at > size || size - at < sizeof(message) || gb_rsrc_safe_read((u8 *)table + at, &message, sizeof(message)) ||
+		    message.bytes < sizeof(message) || message.bytes > size - at)
+			return STATUS_RESOURCE_DATA_NOT_FOUND;
+		if (i == id)
+			break;
+		at += message.bytes;
+	}
+	*entry = (u8 *)table + at;
+	return STATUS_SUCCESS;
+}
+
 static NTSTATUS NTAPI rt_LdrResFindResourceDirectory(PVOID dll_handle, u64 type, u64 name,
 						     PVOID *out_dir, PVOID msg_buf,
 						     PSIZE_T msg_len, ULONG flags)
@@ -5428,6 +5483,7 @@ static const struct nt_export_entry gb_win32k_rt_exports[] = {
 	{ "MmCommitSessionMappedView",                 (void *)rt_MmCommitSessionMappedView },
 	{ "MmPrefetchVirtualAddresses",                (void *)rt_MmPrefetchVirtualAddresses },
 	{ "MmRotatePhysicalView",                      (void *)rt_MmRotatePhysicalView },
+	{ "RtlFindMessage",                            (void *)rt_RtlFindMessage },
 	{ "LdrResFindResource",                        (void *)rt_LdrResFindResource },
 	{ "LdrResSearchResource",                      (void *)rt_LdrResSearchResource },
 	{ "LdrResFindResourceDirectory",               (void *)rt_LdrResFindResourceDirectory },

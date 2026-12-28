@@ -23251,17 +23251,6 @@ static NTSTATUS NTAPI nt_RtlImageNtHeaderEx(ULONG flags, PVOID base, ULONGLONG s
 	return st;
 }
 
-static NTSTATUS NTAPI nt_RtlFindMessage(PVOID base, ULONG type, ULONG lang, ULONG msg_id,
-					PVOID *msg_entry)
-{
-	(void)base;
-	(void)type;
-	(void)lang;
-	(void)msg_id;
-	if (msg_entry)
-		*msg_entry = NULL;
-	return STATUS_OBJECT_NAME_NOT_FOUND;
-}
 
 static NTSTATUS NTAPI nt_RtlCompressBuffer(USHORT fmt_eng, const UCHAR *uncomp, ULONG uncomp_sz,
 					   PUCHAR comp, ULONG comp_sz, ULONG chunk_sz,
@@ -26379,7 +26368,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "NtQuerySystemTime",                  (void *)nt_ZwQuerySystemTime },
 	{ "KeCapturePersistentThreadState",     (void *)nt_KeCapturePersistentThreadState },
 	{ "RtlImageNtHeaderEx",                 (void *)nt_RtlImageNtHeaderEx },
-	{ "RtlFindMessage",                     (void *)nt_RtlFindMessage },
 	{ "RtlCompressBuffer",                  (void *)nt_RtlCompressBuffer },
 	{ "RtlPrefixString",                    (void *)nt_RtlPrefixString },
 	{ "RtlAppendAsciizToString",            (void *)nt_RtlAppendAsciizToString },

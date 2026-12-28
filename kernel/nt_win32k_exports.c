@@ -34,6 +34,7 @@
 #include "nt_package.h"
 #include "nt_se.h"
 #include "nt_iocp.h"
+#include "nt_nls.h"
 #include "nt_alpc.h"
 #include "nt_file.h"
 #include "nt_section.h"
@@ -2427,13 +2428,6 @@ static ULONG64 NTAPI w32_RtlConvertHostPerfCounterToPerfCounter(ULONG64 host_qpc
 	return host_qpc;
 }
 
-static WCHAR w32_upcase(WCHAR c)
-{
-	if (c >= 'a' && c <= 'z')
-		return c - ('a' - 'A');
-	return c;
-}
-
 static PUNICODE_STRING NTAPI w32_RtlFindUnicodeSubstring(const UNICODE_STRING *full,
 							 const UNICODE_STRING *sub,
 							 BOOLEAN case_insensitive)
@@ -2456,8 +2450,8 @@ static PUNICODE_STRING NTAPI w32_RtlFindUnicodeSubstring(const UNICODE_STRING *f
 			WCHAR b = sub->Buffer[j];
 
 			if (case_insensitive) {
-				a = w32_upcase(a);
-				b = w32_upcase(b);
+				a = gb_upcase_wchar(a);
+				b = gb_upcase_wchar(b);
 			}
 			if (a != b) {
 				match = false;
@@ -2470,23 +2464,52 @@ static PUNICODE_STRING NTAPI w32_RtlFindUnicodeSubstring(const UNICODE_STRING *f
 	return NULL;
 }
 
+#define GB_SID_BYTES 68U /* 15 parts */
+
+/* Under which user the caller works: the one that its thread plays, if it does, or the one of its process */
+static bool w32_current_user(u8 *sid)
+{
+	PETHREAD thread = gb_ps_current_thread();
+	PVOID token = thread ? gb_se_reference_impersonation_token(thread, NULL, NULL, NULL) : NULL;
+	PEPROCESS process = gb_ps_current_process();
+	size_t len;
+
+	if (!token && process)
+		token = gb_se_reference_primary_token(process);
+	len = token ? gb_se_copy_token_user_sid(token, sid, GB_SID_BYTES) : 0;
+	if (token)
+		gb_ob_dereference(token);
+	return len && len <= GB_SID_BYTES;
+}
+
+/* win32k reads the settings of the desktop from there. */
 static NTSTATUS NTAPI w32_RtlFormatCurrentUserKeyPath(PUNICODE_STRING key_path)
 {
-	static const char path_str[] = "\\REGISTRY\\USER\\.DEFAULT";
-	size_t n = sizeof(path_str) - 1, i;
-	WCHAR *buf;
+	static const WCHAR users[] = L"\\REGISTRY\\USER\\";
+	const size_t users_bytes = sizeof(users) - sizeof(WCHAR);
+	UNICODE_STRING name = {};
+	u8 sid[GB_SID_BYTES];
+	NTSTATUS st;
+	WCHAR *path;
 
 	if (!key_path)
 		return STATUS_INVALID_PARAMETER;
-	buf = gb_nt_pool_alloc((n + 1) * sizeof(WCHAR), 0x704B7543U, true);
-	if (!buf)
-		return STATUS_NO_MEMORY;
-	for (i = 0; i < n; i++)
-		buf[i] = (u8)path_str[i];
-	key_path->Buffer = buf;
-	key_path->Length = (USHORT)(n * sizeof(WCHAR));
-	key_path->MaximumLength = (USHORT)((n + 1) * sizeof(WCHAR));
-	return STATUS_SUCCESS;
+	if (!w32_current_user(sid))
+		return STATUS_NO_TOKEN;
+	st = w32_RtlConvertSidToUnicodeString(&name, sid, true);
+	if (st)
+		return st;
+	path = gb_nt_pool_alloc(users_bytes + name.MaximumLength, 0x704B7543U, true);
+	if (path) {
+		memcpy(path, users, users_bytes);
+		memcpy((u8 *)path + users_bytes, name.Buffer, name.Length);
+		path[(users_bytes + name.Length) / sizeof(WCHAR)] = 0;
+		key_path->Buffer = path;
+		key_path->Length = (USHORT)(users_bytes + name.Length);
+		key_path->MaximumLength = (USHORT)(users_bytes + name.MaximumLength);
+	}
+	gb_nt_pool_free(name.Buffer);
+	return path ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 }
 
 static NTSTATUS NTAPI w32_RtlGenerateClass5Guid(const u8 *ns_guid, const void *buf,
@@ -2707,7 +2730,7 @@ static NTSTATUS NTAPI w32_RtlUpcaseUnicodeToMultiByteN(char *mb_str, ULONG max_m
 
 	if (mb_str && uni_str) {
 		for (i = 0; i < n; i++) {
-			WCHAR c = w32_upcase(uni_str[i]);
+			WCHAR c = gb_upcase_wchar(uni_str[i]);
 			mb_str[i] = c < 0x100 ? (char)c : '?';
 		}
 	}
