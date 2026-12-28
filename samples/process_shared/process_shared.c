@@ -345,8 +345,8 @@ static void check_membership_and_affinity(uint64_t h_qlim, uint64_t h_set)
 	      "ProcessMembershipInformation(109) denied without query access");
 	ret = 0;
 	CHECK(q_proc(h_qlim, PROC_INFO_MEMBERSHIP, &silo, 3, &ret) == STATUS_INFO_LENGTH_MISMATCH &&
-	      ret == 4,
-	      "ProcessMembershipInformation(109) rejects short buffer and reports 4 bytes");
+	      ret == 0,
+	      "ProcessMembershipInformation(109) rejects short buffer and says nothing about the length");
 	CHECK(q_proc(h_qlim, PROC_INFO_MEMBERSHIP, NULL, 4, NULL) == STATUS_ACCESS_VIOLATION,
 	      "ProcessMembershipInformation(109) rejects NULL output buffer");
 	CHECK(s_proc(CURRENT_PROCESS, PROC_INFO_MEMBERSHIP, &silo, sizeof(silo)) ==
@@ -361,8 +361,8 @@ static void check_membership_and_affinity(uint64_t h_qlim, uint64_t h_set)
 	      "ProcessAffinityMask(21) denied without query access");
 	ret = 0;
 	CHECK(q_proc(h_qlim, PROC_INFO_AFFINITY_MASK, &aff, 4, &ret) == STATUS_INFO_LENGTH_MISMATCH &&
-	      ret == 8,
-	      "ProcessAffinityMask(21) rejects 4-byte buffer and reports 8 bytes");
+	      ret == 0,
+	      "ProcessAffinityMask(21) rejects 4-byte buffer and says nothing about the length");
 }
 
 static void check_io_and_page_priorities(uint64_t h_qlim, uint64_t h_set, uint64_t h_slim)
@@ -380,7 +380,7 @@ static void check_io_and_page_priorities(uint64_t h_qlim, uint64_t h_set, uint64
 	      "I/O priority queries require query access");
 	ret = 0;
 	CHECK(q_proc(h_qlim, PROC_INFO_EFFECTIVE_IO_PRIO, &eff, 2, &ret) ==
-	      STATUS_INFO_LENGTH_MISMATCH && ret == 4,
+	      STATUS_INFO_LENGTH_MISMATCH && ret == 0,
 	      "ProcessEffectiveIoPriority(110) enforces 4-byte length");
 	CHECK(s_proc(CURRENT_PROCESS, PROC_INFO_EFFECTIVE_IO_PRIO, &eff, 4) ==
 	      STATUS_INVALID_INFO_CLASS,
@@ -429,7 +429,7 @@ static void check_io_and_page_priorities(uint64_t h_qlim, uint64_t h_set, uint64
 	      "Page priority queries require query access");
 	ret = 0;
 	CHECK(q_proc(h_qlim, PROC_INFO_EFFECTIVE_PAGE_PRIO, &eff, 8, &ret) ==
-	      STATUS_INFO_LENGTH_MISMATCH && ret == 4,
+	      STATUS_INFO_LENGTH_MISMATCH && ret == 0,
 	      "ProcessEffectivePagePriority(111) enforces 4-byte length");
 	CHECK(s_proc(CURRENT_PROCESS, PROC_INFO_EFFECTIVE_PAGE_PRIO, &eff, 4) ==
 	      STATUS_INVALID_INFO_CLASS,

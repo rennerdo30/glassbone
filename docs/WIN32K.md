@@ -73,7 +73,7 @@ the real drivers of the set.
    teardown via `W32CalloutDispatch` (`ProcessCallout`/`ThreadCallout`), shmem-shared user/session
    section views (`GdiSharedHandleTable` mapped into `PEB+0xf8` by real `GdiProcessCallout`),
    user-mode `ZwAllocateVirtualMemory` + `ObOpenObjectByPointer` for K2 OB objects, and `gbexec`
-   `0x1000+` syscall forwarding. Verified with `samples/w32_services` (live `NtGdiInit`,
+   `0x1000+` syscall forwarding. Verified with `samples/w32_services`, which later releases of win32k no longer let in without csrss.exe and which is gone (live `NtGdiInit`,
    `NtGdiCreateSolidBrush`, `NtGdiCreateBitmap`, `NtGdiDeleteObjectApp`, `NtUserGetThreadState`)
    and unmodified Windows 11 `win32u.dll` under `gbexec`.
 4. **Done** — Full 18-driver Win32k + WDDM closure (`cng.sys`, `win32k.sys`, `win32kbase.sys`,

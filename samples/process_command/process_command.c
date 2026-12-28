@@ -530,7 +530,6 @@ static void run_full_lifecycle_test(void)
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
 	uint64_t h_qlim, h_qinfo, h_all, h_closed, h_thrd;
 	uint32_t denied_masks[] = {
-		0U,
 		PROCESS_TERMINATE,
 		PROCESS_VM_READ,
 		PROCESS_SET_INFORMATION,
@@ -575,6 +574,8 @@ static void run_full_lifecycle_test(void)
 				   (uint16_t)sizeof(k_cmd_unicode)),
 	      "remote PROCESS_ALL_ACCESS query succeeds");
 
+	/* Nobody gets a handle without any right. */
+	CHECK(!open_process_cid(g_fd, cid_of(pid), 0U), "a handle without rights");
 	/* Denied access masks. */
 	for (size_t i = 0; i < sizeof(denied_masks) / sizeof(denied_masks[0]); i++) {
 		uint64_t hd = open_process_cid(g_fd, cid_of(pid), denied_masks[i]);

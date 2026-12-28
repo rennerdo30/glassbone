@@ -7778,7 +7778,6 @@ static NTSTATUS gb_cmapi_reply_data(u64 out_ptr, u32 out_len, u32 hdr_cb_size,
 				    NTSTATUS inner_st, u32 data_bytes, u32 extra_u32,
 				    const void *payload, bool exact_info, u64 *out_info)
 {
-	static const u8 zpad[4] = { 0, 0, 0, 0 };
 	u8 __user *dest = u64_to_user_ptr(out_ptr);
 	u32 hdr[5];
 	u32 hdr_sz, avail, total_info;
@@ -7813,8 +7812,7 @@ static NTSTATUS gb_cmapi_reply_data(u64 out_ptr, u32 out_len, u32 hdr_cb_size,
 		return STATUS_ACCESS_VIOLATION;
 	if (data_bytes > 0 && payload && copy_to_user(dest + 0x10U, payload, data_bytes))
 		return STATUS_ACCESS_VIOLATION;
-	if (copy_to_user(dest + 0x10U + data_bytes, zpad, sizeof(zpad)))
-		return STATUS_ACCESS_VIOLATION;
+	/* As on Windows the head counts whole, though the data begin in it: the last four bytes are not written. */
 	*out_info = total_info;
 	return STATUS_SUCCESS;
 }
@@ -8219,6 +8217,8 @@ static NTSTATUS gb_file_cmapi_ioctl_inner(u32 ioctl_code, u64 in_ptr, u32 in_len
 		inst_ptr = *(const u64 *)(req + 0x18);
 		inst_len = *(const u32 *)(req + 0x20);
 		out_hdr_sz = *(const u32 *)(req + 0x24);
+		if (out_hdr_sz < 0x14U)
+			return STATUS_INVALID_PARAMETER;
 
 		if (inst_ptr && inst_len) {
 			inst_a = kmalloc(GB_CMAPI_MAX_OBJ_NAME, GFP_KERNEL);

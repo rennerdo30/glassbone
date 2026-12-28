@@ -96,6 +96,8 @@ static void check_event(uint64_t event, int expected)
 	CHECK(st == (expected ? 0 : 0x102));
 }
 
+#define LIST_HEAD_BYTES 20U
+
 static void check_interfaces(uint64_t h, int expected)
 {
 	uint32_t request[10] = { sizeof(request), 0x10000, 0x21d74987, 0x49bb2d16,
@@ -103,19 +105,25 @@ static void check_interfaces(uint64_t h, int expected)
 	uint32_t result[128];
 	struct iosb io = {};
 
+	/* The request says how long the head of the answer is, else it is refused. */
+	CHECK(CALL("NtDeviceIoControlFile", h, 0, 0, 0, PTR(&io), 0x470807, PTR(request), sizeof(request), PTR(result),
+		   sizeof(result)) == (int32_t)0xC000000D);
+	request[9] = LIST_HEAD_BYTES;
 	memset(result, 0xa5, sizeof(result));
 	CHECK(!CALL("NtDeviceIoControlFile", h, 0, 0, 0, PTR(&io), 0x470807,
 		    PTR(request), sizeof(request), PTR(result), sizeof(result)));
-	CHECK(!io.status && !result[1] && io.bytes == 16 + result[2]);
+	/* The list begins at 16. The head counts whole, so four bytes behind the list belong to the answer and stay as they are. */
+	CHECK(!io.status && !result[1] && io.bytes == LIST_HEAD_BYTES + result[2]);
+	CHECK(((unsigned char *)result)[io.bytes - 1] == 0xa5);
 	CHECK(io.bytes < sizeof(result) && ((unsigned char *)result)[io.bytes] == 0xa5);
 	CHECK(expected ? result[2] > 2 && result[4] : result[2] == 2 && !(result[4] & 0xffff));
 	if (expected) {
 		uint32_t exact = (uint32_t)io.bytes;
 
 		CHECK(!CALL("NtDeviceIoControlFile", h, 0, 0, 0, PTR(&io), 0x470807,
-			    PTR(request), sizeof(request), PTR(result), 20));
-		CHECK(io.bytes == 20 && (int32_t)result[1] == BUFFER_TOO_SMALL &&
-		      result[2] + 16 == exact);
+			    PTR(request), sizeof(request), PTR(result), LIST_HEAD_BYTES));
+		CHECK(io.bytes == LIST_HEAD_BYTES && (int32_t)result[1] == BUFFER_TOO_SMALL &&
+		      result[2] + LIST_HEAD_BYTES == exact);
 		CHECK(!CALL("NtDeviceIoControlFile", h, 0, 0, 0, PTR(&io), 0x470807,
 			    PTR(request), sizeof(request), PTR(result), exact));
 		CHECK(io.bytes == exact && !result[1]);
