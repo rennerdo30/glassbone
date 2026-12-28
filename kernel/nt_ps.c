@@ -234,7 +234,7 @@ struct gb_ps_object {
 	bool                 ended_with_job; /* processes: a job of theirs was terminated */
 	struct list_head     job_links; /* processes: links into gb_ps_job.members */
 	u32                  frozen_by; /* processes: how many of these jobs are frozen */
-	u64                  etw_notification; /* processes: ETW notification event handle */
+	u64                  etw_notification[2]; /* processes: ETW notification event handle, [1]: of the 32-bit part */
 	u32                  most_threads; /* processes: at one time */
 	struct gb_ps_job_usage used; /* once it has ended; threads: the times only */
 	u64                  most_resident, most_committed; /* processes: once it has ended */
@@ -2830,7 +2830,7 @@ void gb_ps_reap(void)
 	}
 }
 
-bool gb_ps_set_etw_notification(PEPROCESS process, u64 event_handle)
+bool gb_ps_set_etw_notification(PEPROCESS process, bool narrow, u64 event_handle)
 {
 	struct gb_ps_object *obj;
 	bool set = false;
@@ -2838,7 +2838,7 @@ bool gb_ps_set_etw_notification(PEPROCESS process, u64 event_handle)
 	rcu_read_lock();
 	obj = gb_ps_from_body(process);
 	if (obj && obj->is_process)
-		set = !cmpxchg(&obj->etw_notification, 0, event_handle);
+		set = !cmpxchg(&obj->etw_notification[narrow], 0, event_handle);
 	rcu_read_unlock();
 	return set;
 }

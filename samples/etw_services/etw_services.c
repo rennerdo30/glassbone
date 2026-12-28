@@ -60,6 +60,7 @@
 #define ETW_QUERY_USED_PROC_COUNT     44
 #define ETW_GET_PMC_SESSIONS          46
 #define ETW_UNREGISTER_REG            47
+#define ETW_NARROW_CALL               0x80000000U /* wow64.dll adds it */
 #define WLI_SIZE                      0xb0
 #define TRAITS_INPUT                  0x18
 #define TRAITS_OUTPUT                 0x78
@@ -409,6 +410,25 @@ int main(void)
 	      "EtwRegisterGuids returns an EtwRegistration handle");
 	check(!memcmp(buf + REG_ENABLE_INFO, zero, sizeof(zero)),
 	      "no session enables the provider");
+
+	/* The same from a 32-bit program: only the function's number is another one */
+	{
+		uint8_t again[REG_BUFFER] = { 0 };
+		uint64_t second;
+
+		memcpy(again, guid, sizeof(guid));
+		again[0x10] = REG_TYPE_EVENT;
+		st = trace_control(ETW_REGISTER_GUIDS | ETW_NARROW_CALL, again, sizeof(again), again, sizeof(again), &ret);
+		memcpy(&second, again + REG_HANDLE, sizeof(second));
+		check(st == STATUS_SUCCESS && ret == REG_BUFFER && second >= 0x20000 && second != reg,
+		      "a 32-bit program registers a provider");
+		close_handle(second);
+		handle32 = (uint32_t)event.handle;
+		st = trace_control(ETW_ADD_NOTIFICATION_EVENT | ETW_NARROW_CALL, &handle32, sizeof(handle32), NULL, 0, &ret);
+		check(st == STATUS_SUCCESS, "its ntdll.dll has an event of its own for notifications");
+		st = trace_control(ETW_ADD_NOTIFICATION_EVENT | ETW_NARROW_CALL, &handle32, sizeof(handle32), NULL, 0, &ret);
+		check(st == STATUS_ALREADY_REGISTERED, "but only one");
+	}
 
 	/* Provider traits, as TraceLoggingRegister sets them (EtwpSetProviderTraits) */
 	{

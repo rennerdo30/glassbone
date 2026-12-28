@@ -392,7 +392,7 @@ void  gb_ps_set_impersonation_token(PETHREAD thread, PVOID token, BOOLEAN copy_o
 				    BOOLEAN effective_only, u32 level);
 
 /* EtwpAddDataSource's notification event: one per process; false when one is set already */
-bool gb_ps_set_etw_notification(PEPROCESS process, u64 event_handle);
+bool gb_ps_set_etw_notification(PEPROCESS process, bool narrow, u64 event_handle);
 
 /* PsTls slots: indices GB_PS_TLS_FIRST_SLOT .. GB_PS_TLS_SLOTS - 1 */
 #define GB_PS_TLS_FIRST_SLOT 1
