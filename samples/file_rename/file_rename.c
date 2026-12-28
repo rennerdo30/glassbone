@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Files and folders get another name: over others, out of open folders, into themselves. Windows 11 printed
+ * Files and folders get another name: over others, out of open folders, into themselves, or a second one. Windows 11 printed
  * file_rename.expected with the same source; see samples/common/nt_compare.h.
  *
  * Each case starts with the files a and b (with A and B in them), the folder d with the file x and the folder e with y,
@@ -32,6 +32,9 @@
 #define DELETE_CLASS   13U
 #define DELETE_EX      64U
 #define RENAME_EX      65U
+#define LINK_CLASS     11U
+#define LINK_EX        72U
+#define COUNTS_CLASS   5U
 #define GONE_AT_ONCE   0x13U /* delete, POSIX, even if read-only */
 
 #define MOST_NAMES 16
@@ -250,7 +253,7 @@ static uint32_t move(uint64_t h, uint32_t class, uint32_t flags, const char *to)
 static const struct {
 	uint32_t class, flags;
 	const char *name;
-} ways[] = {
+} ways[2][8] = { {
 	{ RENAME_CLASS, 0, "plain" },
 	{ RENAME_CLASS, 1, "replace" },
 	{ RENAME_EX, 0, "ex" },
@@ -259,9 +262,18 @@ static const struct {
 	{ RENAME_EX, 3, "ex posix replace" },
 	{ RENAME_EX, 0x41, "ex replace read-only" },
 	{ RENAME_EX, 0x43, "ex posix replace read-only" },
-};
+}, {
+	{ LINK_CLASS, 0, "link" },
+	{ LINK_CLASS, 1, "link replace" },
+	{ LINK_EX, 0, "link ex" },
+	{ LINK_EX, 1, "link ex replace" },
+	{ LINK_EX, 2, "link ex posix" },
+	{ LINK_EX, 3, "link ex posix replace" },
+	{ LINK_EX, 0x41, "link ex replace read-only" },
+	{ LINK_EX, 0x43, "link ex posix replace read-only" },
+} };
 
-#define WAYS (sizeof(ways) / sizeof(ways[0]))
+#define WAYS 8
 
 /* What to rename to what, and what somebody else has open meanwhile */
 static const struct {
@@ -312,7 +324,7 @@ static void set_attributes(const char *name, uint32_t attributes)
 	leave(h);
 }
 
-static void every_way(void)
+static void every_way(int link)
 {
 	size_t c, w;
 	uint64_t h, other;
@@ -324,28 +336,28 @@ static void every_way(void)
 			begin();
 			other = cases[c].open ? at(cases[c].open, cases[c].access, cases[c].share, OPEN, 0) : 0;
 			h = at(cases[c].from, DELETE_, ALL, OPEN, 0);
-			st = move(h, ways[w].class, ways[w].flags, cases[c].to);
+			st = move(h, ways[link][w].class, ways[link][w].flags, cases[c].to);
 			leave(other);
 			leave(h);
-			say("%s, %s: %08x:%s", cases[c].what, ways[w].name, st, tree());
+			say("%s, %s: %08x:%s", cases[c].what, ways[link][w].name, st, tree());
 		}
 	}
 	for (w = 0; w < WAYS; w++) {
 		begin();
 		set_attributes("b", READONLY);
 		h = at("a", DELETE_, ALL, OPEN, 0);
-		st = move(h, ways[w].class, ways[w].flags, "b");
+		st = move(h, ways[link][w].class, ways[link][w].flags, "b");
 		leave(h);
-		say("file to a read-only one, %s: %08x:%s", ways[w].name, st, tree());
+		say("file to a read-only one, %s: %08x:%s", ways[link][w].name, st, tree());
 
 		begin();
 		other = at("b", DELETE_, ALL, OPEN, 0);
 		set(other, &gone, 1, DELETE_CLASS);
 		h = at("a", DELETE_, ALL, OPEN, 0);
-		st = move(h, ways[w].class, ways[w].flags, "b");
+		st = move(h, ways[link][w].class, ways[link][w].flags, "b");
 		leave(h);
 		leave(other);
-		say("file to one that is about to be deleted, %s: %08x:%s", ways[w].name, st, tree());
+		say("file to one that is about to be deleted, %s: %08x:%s", ways[link][w].name, st, tree());
 	}
 }
 
@@ -489,15 +501,68 @@ static void what_stays(void)
 	say("opened to be deleted at the end: %08x:%s", st, tree());
 }
 
+static uint32_t link_count(uint64_t h)
+{
+	uint32_t counts[6] = { 0 };
+	struct nt_iosb io;
+
+	CALL("NtQueryInformationFile", h, PTR(&io), PTR(counts), sizeof(counts), COUNTS_CLASS);
+	return counts[4];
+}
+
+/* Two names, one file */
+static void two_names(void)
+{
+	uint64_t h, other, id[2] = { 0, 1 };
+	const uint8_t gone = 1;
+	struct nt_iosb io;
+	uint32_t st;
+
+	begin();
+	h = at("a", READ_ATTRS, ALL, OPEN, 0); /* it needs no rights */
+	st = move(h, LINK_CLASS, 0, "f\\more");
+	say("link without rights %08x, %u names, it is called %s", st, link_count(h), called(h));
+	other = at("f\\more", READ_DATA | WRITE_DATA, ALL, OPEN, 0);
+	say("the other is called %s, %u names", called(other), link_count(other));
+	CALL("NtQueryInformationFile", h, PTR(&io), PTR(&id[0]), 8, 6);
+	CALL("NtQueryInformationFile", other, PTR(&io), PTR(&id[1]), 8, 6);
+	say("id %s", id[0] == id[1] ? "same" : "other");
+	st = CALL("NtWriteFile", other, 0, 0, 0, PTR(&io), PTR("Z"), 1, 0, 0);
+	leave(other);
+	say("write %08x:%s", st, tree());
+	leave(h);
+	set_attributes("f\\more", READONLY);
+	h = at("a", READ_ATTRS, ALL, OPEN, 0);
+	leave(h);
+	h = at("a", WRITE_DATA, ALL, OPEN, 0);
+	say("read-only by the other name, opened by the first to write: %s", h ? "yes" : "no");
+	leave(h);
+	set_attributes("a", 0x80);
+	h = at("a", DELETE_, ALL, OPEN, 0);
+	set(h, &gone, 1, DELETE_CLASS);
+	leave(h);
+	h = at("f\\more", READ_ATTRS, ALL, OPEN, 0);
+	say("the first name deleted, %u left:%s", link_count(h), tree());
+	leave(h);
+	begin();
+	h = at("a", DELETE_, ALL, OPEN, 0);
+	set(h, &gone, 1, DELETE_CLASS);
+	st = move(h, LINK_CLASS, 0, "new");
+	leave(h);
+	say("link to a file that is about to be deleted: %08x:%s", st, tree());
+}
+
 int main(int argc, char **argv)
 {
 	if (!begin_test(argc, argv))
 		return 1;
 	test_folder(g_base, sizeof(g_base) / sizeof(g_base[0]), "gb-rename");
-	every_way();
+	every_way(0);
 	names();
 	lengths();
 	what_stays();
+	every_way(1);
+	two_names();
 	wipe("");
 	return end_test("file_rename");
 }

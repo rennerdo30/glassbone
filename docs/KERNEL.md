@@ -651,6 +651,8 @@ the moment of the question. The layouts and the refusals are measured on Windows
   - A file that is open is only replaced with POSIX semantics, and if everybody lets others delete it. A folder is only
     replaced that way, and has to be empty.
   - What is in the Windows image is copied first. The original stays visible, because the image is not changed.
+- One more name for a file (`CreateHardLink`) is a hard link in Linux. It needs no rights to the file. What has the
+  name already goes under the conditions of a rename. The setup program of Office makes thousands of them.
 - Console windows (`nt_condrv.c`, `samples/console_driver`): the driver only stands between programs and the
   console's server, which is the real `conhost.exe`. It has no idea of a screen or a keyboard.
   - A program that needs a console opens `\Server` and has the driver start `conhost.exe` with that handle

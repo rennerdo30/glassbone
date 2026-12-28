@@ -7,6 +7,7 @@
  */
 #include <linux/dcache.h>
 #include <linux/err.h>
+#include <linux/fcntl.h>
 #include <linux/fs.h>
 #include <linux/mount.h>
 #include <linux/namei.h>
@@ -107,5 +108,28 @@ int gb_vfs_rename(const struct path *from, const struct path *folder, const char
 		return err;
 	err = rename_dentry(from->dentry, folder, name, replace);
 	mnt_drop_write(folder->mnt);
+	return err;
+}
+
+int gb_vfs_link(const struct path *from, const char *to)
+{
+	struct dentry *entry;
+	struct path folder;
+	int err;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+	entry = start_creating_path(AT_FDCWD, to, &folder, 0);
+#else
+	entry = kern_path_create(AT_FDCWD, to, &folder, 0);
+#endif
+	if (IS_ERR(entry))
+		return PTR_ERR(entry);
+	err = from->mnt == folder.mnt ?
+		vfs_link(from->dentry, mnt_idmap(folder.mnt), d_inode(folder.dentry), entry, NULL) : -EXDEV;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+	end_creating_path(&folder, entry);
+#else
+	done_path_create(&folder, entry);
+#endif
 	return err;
 }

@@ -5014,6 +5014,19 @@ static bool gb_file_name_is_good(const char *name)
 	return gb_name_to_wide(name, strlen(name), NULL, 0) <= GB_NTFS_NAME_CHARS;
 }
 
+/* Something that is no folder is there. */
+static bool gb_file_is_plain(const char *path)
+{
+	struct path p;
+	bool plain;
+
+	if (!path[0] || kern_path(path, LOOKUP_FOLLOW, &p))
+		return false;
+	plain = !d_is_dir(p.dentry);
+	path_put(&p);
+	return plain;
+}
+
 /* The path of the folder that has @path */
 static void gb_file_folder_of(const char *path, char *folder, size_t cap)
 {
@@ -5241,6 +5254,28 @@ static NTSTATUS gb_rename_now(struct gb_file *f, struct gb_new_name *n, u32 flag
 	return gb_rename_status(gb_vfs_rename(from, &n->folder, n->name, replace));
 }
 
+/* One more name for a file. What has it goes under the same conditions as when a file is renamed. */
+static NTSTATUS gb_link_now(struct gb_file *f, struct gb_new_name *n, u32 flags)
+{
+	const struct path *from = &f->filp->f_path;
+	NTSTATUS st;
+	int err;
+
+	lockdep_assert_held(&gb_share_lock);
+	if ((f->share && f->share->doomed.dentry) || (f->delete_on_close && f->delete_posix))
+		return STATUS_ACCESS_DENIED;
+	if (n->target.dentry) {
+		st = gb_rename_may_replace(f, n, flags);
+		if (!NT_SUCCESS(st))
+			return st;
+		err = n->target_in_image ? 0 : gb_vfs_remove(&n->target);
+		if (err)
+			return gb_rename_status(err);
+	}
+	snprintf(n->scratch, PATH_MAX, "%s/%s", n->folder_path, n->name);
+	return gb_rename_status(gb_vfs_link(from, n->scratch));
+}
+
 /* Everybody who has the file open sees the new name. */
 static void gb_rename_tell(struct gb_file *f, const struct gb_new_name *n)
 {
@@ -5255,7 +5290,8 @@ static void gb_rename_tell(struct gb_file *f, const struct gb_new_name *n)
 		gb_file_update_names(other, n->scratch, n->nt_path);
 }
 
-static NTSTATUS gb_file_rename_buf(struct gb_file *f, ACCESS_MASK granted, bool is_ex, const u8 *buf, u32 len)
+/* Another name in place of the old one (`is_link`: next to it) */
+static NTSTATUS gb_file_rename_buf(struct gb_file *f, ACCESS_MASK granted, bool is_link, bool is_ex, const u8 *buf, u32 len)
 {
 	struct gb_new_name *n = NULL;
 	char *name = NULL;
@@ -5265,10 +5301,12 @@ static NTSTATUS gb_file_rename_buf(struct gb_file *f, ACCESS_MASK granted, bool 
 
 	if (len < GB_RENAME_INFO_BYTES)
 		return STATUS_INFO_LENGTH_MISMATCH;
-	if (!(granted & GB_ACCESS_DELETES))
+	if (!is_link && !(granted & GB_ACCESS_DELETES))
 		return STATUS_ACCESS_DENIED;
 	if (!f->filp || !f->linux_path || !f->nt_name || f->is_volume)
 		return GB_STATUS_INVALID_DEV_REQ;
+	if (is_link && f->is_dir)
+		return GB_STATUS_FILE_IS_A_DIRECTORY;
 	memcpy(&flags, buf, sizeof(flags));
 	if (!is_ex)
 		flags = buf[0] ? GB_RENAME_REPLACE : 0;
@@ -5292,16 +5330,21 @@ static NTSTATUS gb_file_rename_buf(struct gb_file *f, ACCESS_MASK granted, bool 
 	st = gb_rename_read_name(f, root, name, n);
 	if (NT_SUCCESS(st))
 		st = gb_rename_look_up(n);
+	if (is_link && st == GB_STATUS_OBJECT_PATH_NOT_FND && gb_file_is_plain(n->folder_path))
+		st = STATUS_INVALID_PARAMETER;
 	if (!NT_SUCCESS(st))
 		goto out;
+	/* A link that replaces the name of its own file only spells it anew. */
+	if (is_link && flags & GB_RENAME_REPLACE && n->target.dentry == f->filp->f_path.dentry)
+		is_link = false;
 	/* A file of the image is copied, and the copy gets the name. That it is gone cannot be told. */
 	if (gb_file_in_image(f->linux_path) && !gb_file_reopen_overlay_rw(f)) {
 		st = STATUS_ACCESS_DENIED;
 		goto out;
 	}
 	mutex_lock(&gb_share_lock);
-	st = gb_rename_now(f, n, flags);
-	if (NT_SUCCESS(st)) {
+	st = is_link ? gb_link_now(f, n, flags) : gb_rename_now(f, n, flags);
+	if (NT_SUCCESS(st) && !is_link) {
 		snprintf(n->scratch, PATH_MAX, "%s/%s", n->folder_path, n->name);
 		gb_rename_tell(f, n);
 	}
@@ -5343,9 +5386,11 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, ACCESS_MASK granted, u32
 		return gb_file_set_basic(f, granted, &bi);
 	}
 	case 10: /* FileRenameInformation */
-		return gb_file_rename_buf(f, granted, false, buf, len);
 	case 65: /* FileRenameInformationEx */
-		return gb_file_rename_buf(f, granted, true, buf, len);
+		return gb_file_rename_buf(f, granted, false, info_class == 65, buf, len);
+	case 11: /* FileLinkInformation */
+	case 72: /* FileLinkInformationEx */
+		return gb_file_rename_buf(f, granted, true, info_class == 72, buf, len);
 	case 13: /* FileDispositionInformation */
 		if (len < 1)
 			return STATUS_INFO_LENGTH_MISMATCH;
