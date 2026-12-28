@@ -363,6 +363,12 @@ static void gb_inode_times(struct inode *inode, u64 *ct, u64 *at, u64 *mt)
 #endif
 }
 
+/* Every folder in a folder is another link to it in Linux. For Windows a folder has only one. */
+static u32 gb_inode_links(const struct inode *inode)
+{
+	return S_ISDIR(inode->i_mode) || !inode->i_nlink ? 1 : inode->i_nlink;
+}
+
 static int gb_vfs_mkdir_one(const char *path)
 {
 	struct path parent;
@@ -785,11 +791,7 @@ static int gb_file_copy_up_if_needed(const char *src_path, char *dst_path)
 		return -EACCES;
 	}
 
-	buf = kmalloc(buf_sz, GFP_KERNEL);
-	if (!buf) {
-		buf_sz = PAGE_SIZE;
-		buf = kmalloc(buf_sz, GFP_KERNEL);
-	}
+	buf = kvmalloc(buf_sz, GFP_KERNEL);
 	if (!buf) {
 		rc = -ENOMEM;
 	} else {
@@ -803,7 +805,7 @@ static int gb_file_copy_up_if_needed(const char *src_path, char *dst_path)
 		}
 		if (n < 0)
 			rc = (int)n;
-		kfree(buf);
+		kvfree(buf);
 	}
 	filp_close(dst, NULL);
 	filp_close(src, NULL);
@@ -4467,7 +4469,7 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 		memset(&si, 0, sizeof(si));
 		si.AllocationSize.QuadPart = (LONGLONG)alloc_sz;
 		si.EndOfFile.QuadPart = (LONGLONG)fsz;
-		si.NumberOfLinks = inode->i_nlink ? inode->i_nlink : 1;
+		si.NumberOfLinks = gb_inode_links(inode);
 		si.DeletePending = f->delete_on_close || gb_share_is_doomed(f);
 		si.Directory = f->is_dir ? 1 : 0;
 		memcpy(buf, &si, sizeof(si));
@@ -4558,7 +4560,7 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 		memset(&si, 0, sizeof(si));
 		si.AllocationSize.QuadPart = (LONGLONG)alloc_sz;
 		si.EndOfFile.QuadPart = (LONGLONG)fsz;
-		si.NumberOfLinks = inode->i_nlink ? inode->i_nlink : 1;
+		si.NumberOfLinks = gb_inode_links(inode);
 		si.DeletePending = f->delete_on_close || gb_share_is_doomed(f);
 		si.Directory = f->is_dir ? 1 : 0;
 
@@ -4664,7 +4666,7 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 		st_info.end_of_file = (s64)fsz;
 		st_info.file_attributes = attrs;
 		st_info.reparse_tag = tag;
-		st_info.number_of_links = inode->i_nlink ? inode->i_nlink : 1U;
+		st_info.number_of_links = gb_inode_links(inode);
 		st_info.effective_access = f->granted_access;
 		memcpy(buf, &st_info, sizeof(st_info));
 		*out_written = sizeof(st_info);
@@ -5527,11 +5529,7 @@ static ssize_t gb_file_kread_safe(struct file *filp, void *buf, size_t len, loff
 	if (!is_vmalloc_addr(buf) && len <= SZ_64K)
 		return kernel_read(filp, buf, len, pos);
 	bounce_sz = min_t(size_t, len, SZ_64K);
-	bounce = kmalloc(bounce_sz, GFP_KERNEL);
-	if (!bounce && bounce_sz > PAGE_SIZE) {
-		bounce_sz = PAGE_SIZE;
-		bounce = kmalloc(bounce_sz, GFP_KERNEL);
-	}
+	bounce = kvmalloc(bounce_sz, GFP_KERNEL);
 	if (!bounce)
 		return -ENOMEM;
 	while (done < len) {
@@ -5539,7 +5537,7 @@ static ssize_t gb_file_kread_safe(struct file *filp, void *buf, size_t len, loff
 		ssize_t nr = kernel_read(filp, bounce, chunk, pos);
 
 		if (nr < 0) {
-			kfree(bounce);
+			kvfree(bounce);
 			return done ? (ssize_t)done : nr;
 		}
 		if (nr == 0)
@@ -5547,7 +5545,7 @@ static ssize_t gb_file_kread_safe(struct file *filp, void *buf, size_t len, loff
 		memcpy((u8 *)buf + done, bounce, (size_t)nr);
 		done += (size_t)nr;
 	}
-	kfree(bounce);
+	kvfree(bounce);
 	return (ssize_t)done;
 }
 
@@ -5563,11 +5561,7 @@ static ssize_t gb_file_kwrite_safe(struct file *filp, const void *buf, size_t le
 	if (!is_vmalloc_addr(buf) && len <= SZ_64K)
 		return kernel_write(filp, buf, len, pos);
 	bounce_sz = min_t(size_t, len, SZ_64K);
-	bounce = kmalloc(bounce_sz, GFP_KERNEL);
-	if (!bounce && bounce_sz > PAGE_SIZE) {
-		bounce_sz = PAGE_SIZE;
-		bounce = kmalloc(bounce_sz, GFP_KERNEL);
-	}
+	bounce = kvmalloc(bounce_sz, GFP_KERNEL);
 	if (!bounce)
 		return -ENOMEM;
 	while (done < len) {
@@ -5577,14 +5571,14 @@ static ssize_t gb_file_kwrite_safe(struct file *filp, const void *buf, size_t le
 		memcpy(bounce, (const u8 *)buf + done, chunk);
 		nw = kernel_write(filp, bounce, chunk, pos);
 		if (nw < 0) {
-			kfree(bounce);
+			kvfree(bounce);
 			return done ? (ssize_t)done : nw;
 		}
 		if (nw == 0)
 			break;
 		done += (size_t)nw;
 	}
-	kfree(bounce);
+	kvfree(bounce);
 	return (ssize_t)done;
 }
 
@@ -6478,7 +6472,7 @@ static NTSTATUS gb_file_copy_range(struct gb_file *src, struct gb_file *dst, u32
 	*copied = 0;
 	if (!len)
 		return STATUS_SUCCESS;
-	buf = kmalloc(min_t(u32, len, GB_COPY_BUFFER_SIZE), GFP_KERNEL);
+	buf = kvmalloc(min_t(u32, len, GB_COPY_BUFFER_SIZE), GFP_KERNEL);
 	if (!buf)
 		return STATUS_NO_MEMORY;
 
@@ -6502,7 +6496,7 @@ static NTSTATUS gb_file_copy_range(struct gb_file *src, struct gb_file *dst, u32
 		dst->fo.current_byte_offset = (s64)dst->filp->f_pos;
 	}
 	mutex_unlock(&dst->io_lock);
-	kfree(buf);
+	kvfree(buf);
 
 	if (nr < 0)
 		st = (nr == -EACCES || nr == -EBADF) ? STATUS_ACCESS_DENIED : STATUS_UNSUCCESSFUL;
