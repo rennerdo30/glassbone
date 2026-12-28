@@ -101,6 +101,8 @@ bool gb_cmo_new_child_at(const struct gb_cmo_layer *l, const WCHAR *path, size_t
 NTSTATUS gb_cmo_create_key(struct gb_cmo_layer *l, const WCHAR *path, size_t chars,
 			   const u8 *class_data, u16 class_len, bool is_volatile, bool is_link);
 NTSTATUS gb_cmo_delete_key(struct gb_cmo_layer *l, const WCHAR *path, size_t chars);
+/* The key is a copy that keeps the time of its original. */
+void gb_cmo_set_key_time(struct gb_cmo_layer *l, const WCHAR *path, size_t chars, u64 time);
 
 enum gb_cmo_lookup gb_cmo_get_value(const struct gb_cmo_layer *l, const WCHAR *path, size_t chars,
 				    const WCHAR *name, size_t name_chars,
@@ -129,6 +131,9 @@ void gb_cmo_commit_layer(struct gb_cmo_layer *l);
 void gb_cmo_close_layer(struct gb_cmo_layer *l);
 /* Of a closed layer */
 void gb_cmo_free_layer(struct gb_cmo_layer *l);
+/* All changes in between are one record of the journal: after a crash all of them count, or none. */
+void gb_cmo_begin_group(void);
+void gb_cmo_commit_group(void);
 void gb_cmo_for_each_change(const struct gb_cmo_layer *l,
 			    void (*fn)(const WCHAR *path, size_t chars, enum gb_cmo_kind kind));
 /* Ends the transactions which changed the key or something below it. */

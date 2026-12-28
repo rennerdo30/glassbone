@@ -52,6 +52,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtDeleteValueKey",           gb_svc_NtDeleteValueKey },
 	{ "NtDeleteKey",                gb_svc_NtDeleteKey },
 	{ "NtFlushKey",                 gb_svc_NtFlushKey },
+	{ "NtRenameKey",                gb_svc_NtRenameKey },
 	{ "NtNotifyChangeKey",          gb_svc_NtNotifyChangeKey },
 	{ "NtNotifyChangeMultipleKeys", gb_svc_NtNotifyChangeMultipleKeys },
 	{ "NtLoadKey",                  gb_svc_NtLoadKey },

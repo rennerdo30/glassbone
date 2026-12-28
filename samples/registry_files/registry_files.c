@@ -34,6 +34,9 @@
 #define NOT_REGISTRY_FILE  0xC000015CU
 #define CANNOT_DELETE      0xC0000121U
 #define LENGTH_MISMATCH    0xC0000004U
+#define ACCESS_VIOLATION   0xC0000005U
+#define INVALID_HANDLE     0xC0000008U
+#define TYPE_MISMATCH      0xC0000024U
 
 #define APP_HIVE           0x10U
 #define PROCESS_PRIVATE    0x20U
@@ -832,6 +835,110 @@ static void test_watches(void)
 	release(root);
 }
 
+static uint32_t rename_key(uint64_t key, const char *name)
+{
+	uint16_t wide[MAX_CHARS];
+	struct ustr u = name_of(wide, name);
+
+	return CALL("NtRenameKey", key, PTR(&u));
+}
+
+/* NtRenameKey: the setup program of Office gives its whole registry another name this way. */
+static void test_rename(void)
+{
+	static const struct { uint32_t access, status; } rights[] = {
+		{ 0xF003F, SUCCESS }, { 0x20006, SUCCESS }, { 0x30006, SUCCESS }, { 0x20019, ACCESS_DENIED },
+		{ 0x2, ACCESS_DENIED }, { 0x4, ACCESS_DENIED }, { 0x10000, ACCESS_DENIED }, { 0x6, ACCESS_DENIED },
+	};
+	static struct iosb io;
+	const uint32_t number = 7, later = 8, names = 1, sets = 4;
+	uint64_t root, one, two, three, other, k, event[3] = { 0 }, before;
+	int64_t now = 0;
+	char name[20];
+	uint32_t i;
+
+	unlink(path_of("rename.dat"));
+	check_status(load("rename", "rename.dat", APP_HIVE, KEY_ALL, &root), SUCCESS, "a hive to rename in");
+	one = create_key(root, "One", 0);
+	release(create_key(one, "Old", 0));
+	set_value(one, "va", 4, &number, 4);
+	release(one);
+	release(root);
+	/* From now on there are keys of the file and new ones. */
+	check_status(load("rename", "rename.dat", APP_HIVE, KEY_ALL, &root), SUCCESS, "loaded again");
+	key_call("NtOpenKey", root, "One", KEY_ALL, 0, &one);
+	two = create_key(one, "Two", 0);
+	three = create_key(two, "Three", 0);
+	other = create_key(root, "Other", 0);
+	set_value(two, "big", 3, big, sizeof(big));
+	set_value(three, "vc", 4, &number, 4);
+	for (i = 0; i < 30; i++) {
+		snprintf(name, sizeof(name), "sub %u", i);
+		release(create_key(two, name, 0));
+	}
+
+	for (i = 0; i < sizeof(rights) / sizeof(rights[0]); i++) {
+		key_call("NtOpenKey", root, "One", rights[i].access, 0, &k);
+		check_status(rename_key(k, "Uno"), rights[i].status, "the rights that renaming needs");
+		if (!rights[i].status)
+			check_status(rename_key(k, "One"), SUCCESS, "and back");
+		release(k);
+	}
+
+	for (i = 0; i < 3; i++)
+		CALL("NtCreateEvent", PTR(&event[i]), 0x1F0003, 0, 0, 0);
+	CALL("NtNotifyChangeKey", root, event[0], 0, 0, PTR(&io), names, 0, 0, 0, 1);
+	CALL("NtNotifyChangeKey", root, event[1], 0, 0, PTR(&io), names | sets, 1, 0, 0, 1);
+	CALL("NtNotifyChangeKey", one, event[2], 0, 0, PTR(&io), names | sets, 0, 0, 0, 1);
+	before = time_of(one);
+	check_status(rename_key(one, "Eins"), SUCCESS, "rename a key with everything below it");
+	check(time_of(one) == before, "its time stays");
+	for (i = 0; i < 3; i++) {
+		check_status(CALL("NtWaitForSingleObject", event[i], 0, PTR(&now)), SUCCESS, "who watches hears of it");
+		release(event[i]);
+	}
+	check(!strcmp(name_of_key(one), "\\REGISTRY\\A\\rename\\Eins") &&
+	      !strcmp(name_of_key(three), "\\REGISTRY\\A\\rename\\Eins\\Two\\Three"), "open handles have the new name");
+	check(has_value(three, "vc", 4, &number, 4) && has_value(two, "big", 3, big, sizeof(big)) && count_keys(two) == 31,
+	      "and see everything");
+	check_status(set_value(three, "later", 4, &later, 4), SUCCESS, "they can be written to");
+	check_status(open_key(root, "One", &k), NAME_NOT_FOUND, "the old name is gone");
+	check_status(open_key(root, "eins\\TWO\\three", &k), SUCCESS, "the new one is there");
+	check(has_value(k, "later", 4, &later, 4), "with the value");
+	release(k);
+
+	check_status(rename_key(one, "other"), CANNOT_DELETE, "a name that exists");
+	check_status(rename_key(one, "Eins"), CANNOT_DELETE, "the key's own name");
+	check_status(rename_key(one, "EINS"), CANNOT_DELETE, "in other letters");
+	check_status(rename_key(one, ""), INVALID_PARAMETER, "no name");
+	check_status(CALL("NtRenameKey", one, 0), ACCESS_VIOLATION, "no string");
+	check_status(rename_key(one, "x\\y"), INVALID_PARAMETER, "a path");
+	check_status(rename_key(root, "root"), ACCESS_DENIED, "the root of the hive");
+	check_status(rename_key(0, "root"), INVALID_HANDLE, "no key");
+	CALL("NtCreateEvent", PTR(&event[0]), 0x1F0003, 0, 0, 0);
+	check_status(rename_key(event[0], "root"), TYPE_MISMATCH, "an event");
+	release(event[0]);
+	check_status(rename_key(two, "Zwei"), SUCCESS, "a key in the middle");
+	check(!strcmp(name_of_key(three), "\\REGISTRY\\A\\rename\\Eins\\Zwei\\Three"), "the one below knows");
+	k = create_key(root, "One", 0);
+	check(k && !count_keys(k), "the old name can be used again, for an empty key");
+	release(k);
+	release(three);
+	release(two);
+	release(one);
+	release(other);
+	release(root);
+
+	check_status(load("rename", "rename.dat", APP_HIVE, KEY_ALL, &root), SUCCESS, "and once more from the file");
+	check(count_keys(root) == 3, "three keys");
+	check_status(open_key(root, "Eins\\Old", &k), SUCCESS, "with the oldest");
+	release(k);
+	check_status(open_key(root, "Eins\\Zwei", &k), SUCCESS, "and the newest name");
+	check(has_value(k, "big", 3, big, sizeof(big)) && count_keys(k) == 31, "complete");
+	release(k);
+	release(root);
+}
+
 int main(int argc, char **argv)
 {
 	uint32_t i;
@@ -852,6 +959,7 @@ int main(int argc, char **argv)
 	test_security();
 	test_save();
 	test_watches();
+	test_rename();
 	printf("registry_files: %d passed, %d failed\n", passed, failed);
 	return failed != 0;
 }

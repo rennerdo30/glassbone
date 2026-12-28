@@ -173,6 +173,9 @@ of the device's interfaces and its registry key come from it.
   kernel (`nt_syscalls/kernel_registry.rs`, by path and by the kernel's handle table). lsass,
   services.exe and the svchost groups run on it. gbexec still serves the keys of the users that
   programs without a Windows session run as.
+- Renaming a key (`NtRenameKey`) copies everything below it to the new name and deletes the old one, because the hives
+  are never written to. The log has both as one record. Open handles follow (`gb_cm_move_objects`), and so does who waits
+  for changes. The setup program of Office gives its registry the final name this way. Not done: in a transaction.
 - Users' hives and others that are loaded later (`NtLoadKey`): the real profile service loads
   them at logon. Until they are unloaded, their changes are in a log next to the file
   (`NTUSER.DAT.gblog`). Unloading writes a complete new version beside the file

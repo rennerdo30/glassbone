@@ -179,6 +179,7 @@ struct gb_cm_key {
 	bool            is_volatile;
 	bool            is_link; /* opened/created as the symbolic link key itself */
 	bool            watched; /* somebody has waited for a change through this object */
+	struct list_head objects; /* of an object: in gb_cm_key_objects */
 	size_t          chars;
 	WCHAR           path[GB_CM_MAX_PATH];
 };
@@ -188,6 +189,13 @@ static char gb_cm_system_root[GLASSBONE_MAX_WIN_PATH];
 static struct gb_cm_mount gb_cm_mounts[GB_CM_MAX_MOUNTS];
 static unsigned int gb_cm_mount_count;
 static POBJECT_TYPE gb_cm_key_type;
+
+/*
+ * All key objects. Renaming a key changes the paths of the objects at and below it, with this lock
+ * and gb_cm_lock (write) held; who holds neither may not look at the path of an object.
+ */
+static DEFINE_SPINLOCK(gb_cm_path_lock);
+static LIST_HEAD(gb_cm_key_objects);
 
 const char *gb_cm_get_system_root(void)
 {
@@ -885,26 +893,29 @@ static void gb_cm_loaded_hold(struct gb_cm_loaded *from)
 }
 
 /*
- * The caller holds the key's loaded hive, if it is in one; the object takes that over.
- * `tx`: the transaction the object belongs to, or NULL.
+ * Under gb_cm_lock, so that nobody renames the key before the object is on the list. The caller
+ * inserts the object without the lock. `tx`: the transaction the object belongs to, or NULL.
  */
 static NTSTATUS gb_cm_new_key_object(const struct gb_cm_key *key, struct gb_tx *tx, PVOID *out)
 {
 	struct gb_cm_key *body;
+	unsigned long flags;
 	NTSTATUS st = gb_ob_create_object(gb_cm_key_type, NULL, 0, NULL, sizeof(*key),
 					  (PVOID *)&body);
 
-	if (st) {
-		gb_cm_loaded_release(key->from);
+	if (st)
 		return st;
-	}
 	memcpy(body, key, sizeof(*key));
 	body->layer = NULL;
 	body->tx = tx;
 	if (tx)
 		gb_ob_reference(tx);
-	st = gb_ob_insert(body, 0, 0, out, NULL);
-	return st < 0 ? st : STATUS_SUCCESS;
+	gb_cm_loaded_hold(key->from);
+	spin_lock_irqsave(&gb_cm_path_lock, flags);
+	list_add(&body->objects, &gb_cm_key_objects);
+	spin_unlock_irqrestore(&gb_cm_path_lock, flags);
+	*out = body;
+	return STATUS_SUCCESS;
 }
 
 /*
@@ -920,6 +931,7 @@ static NTSTATUS gb_cm_compose(HANDLE root, const WCHAR *name, size_t chars, WCHA
 
 	if (root) {
 		struct gb_cm_key *rk;
+		unsigned long flags;
 		PVOID obj;
 		NTSTATUS st = gb_ob_reference_by_handle(root, gb_cm_key_type, &obj, NULL);
 
@@ -930,8 +942,10 @@ static NTSTATUS gb_cm_compose(HANDLE root, const WCHAR *name, size_t chars, WCHA
 			gb_ob_dereference(obj);
 			return STATUS_INVALID_TRANSACTION;
 		}
+		spin_lock_irqsave(&gb_cm_path_lock, flags);
 		n = rk->chars;
 		memcpy(out, rk->path, n * sizeof(WCHAR));
+		spin_unlock_irqrestore(&gb_cm_path_lock, flags);
 		if (rk->tx)
 			named = rk->tx;
 		if (named)
@@ -1454,26 +1468,31 @@ static void gb_copy_clamped(u8 *buf, u32 cap, u32 off, const void *src, u32 len)
 		memcpy(buf + off, src, min(len, cap - off));
 }
 
+static const u8 *gb_cm_key_class(const struct gb_cm_key *k, u16 *len)
+{
+	const u8 *class = k->cell == GB_HCELL_NIL ? NULL : gb_hive_key_class(k->hive, k->cell, len);
+
+	if (!class)
+		class = gb_cmo_key_class(k->layer, k->path, k->chars, len);
+	if (!class)
+		*len = 0;
+	return class;
+}
+
 static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, u32 cap,
 				 u32 *needed)
 {
 	struct gb_hive_key info = { 0 };
 	struct gb_cm_value *v;
 	const WCHAR *leaf;
-	const u8 *class_bytes = NULL;
-	u16 class_len = 0;
+	const u8 *class_bytes;
+	u16 class_len;
 	u32 hdr, size, nb, max_name, values = 0, max_vname = 0, max_vdata = 0;
 	size_t leaf_chars;
 
-	if (k->cell != GB_HCELL_NIL) {
-		if (!gb_hive_key_info(k->hive, k->cell, &info))
-			return STATUS_INTERNAL_ERROR;
-		class_bytes = gb_hive_key_class(k->hive, k->cell, &class_len);
-	}
-	if (!class_bytes)
-		class_bytes = gb_cmo_key_class(k->layer, k->path, k->chars, &class_len);
-	if (!class_bytes)
-		class_len = 0;
+	if (k->cell != GB_HCELL_NIL && !gb_hive_key_info(k->hive, k->cell, &info))
+		return STATUS_INTERNAL_ERROR;
+	class_bytes = gb_cm_key_class(k, &class_len);
 	/* The hive's time until the overlay changed the key */
 	info.last_write = max(info.last_write, gb_cmo_key_time(k->layer, k->path, k->chars));
 	/* Only the full and cached records report counts; the others skip the walk */
@@ -1653,8 +1672,6 @@ struct gb_cm_watch {
 	u64                iosb_ptr;
 	struct mm_struct  *wait_mm;
 	struct task_struct *wait_task;
-	size_t             chars;
-	WCHAR              path[];
 };
 
 /* A session has thousands of these, so there is no limit besides the memory of who asks. */
@@ -1807,21 +1824,24 @@ static void gb_cm_complete_watch(struct gb_cm_watch *w, NTSTATUS st)
 	kfree(w);
 }
 
+/* Under gb_cm_path_lock: a watch follows its key when that is renamed. */
 static bool gb_cm_watch_matches(const struct gb_cm_watch *w, const WCHAR *path, size_t chars,
 				u32 event_bits)
 {
+	const struct gb_cm_key *k = w->key_obj;
+
 	if (!(w->filter & event_bits))
 		return false;
 	if (w->watch_tree)
-		return gb_prefix_ci(path, chars, w->path, w->chars);
-	if (gb_eq_ci(path, chars, w->path, w->chars))
+		return gb_prefix_ci(path, chars, k->path, k->chars);
+	if (gb_eq_ci(path, chars, k->path, k->chars))
 		return true;
 	if (event_bits & GB_REG_NOTIFY_CHANGE_NAME) {
 		size_t pn = chars;
 
 		while (pn > 0 && path[pn - 1] != '\\')
 			pn--;
-		if (pn > 1 && gb_eq_ci(path, pn - 1, w->path, w->chars))
+		if (pn > 1 && gb_eq_ci(path, pn - 1, k->path, k->chars))
 			return true;
 	}
 	return false;
@@ -1837,19 +1857,18 @@ static void gb_cm_notify_watches(const struct gb_tx *tx, const WCHAR *path, size
 	if (!path || !chars || !event_bits)
 		return;
 	spin_lock_irqsave(&gb_cm_watch_lock, flags);
+	spin_lock(&gb_cm_path_lock);
 	list_for_each_entry_safe(w, tmp, &gb_cm_watches, node) {
 		if ((!tx || w->tx == tx) && gb_cm_watch_matches(w, path, chars, event_bits)) {
 			w->active = false;
 			list_move_tail(&w->node, &fired);
 		}
 	}
+	spin_unlock(&gb_cm_path_lock);
 	spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
 
 	list_for_each_entry_safe(w, tmp, &fired, node) {
 		list_del_init(&w->node);
-		if (unlikely(gb_trace_session))
-			gb_cm_trace_audio_path(w->path, w->chars, "wfire", NULL, 0,
-					       event_bits, STATUS_SUCCESS);
 		gb_cm_complete_watch(w, STATUS_SUCCESS);
 	}
 }
@@ -1888,7 +1907,13 @@ static void gb_cm_key_close_proc(PEPROCESS process, PVOID object, ULONG handle_c
 static void gb_cm_key_delete_proc(PVOID object)
 {
 	struct gb_cm_key *key = object;
+	unsigned long flags;
 
+	if (READ_ONCE(key->watched)) /* one that began while the last handle was closed */
+		gb_cm_cancel_watches_for_key(key);
+	spin_lock_irqsave(&gb_cm_path_lock, flags);
+	list_del(&key->objects);
+	spin_unlock_irqrestore(&gb_cm_path_lock, flags);
 	gb_cm_loaded_release(key->from);
 	if (key->tx)
 		gb_ob_dereference(key->tx);
@@ -2017,13 +2042,16 @@ static NTSTATUS gb_cm_new_key_security(const struct gb_cm_key *key, const struct
 	return st;
 }
 
-/* A key object's path never changes. */
 static size_t gb_cm_key_query_name(PVOID object, WCHAR *buf, size_t buf_chars)
 {
 	const struct gb_cm_key *key = object;
-	const size_t n = key->chars <= buf_chars ? key->chars : 0;
+	unsigned long flags;
+	size_t n;
 
+	spin_lock_irqsave(&gb_cm_path_lock, flags);
+	n = key->chars <= buf_chars ? key->chars : 0;
 	memcpy(buf, key->path, n * sizeof(WCHAR));
+	spin_unlock_irqrestore(&gb_cm_path_lock, flags);
 	return n;
 }
 
@@ -2066,16 +2094,16 @@ static NTSTATUS gb_cm_open_any_key(HANDLE root, const WCHAR *name, size_t chars,
 		st = gb_cm_service_status(gb_cm_resolve_opts(
 			layer, key->path, n, !!(attributes & GB_OBJ_OPENLINK), key));
 	if (!st)
-		gb_cm_loaded_hold(key->from);
+		st = gb_cm_new_key_object(key, tx, &obj);
 	up_read(&gb_cm_lock);
 	if (unlikely(gb_trace_session) && !(attributes & GB_OBJ_KERNEL_HANDLE))
 		gb_cm_trace_audio_path(key->path, key->chars ? key->chars : n, "open",
 				       NULL, 0, (u32)desired_access, st);
-	if (!st)
-		st = gb_cm_new_key_object(key, tx, &obj);
 	kfree(key);
 	if (tx)
 		gb_ob_dereference(tx);
+	if (!st)
+		st = gb_ob_insert(obj, 0, 0, &obj, NULL);
 	if (st)
 		return st;
 	st = gb_ob_create_handle(obj, gb_cm_map_key_access(desired_access), attributes, out);
@@ -2169,7 +2197,7 @@ static NTSTATUS gb_cm_create_key_access(HANDLE root, const WCHAR *name, size_t c
 			}
 		}
 		if (!st)
-			gb_cm_loaded_hold(key->from);
+			st = gb_cm_new_key_object(key, tx, &obj);
 	}
 	up_write(&gb_cm_lock);
 	gb_uac_restore_if_active();
@@ -2179,10 +2207,10 @@ static NTSTATUS gb_cm_create_key_access(HANDLE root, const WCHAR *name, size_t c
 	if (unlikely(gb_trace_session) && !(attributes & GB_OBJ_KERNEL_HANDLE))
 		gb_cm_trace_audio_path(key->path, key->chars ? key->chars : n, "create",
 				       NULL, 0, (u32)desired_access, st);
-	if (!st)
-		st = gb_cm_new_key_object(key, tx, &obj);
 	if (tx)
 		gb_ob_dereference(tx);
+	if (!st)
+		st = gb_ob_insert(obj, 0, 0, &obj, NULL);
 out:
 	kfree(parent);
 	kfree(key);
@@ -2389,6 +2417,198 @@ NTSTATUS gb_cm_delete_key(HANDLE h)
 {
 	return gb_cm_with_key_notify(h, true, GB_REG_NOTIFY_CHANGE_NAME, gb_cm_do_delete_key,
 				     NULL);
+}
+
+/* ---- Renaming ---- */
+
+struct gb_cm_tree_walk {
+	struct gb_cm_key   key;
+	struct gb_cm_value value;
+	WCHAR              name[GB_CM_MAX_NAME];
+	WCHAR              copy[GB_CM_MAX_PATH]; /* path of the key's copy */
+	size_t             copy_chars;
+	u32                next[GB_CM_MAX_PATH / 2]; /* at each level: the subkey to visit next */
+};
+
+static bool gb_cm_push_name(WCHAR *path, size_t *chars, const WCHAR *name, size_t n)
+{
+	if (*chars + 1 + n >= GB_CM_MAX_PATH)
+		return false;
+	path[(*chars)++] = '\\';
+	memcpy(path + *chars, name, n * sizeof(WCHAR));
+	*chars += n;
+	return true;
+}
+
+static void gb_cm_pop_name(const WCHAR *path, size_t *chars)
+{
+	while (*chars && path[--*chars] != '\\')
+		;
+}
+
+static NTSTATUS gb_cm_walk_to(struct gb_cm_tree_walk *w, struct gb_cmo_layer *layer)
+{
+	return gb_cm_resolve_opts(layer, w->key.path, w->key.chars, true, &w->key);
+}
+
+/* One key with its class, security and values */
+static NTSTATUS gb_cm_copy_key(struct gb_cm_tree_walk *w)
+{
+	const struct gb_cm_key *k = &w->key;
+	const struct gb_cm_value *v = &w->value;
+	u32 sd_len = 0;
+	u16 class_len;
+	const u8 *class = gb_cm_key_class(k, &class_len), *sd = gb_cm_own_sd(k, &sd_len);
+	NTSTATUS st = gb_cmo_create_key(k->layer, w->copy, w->copy_chars, class, class_len,
+					k->is_volatile, k->is_link);
+
+	if (!st && sd)
+		st = gb_cmo_set_security(k->layer, w->copy, w->copy_chars, sd, sd_len,
+					 k->is_volatile, true);
+	for (u32 i = 0; !st && gb_cm_value_at(k, i, &w->value); i++) {
+		u8 *data = kvzalloc(max(v->len, 1U), GFP_KERNEL);
+
+		if (!data)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		gb_cm_value_data(k, v, data, v->len);
+		st = gb_cmo_set_value(k->layer, w->copy, w->copy_chars, v->name, v->name_chars,
+				      v->type, data, v->len, k->is_volatile);
+		kvfree(data);
+	}
+	return st;
+}
+
+/* Copies w->key and everything below it to w->copy. */
+static NTSTATUS gb_cm_copy_tree(struct gb_cm_tree_walk *w)
+{
+	struct gb_cmo_layer *layer = w->key.layer;
+	NTSTATUS st = gb_cm_copy_key(w);
+	u32 depth = 0;
+	size_t n;
+
+	w->next[0] = 0;
+	while (!st) {
+		struct gb_hive_key info = { 0 };
+
+		if (gb_cm_subkey_at(&w->key, w->next[depth]++, w->name, &n)) {
+			if (!gb_cm_push_name(w->key.path, &w->key.chars, w->name, n) ||
+			    !gb_cm_push_name(w->copy, &w->copy_chars, w->name, n) ||
+			    ++depth >= ARRAY_SIZE(w->next))
+				return STATUS_NAME_TOO_LONG;
+			w->next[depth] = 0;
+			st = gb_cm_walk_to(w, layer);
+			if (!st)
+				st = gb_cm_copy_key(w);
+			continue;
+		}
+		if (w->key.cell != GB_HCELL_NIL)
+			gb_hive_key_info(w->key.hive, w->key.cell, &info);
+		gb_cmo_set_key_time(layer, w->copy, w->copy_chars,
+				    max(info.last_write, gb_cmo_key_time(layer, w->key.path, w->key.chars)));
+		if (!depth--)
+			break;
+		gb_cm_pop_name(w->key.path, &w->key.chars);
+		gb_cm_pop_name(w->copy, &w->copy_chars);
+		st = gb_cm_walk_to(w, layer);
+	}
+	return st;
+}
+
+/* Deletes the key at `path` and everything below it, from the ends of the tree. */
+static NTSTATUS gb_cm_delete_tree(struct gb_cm_tree_walk *w, struct gb_cmo_layer *layer,
+				  const WCHAR *path, size_t chars)
+{
+	NTSTATUS st;
+	size_t n;
+
+	memcpy(w->key.path, path, chars * sizeof(WCHAR));
+	w->key.chars = chars;
+	for (;;) {
+		st = gb_cm_walk_to(w, layer);
+		if (st)
+			return st;
+		if (gb_cm_subkey_at(&w->key, 0, w->name, &n)) {
+			if (!gb_cm_push_name(w->key.path, &w->key.chars, w->name, n))
+				return STATUS_NAME_TOO_LONG;
+			continue;
+		}
+		st = gb_cmo_delete_key(layer, w->key.path, w->key.chars);
+		if (st || w->key.chars <= chars)
+			return st;
+		gb_cm_pop_name(w->key.path, &w->key.chars);
+	}
+}
+
+/* Open handles follow their keys. */
+static void gb_cm_move_objects(const struct gb_cm_key *from, const WCHAR *to, size_t to_chars)
+{
+	struct gb_cm_key *k;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_cm_path_lock, flags);
+	list_for_each_entry(k, &gb_cm_key_objects, objects) {
+		const size_t rest = k->chars - from->chars;
+
+		if (!gb_prefix_ci(k->path, k->chars, from->path, from->chars) ||
+		    to_chars + rest >= GB_CM_MAX_PATH)
+			continue;
+		memmove(k->path + to_chars, k->path + from->chars, rest * sizeof(WCHAR));
+		memcpy(k->path, to, to_chars * sizeof(WCHAR));
+		k->chars = to_chars + rest;
+		k->cell = GB_HCELL_NIL;
+	}
+	spin_unlock_irqrestore(&gb_cm_path_lock, flags);
+}
+
+/*
+ * The hives are never written to, so a renamed key is a copy of the whole tree, and the old one is
+ * deleted. Both are one record of the journal. Not done: renaming in a transaction.
+ */
+static NTSTATUS gb_cm_do_rename_key(struct gb_cm_key *k, void *p)
+{
+	const struct gb_cm_op *c = p;
+	struct gb_cm_tree_walk *w;
+	size_t to_chars = k->chars;
+	WCHAR *to = NULL;
+	NTSTATUS st;
+
+	if (!k->hive ? !gb_cmo_key_created(k->layer, k->path, k->chars) :
+		       k->cell == k->hive->root)
+		return STATUS_ACCESS_DENIED;
+	if (k->layer)
+		return STATUS_NOT_SUPPORTED;
+	w = kvzalloc(sizeof(*w), GFP_KERNEL);
+	to = kmalloc_array(GB_CM_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
+	st = STATUS_INSUFFICIENT_RESOURCES;
+	if (!w || !to)
+		goto out;
+	memcpy(to, k->path, k->chars * sizeof(WCHAR));
+	gb_cm_pop_name(to, &to_chars);
+	st = STATUS_NAME_TOO_LONG;
+	if (!gb_cm_push_name(to, &to_chars, c->name, c->chars))
+		goto out;
+	st = STATUS_CANNOT_DELETE; /* also when only the case is another */
+	if (!gb_cm_resolve_opts(k->layer, to, to_chars, true, &w->key))
+		goto out;
+	memcpy(&w->key, k, sizeof(*k));
+	memcpy(w->copy, to, to_chars * sizeof(WCHAR));
+	w->copy_chars = to_chars;
+	gb_cmo_begin_group();
+	st = gb_cm_copy_tree(w);
+	if (!st)
+		st = gb_cm_delete_tree(w, k->layer, k->path, k->chars);
+	else if (!gb_cm_resolve_opts(k->layer, to, to_chars, true, &w->key))
+		gb_cm_delete_tree(w, k->layer, to, to_chars);
+	gb_cmo_commit_group();
+	if (!st) {
+		gb_cm_move_objects(k, to, to_chars);
+		memcpy(k->path, to, to_chars * sizeof(WCHAR)); /* for the notification */
+		k->chars = to_chars;
+	}
+out:
+	kfree(to);
+	kvfree(w);
+	return st;
 }
 
 /* Every change is in a log already. */
@@ -3257,6 +3477,31 @@ NTSTATUS gb_svc_NtDeleteKey(const u64 *a)
 	return gb_cm_delete_key((HANDLE)(uintptr_t)a[0]);
 }
 
+/* NtRenameKey(HANDLE, PUNICODE_STRING); the handle needs all rights of KEY_WRITE. */
+NTSTATUS gb_svc_NtRenameKey(const u64 *a)
+{
+	const HANDLE h = (HANDLE)(uintptr_t)a[0];
+	WCHAR name[GB_CM_MAX_NAME];
+	struct gb_cm_op c = { .name = name };
+	PVOID key;
+	NTSTATUS st = gb_ob_reference_user_granted(h, gb_cm_key_type, gb_cm_key_mapping.generic_write, &key);
+
+	if (!NT_SUCCESS(st))
+		return st;
+	gb_ob_dereference(key);
+	if (!a[1])
+		return STATUS_ACCESS_VIOLATION;
+	st = gb_cm_user_ustr(a[1], name, ARRAY_SIZE(name), &c.chars);
+	if (st)
+		return st == STATUS_OBJECT_NAME_INVALID ? STATUS_INVALID_PARAMETER : st;
+	if (!c.chars)
+		return STATUS_INVALID_PARAMETER;
+	for (size_t i = 0; i < c.chars; i++)
+		if (name[i] == '\\')
+			return STATUS_INVALID_PARAMETER;
+	return gb_cm_with_key_notify(h, true, GB_REG_NOTIFY_CHANGE_NAME, gb_cm_do_rename_key, &c);
+}
+
 /* NtFlushKey(HANDLE) */
 NTSTATUS gb_svc_NtFlushKey(const u64 *a)
 {
@@ -3271,7 +3516,6 @@ static NTSTATUS gb_cm_notify_common(HANDLE key_h, HANDLE ev_h, u64 iosb_ptr, u32
 	struct gb_cm_key *k;
 	struct gb_cm_watch *w;
 	unsigned long flags;
-	size_t chars;
 	NTSTATUS st;
 
 	if (gb_ob_is_kernel_handle(key_h))
@@ -3295,8 +3539,7 @@ static NTSTATUS gb_cm_notify_common(HANDLE key_h, HANDLE ev_h, u64 iosb_ptr, u32
 	}
 
 	k = key_obj;
-	chars = min_t(size_t, k->chars, GB_CM_MAX_PATH - 1);
-	w = kzalloc(struct_size(w, path, chars + 1), GFP_KERNEL_ACCOUNT);
+	w = kzalloc(sizeof(*w), GFP_KERNEL_ACCOUNT);
 	if (!w) {
 		if (ev_obj)
 			gb_ob_dereference(ev_obj);
@@ -3318,13 +3561,6 @@ static NTSTATUS gb_cm_notify_common(HANDLE key_h, HANDLE ev_h, u64 iosb_ptr, u32
 	w->wait_mm = current->mm;
 	get_task_struct(current);
 	w->wait_task = current;
-	w->chars = chars;
-	memcpy(w->path, k->path, chars * sizeof(WCHAR)); /* the end is zero already */
-
-	if (unlikely(gb_trace_session))
-		gb_cm_trace_audio_path(w->path, w->chars, "watch", NULL, 0,
-				       (w->filter | (watch_tree ? 0x100U : 0U) |
-					(async_mode ? 0x200U : 0U)), STATUS_PENDING);
 
 	if (async_mode) {
 		spin_lock_irqsave(&gb_cm_watch_lock, flags);

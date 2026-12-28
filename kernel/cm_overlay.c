@@ -1076,6 +1076,14 @@ NTSTATUS gb_cmo_delete_key(struct gb_cmo_layer *l, const WCHAR *p, size_t n)
 			   gb_cmo_key_volatile(l, p, n), false, GB_CMO_TOUCH_DELETE);
 }
 
+void gb_cmo_set_key_time(struct gb_cmo_layer *l, const WCHAR *p, size_t n, u64 time)
+{
+	struct gb_cmo_key *k = gb_cmo_entry(l ? l : &gb_cmo_base, p, n);
+
+	if (k)
+		k->last_write = time;
+}
+
 NTSTATUS gb_cmo_set_value(struct gb_cmo_layer *l, const WCHAR *p, size_t n, const WCHAR *name,
 			  size_t nn, u32 type, const u8 *data, u32 len, bool is_volatile)
 {
@@ -1124,15 +1132,29 @@ void gb_cmo_close_layer(struct gb_cmo_layer *l)
 	list_del_init(&l->link);
 }
 
+void gb_cmo_begin_group(void)
+{
+	gb_cmo_group.active = true;
+	gb_cmo_group.file = NULL;
+	gb_cmo_group.len = GB_CMO_RECORD_HDR;
+}
+
+void gb_cmo_commit_group(void)
+{
+	gb_cmo_end_group();
+	gb_cmo_group.active = false;
+	kvfree(gb_cmo_group.buf);
+	gb_cmo_group.buf = NULL;
+	gb_cmo_group.cap = 0;
+}
+
 void gb_cmo_commit_layer(struct gb_cmo_layer *l)
 {
 	const struct gb_cmo_change *c;
 	NTSTATUS st = STATUS_SUCCESS;
 
 	list_del_init(&l->link);
-	gb_cmo_group.active = true;
-	gb_cmo_group.file = NULL;
-	gb_cmo_group.len = GB_CMO_RECORD_HDR;
+	gb_cmo_begin_group();
 	list_for_each_entry(c, &l->changes, link) {
 		const enum gb_cmo_touch what =
 			c->type == GB_CMO_KEY_DELETE ? GB_CMO_TOUCH_DELETE : GB_CMO_TOUCH_CHANGE;
@@ -1143,11 +1165,7 @@ void gb_cmo_commit_layer(struct gb_cmo_layer *l)
 		if (one)
 			st = one;
 	}
-	gb_cmo_end_group();
-	gb_cmo_group.active = false;
-	kvfree(gb_cmo_group.buf);
-	gb_cmo_group.buf = NULL;
-	gb_cmo_group.cap = 0;
+	gb_cmo_commit_group();
 	if (st)
 		pr_warn("glassbone: not all changes of a registry transaction are made (%08x)\n",
 			(u32)st);

@@ -7598,6 +7598,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         | "NtUnloadKeyEx"
         | "NtSaveKey"
         | "NtSaveKeyEx"
+        | "NtRenameKey"
         | "NtCreateTransaction"
         | "NtOpenTransaction"
         | "NtCommitTransaction"
