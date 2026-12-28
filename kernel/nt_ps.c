@@ -204,7 +204,8 @@ struct gb_ps_object {
 	NTSTATUS             thread_exit_status;
 	u64                  exec_id; /* process image generation at Ps creation */
 	bool                 w32_callout_done; /* processes: W32 ProcessCallout(create) ran */
-	atomic_t             window_threads; /* processes: threads with a Win32Thread */
+	atomic_t             window_threads; /* processes: threads that win32k has yet to clean up */
+	bool                 window_counted; /* threads: is one of them */
 	s8                   priority_delta; /* threads: requested offset before class clamping */
 	u32                  session_id; /* processes */
 	struct gb_child_session *child_session;
@@ -2573,17 +2574,28 @@ PETHREAD gb_ps_next_thread(PEPROCESS process, PETHREAD prev)
 void gb_ps_set_win32_thread(PETHREAD thread, PVOID win32_thread, PVOID prev)
 {
 	struct gb_ps_object *obj = container_of((u8 *)thread, struct gb_ps_object, body[0]);
-	PVOID *slot = (PVOID *)gb_ps_at(obj, L.kthread_win32_thread), old;
+	PVOID *slot = (PVOID *)gb_ps_at(obj, L.kthread_win32_thread);
 
 	if (win32_thread) {
-		old = xchg(slot, win32_thread);
-		if (!old)
+		if (!xchg(slot, win32_thread) && !xchg(&obj->window_counted, true))
 			atomic_inc(&obj->process->window_threads);
-	} else if (prev) {
-		old = cmpxchg(slot, prev, NULL);
-		if (old == prev)
-			atomic_dec(&obj->process->window_threads);
+	} else if (prev && cmpxchg(slot, prev, NULL) == prev) {
+		gb_ps_window_thread_ended(thread);
 	}
+}
+
+/* Whether win32k still has to clean up after the thread */
+bool gb_ps_is_window_thread(PETHREAD thread)
+{
+	return READ_ONCE(container_of((u8 *)thread, struct gb_ps_object, body[0])->window_counted);
+}
+
+void gb_ps_window_thread_ended(PETHREAD thread)
+{
+	struct gb_ps_object *obj = container_of((u8 *)thread, struct gb_ps_object, body[0]);
+
+	if (xchg(&obj->window_counted, false))
+		atomic_dec(&obj->process->window_threads);
 }
 
 int gb_ps_window_threads(PEPROCESS process)

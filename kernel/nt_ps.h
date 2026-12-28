@@ -328,6 +328,8 @@ PEPROCESS gb_ps_next_process(PEPROCESS prev);
 PETHREAD  gb_ps_next_thread(PEPROCESS process, PETHREAD prev);
 void      gb_ps_set_win32_thread(PETHREAD thread, PVOID win32_thread, PVOID prev);
 int       gb_ps_window_threads(PEPROCESS process);
+bool      gb_ps_is_window_thread(PETHREAD thread);
+void      gb_ps_window_thread_ended(PETHREAD thread);
 
 /* PS_PROTECTION: the type in bits 0 to 2, the signer in bits 4 to 7 */
 #define GB_PS_PROTECTED_WINTCB_LIGHT 0x61U /* smss, csrss, wininit and services */

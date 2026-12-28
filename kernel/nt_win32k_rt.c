@@ -1970,10 +1970,10 @@ static void gb_w32_exit_fn(struct work_struct *work)
 		gb_w32_settle_thread(x->thread);
 		if (x->session_ends)
 			gb_w32_wait_turn(x);
-		if (READ_ONCE(*gb_w32_thread_slot(x->thread))) {
+		if (gb_ps_is_window_thread(x->thread)) {
 			gb_w32_exit_callout(x->thread, x->mm, GB_W32_CALLOUT_THREAD, x->thread,
 					    GB_W32_THREAD_EXIT);
-			gb_ps_set_win32_thread(x->thread, NULL, READ_ONCE(*gb_w32_thread_slot(x->thread)));
+			gb_ps_window_thread_ended(x->thread);
 		}
 		gb_w32_release_parked(x->thread);
 		if (!x->process_dead)
@@ -2380,9 +2380,9 @@ void gb_w32_teardown_current_process(void)
 
 	if (!mutex_trylock(&gb_w32_gui_conv_lock))
 		return;
-	if (READ_ONCE(*(PVOID *)gb_ps_field(thr, gb_ps_layout.kthread_win32_thread))) {
+	if (gb_ps_is_window_thread(thr)) {
 		(void)gb_w32_invoke_callout(1, thr, 1); /* ThreadCallout Exit */
-		gb_ps_set_win32_thread(thr, NULL, READ_ONCE(*gb_w32_thread_slot(thr)));
+		gb_ps_window_thread_ended(thr);
 	}
 	/* Other threads may still have windows. The process ends after the last of them. */
 	if (!gb_ps_window_threads(proc) &&
