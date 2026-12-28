@@ -238,11 +238,6 @@ static NTSTATUS NTAPI w32_NtShutdownSystem(ULONG action)
 	return STATUS_PRIVILEGE_NOT_HELD;
 }
 
-static NTSTATUS NTAPI w32_ZwAlertThread(HANDLE thread_h)
-{
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI w32_ZwAllocateVirtualMemoryEx(HANDLE proc_h, PVOID *base_addr,
 						    PSIZE_T region_size, ULONG alloc_type,
 						    ULONG protect, PVOID ext_params,
@@ -254,12 +249,16 @@ static NTSTATUS NTAPI w32_ZwAllocateVirtualMemoryEx(HANDLE proc_h, PVOID *base_a
 						region_size, alloc_type, protect);
 }
 
-static NTSTATUS NTAPI w32_ZwSetInformationVirtualMemory(HANDLE proc_h, ULONG info_class,
-							ULONG_PTR num_entries,
-							PVOID addr_entries, PVOID info,
-							ULONG info_len)
+/* Hints about memory that will be needed soon are not taken, which is allowed. The other kinds change something. */
+static NTSTATUS NTAPI w32_ZwSetInformationVirtualMemory(HANDLE process, ULONG info_class, ULONG_PTR count, PVOID ranges, PVOID info,
+							ULONG len)
 {
-	return STATUS_SUCCESS;
+	(void)process;
+	(void)count;
+	(void)ranges;
+	(void)info;
+	(void)len;
+	return info_class ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS; /* 0: VmPrefetchInformation */
 }
 
 static NTSTATUS NTAPI w32_ZwImpersonateAnonymousToken(HANDLE thread_h)
@@ -1044,11 +1043,6 @@ static NTSTATUS NTAPI w32_SeImpersonateClientEx(struct gb_sec_client_ctx *ctx, P
 	if (!ctx || !ctx->client_token)
 		return STATUS_SUCCESS;
 	return gb_se_impersonate_token_kernel(ctx->client_token, ctx->imp_level);
-}
-
-static NTSTATUS NTAPI w32_SeSetSessionIdTokenWithLinked(PVOID token, ULONG session_id)
-{
-	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI w32_SeIsParentOfChildAppContainer(PVOID parent_sid, PVOID child_sid,
@@ -1904,14 +1898,6 @@ static NTSTATUS NTAPI w32_DbgkLkmdRegisterCallback(PVOID cb, PVOID ctx, ULONG fl
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI w32_DbgkWerCaptureLiveKernelDump(PUNICODE_STRING comp, ULONG bugcheck,
-						       ULONG_PTR p1, ULONG_PTR p2, ULONG_PTR p3,
-						       ULONG_PTR p4, PVOID secondary,
-						       ULONG secondary_sz, ULONG flags)
-{
-	return STATUS_SUCCESS;
-}
-
 static ULONG NTAPI w32_DbgPrompt(const char *prompt, char *resp, ULONG max_len)
 {
 	if (resp && max_len)
@@ -1935,15 +1921,6 @@ static ULONG NTAPI w32_ExIsSoftBoot(void) { return 0; }
 static NTSTATUS NTAPI w32_ExQueryFastCacheDevLicense(PVOID info)
 {
 	return STATUS_NOT_FOUND;
-}
-
-static NTSTATUS NTAPI w32_ExRaiseHardError(NTSTATUS status, ULONG num_params,
-					   ULONG unicode_mask, ULONG_PTR *params,
-					   ULONG resp_opt, PULONG resp)
-{
-	if (resp)
-		*resp = 0;
-	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI w32_ExShareAddressSpaceWithDevice(PVOID dev_obj, PVOID *pasid)
@@ -2776,7 +2753,6 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	/* Ordinal #2 (ZwCreateUserProcess) & Zw* / Nt* */
 	{ "#2",                                  (void *)w32_ZwCreateUserProcess },
 	{ "NtShutdownSystem",                    (void *)w32_NtShutdownSystem },
-	{ "ZwAlertThread",                       (void *)w32_ZwAlertThread },
 	{ "ZwAllocateVirtualMemoryEx",           (void *)w32_ZwAllocateVirtualMemoryEx },
 	{ "ZwSetInformationVirtualMemory",       (void *)w32_ZwSetInformationVirtualMemory },
 	{ "ZwImpersonateAnonymousToken",         (void *)w32_ZwImpersonateAnonymousToken },
@@ -2847,7 +2823,6 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "SeReportSecurityEventWithSubCategory",(void *)w32_SeReportSecurityEventWithSubCategory },
 	{ "SeSecurityAttributePresent",          (void *)gb_package_attribute_present },
 	{ "SeSetAuditParameter",                 (void *)w32_SeSetAuditParameter },
-	{ "SeSetSessionIdTokenWithLinked",       (void *)w32_SeSetSessionIdTokenWithLinked },
 
 	/* Io / CSQ / PnP / WMI */
 	{ "IoAddBugcheckTriageThread",           (void *)w32_IoAddBugcheckTriageThread },
@@ -2907,14 +2882,12 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "EtwpReenableStackWalkApc",            (void *)w32_EtwpReenableStackWalkApc },
 	{ "EtwTelemetryCoverageReport",          (void *)w32_EtwTelemetryCoverageReport },
 	{ "DbgkLkmdRegisterCallback",            (void *)w32_DbgkLkmdRegisterCallback },
-	{ "DbgkWerCaptureLiveKernelDump",        (void *)w32_DbgkWerCaptureLiveKernelDump },
 	{ "DbgPrompt",                           (void *)w32_DbgPrompt },
 	{ "DifRegisterClassDriverPlugin",        (void *)w32_DifRegisterClassDriverPlugin },
 	{ "ExGetFirmwareType",                   (void *)w32_ExGetFirmwareType },
 	{ "ExIsManufacturingModeEnabled",        (void *)w32_ExIsManufacturingModeEnabled },
 	{ "ExIsSoftBoot",                        (void *)w32_ExIsSoftBoot },
 	{ "ExQueryFastCacheDevLicense",          (void *)w32_ExQueryFastCacheDevLicense },
-	{ "ExRaiseHardError",                    (void *)w32_ExRaiseHardError },
 	{ "ExShareAddressSpaceWithDevice",       (void *)w32_ExShareAddressSpaceWithDevice },
 	{ "ExSystemExceptionFilter",             (void *)w32_ExSystemExceptionFilter },
 	{ "SkAcquirePushLockExclusive",          (void *)w32_SkAcquirePushLockExclusive },

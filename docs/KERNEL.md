@@ -230,7 +230,11 @@ of the device's interfaces and its registry key come from it.
   `tests/test_fact_rules.c` asks Windows and our code the same 214 questions.
 - A descriptor that a program passes to a driver is copied first (`SeCaptureSecurityDescriptor`), and `ObCheckObjectAccess` looks at
   the security of the object: a user who lists the desktops of the window station does not see the one of the sign-in.
-- Not done: APCs, thread and handle callbacks, and filter drivers are accepted and never called. A driver that asks for the registry
+- Only `ntoskrnl.exe` and `hal.dll` are ours. Every other module that a driver imports from has to be the real one. `NDIS.SYS` is, and
+  `FLTMGR.SYS` does not load yet: it needs 93 functions for file systems, and files do not pass drivers here. So drivers that filter
+  files do not start.
+- `nt_not_built.c` lists what drivers can ask for and nothing stands behind. They get `STATUS_NOT_SUPPORTED`, and the log says it once.
+- Not done: APCs, thread and handle callbacks are accepted and never called. A driver that asks for the registry
   key of its state gets none (`IoOpenDriverRegistryKey`), because it is not documented where Windows has it.
 
 ### Languages, regions and the time zone

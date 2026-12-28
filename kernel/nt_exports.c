@@ -62,6 +62,7 @@
 #include "nt_codepage.h"
 #include "nt_status_error.h"
 #include "nt_locale.h"
+#include "nt_not_built.h"
 #include "nt_secure.h"
 #include "nt_security_exports.h"
 #include "nt_time_zone.h"
@@ -6957,182 +6958,7 @@ static void NTAPI nt_IoUnregisterShutdownNotification(PDEVICE_OBJECT dev_obj)
 
 /* ---------------- fltmgr.sys Minifilter Shims ---------------- */
 
-static NTSTATUS NTAPI flt_FltRegisterFilter(PDRIVER_OBJECT drv_obj,
-					    const void *registration,
-					    PVOID *out_filter)
-{
-	(void)registration;
-	if (!drv_obj || !out_filter)
-		return STATUS_INVALID_PARAMETER;
-	*out_filter = (PVOID)drv_obj;
-	return STATUS_SUCCESS;
-}
-
-static void NTAPI flt_FltUnregisterFilter(PVOID filter)
-{
-	(void)filter;
-}
-
-static NTSTATUS NTAPI flt_FltStartFiltering(PVOID filter)
-{
-	(void)filter;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltCreateCommunicationPort(PVOID filter,
-						     PVOID *server_port,
-						     POBJECT_ATTRIBUTES oa,
-						     PVOID server_port_cookie,
-						     PVOID connect_notify,
-						     PVOID disconnect_notify,
-						     PVOID message_notify,
-						     LONG max_connections)
-{
-	(void)filter;
-	(void)oa;
-	(void)server_port_cookie;
-	(void)connect_notify;
-	(void)disconnect_notify;
-	(void)message_notify;
-	(void)max_connections;
-	if (!server_port)
-		return STATUS_INVALID_PARAMETER;
-	*server_port = &gb_type_file_obj;
-	return STATUS_SUCCESS;
-}
-
-static void NTAPI flt_FltCloseCommunicationPort(PVOID server_port)
-{
-	(void)server_port;
-}
-
-static void NTAPI flt_FltCloseClientPort(PVOID filter, PVOID *client_port)
-{
-	(void)filter;
-	if (client_port)
-		*client_port = NULL;
-}
-
-static NTSTATUS NTAPI flt_FltSendMessage(PVOID filter,
-					 PVOID *client_port,
-					 PVOID sender_buf,
-					 ULONG sender_len,
-					 PVOID reply_buf,
-					 PULONG reply_len,
-					 PLARGE_INTEGER timeout)
-{
-	(void)filter;
-	(void)client_port;
-	(void)sender_buf;
-	(void)sender_len;
-	(void)reply_buf;
-	(void)reply_len;
-	(void)timeout;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltGetFileNameInformation(PVOID callback_data,
-						    ULONG name_options,
-						    PVOID *out_info)
-{
-	(void)callback_data;
-	(void)name_options;
-	if (out_info)
-		*out_info = NULL;
-	return STATUS_NOT_FOUND;
-}
-
-static NTSTATUS NTAPI flt_FltParseFileNameInformation(PVOID info)
-{
-	(void)info;
-	return STATUS_SUCCESS;
-}
-
-static void NTAPI flt_FltReleaseFileNameInformation(PVOID info)
-{
-	(void)info;
-}
-
-static NTSTATUS NTAPI flt_FltBuildDefaultSecurityDescriptor(PVOID *sd, ACCESS_MASK access)
-{
-	(void)access;
-	if (!sd)
-		return STATUS_INVALID_PARAMETER;
-	*sd = gb_pool_alloc_common(64, 0x64536C46U, true);
-	return *sd ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
-}
-
-static void NTAPI flt_FltFreeSecurityDescriptor(PVOID sd)
-{
-	nt_ExFreePool(sd);
-}
-
-static PVOID NTAPI flt_FltGetRoutineAddress(const char *routine_name)
-{
-	void *fn = gb_resolve_nt_export("fltmgr.sys", routine_name, NULL);
-
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: FltGetRoutineAddress('%s') -> %px%s\n",
-			routine_name ? routine_name : "<null>", fn, fn ? "" : " [MISSING]");
-	return fn;
-}
-
 /* ---------------- ndis.sys Shims ---------------- */
-
-static ULONG NTAPI ndis_NdisGetVersion(void)
-{
-	return 0x00060050U; /* NDIS 6.80 */
-}
-
-static PVOID NTAPI ndis_NdisAllocateMemoryWithTagPriority(HANDLE ndis_handle,
-							  ULONG length,
-							  ULONG tag,
-							  ULONG priority)
-{
-	(void)ndis_handle;
-	(void)priority;
-	return gb_pool_alloc_common(length, tag, false);
-}
-
-static void NTAPI ndis_NdisFreeMemory(PVOID va, ULONG length, ULONG flags)
-{
-	(void)length;
-	(void)flags;
-	nt_ExFreePool(va);
-}
-
-static void NTAPI ndis_NdisAllocateSpinLock(KSPIN_LOCK *lock)
-{
-	nt_KeInitializeSpinLock(lock);
-}
-
-static void NTAPI ndis_NdisFreeSpinLock(KSPIN_LOCK *lock)
-{
-	(void)lock;
-}
-
-static void NTAPI ndis_NdisAcquireSpinLock(KSPIN_LOCK *lock)
-{
-	nt_KeAcquireSpinLockRaiseToDpc(lock);
-}
-
-static void NTAPI ndis_NdisReleaseSpinLock(KSPIN_LOCK *lock)
-{
-	nt_KeReleaseSpinLock(lock, PASSIVE_LEVEL);
-}
-
-static void NTAPI ndis_NdisMSleep(ULONG usecs)
-{
-	if (usecs >= 1000)
-		msleep_interruptible(usecs / 1000);
-	else if (usecs > 0)
-		usleep_range(usecs, usecs + 50);
-}
-
-static void NTAPI ndis_NdisGetCurrentSystemTime(PLARGE_INTEGER out_time)
-{
-	nt_KeQuerySystemTime(out_time);
-}
 
 /* ---------------- Compiler / CRT Helpers ---------------- */
 
@@ -10178,23 +10004,6 @@ static ULONG NTAPI nt_PoSetPowerState(PDEVICE_OBJECT dev_obj, ULONG type, ULONG 
 	return state;
 }
 
-static NTSTATUS NTAPI nt_PoRequestPowerIrp(PDEVICE_OBJECT dev_obj,
-					   UCHAR minor_fn,
-					   ULONG power_state,
-					   PVOID completion_fn,
-					   PVOID ctx,
-					   PIRP *out_irp)
-{
-	(void)dev_obj;
-	(void)minor_fn;
-	(void)power_state;
-	(void)completion_fn;
-	(void)ctx;
-	if (out_irp)
-		*out_irp = NULL;
-	return STATUS_SUCCESS;
-}
-
 static void NTAPI nt_IoRegisterFileSystem(PDEVICE_OBJECT dev_obj)
 {
 	(void)dev_obj;
@@ -12242,12 +12051,6 @@ static PVOID NTAPI nt_PsGetProcessDebugPort(PEPROCESS proc)
 	return NULL;
 }
 
-static NTSTATUS NTAPI nt_PsAcquireProcessExitSynchronization(PEPROCESS proc)
-{
-	(void)proc;
-	return STATUS_SUCCESS;
-}
-
 static void NTAPI nt_PsReleaseProcessExitSynchronization(PEPROCESS proc)
 {
 	(void)proc;
@@ -14079,51 +13882,6 @@ static struct gb_se_exports_s gb_se_exports_table = {
 };
 static PVOID gb_se_exports_ptr = &gb_se_exports_table;
 
-static NTSTATUS NTAPI nt_CmRegisterCallback(PVOID fn, PVOID ctx, PLARGE_INTEGER cookie)
-{
-	(void)fn;
-	(void)ctx;
-	if (cookie)
-		cookie->QuadPart = 0x434D434200000001LL;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_CmRegisterCallbackEx(PVOID fn, PUNICODE_STRING altitude,
-					      PVOID driver, PVOID ctx,
-					      PLARGE_INTEGER cookie, PVOID reserved)
-{
-	(void)altitude;
-	(void)driver;
-	(void)reserved;
-	return nt_CmRegisterCallback(fn, ctx, cookie);
-}
-
-static NTSTATUS NTAPI nt_CmUnRegisterCallback(LARGE_INTEGER cookie)
-{
-	(void)cookie;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_CmCallbackGetKeyObjectID(PLARGE_INTEGER cookie, PVOID obj,
-						  PULONG_PTR obj_id, PCUNICODE_STRING *obj_name)
-{
-	(void)cookie;
-	(void)obj;
-	if (obj_id)
-		*obj_id = (ULONG_PTR)obj;
-	if (obj_name)
-		*obj_name = NULL;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_CmCallbackGetKeyObjectIDEx(PLARGE_INTEGER cookie, PVOID obj,
-						    PULONG_PTR obj_id, PCUNICODE_STRING *obj_name,
-						    ULONG flags)
-{
-	(void)flags;
-	return nt_CmCallbackGetKeyObjectID(cookie, obj, obj_id, obj_name);
-}
-
 static void NTAPI nt_CmCallbackReleaseKeyObjectIDEx(PCUNICODE_STRING obj_name)
 {
 	(void)obj_name;
@@ -14517,313 +14275,7 @@ static ULONG NTAPI nt_vDbgPrintExWithPrefix(const char *prefix, ULONG comp_id, U
 	return STATUS_SUCCESS;
 }
 
-/* Extended Minifilter (fltmgr.sys) APIs */
-static NTSTATUS NTAPI flt_FltGetVolumeFromInstance(PVOID inst, PVOID *ret_vol)
-{
-	if (!ret_vol)
-		return STATUS_INVALID_PARAMETER;
-	*ret_vol = inst ? inst : (PVOID)(uintptr_t)1;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltGetVolumeName(PVOID vol, PUNICODE_STRING name, PULONG needed)
-{
-	static const char vname[] = "\\Device\\HarddiskVolume1";
-	size_t n = sizeof(vname) - 1;
-	ULONG bytes = (ULONG)(n * sizeof(WCHAR));
-
-	(void)vol;
-	if (needed)
-		*needed = bytes;
-	if (!name || !name->Buffer || name->MaximumLength < bytes)
-		return STATUS_BUFFER_TOO_SMALL;
-	gb_ascii_to_utf16(vname, name->Buffer, name->MaximumLength / sizeof(WCHAR));
-	name->Length = (USHORT)bytes;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltGetDiskDeviceObject(PVOID vol, PDEVICE_OBJECT *dev_obj)
-{
-	(void)vol;
-	if (!dev_obj)
-		return STATUS_INVALID_PARAMETER;
-	*dev_obj = NULL;
-	return STATUS_FLT_NO_DEVICE_OBJECT;
-}
-
-static PEPROCESS NTAPI flt_FltGetRequestorProcess(PVOID cb_data)
-{
-	(void)cb_data;
-	return nt_PsGetCurrentProcess();
-}
-
-static ULONG NTAPI flt_FltGetRequestorProcessId(PVOID cb_data)
-{
-	(void)cb_data;
-	return (ULONG)(uintptr_t)nt_PsGetCurrentProcessId();
-}
-
-static HANDLE NTAPI flt_FltGetRequestorProcessIdEx(PVOID cb_data)
-{
-	(void)cb_data;
-	return nt_PsGetCurrentProcessId();
-}
-
-static ULONG NTAPI flt_FltIs32bitProcess(PVOID cb_data)
-{
-	return nt_PsGetProcessWow64Process(flt_FltGetRequestorProcess(cb_data)) != NULL;
-}
-
-static NTSTATUS NTAPI flt_FltCreateFile(PVOID filter, PVOID inst, PHANDLE file_h,
-					ACCESS_MASK access, POBJECT_ATTRIBUTES obj_attr,
-					PIO_STATUS_BLOCK iosb, PLARGE_INTEGER alloc_sz,
-					ULONG attrs, ULONG share, ULONG disp, ULONG opts,
-					PVOID ea, ULONG ea_len, ULONG flags)
-{
-	(void)filter;
-	(void)inst;
-	(void)flags;
-	return nt_ZwCreateFile(file_h, access, obj_attr, iosb, alloc_sz, attrs,
-			       share, disp, opts, ea, ea_len);
-}
-
-static NTSTATUS NTAPI flt_FltCreateFileEx(PVOID filter, PVOID inst, PHANDLE file_h,
-					  PVOID *file_obj, ACCESS_MASK access,
-					  POBJECT_ATTRIBUTES obj_attr, PIO_STATUS_BLOCK iosb,
-					  PLARGE_INTEGER alloc_sz, ULONG attrs, ULONG share,
-					  ULONG disp, ULONG opts, PVOID ea, ULONG ea_len,
-					  ULONG flags)
-{
-	NTSTATUS st = flt_FltCreateFile(filter, inst, file_h, access, obj_attr, iosb,
-					alloc_sz, attrs, share, disp, opts, ea, ea_len, flags);
-	if (NT_SUCCESS(st) && file_obj)
-		*file_obj = file_h ? *file_h : NULL;
-	return st;
-}
-
-static NTSTATUS NTAPI flt_FltCreateFileEx2(PVOID filter, PVOID inst, PHANDLE file_h,
-					   PVOID *file_obj, ACCESS_MASK access,
-					   POBJECT_ATTRIBUTES obj_attr, PIO_STATUS_BLOCK iosb,
-					   PLARGE_INTEGER alloc_sz, ULONG attrs, ULONG share,
-					   ULONG disp, ULONG opts, PVOID ea, ULONG ea_len,
-					   ULONG flags, PVOID drv_ctx)
-{
-	(void)drv_ctx;
-	return flt_FltCreateFileEx(filter, inst, file_h, file_obj, access, obj_attr, iosb,
-				   alloc_sz, attrs, share, disp, opts, ea, ea_len, flags);
-}
-
-static NTSTATUS NTAPI flt_FltReadFile(PVOID inst, PVOID file_obj, PLARGE_INTEGER byte_off,
-				      ULONG len, PVOID buf, ULONG flags, PULONG bytes_read,
-				      PVOID cb_fn, PVOID cb_ctx)
-{
-	IO_STATUS_BLOCK iosb = { 0 };
-	NTSTATUS st;
-
-	(void)inst;
-	(void)flags;
-	(void)cb_fn;
-	(void)cb_ctx;
-	st = nt_ZwReadFile((HANDLE)file_obj, NULL, NULL, NULL, &iosb, buf, len, byte_off, NULL);
-	if (bytes_read)
-		*bytes_read = (ULONG)iosb.Information;
-	return st;
-}
-
-static NTSTATUS NTAPI flt_FltWriteFile(PVOID inst, PVOID file_obj, PLARGE_INTEGER byte_off,
-				       ULONG len, PVOID buf, ULONG flags, PULONG bytes_written,
-				       PVOID cb_fn, PVOID cb_ctx)
-{
-	IO_STATUS_BLOCK iosb = { 0 };
-	NTSTATUS st;
-
-	(void)inst;
-	(void)flags;
-	(void)cb_fn;
-	(void)cb_ctx;
-	st = nt_ZwWriteFile((HANDLE)file_obj, NULL, NULL, NULL, &iosb, buf, len, byte_off, NULL);
-	if (bytes_written)
-		*bytes_written = (ULONG)iosb.Information;
-	return st;
-}
-
 #define FILE_ALL_OF_IT 0x001F01FFU /* FILE_ALL_ACCESS */
-
-static NTSTATUS NTAPI flt_FltSetInformationFile(PVOID inst, PVOID file_obj, PVOID info, ULONG len, ULONG info_class)
-{
-	IO_STATUS_BLOCK iosb = { 0 };
-	HANDLE h;
-	NTSTATUS st = gb_ob_create_handle(file_obj, FILE_ALL_OF_IT, GB_OBJ_KERNEL_HANDLE, &h);
-
-	(void)inst;
-	if (NT_SUCCESS(st)) {
-		st = gb_zw_set_information_file(h, &iosb, info, len, info_class);
-		gb_ob_close_handle(h);
-	}
-	return st;
-}
-
-static NTSTATUS NTAPI flt_FltQuerySecurityObject(PVOID inst, PVOID file_obj, ULONG sec_info, PVOID sd, ULONG len, PULONG needed)
-{
-	HANDLE h;
-	NTSTATUS st = gb_ob_create_handle(file_obj, FILE_ALL_OF_IT, GB_OBJ_KERNEL_HANDLE, &h);
-
-	(void)inst;
-	if (NT_SUCCESS(st)) {
-		st = gb_zw_query_security_object(h, sec_info, sd, len, needed);
-		gb_ob_close_handle(h);
-	}
-	return st;
-}
-
-static PVOID NTAPI flt_FltAllocatePoolAlignedWithTag(PVOID inst, ULONG pool_type,
-						     SIZE_T num_bytes, ULONG tag)
-{
-	(void)inst;
-	(void)pool_type;
-	return gb_pool_alloc_common(num_bytes, tag, true);
-}
-
-static void NTAPI flt_FltFreePoolAlignedWithTag(PVOID inst, PVOID buf, ULONG tag)
-{
-	(void)inst;
-	(void)tag;
-	nt_ExFreePool(buf);
-}
-
-static NTSTATUS NTAPI flt_FltGetContextStub(PVOID inst, PVOID obj, PVOID *ctx)
-{
-	(void)inst;
-	(void)obj;
-	if (ctx)
-		*ctx = NULL;
-	return STATUS_NOT_FOUND;
-}
-
-static NTSTATUS NTAPI flt_FltSetContextStub(PVOID inst, PVOID obj, ULONG op, PVOID new_ctx,
-					    PVOID *old_ctx)
-{
-	(void)inst;
-	(void)obj;
-	(void)op;
-	(void)new_ctx;
-	if (old_ctx)
-		*old_ctx = NULL;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltGetVolContextStub(PVOID filter, PVOID vol, PVOID *ctx)
-{
-	(void)filter;
-	(void)vol;
-	if (ctx)
-		*ctx = NULL;
-	return STATUS_NOT_FOUND;
-}
-
-static NTSTATUS NTAPI flt_FltSetVolContextStub(PVOID vol, ULONG op, PVOID new_ctx, PVOID *old_ctx)
-{
-	(void)vol;
-	(void)op;
-	(void)new_ctx;
-	if (old_ctx)
-		*old_ctx = NULL;
-	return STATUS_SUCCESS;
-}
-
-static void NTAPI flt_FltDeleteContext(PVOID ctx)
-{
-	(void)ctx;
-}
-
-static NTSTATUS NTAPI flt_FltGetVolumeProperties(PVOID vol, PVOID props, ULONG len, PULONG ret_len)
-{
-	(void)vol;
-	if (ret_len)
-		*ret_len = len;
-	if (props && len > 0)
-		memset(props, 0, len);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltQueryVolumeInformation(PVOID inst, PIO_STATUS_BLOCK iosb,
-						    PVOID info, ULONG len, ULONG info_class)
-{
-	(void)inst;
-	(void)info_class;
-	if (info && len > 0)
-		memset(info, 0, len);
-	if (iosb) {
-		iosb->Status = STATUS_SUCCESS;
-		iosb->Information = len;
-	}
-	return STATUS_SUCCESS;
-}
-
-static void NTAPI flt_FltCancelFileOpen(PVOID inst, PVOID file_obj)
-{
-	(void)inst;
-	(void)file_obj;
-}
-
-static void NTAPI flt_FltSetCallbackDataDirty(PVOID data)
-{
-	(void)data;
-}
-
-static ULONG NTAPI flt_FltIsCallbackDataDirty(PVOID data)
-{
-	(void)data;
-	return 0;
-}
-
-static NTSTATUS NTAPI flt_FltAllocateCallbackData(PVOID inst, PVOID file_obj, PVOID *ret_data)
-{
-	(void)inst;
-	(void)file_obj;
-	if (!ret_data)
-		return STATUS_INVALID_PARAMETER;
-	*ret_data = gb_pool_alloc_common(128, 0x64436C46U, true);
-	return *ret_data ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
-}
-
-static void NTAPI flt_FltFreeCallbackData(PVOID data)
-{
-	nt_ExFreePool(data);
-}
-
-static NTSTATUS NTAPI flt_FltPerformSynchronousIo(PVOID data)
-{
-	(void)data;
-	return STATUS_NOT_SUPPORTED;
-}
-
-static void NTAPI flt_FltReissueSynchronousIo(PVOID inst, PVOID data)
-{
-	(void)inst;
-	(void)data;
-}
-
-static PVOID NTAPI flt_FltAllocateDeferredIoWorkItem(void)
-{
-	return gb_pool_alloc_common(64, 0x69576C46U, true);
-}
-
-static void NTAPI flt_FltFreeDeferredIoWorkItem(PVOID wi)
-{
-	nt_ExFreePool(wi);
-}
-
-static NTSTATUS NTAPI flt_FltQueueDeferredIoWorkItem(PVOID wi, PVOID data, PVOID fn,
-						     ULONG qtype, PVOID ctx)
-{
-	(void)wi;
-	(void)data;
-	(void)fn;
-	(void)qtype;
-	(void)ctx;
-	return STATUS_SUCCESS;
-}
 
 /* ---------------- Exf* PushLock/Rundown, Extended WDM & Nt* Executive APIs ---------------- */
 
@@ -17983,19 +17435,6 @@ static NTSTATUS NTAPI nt_ZwOpenEvent(PHANDLE ev_h, ACCESS_MASK access, POBJECT_A
 	return st;
 }
 
-static NTSTATUS NTAPI nt_ZwFlushVirtualMemory(HANDLE proc_h, PVOID *base, PSIZE_T sz,
-					      PIO_STATUS_BLOCK iosb)
-{
-	(void)proc_h;
-	(void)base;
-	(void)sz;
-	if (iosb) {
-		iosb->Status = STATUS_SUCCESS;
-		iosb->Information = 0;
-	}
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI nt_ZwFlushInstructionCache(HANDLE proc_h, PVOID base, SIZE_T len)
 {
 	(void)proc_h;
@@ -18666,34 +18105,6 @@ static ULONG NTAPI nt_ExEnumHandleTable(PVOID handle_table, void *enum_proc,
 	return 0;
 }
 
-static PVOID NTAPI nt_ExMapHandleToPointer(PVOID handle_table, HANDLE handle)
-{
-	(void)handle_table;
-	(void)handle;
-	return NULL;
-}
-
-static void NTAPI nt_ExUnlockHandleTableEntry(PVOID handle_table, PVOID entry)
-{
-	(void)handle_table;
-	(void)entry;
-}
-
-static ULONG NTAPI nt_ExDestroyHandle(PVOID handle_table, HANDLE handle, PVOID entry)
-{
-	(void)handle_table;
-	(void)handle;
-	(void)entry;
-	return 0;
-}
-
-static void NTAPI nt_ExSweepHandleTable(PVOID handle_table, void *enum_proc, PVOID ctx)
-{
-	(void)handle_table;
-	(void)enum_proc;
-	(void)ctx;
-}
-
 static u8 gb_ssdt_table[64];
 static u8 gb_ssdt_shadow_table[64];
 static LIST_ENTRY gb_ps_loaded_module_list = {
@@ -19141,18 +18552,6 @@ static NTSTATUS NTAPI nt_PoUnregisterPowerSettingCallback(PVOID handle)
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI nt_WmiQueryTraceInformation(ULONG info_class, PVOID info, ULONG len,
-						   PULONG req_len, PVOID buf)
-{
-	(void)info_class;
-	(void)buf;
-	if (req_len)
-		*req_len = 0;
-	if (info && len > 0)
-		memset(info, 0, len);
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI nt_WmiTraceMessage(ULONGLONG logger, ULONG flags, PVOID guid, USHORT num, ...)
 {
 	(void)logger;
@@ -19170,20 +18569,6 @@ static NTSTATUS NTAPI nt_WmiTraceMessageVa(ULONGLONG logger, ULONG flags, PVOID 
 	(void)guid;
 	(void)num;
 	(void)ap;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_AuxKlibInitialize(void)
-{
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_AuxKlibQueryModuleInformation(PULONG buf_sz, ULONG elem_sz, PVOID buf)
-{
-	(void)elem_sz;
-	(void)buf;
-	if (buf_sz)
-		*buf_sz = 0;
 	return STATUS_SUCCESS;
 }
 
@@ -19355,25 +18740,6 @@ static NTSTATUS NTAPI nt_MmProtectDriverSection(PVOID addr, SIZE_T size, ULONG f
 	return STATUS_SUCCESS;
 }
 
-static PEPROCESS NTAPI nt_PsGetNextProcess(PEPROCESS proc)
-{
-	(void)proc;
-	return NULL;
-}
-
-static PETHREAD NTAPI nt_PsGetNextProcessThread(PEPROCESS proc, PETHREAD thread)
-{
-	(void)proc;
-	(void)thread;
-	return NULL;
-}
-
-static PVOID NTAPI nt_PsGetProcessJob(PEPROCESS proc)
-{
-	(void)proc;
-	return NULL;
-}
-
 static PVOID NTAPI nt_PsGetProcessWin32Process(PEPROCESS proc)
 {
 	if (!proc)
@@ -19531,16 +18897,6 @@ static void NTAPI nt_IoCancelFileOpen(PDEVICE_OBJECT dev, PVOID file_obj)
 {
 	(void)dev;
 	(void)file_obj;
-}
-
-static NTSTATUS NTAPI nt_IoVolumeDeviceToGuid(PVOID vol_dev, GUID *guid)
-{
-	(void)vol_dev;
-	if (!guid)
-		return STATUS_INVALID_PARAMETER;
-	memset(guid, 0, sizeof(*guid));
-	guid->Data1 = 0x4742564FU;
-	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI nt_IoVolumeDeviceToGuidPath(PVOID vol_dev, PUNICODE_STRING path)
@@ -20397,23 +19753,6 @@ static NTSTATUS NTAPI nt_ZwCreateNamedPipeFile(PHANDLE h, ACCESS_MASK access, PO
 	return STATUS_NOT_SUPPORTED;
 }
 
-static NTSTATUS NTAPI nt_ZwCancelIoFile(HANDLE file_h, PIO_STATUS_BLOCK iosb)
-{
-	(void)file_h;
-	if (iosb) {
-		iosb->Status = STATUS_SUCCESS;
-		iosb->Information = 0;
-	}
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwCancelIoFileEx(HANDLE file_h, PIO_STATUS_BLOCK io_to_cancel,
-					  PIO_STATUS_BLOCK iosb)
-{
-	(void)io_to_cancel;
-	return nt_ZwCancelIoFile(file_h, iosb);
-}
-
 static NTSTATUS NTAPI nt_ZwWaitForMultipleObjects(ULONG count, HANDLE *handles, ULONG wait_type,
 						  BOOLEAN alertable, PLARGE_INTEGER timeout)
 {
@@ -20585,19 +19924,6 @@ static NTSTATUS NTAPI nt_ZwAllocateLocallyUniqueId(PLUID luid)
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI nt_ZwAdjustPrivilegesToken(HANDLE tok, BOOLEAN disable_all, PVOID new_st,
-						 ULONG buf_len, PVOID prev_st, PULONG ret_len)
-{
-	(void)tok;
-	(void)disable_all;
-	(void)new_st;
-	(void)buf_len;
-	(void)prev_st;
-	if (ret_len)
-		*ret_len = 0;
-	return STATUS_SUCCESS;
-}
-
 static PVOID gb_se_ref_kernel_token_handle(HANDLE tok)
 {
 	PVOID tok_obj = NULL;
@@ -20735,24 +20061,6 @@ static ULONG NTAPI nt_HalQueryRealTimeClock(PTIME_FIELDS tf)
 
 /* ---------------- Thread Context, Jobs, Extended Nt* & Full fltmgr.sys APIs ---------------- */
 
-static NTSTATUS NTAPI nt_PsGetContextThread(PETHREAD thread, PVOID ctx, KPROCESSOR_MODE mode)
-{
-	(void)thread;
-	(void)mode;
-	if (!ctx)
-		return STATUS_INVALID_PARAMETER;
-	memset(ctx, 0, 1232);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_PsSetContextThread(PETHREAD thread, PVOID ctx, KPROCESSOR_MODE mode)
-{
-	(void)thread;
-	(void)ctx;
-	(void)mode;
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI nt_PsReferenceProcessFilePointer(PEPROCESS proc, PVOID *out_file)
 {
 	(void)proc;
@@ -20839,15 +20147,6 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformationEx(ULONG info_class, PVOID in_b
 	return nt_ZwQuerySystemInformation(info_class, sys_info, sys_len, ret_len);
 }
 
-static NTSTATUS NTAPI nt_ZwLockVirtualMemory(HANDLE proc_h, PVOID *base, PSIZE_T sz, ULONG lock_t)
-{
-	(void)proc_h;
-	(void)base;
-	(void)sz;
-	(void)lock_t;
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI nt_ZwCreateThreadEx(PHANDLE th_h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
 					  HANDLE proc_h, PVOID start_r, PVOID arg, ULONG flags,
 					  SIZE_T zero_bits, SIZE_T stk_sz, SIZE_T max_stk, PVOID attr)
@@ -20865,24 +20164,6 @@ static NTSTATUS NTAPI nt_ZwCreateThreadEx(PHANDLE th_h, ACCESS_MASK access, POBJ
 	if (th_h)
 		*th_h = NULL;
 	return STATUS_NOT_SUPPORTED;
-}
-
-static NTSTATUS NTAPI nt_ZwCreateSymbolicLinkObject(PHANDLE link_h, ACCESS_MASK access,
-						    POBJECT_ATTRIBUTES oa, PUNICODE_STRING target)
-{
-	(void)access;
-	(void)oa;
-	(void)target;
-	if (!link_h)
-		return STATUS_INVALID_PARAMETER;
-	*link_h = (HANDLE)(uintptr_t)0x53594D01ULL;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwMakeTemporaryObject(HANDLE h)
-{
-	(void)h;
-	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI nt_ZwLoadDriver(PUNICODE_STRING drv_svc_name)
@@ -21076,358 +20357,7 @@ static NTSTATUS NTAPI nt_ObQueryTypeName(PVOID obj, PUNICODE_STRING name, ULONG 
 	return nt_ObQueryNameString(obj, name, len, needed);
 }
 
-/* Additional fltmgr.sys Minifilter Shims */
-static NTSTATUS NTAPI flt_FltEnumerateListStub(PVOID a, ULONG b, PVOID c, ULONG d, PULONG ret)
-{
-	(void)a;
-	(void)b;
-	(void)c;
-	(void)d;
-	if (ret)
-		*ret = 0;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltEnumerate3Stub(PVOID list, ULONG sz, PULONG ret)
-{
-	(void)list;
-	(void)sz;
-	if (ret)
-		*ret = 0;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltEnumerate4Stub(PVOID owner, PVOID list, ULONG sz, PULONG ret)
-{
-	(void)owner;
-	(void)list;
-	(void)sz;
-	if (ret)
-		*ret = 0;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltGetFilterFromName(PCUNICODE_STRING name, PVOID *ret_filter)
-{
-	(void)name;
-	if (ret_filter)
-		*ret_filter = NULL;
-	return STATUS_FLT_NO_DEVICE_OBJECT;
-}
-
-static NTSTATUS NTAPI flt_FltGetInfoStub(PVOID obj, ULONG cls, PVOID buf, ULONG len, PULONG ret)
-{
-	(void)obj;
-	(void)cls;
-	if (ret)
-		*ret = 0;
-	if (buf && len > 0)
-		memset(buf, 0, len);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltGetVolumeFromName(PVOID filter, PCUNICODE_STRING name, PVOID *ret_vol)
-{
-	(void)filter;
-	(void)name;
-	if (ret_vol)
-		*ret_vol = (PVOID)(uintptr_t)1;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltGetVolumeFromFileObject(PVOID filter, PVOID file_obj, PVOID *ret_vol)
-{
-	(void)filter;
-	(void)file_obj;
-	if (ret_vol)
-		*ret_vol = (PVOID)(uintptr_t)1;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltGetVolumeInstanceFromName(PVOID filter, PVOID vol,
-						       PCUNICODE_STRING name, PVOID *ret_inst)
-{
-	(void)filter;
-	(void)vol;
-	(void)name;
-	if (ret_inst)
-		*ret_inst = NULL;
-	return STATUS_OBJECT_NAME_NOT_FOUND;
-}
-
-static NTSTATUS NTAPI flt_FltGetDeviceObject(PVOID vol, PDEVICE_OBJECT *dev)
-{
-	(void)vol;
-	if (dev)
-		*dev = NULL;
-	return STATUS_FLT_NO_DEVICE_OBJECT;
-}
-
-static NTSTATUS NTAPI flt_FltGetAdjacentInstance(PVOID inst, PVOID *out_inst)
-{
-	(void)inst;
-	if (out_inst)
-		*out_inst = NULL;
-	return STATUS_OBJECT_NAME_NOT_FOUND;
-}
-
-static NTSTATUS NTAPI flt_FltAttachVolume(PVOID filter, PVOID vol, PCUNICODE_STRING name,
-					  PVOID *ret_inst)
-{
-	(void)filter;
-	(void)vol;
-	(void)name;
-	if (ret_inst)
-		*ret_inst = (PVOID)(uintptr_t)1;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltAttachVolumeAtAltitude(PVOID filter, PVOID vol, PCUNICODE_STRING alt,
-						    PCUNICODE_STRING name, PVOID *ret_inst)
-{
-	(void)alt;
-	return flt_FltAttachVolume(filter, vol, name, ret_inst);
-}
-
-static NTSTATUS NTAPI flt_FltDetachVolume(PVOID filter, PVOID vol, PCUNICODE_STRING name)
-{
-	(void)filter;
-	(void)vol;
-	(void)name;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltIsVolumeWritable(PVOID obj, PBOOLEAN writable)
-{
-	(void)obj;
-	if (writable)
-		*writable = 1;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltIsDirectory(PVOID file_obj, PVOID inst, PBOOLEAN is_dir)
-{
-	(void)file_obj;
-	(void)inst;
-	if (is_dir)
-		*is_dir = 0;
-	return STATUS_SUCCESS;
-}
-
-static ULONG NTAPI flt_FltIsIoCanceled(PVOID data)
-{
-	(void)data;
-	return 0;
-}
-
-static ULONG NTAPI flt_FltCancelIo(PVOID data)
-{
-	(void)data;
-	return 1;
-}
-
-static void NTAPI flt_FltCompletePendedOp(PVOID data, ULONG ret_status, PVOID ctx)
-{
-	(void)data;
-	(void)ret_status;
-	(void)ctx;
-}
-
-static ULONG NTAPI flt_FltDoCompletionProcessingWhenSafe(PVOID data, PVOID objs, PVOID ctx,
-							 ULONG flags, PVOID safe_cb, PULONG ret_st)
-{
-	(void)data;
-	(void)objs;
-	(void)ctx;
-	(void)flags;
-	(void)safe_cb;
-	if (ret_st)
-		*ret_st = 0;
-	return 1;
-}
-
-static NTSTATUS NTAPI flt_FltGetDestName(PVOID data, PVOID root_dir, PVOID new_name, ULONG len,
-					 ULONG opts, PVOID *ret_info)
-{
-	(void)data;
-	(void)root_dir;
-	(void)new_name;
-	(void)len;
-	(void)opts;
-	if (ret_info)
-		*ret_info = NULL;
-	return STATUS_OBJECT_NAME_NOT_FOUND;
-}
-
-static NTSTATUS NTAPI flt_FltGetTunneledName(PVOID data, PVOID name_info, PVOID *ret_info)
-{
-	(void)data;
-	(void)name_info;
-	if (ret_info)
-		*ret_info = NULL;
-	return STATUS_SUCCESS;
-}
-
-static void NTAPI flt_FltReferencePtr(PVOID p)
-{
-	(void)p;
-}
-
-static void NTAPI flt_FltGetContexts(PVOID objs, ULONG desired, PVOID ctxs)
-{
-	(void)objs;
-	(void)desired;
-	if (ctxs)
-		memset(ctxs, 0, 56);
-}
-
-static void NTAPI flt_FltReleaseContexts(PVOID ctxs)
-{
-	(void)ctxs;
-}
-
-static ULONG NTAPI flt_FltSupportsContextsTrue(PVOID obj)
-{
-	(void)obj;
-	return 1;
-}
-
-static NTSTATUS NTAPI flt_FltFlushBuffers(PVOID inst, PVOID file_obj)
-{
-	(void)inst;
-	(void)file_obj;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltQueryDirectoryFile(PVOID inst, PVOID file_obj, PVOID info, ULONG len,
-						ULONG info_class, BOOLEAN single, PUNICODE_STRING name,
-						BOOLEAN restart, PULONG len_ret)
-{
-	(void)inst;
-	(void)file_obj;
-	(void)info;
-	(void)len;
-	(void)info_class;
-	(void)single;
-	(void)name;
-	(void)restart;
-	if (len_ret)
-		*len_ret = 0;
-	return STATUS_NO_MORE_FILES;
-}
-
-static NTSTATUS NTAPI flt_FltDeviceIoControlFile(PVOID inst, PVOID file_obj, ULONG code,
-						 PVOID in_buf, ULONG in_len, PVOID out_buf,
-						 ULONG out_len, PULONG len_ret)
-{
-	(void)inst;
-	(void)file_obj;
-	(void)code;
-	(void)in_buf;
-	(void)in_len;
-	(void)out_buf;
-	(void)out_len;
-	if (len_ret)
-		*len_ret = 0;
-	return STATUS_NOT_SUPPORTED;
-}
-
-static NTSTATUS NTAPI flt_FltSetSecurityObject(PVOID inst, PVOID file_obj, ULONG sec_info, PVOID sd)
-{
-	(void)inst;
-	(void)file_obj;
-	(void)sec_info;
-	(void)sd;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltGetRequestorSessionId(PVOID data, PULONG sid)
-{
-	(void)data;
-	if (sid)
-		*sid = 1;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltRequestOperationStatusCallback(PVOID data, PVOID cb, PVOID ctx)
-{
-	(void)data;
-	(void)cb;
-	(void)ctx;
-	return STATUS_SUCCESS;
-}
-
-static const char *NTAPI flt_FltGetIrpName(UCHAR major_fn)
-{
-	(void)major_fn;
-	return "IRP_MJ_UNKNOWN";
-}
-
-static NTSTATUS NTAPI flt_FltParseFileName(PCUNICODE_STRING name, PUNICODE_STRING ext,
-					   PUNICODE_STRING stream, PUNICODE_STRING final_comp)
-{
-	if (ext)
-		ext->Length = 0;
-	if (stream)
-		stream->Length = 0;
-	if (final_comp && name)
-		*final_comp = *name;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltLockUserBuffer(PVOID data)
-{
-	(void)data;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltCheckAndGrowNameControl(PVOID name_ctrl, USHORT new_sz)
-{
-	(void)name_ctrl;
-	(void)new_sz;
-	return STATUS_SUCCESS;
-}
-
-static void NTAPI flt_FltPurgeFileNameInformationCache(PVOID filter, PVOID inst)
-{
-	(void)filter;
-	(void)inst;
-}
-
-static NTSTATUS NTAPI flt_FltQueueGenericWorkItem(PVOID wi, PVOID flt_obj, PVOID fn,
-						  ULONG qtype, PVOID ctx)
-{
-	(void)wi;
-	(void)flt_obj;
-	(void)fn;
-	(void)qtype;
-	(void)ctx;
-	return STATUS_SUCCESS;
-}
-
 /* ---------------- TraceControl, Firmware, Boot, Partition & RTL Generic/AVL Tables ---------------- */
-
-static NTSTATUS NTAPI nt_ZwTraceControl(ULONG fn_code, PVOID in_buf, ULONG in_len,
-					PVOID out_buf, ULONG out_len, PULONG ret_len)
-{
-	(void)fn_code;
-	(void)in_buf;
-	(void)in_len;
-	if (out_buf && out_len > 0)
-		memset(out_buf, 0, out_len);
-	if (ret_len)
-		*ret_len = 0;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwTraceEvent(HANDLE trace_h, ULONG flags, ULONG field_sz, PVOID fields)
-{
-	(void)trace_h;
-	(void)flags;
-	(void)field_sz;
-	(void)fields;
-	return STATUS_SUCCESS;
-}
 
 static NTSTATUS NTAPI nt_IoEnumerateDeviceObjectList(PDRIVER_OBJECT drv, PDEVICE_OBJECT *list,
 						     ULONG list_sz, PULONG actual_cnt)
@@ -21449,11 +20379,6 @@ static NTSTATUS NTAPI nt_IoEnumerateDeviceObjectList(PDRIVER_OBJECT drv, PDEVICE
 		list[i] = dev;
 	}
 	return STATUS_SUCCESS;
-}
-
-static LONGLONG NTAPI nt_PsGetProcessExitTime(void)
-{
-	return 0;
 }
 
 static ULONG NTAPI nt_PsGetProcessExitProcessCalled(PEPROCESS proc)
@@ -21479,36 +20404,12 @@ static NTSTATUS NTAPI nt_KeConvertPerformanceCounterToAuxiliaryCounter(ULONGLONG
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI nt_ZwQueryBootEntryOrder(PULONG ids, PULONG count)
-{
-	(void)ids;
-	if (count)
-		*count = 0;
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI nt_ZwQueryBootOptions(PVOID opts, PULONG len)
 {
 	(void)opts;
 	if (len)
 		*len = 0;
 	return STATUS_NOT_SUPPORTED;
-}
-
-static NTSTATUS NTAPI nt_ZwEnumerateBootEntries(PVOID buf, PULONG len)
-{
-	(void)buf;
-	if (len)
-		*len = 0;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwSetSystemTime(PLARGE_INTEGER new_t, PLARGE_INTEGER prev_t)
-{
-	(void)new_t;
-	if (prev_t)
-		nt_KeQuerySystemTimePrecise(prev_t);
-	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI nt_ZwShutdownSystem(ULONG action)
@@ -21523,16 +20424,6 @@ static NTSTATUS NTAPI nt_ZwDisplayString(PUNICODE_STRING str)
 
 	if (str && gb_utf16_to_ascii(str, tmp, sizeof(tmp)) > 0)
 		pr_info("glassbone[nt]: ZwDisplayString: %s\n", tmp);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwOpenPartition(PHANDLE part_h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa)
-{
-	(void)access;
-	(void)oa;
-	if (!part_h)
-		return STATUS_INVALID_PARAMETER;
-	*part_h = (HANDLE)(uintptr_t)0x50415254ULL;
 	return STATUS_SUCCESS;
 }
 
@@ -22719,154 +21610,6 @@ static PVOID NTAPI nt_RtlGetElementGenericTable(PVOID table, ULONG idx)
 
 /* ---------------- Extended fltmgr.sys & ndis.sys Shims ---------------- */
 
-static NTSTATUS NTAPI flt_FltAllocateContext(PVOID filter, ULONG ctx_type,
-					     SIZE_T ctx_size, ULONG pool_type,
-					     PVOID *out_ctx)
-{
-	(void)filter;
-	(void)ctx_type;
-	(void)pool_type;
-	if (!out_ctx || ctx_size == 0)
-		return STATUS_INVALID_PARAMETER;
-	*out_ctx = gb_pool_alloc_common(ctx_size, 0x78436C46U, true);
-	return *out_ctx ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
-}
-
-static void NTAPI flt_FltReleaseContext(PVOID ctx)
-{
-	nt_ExFreePool(ctx);
-}
-
-static NTSTATUS NTAPI flt_FltObjectReference(PVOID flt_obj)
-{
-	(void)flt_obj;
-	return STATUS_SUCCESS;
-}
-
-static void NTAPI flt_FltObjectDereference(PVOID flt_obj)
-{
-	(void)flt_obj;
-}
-
-static NTSTATUS NTAPI flt_FltClose(HANDLE file_handle)
-{
-	return nt_ZwClose(file_handle);
-}
-
-static NTSTATUS NTAPI flt_FltGetFileNameInformationUnsafe(PVOID file_obj,
-							  PVOID instance,
-							  ULONG name_options,
-							  PVOID *out_info)
-{
-	(void)file_obj;
-	(void)instance;
-	(void)name_options;
-	if (out_info)
-		*out_info = NULL;
-	return STATUS_NOT_FOUND;
-}
-
-static NTSTATUS NTAPI flt_FltQueryInformationFile(PVOID instance,
-						  PVOID file_obj,
-						  PVOID file_info,
-						  ULONG length,
-						  ULONG info_class,
-						  PULONG len_returned)
-{
-	(void)instance;
-	(void)file_obj;
-	(void)file_info;
-	(void)length;
-	(void)info_class;
-	if (len_returned)
-		*len_returned = 0;
-	return STATUS_NOT_IMPLEMENTED;
-}
-
-static NTSTATUS NTAPI flt_FltSetInstanceContext(PVOID instance, ULONG flags,
-						PVOID new_ctx, PVOID *old_ctx)
-{
-	(void)instance;
-	(void)flags;
-	(void)new_ctx;
-	if (old_ctx)
-		*old_ctx = NULL;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI flt_FltGetInstanceContext(PVOID instance, PVOID *out_ctx)
-{
-	(void)instance;
-	if (out_ctx)
-		*out_ctx = NULL;
-	return STATUS_NOT_FOUND;
-}
-
-static void NTAPI ndis_NdisInitializeEvent(PKEVENT event)
-{
-	nt_KeInitializeEvent(event, NotificationEvent, 0);
-}
-
-static void NTAPI ndis_NdisSetEvent(PKEVENT event)
-{
-	nt_KeSetEvent(event, 0, 0);
-}
-
-static void NTAPI ndis_NdisResetEvent(PKEVENT event)
-{
-	nt_KeResetEvent(event);
-}
-
-static ULONG NTAPI ndis_NdisWaitEvent(PKEVENT event, ULONG ms_to_wait)
-{
-	LARGE_INTEGER timeout;
-	PLARGE_INTEGER ptimeout = NULL;
-
-	if (ms_to_wait > 0) {
-		timeout.QuadPart = -((LONGLONG)ms_to_wait * 10000LL);
-		ptimeout = &timeout;
-	}
-	return nt_KeWaitForSingleObject(event, 0, KernelMode, 0, ptimeout) == STATUS_WAIT_0 ? 1 : 0;
-}
-
-static PVOID NTAPI ndis_NdisAllocateRWLock(HANDLE ndis_handle)
-{
-	(void)ndis_handle;
-	return gb_pool_alloc_common(sizeof(EX_SPIN_LOCK), 0x7752644EU, true);
-}
-
-static void NTAPI ndis_NdisFreeRWLock(PVOID lock)
-{
-	nt_ExFreePool(lock);
-}
-
-static void NTAPI ndis_NdisAcquireRWLockRead(PVOID lock, PVOID lock_state, ULONG flags)
-{
-	(void)lock_state;
-	(void)flags;
-	nt_ExAcquireSpinLockSharedAtDpcLevel((PEX_SPIN_LOCK)lock);
-}
-
-static void NTAPI ndis_NdisAcquireRWLockWrite(PVOID lock, PVOID lock_state, ULONG flags)
-{
-	(void)lock_state;
-	(void)flags;
-	nt_ExAcquireSpinLockExclusiveAtDpcLevel((PEX_SPIN_LOCK)lock);
-}
-
-static void NTAPI ndis_NdisReleaseRWLock(PVOID lock, PVOID lock_state)
-{
-	PEX_SPIN_LOCK sl = (PEX_SPIN_LOCK)lock;
-
-	(void)lock_state;
-	if (!sl)
-		return;
-	if (READ_ONCE(*sl) < 0)
-		nt_ExReleaseSpinLockExclusiveFromDpcLevel(sl);
-	else
-		nt_ExReleaseSpinLockSharedFromDpcLevel(sl);
-}
-
 /* ---------------- Export Lookup Tables ---------------- */
 
 static const struct nt_export_entry ntoskrnl_exports[] = {
@@ -23295,7 +22038,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "PoCallDriver",                       (void *)nt_PoCallDriver },
 	{ "PoStartNextPowerIrp",                (void *)nt_PoStartNextPowerIrp },
 	{ "PoSetPowerState",                    (void *)nt_PoSetPowerState },
-	{ "PoRequestPowerIrp",                  (void *)nt_PoRequestPowerIrp },
 	{ "IoRegisterFileSystem",               (void *)nt_IoRegisterFileSystem },
 	{ "IoUnregisterFileSystem",             (void *)nt_IoUnregisterFileSystem },
 	{ "IoRegisterDeviceInterface",          (void *)nt_IoRegisterDeviceInterface },
@@ -23392,7 +22134,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "PsGetProcessDebugPort",              (void *)nt_PsGetProcessDebugPort },
 	{ "PsGetCurrentProcessSessionId",       (void *)nt_PsGetCurrentProcessSessionId },
 	{ "PsGetCurrentProcessWow64Process",    (void *)nt_PsGetCurrentProcessWow64Process },
-	{ "PsAcquireProcessExitSynchronization",(void *)nt_PsAcquireProcessExitSynchronization },
 	{ "PsReleaseProcessExitSynchronization",(void *)nt_PsReleaseProcessExitSynchronization },
 	{ "ObReferenceObjectByName",            (void *)nt_ObReferenceObjectByName },
 	{ "ObDereferenceObjectDeferDelete",     (void *)nt_ObfDereferenceObject },
@@ -23505,11 +22246,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "SeTokenIsAdmin",                     (void *)nt_SeTokenIsAdmin },
 	{ "SeTokenType",                        (void *)nt_SeTokenType },
 	{ "SeExports",                          (void *)&gb_se_exports_ptr },
-	{ "CmRegisterCallback",                 (void *)nt_CmRegisterCallback },
-	{ "CmRegisterCallbackEx",               (void *)nt_CmRegisterCallbackEx },
-	{ "CmUnRegisterCallback",               (void *)nt_CmUnRegisterCallback },
-	{ "CmCallbackGetKeyObjectID",           (void *)nt_CmCallbackGetKeyObjectID },
-	{ "CmCallbackGetKeyObjectIDEx",         (void *)nt_CmCallbackGetKeyObjectIDEx },
 	{ "CmCallbackReleaseKeyObjectIDEx",     (void *)nt_CmCallbackReleaseKeyObjectIDEx },
 	{ "RtlCaptureStackBackTrace",           (void *)nt_RtlCaptureStackBackTrace },
 	{ "RtlWalkFrameChain",                  (void *)nt_RtlWalkFrameChain },
@@ -23692,7 +22428,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ZwClearEvent",                       (void *)nt_ZwClearEvent },
 	{ "ZwOpenEvent",                        (void *)nt_ZwOpenEvent },
 	{ "NtOpenEvent",                        (void *)nt_ZwOpenEvent },
-	{ "ZwFlushVirtualMemory",               (void *)nt_ZwFlushVirtualMemory },
 	{ "ZwFlushInstructionCache",            (void *)nt_ZwFlushInstructionCache },
 	{ "ZwQueryPerformanceCounter",          (void *)nt_ZwQueryPerformanceCounter },
 	{ "ZwQuerySystemTime",                  (void *)nt_ZwQuerySystemTime },
@@ -23720,10 +22455,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "KeQueryDpcWatchdogInformation",      (void *)nt_KeQueryDpcWatchdogInformation },
 	{ "KdRefreshDebuggerNotPresent",        (void *)nt_KdRefreshDebuggerNotPresent },
 	{ "ExEnumHandleTable",                  (void *)nt_ExEnumHandleTable },
-	{ "ExMapHandleToPointer",               (void *)nt_ExMapHandleToPointer },
-	{ "ExUnlockHandleTableEntry",           (void *)nt_ExUnlockHandleTableEntry },
-	{ "ExDestroyHandle",                    (void *)nt_ExDestroyHandle },
-	{ "ExSweepHandleTable",                 (void *)nt_ExSweepHandleTable },
 	{ "KeServiceDescriptorTable",           (void *)gb_ssdt_table },
 	{ "KeServiceDescriptorTableShadow",     (void *)gb_ssdt_shadow_table },
 	{ "PsLoadedModuleList",                 (void *)&gb_ps_loaded_module_list },
@@ -23755,11 +22486,8 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "KdPitchDebugger",                    (void *)&gb_kd_pitch_debugger },
 	{ "PoRegisterPowerSettingCallback",     (void *)nt_PoRegisterPowerSettingCallback },
 	{ "PoUnregisterPowerSettingCallback",   (void *)nt_PoUnregisterPowerSettingCallback },
-	{ "WmiQueryTraceInformation",           (void *)nt_WmiQueryTraceInformation },
 	{ "WmiTraceMessage",                    (void *)nt_WmiTraceMessage },
 	{ "WmiTraceMessageVa",                  (void *)nt_WmiTraceMessageVa },
-	{ "AuxKlibInitialize",                  (void *)nt_AuxKlibInitialize },
-	{ "AuxKlibQueryModuleInformation",      (void *)nt_AuxKlibQueryModuleInformation },
 
 	/* Section Mapping & Extended Mm/Ps/Ob/Io/Ke/Ex/Rtl/Zw/Hal APIs */
 	{ "MmMapViewOfSection",                 (void *)nt_MmMapViewOfSection },
@@ -23776,9 +22504,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "MmMapLockedPagesWithReservedMapping",(void *)nt_MmMapLockedPagesWithReservedMapping },
 	{ "MmUnmapReservedMapping",             (void *)nt_MmUnmapReservedMapping },
 	{ "MmProtectDriverSection",             (void *)nt_MmProtectDriverSection },
-	{ "PsGetNextProcess",                   (void *)nt_PsGetNextProcess },
-	{ "PsGetNextProcessThread",             (void *)nt_PsGetNextProcessThread },
-	{ "PsGetProcessJob",                    (void *)nt_PsGetProcessJob },
 	{ "PsGetProcessWin32Process",           (void *)nt_PsGetProcessWin32Process },
 	{ "PsIsProcessBeingDebugged",           (void *)nt_PsIsProcessBeingDebugged },
 	{ "PsSuspendProcess",                   (void *)nt_PsSuspendProcess },
@@ -23792,7 +22517,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "IoGetAttachedDevice",                (void *)nt_IoGetAttachedDevice },
 	{ "IoGetBaseFileSystemDeviceObject",    (void *)nt_IoGetBaseFileSystemDeviceObject },
 	{ "IoCancelFileOpen",                   (void *)nt_IoCancelFileOpen },
-	{ "IoVolumeDeviceToGuid",               (void *)nt_IoVolumeDeviceToGuid },
 	{ "IoVolumeDeviceToGuidPath",           (void *)nt_IoVolumeDeviceToGuidPath },
 	{ "IoReplaceFileObjectName",            (void *)nt_IoReplaceFileObjectName },
 	{ "IoVerifyVolume",                     (void *)nt_IoVerifyVolume },
@@ -23864,8 +22588,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ZwQueryInformationByName",           (void *)nt_ZwQueryInformationByName },
 	{ "ZwQueryFullAttributesFile",          (void *)nt_ZwQueryFullAttributesFile },
 	{ "ZwCreateNamedPipeFile",              (void *)nt_ZwCreateNamedPipeFile },
-	{ "ZwCancelIoFile",                     (void *)nt_ZwCancelIoFile },
-	{ "ZwCancelIoFileEx",                   (void *)nt_ZwCancelIoFileEx },
 	{ "ZwWaitForMultipleObjects",           (void *)nt_ZwWaitForMultipleObjects },
 	{ "NtWaitForMultipleObjects",           (void *)nt_ZwWaitForMultipleObjects },
 	{ "ZwCreateMutant",                     (void *)nt_ZwCreateMutant },
@@ -23879,7 +22601,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ZwSetTimer",                         (void *)nt_ZwSetTimer },
 	{ "ZwCancelTimer",                      (void *)nt_ZwCancelTimer },
 	{ "ZwAllocateLocallyUniqueId",          (void *)nt_ZwAllocateLocallyUniqueId },
-	{ "ZwAdjustPrivilegesToken",            (void *)nt_ZwAdjustPrivilegesToken },
 	{ "ZwDuplicateToken",                   (void *)gb_se_duplicate_for_driver },
 	{ "ZwPrivilegeCheck",                   (void *)nt_ZwPrivilegeCheck },
 	{ "ZwSystemDebugControl",               (void *)nt_ZwSystemDebugControl },
@@ -23889,8 +22610,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "HalQueryRealTimeClock",              (void *)nt_HalQueryRealTimeClock },
 
 	/* Thread Context, Jobs, Extended Nt* & RTL Helpers */
-	{ "PsGetContextThread",                 (void *)nt_PsGetContextThread },
-	{ "PsSetContextThread",                 (void *)nt_PsSetContextThread },
 	{ "PsReferenceProcessFilePointer",      (void *)nt_PsReferenceProcessFilePointer },
 	{ "PsGetProcessPriorityClass",          (void *)nt_PsGetProcessPriorityClass },
 	{ "PsSetProcessPriorityClass",          (void *)nt_PsSetProcessPriorityClass },
@@ -23903,12 +22622,8 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "MmQueryWorkingSetInformation",       (void *)nt_MmQueryWorkingSetInformation },
 	{ "ZwQuerySystemInformationEx",         (void *)nt_ZwQuerySystemInformationEx },
 	{ "NtQuerySystemInformationEx",         (void *)nt_ZwQuerySystemInformationEx },
-	{ "ZwLockVirtualMemory",                (void *)nt_ZwLockVirtualMemory },
-	{ "ZwUnlockVirtualMemory",              (void *)nt_ZwLockVirtualMemory },
 	{ "ZwCreateThreadEx",                   (void *)nt_ZwCreateThreadEx },
 	{ "NtCreateThreadEx",                   (void *)nt_ZwCreateThreadEx },
-	{ "ZwCreateSymbolicLinkObject",         (void *)nt_ZwCreateSymbolicLinkObject },
-	{ "ZwMakeTemporaryObject",              (void *)nt_ZwMakeTemporaryObject },
 	{ "ZwLoadDriver",                       (void *)nt_ZwLoadDriver },
 	{ "ZwUnloadDriver",                     (void *)nt_ZwUnloadDriver },
 	{ "NtLoadDriver",                       (void *)nt_ZwLoadDriver },
@@ -23919,10 +22634,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "NtOpenDirectoryObject",              (void *)nt_ZwOpenDirectoryObject },
 	{ "NtOpenSymbolicLinkObject",           (void *)nt_ZwOpenSymbolicLinkObject },
 	{ "NtQuerySymbolicLinkObject",          (void *)nt_ZwQuerySymbolicLinkObject },
-	{ "NtCancelIoFile",                     (void *)nt_ZwCancelIoFile },
-	{ "NtCancelIoFileEx",                   (void *)nt_ZwCancelIoFileEx },
 	{ "NtAllocateLocallyUniqueId",          (void *)nt_ZwAllocateLocallyUniqueId },
-	{ "NtAdjustPrivilegesToken",            (void *)nt_ZwAdjustPrivilegesToken },
 	{ "NtDuplicateToken",                   (void *)gb_se_duplicate_for_driver },
 	{ "NtPrivilegeCheck",                   (void *)nt_ZwPrivilegeCheck },
 	{ "NtCreateMutant",                     (void *)nt_ZwCreateMutant },
@@ -23952,25 +22664,15 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ObSetHandleAttributes",              (void *)nt_ObSetHandleAttributes },
 	{ "ObFindHandleForObject",              (void *)nt_ObFindHandleForObject },
 	{ "ObQueryTypeName",                    (void *)nt_ObQueryTypeName },
-	{ "ZwTraceControl",                     (void *)nt_ZwTraceControl },
-	{ "NtTraceControl",                     (void *)nt_ZwTraceControl },
-	{ "ZwTraceEvent",                       (void *)nt_ZwTraceEvent },
-	{ "NtTraceEvent",                       (void *)nt_ZwTraceEvent },
 	{ "IoEnumerateDeviceObjectList",        (void *)nt_IoEnumerateDeviceObjectList },
 	{ "IoRegisterLastChanceShutdownNotification", (void *)nt_IoRegisterShutdownNotification },
-	{ "PsGetProcessExitTime",               (void *)nt_PsGetProcessExitTime },
 	{ "PsGetProcessExitProcessCalled",      (void *)nt_PsGetProcessExitProcessCalled },
 	{ "KeQueryAuxiliaryCounterFrequency",   (void *)nt_KeQueryAuxiliaryCounterFrequency },
 	{ "KeConvertPerformanceCounterToAuxiliaryCounter", (void *)nt_KeConvertPerformanceCounterToAuxiliaryCounter },
 	{ "KeConvertAuxiliaryCounterToPerformanceCounter", (void *)nt_KeConvertPerformanceCounterToAuxiliaryCounter },
-	{ "ZwQueryBootEntryOrder",              (void *)nt_ZwQueryBootEntryOrder },
 	{ "ZwQueryBootOptions",                 (void *)nt_ZwQueryBootOptions },
-	{ "ZwEnumerateBootEntries",             (void *)nt_ZwEnumerateBootEntries },
-	{ "ZwSetSystemTime",                    (void *)nt_ZwSetSystemTime },
 	{ "ZwShutdownSystem",                   (void *)nt_ZwShutdownSystem },
 	{ "ZwDisplayString",                    (void *)nt_ZwDisplayString },
-	{ "ZwOpenPartition",                    (void *)nt_ZwOpenPartition },
-	{ "NtOpenPartition",                    (void *)nt_ZwOpenPartition },
 	{ "ExGetSystemFirmwareTable",           (void *)nt_ExGetSystemFirmwareTable },
 	{ "NtSetSystemInformation",             (void *)nt_ZwSetSystemInformation },
 	{ "RtlCompareUnicodeStrings",           (void *)nt_RtlCompareUnicodeStrings },
@@ -24021,146 +22723,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "FsRtlIsEcpFromUserMode",             (void *)nt_FsRtlIsEcpFromUserMode },
 };
 
-static const struct nt_export_entry fltmgr_exports[] = {
-	{ "FltRegisterFilter",                  (void *)flt_FltRegisterFilter },
-	{ "FltUnregisterFilter",                (void *)flt_FltUnregisterFilter },
-	{ "FltStartFiltering",                  (void *)flt_FltStartFiltering },
-	{ "FltCreateCommunicationPort",         (void *)flt_FltCreateCommunicationPort },
-	{ "FltCloseCommunicationPort",          (void *)flt_FltCloseCommunicationPort },
-	{ "FltCloseClientPort",                 (void *)flt_FltCloseClientPort },
-	{ "FltSendMessage",                     (void *)flt_FltSendMessage },
-	{ "FltGetFileNameInformation",          (void *)flt_FltGetFileNameInformation },
-	{ "FltParseFileNameInformation",        (void *)flt_FltParseFileNameInformation },
-	{ "FltReleaseFileNameInformation",      (void *)flt_FltReleaseFileNameInformation },
-	{ "FltBuildDefaultSecurityDescriptor",  (void *)flt_FltBuildDefaultSecurityDescriptor },
-	{ "FltFreeSecurityDescriptor",          (void *)flt_FltFreeSecurityDescriptor },
-	{ "FltGetRoutineAddress",               (void *)flt_FltGetRoutineAddress },
-	{ "FltAllocateContext",                 (void *)flt_FltAllocateContext },
-	{ "FltReleaseContext",                  (void *)flt_FltReleaseContext },
-	{ "FltObjectReference",                 (void *)flt_FltObjectReference },
-	{ "FltObjectDereference",               (void *)flt_FltObjectDereference },
-	{ "FltClose",                           (void *)flt_FltClose },
-	{ "FltGetFileNameInformationUnsafe",    (void *)flt_FltGetFileNameInformationUnsafe },
-	{ "FltQueryInformationFile",            (void *)flt_FltQueryInformationFile },
-	{ "FltSetInstanceContext",              (void *)flt_FltSetInstanceContext },
-	{ "FltGetInstanceContext",              (void *)flt_FltGetInstanceContext },
-	{ "FltGetVolumeFromInstance",           (void *)flt_FltGetVolumeFromInstance },
-	{ "FltGetVolumeName",                   (void *)flt_FltGetVolumeName },
-	{ "FltGetDiskDeviceObject",             (void *)flt_FltGetDiskDeviceObject },
-	{ "FltGetRequestorProcess",             (void *)flt_FltGetRequestorProcess },
-	{ "FltGetRequestorProcessId",           (void *)flt_FltGetRequestorProcessId },
-	{ "FltGetRequestorProcessIdEx",         (void *)flt_FltGetRequestorProcessIdEx },
-	{ "FltIs32bitProcess",                  (void *)flt_FltIs32bitProcess },
-	{ "FltCreateFile",                      (void *)flt_FltCreateFile },
-	{ "FltCreateFileEx",                    (void *)flt_FltCreateFileEx },
-	{ "FltCreateFileEx2",                   (void *)flt_FltCreateFileEx2 },
-	{ "FltReadFile",                        (void *)flt_FltReadFile },
-	{ "FltWriteFile",                       (void *)flt_FltWriteFile },
-	{ "FltSetInformationFile",              (void *)flt_FltSetInformationFile },
-	{ "FltQuerySecurityObject",             (void *)flt_FltQuerySecurityObject },
-	{ "FltAllocatePoolAlignedWithTag",      (void *)flt_FltAllocatePoolAlignedWithTag },
-	{ "FltFreePoolAlignedWithTag",          (void *)flt_FltFreePoolAlignedWithTag },
-	{ "FltGetStreamHandleContext",          (void *)flt_FltGetContextStub },
-	{ "FltSetStreamHandleContext",          (void *)flt_FltSetContextStub },
-	{ "FltGetStreamContext",                (void *)flt_FltGetContextStub },
-	{ "FltSetStreamContext",                (void *)flt_FltSetContextStub },
-	{ "FltGetVolumeContext",                (void *)flt_FltGetVolContextStub },
-	{ "FltSetVolumeContext",                (void *)flt_FltSetVolContextStub },
-	{ "FltDeleteContext",                   (void *)flt_FltDeleteContext },
-	{ "FltGetVolumeProperties",             (void *)flt_FltGetVolumeProperties },
-	{ "FltQueryVolumeInformation",          (void *)flt_FltQueryVolumeInformation },
-	{ "FltCancelFileOpen",                  (void *)flt_FltCancelFileOpen },
-	{ "FltSetCallbackDataDirty",            (void *)flt_FltSetCallbackDataDirty },
-	{ "FltIsCallbackDataDirty",             (void *)flt_FltIsCallbackDataDirty },
-	{ "FltAllocateCallbackData",            (void *)flt_FltAllocateCallbackData },
-	{ "FltFreeCallbackData",                (void *)flt_FltFreeCallbackData },
-	{ "FltPerformSynchronousIo",            (void *)flt_FltPerformSynchronousIo },
-	{ "FltReissueSynchronousIo",            (void *)flt_FltReissueSynchronousIo },
-	{ "FltAllocateDeferredIoWorkItem",      (void *)flt_FltAllocateDeferredIoWorkItem },
-	{ "FltFreeDeferredIoWorkItem",          (void *)flt_FltFreeDeferredIoWorkItem },
-	{ "FltQueueDeferredIoWorkItem",         (void *)flt_FltQueueDeferredIoWorkItem },
-	{ "FltEnumerateFilters",                (void *)flt_FltEnumerate3Stub },
-	{ "FltEnumerateInstances",              (void *)flt_FltEnumerate4Stub },
-	{ "FltEnumerateVolumes",                (void *)flt_FltEnumerate4Stub },
-	{ "FltEnumerateVolumeInformation",      (void *)flt_FltEnumerateListStub },
-	{ "FltEnumerateFilterInformation",      (void *)flt_FltEnumerateListStub },
-	{ "FltEnumerateInstanceInformationByFilter", (void *)flt_FltEnumerateListStub },
-	{ "FltEnumerateInstanceInformationByVolume", (void *)flt_FltEnumerateListStub },
-	{ "FltGetFilterFromName",               (void *)flt_FltGetFilterFromName },
-	{ "FltGetFilterInformation",            (void *)flt_FltGetInfoStub },
-	{ "FltGetInstanceInformation",          (void *)flt_FltGetInfoStub },
-	{ "FltGetVolumeFromName",               (void *)flt_FltGetVolumeFromName },
-	{ "FltGetVolumeFromFileObject",         (void *)flt_FltGetVolumeFromFileObject },
-	{ "FltGetVolumeGuidName",               (void *)flt_FltGetVolumeName },
-	{ "FltGetVolumeInstanceFromName",       (void *)flt_FltGetVolumeInstanceFromName },
-	{ "FltGetDeviceObject",                 (void *)flt_FltGetDeviceObject },
-	{ "FltGetLowerInstance",                (void *)flt_FltGetAdjacentInstance },
-	{ "FltGetUpperInstance",                (void *)flt_FltGetAdjacentInstance },
-	{ "FltGetTopInstance",                  (void *)flt_FltGetAdjacentInstance },
-	{ "FltGetBottomInstance",               (void *)flt_FltGetAdjacentInstance },
-	{ "FltAttachVolume",                    (void *)flt_FltAttachVolume },
-	{ "FltAttachVolumeAtAltitude",          (void *)flt_FltAttachVolumeAtAltitude },
-	{ "FltDetachVolume",                    (void *)flt_FltDetachVolume },
-	{ "FltIsVolumeWritable",                (void *)flt_FltIsVolumeWritable },
-	{ "FltIsDirectory",                     (void *)flt_FltIsDirectory },
-	{ "FltIsIoCanceled",                    (void *)flt_FltIsIoCanceled },
-	{ "FltCancelIo",                        (void *)flt_FltCancelIo },
-	{ "FltCompletePendedPreOperation",      (void *)flt_FltCompletePendedOp },
-	{ "FltCompletePendedPostOperation",     (void *)flt_FltCompletePendedOp },
-	{ "FltDoCompletionProcessingWhenSafe",  (void *)flt_FltDoCompletionProcessingWhenSafe },
-	{ "FltGetDestinationFileNameInformation",(void *)flt_FltGetDestName },
-	{ "FltGetTunneledName",                 (void *)flt_FltGetTunneledName },
-	{ "FltReferenceFileNameInformation",    (void *)flt_FltReferencePtr },
-	{ "FltReferenceContext",                (void *)flt_FltReferencePtr },
-	{ "FltGetContexts",                     (void *)flt_FltGetContexts },
-	{ "FltReleaseContexts",                 (void *)flt_FltReleaseContexts },
-	{ "FltGetFileContext",                  (void *)flt_FltGetContextStub },
-	{ "FltSetFileContext",                  (void *)flt_FltSetContextStub },
-	{ "FltSupportsFileContexts",            (void *)flt_FltSupportsContextsTrue },
-	{ "FltSupportsStreamContexts",          (void *)flt_FltSupportsContextsTrue },
-	{ "FltSupportsStreamHandleContexts",    (void *)flt_FltSupportsContextsTrue },
-	{ "FltFlushBuffers",                    (void *)flt_FltFlushBuffers },
-	{ "FltQueryDirectoryFile",              (void *)flt_FltQueryDirectoryFile },
-	{ "FltDeviceIoControlFile",             (void *)flt_FltDeviceIoControlFile },
-	{ "FltFsControlFile",                   (void *)flt_FltDeviceIoControlFile },
-	{ "FltSetSecurityObject",               (void *)flt_FltSetSecurityObject },
-	{ "FltGetRequestorSessionId",           (void *)flt_FltGetRequestorSessionId },
-	{ "FltRequestOperationStatusCallback",  (void *)flt_FltRequestOperationStatusCallback },
-	{ "FltGetIrpName",                      (void *)flt_FltGetIrpName },
-	{ "FltParseFileName",                   (void *)flt_FltParseFileName },
-	{ "FltLockUserBuffer",                  (void *)flt_FltLockUserBuffer },
-	{ "FltCheckAndGrowNameControl",         (void *)flt_FltCheckAndGrowNameControl },
-	{ "FltPurgeFileNameInformationCache",   (void *)flt_FltPurgeFileNameInformationCache },
-	{ "FltQueueGenericWorkItem",            (void *)flt_FltQueueGenericWorkItem },
-	{ "FltAllocateGenericWorkItem",         (void *)flt_FltAllocateDeferredIoWorkItem },
-	{ "FltFreeGenericWorkItem",             (void *)flt_FltFreeDeferredIoWorkItem },
-};
-
-static const struct nt_export_entry ndis_exports[] = {
-	{ "NdisGetVersion",                     (void *)ndis_NdisGetVersion },
-	{ "NdisAllocateMemoryWithTagPriority",  (void *)ndis_NdisAllocateMemoryWithTagPriority },
-	{ "NdisFreeMemory",                     (void *)ndis_NdisFreeMemory },
-	{ "NdisAllocateSpinLock",               (void *)ndis_NdisAllocateSpinLock },
-	{ "NdisFreeSpinLock",                   (void *)ndis_NdisFreeSpinLock },
-	{ "NdisAcquireSpinLock",                (void *)ndis_NdisAcquireSpinLock },
-	{ "NdisReleaseSpinLock",                (void *)ndis_NdisReleaseSpinLock },
-	{ "NdisMSleep",                         (void *)ndis_NdisMSleep },
-	{ "NdisGetCurrentSystemTime",           (void *)ndis_NdisGetCurrentSystemTime },
-	{ "NdisInitializeEvent",                (void *)ndis_NdisInitializeEvent },
-	{ "NdisSetEvent",                       (void *)ndis_NdisSetEvent },
-	{ "NdisResetEvent",                     (void *)ndis_NdisResetEvent },
-	{ "NdisWaitEvent",                      (void *)ndis_NdisWaitEvent },
-	{ "NdisAllocateRWLock",                 (void *)ndis_NdisAllocateRWLock },
-	{ "NdisFreeRWLock",                     (void *)ndis_NdisFreeRWLock },
-	{ "NdisAcquireRWLockRead",              (void *)ndis_NdisAcquireRWLockRead },
-	{ "NdisAcquireRWLockWrite",             (void *)ndis_NdisAcquireRWLockWrite },
-	{ "NdisReleaseRWLock",                  (void *)ndis_NdisReleaseRWLock },
-};
-
-static const struct nt_export_entry wdmsec_exports[] = {
-	{ "IoCreateDeviceSecure",               (void *)nt_IoCreateDeviceSecure },
-};
-
 static void *lookup_in_table(const struct nt_export_entry *tbl,
 			     size_t count,
 			     const char *symbol_name)
@@ -24185,6 +22747,7 @@ static const struct gb_export_table *const gb_ntoskrnl_extra_tables[] = {
 	&gb_security_export_table,
 	&gb_etw_drivers_export_table,
 	&gb_secure_export_table,
+	&gb_not_built_export_table,
 	&gb_ps_export_table,
 	&gb_ob_export_table,
 	&gb_cm_export_table,
@@ -24211,14 +22774,7 @@ static void *gb_ntoskrnl_lookup(const char *symbol_name)
 
 static void *gb_lookup_ntoskrnl_symbol(const char *symbol_name)
 {
-	void *fn = gb_ntoskrnl_lookup(symbol_name);
-
-	if (fn)
-		return fn;
-	fn = lookup_in_table(fltmgr_exports, ARRAY_SIZE(fltmgr_exports), symbol_name);
-	if (fn)
-		return fn;
-	return lookup_in_table(ndis_exports, ARRAY_SIZE(ndis_exports), symbol_name);
+	return gb_ntoskrnl_lookup(symbol_name);
 }
 
 static bool mod_name_is_ntoskrnl(const char *mod)
@@ -24234,17 +22790,9 @@ static bool mod_name_is_ntoskrnl(const char *mod)
 
 void *gb_lookup_nt_export(const char *module_name, const char *symbol_name)
 {
-	if (!module_name || !symbol_name)
+	if (!module_name || !symbol_name || !mod_name_is_ntoskrnl(module_name))
 		return NULL;
-	if (mod_name_is_ntoskrnl(module_name))
-		return gb_ntoskrnl_lookup(symbol_name);
-	if (strcasecmp(module_name, "fltmgr.sys") == 0)
-		return lookup_in_table(fltmgr_exports, ARRAY_SIZE(fltmgr_exports), symbol_name);
-	if (strcasecmp(module_name, "ndis.sys") == 0)
-		return lookup_in_table(ndis_exports, ARRAY_SIZE(ndis_exports), symbol_name);
-	if (strcasecmp(module_name, "wdmsec.sys") == 0)
-		return lookup_in_table(wdmsec_exports, ARRAY_SIZE(wdmsec_exports), symbol_name);
-	return NULL;
+	return gb_ntoskrnl_lookup(symbol_name);
 }
 
 void *gb_resolve_nt_export(const char *module_name,
@@ -24259,12 +22807,6 @@ void *gb_resolve_nt_export(const char *module_name,
 
 	if (mod_name_is_ntoskrnl(module_name)) {
 		fn = gb_ntoskrnl_lookup(symbol_name);
-	} else if (strcasecmp(module_name, "fltmgr.sys") == 0) {
-		fn = lookup_in_table(fltmgr_exports, ARRAY_SIZE(fltmgr_exports), symbol_name);
-	} else if (strcasecmp(module_name, "ndis.sys") == 0) {
-		fn = lookup_in_table(ndis_exports, ARRAY_SIZE(ndis_exports), symbol_name);
-	} else if (strcasecmp(module_name, "wdmsec.sys") == 0) {
-		fn = lookup_in_table(wdmsec_exports, ARRAY_SIZE(wdmsec_exports), symbol_name);
 	} else {
 		PVOID base = NULL;
 		u32 sz = 0;

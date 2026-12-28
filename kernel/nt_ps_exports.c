@@ -378,6 +378,25 @@ static NTSTATUS NTAPI ps_PsTlsSetValue(ULONG index, PVOID value)
 
 /* ---- Exports (PsJobType points at the real OB Job type in nt_ps.c) ---- */
 
+static PVOID NTAPI ps_PsGetProcessJob(PEPROCESS process)
+{
+	return process ? F(process, L.eprocess_job, PVOID) : NULL;
+}
+
+/* Of the current process, 0 while it runs */
+static u64 NTAPI ps_PsGetProcessExitTime(void)
+{
+	PEPROCESS process = gb_ps_current_process();
+
+	return process ? F(process, L.eprocess_exit_time, u64) : 0;
+}
+
+/* A process that has ended has no memory any more. One that runs keeps it while somebody is attached to it. */
+static NTSTATUS NTAPI ps_PsAcquireProcessExitSynchronization(PEPROCESS process)
+{
+	return F(process, L.eprocess_exit_time, u64) ? STATUS_PROCESS_IS_TERMINATING : STATUS_SUCCESS;
+}
+
 static BOOLEAN NTAPI ps_IoGetThreadHardErrorMode(void)
 {
 	return gb_ps_thread_shows_hard_errors();
@@ -398,6 +417,9 @@ static NTSTATUS NTAPI ps_PsWrapApcWow64Thread(PVOID *context, PVOID *routine)
 }
 
 static const struct nt_export_entry gb_ps_exports[] = {
+	{ "PsGetProcessJob",                    (void *)ps_PsGetProcessJob },
+	{ "PsGetProcessExitTime",               (void *)ps_PsGetProcessExitTime },
+	{ "PsAcquireProcessExitSynchronization", (void *)ps_PsAcquireProcessExitSynchronization },
 	{ "IoGetThreadHardErrorMode",           (void *)ps_IoGetThreadHardErrorMode },
 	{ "IoSetThreadHardErrorMode",           (void *)ps_IoSetThreadHardErrorMode },
 	{ "PsWrapApcWow64Thread",               (void *)ps_PsWrapApcWow64Thread },

@@ -65,11 +65,15 @@ unsigned long gb_clear_for_kernel_caller(void *to, unsigned long bytes)
 
 /* What drivers can call. A service that is missing here has a function of its own in one of the other tables. */
 #define GB_ZW_SERVICES(X) \
+	X(AdjustPrivilegesToken) \
 	X(AllocateReserveObject) \
 	X(AssignProcessToJobObject) \
+	X(CancelIoFile) \
+	X(CancelIoFileEx) \
 	X(CommitTransaction) \
 	X(CompareTokens) \
 	X(CreateJobObject) \
+	X(CreateSymbolicLinkObject) \
 	X(CreateTransaction) \
 	X(DeleteFile) \
 	X(EnumerateSystemEnvironmentValuesEx) \
@@ -86,6 +90,7 @@ unsigned long gb_clear_for_kernel_caller(void *to, unsigned long bytes)
 	X(NotifyChangeKey) \
 	X(NotifyChangeMultipleKeys) \
 	X(OpenJobObject) \
+	X(OpenPartition) \
 	X(OpenThread) \
 	X(OpenThreadToken) \
 	X(OpenThreadTokenEx) \
@@ -109,6 +114,7 @@ unsigned long gb_clear_for_kernel_caller(void *to, unsigned long bytes)
 	X(QuerySystemEnvironmentValueEx) \
 	X(QueryTimer) \
 	X(QueueApcThread) \
+	X(RaiseHardError) \
 	X(RemoveIoCompletion) \
 	X(RenameKey) \
 	X(ResumeProcess) \
@@ -130,6 +136,8 @@ unsigned long gb_clear_for_kernel_caller(void *to, unsigned long bytes)
 	X(TerminateJobObject) \
 	X(TerminateProcess) \
 	X(TerminateThread) \
+	X(TraceControl) \
+	X(TraceEvent) \
 	X(UnloadKey) \
 	X(UnlockFile)
 
@@ -184,7 +192,10 @@ GB_ZW_SERVICES(X)
 #undef X
 
 #define X(name) { "Zw" #name, (void *)zw_##name }, { "Nt" #name, (void *)nt_##name },
-static const struct nt_export_entry zw_exports[] = { GB_ZW_SERVICES(X) };
+static const struct nt_export_entry zw_exports[] = {
+	GB_ZW_SERVICES(X)
+	{ "ExRaiseHardError", (void *)zw_RaiseHardError },
+};
 #undef X
 
 const struct gb_export_table gb_zw_export_table = GB_EXPORT_TABLE(zw_exports);

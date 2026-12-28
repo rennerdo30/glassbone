@@ -14,12 +14,12 @@
 #include "nt_ps.h"
 #include "nt_secure.h"
 
-#define PAGE_KIND        0xffU /* PAGE_* without its modifiers */
-#define PAGE_NOACCESS    0x01U
-#define PAGE_READONLY    0x02U
-#define PAGE_READWRITE   0x04U
-#define PAGES_TO_WRITE   (PAGE_READWRITE | 0x08U | 0x40U | 0x80U) /* and copy on write, both also with code */
-#define PAGE_GUARD       0x100U
+#define NT_PAGE_KIND      0xffU /* PAGE_* without its modifiers */
+#define NT_PAGE_NOACCESS  0x01U
+#define NT_PAGE_READONLY  0x02U
+#define NT_PAGE_READWRITE 0x04U
+#define NT_PAGES_TO_WRITE (NT_PAGE_READWRITE | 0x08U | 0x40U | 0x80U) /* and copy on write, both also with code */
+#define NT_PAGE_GUARD     0x100U
 #define TABLE_BITS       8
 
 struct secured {
@@ -35,8 +35,8 @@ static DEFINE_SPINLOCK(lock);
 
 bool gb_memory_is_secured(const struct mm_struct *mm, u64 start, u64 end, u32 protect)
 {
-	const bool can_write = (protect & PAGES_TO_WRITE) && !(protect & PAGE_GUARD);
-	const bool can_read = protect && (protect & PAGE_KIND) != PAGE_NOACCESS;
+	const bool can_write = (protect & NT_PAGES_TO_WRITE) && !(protect & NT_PAGE_GUARD);
+	const bool can_read = protect && (protect & NT_PAGE_KIND) != NT_PAGE_NOACCESS;
 	const struct secured *s;
 	unsigned long flags;
 	bool secured = false;
@@ -92,11 +92,11 @@ static PVOID NTAPI nt_MmSecureVirtualMemory(PVOID address, SIZE_T size, ULONG mo
 	unsigned long flags;
 	u64 end;
 
-	if (!mm || !process || !size || (mode != PAGE_READONLY && mode != PAGE_READWRITE) ||
+	if (!mm || !process || !size || (mode != NT_PAGE_READONLY && mode != NT_PAGE_READWRITE) ||
 	    check_add_overflow((u64)(uintptr_t)address, (u64)size, &end) || end > TASK_SIZE_MAX)
 		return NULL;
 	end = PAGE_ALIGN(end);
-	if (!is_usable(mm, start, end, mode == PAGE_READWRITE)) {
+	if (!is_usable(mm, start, end, mode == NT_PAGE_READWRITE)) {
 		if (unlikely(gb_trace_session))
 			pr_info("glassbone[mm]: %s has no memory at %llx to %llx that could be secured (mode %x, %pS)\n", current->comm, start,
 				end, mode, __builtin_return_address(0));
@@ -109,7 +109,7 @@ static PVOID NTAPI nt_MmSecureVirtualMemory(PVOID address, SIZE_T size, ULONG mo
 	s->tgid = (u32)((uintptr_t)gb_ps_process_id(process) >> 2);
 	s->start = start;
 	s->end = end;
-	s->writable = mode == PAGE_READWRITE;
+	s->writable = mode == NT_PAGE_READWRITE;
 	spin_lock_irqsave(&lock, flags);
 	hash_add(table, &s->node, (unsigned long)mm);
 	spin_unlock_irqrestore(&lock, flags);

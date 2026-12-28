@@ -28,7 +28,7 @@ A clean-room Windows NT 10.0 / 11 compatibility layer built as a loadable Linux 
 
 - **Zero virtualization.** Windows code runs directly on your CPU as ordinary Linux processes and kernel code. No KVM, no hypervisor, no guest OS.
 - **Real Windows user mode.** Bring your own Windows 10/11 ISO: the unmodified Microsoft `ntdll.dll`, `kernelbase.dll`, `kernel32.dll`, `d3d11.dll` and friends run against Glassbone's NT syscall layer. Glassbone does not replace them the way Wine does.
-- **Windows drivers in Linux Ring 0.** Unmodified x86_64 `.sys` drivers are mapped, relocated and linked against a clean-room `ntoskrnl`/HAL/FltMgr export set (1,258 exports) with the exact Microsoft x64 ABI, and receive real IRPs.
+- **Windows drivers in Linux Ring 0.** Unmodified x86_64 `.sys` drivers are mapped, relocated and linked against a clean-room `ntoskrnl`/HAL (over 1,700 functions) with the exact Microsoft x64 ABI, and receive real IRPs.
 - **Native desktop integration.** `./program.exe` just works through `binfmt_misc`. Win32 windows become native Wayland windows, Direct3D/OpenGL go to Mesa and Vulkan, audio goes to PipeWire.
 - **Clean room.** Written from scratch against public NT 10.0 ABIs. No ReactOS code, no Microsoft headers or binaries in this repository.
 
@@ -143,7 +143,7 @@ $ ./samples/hello_app/hello_nt.exe
   │  ┌───────────────────────────┐    ┌───────────────────────────┐  │
   │  │ NT 10.0 executive         │    │ Ring-0 PE64 driver host   │  │
   │  │ objects, handles, sync,   │    │ relocs / IAT / ms_abi,    │  │
-  │  │ files, sections, registry │    │ 1,258 ntoskrnl/HAL/FltMgr │  │
+  │  │ files, sections, registry │    │ 1,700+ ntoskrnl/HAL        │  │
   │  │ D3DKMT / WDDM kernel ABI  │    │ exports, WDM IRP dispatch │  │
   │  └─────────────┬─────────────┘    └─────────────┬─────────────┘  │
   └────────────────┼────────────────────────────────┼────────────────┘

@@ -5007,18 +5007,6 @@ static NTSTATUS NTAPI rt_MmPrefetchVirtualAddresses(ULONG count, PVOID ranges, U
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI rt_MmRotatePhysicalView(PVOID addr, PSIZE_T num_bytes, PMDL mdl,
-					      ULONG dir, PVOID cb, PVOID ctx)
-{
-	(void)addr;
-	(void)num_bytes;
-	(void)mdl;
-	(void)dir;
-	(void)cb;
-	(void)ctx;
-	return STATUS_SUCCESS;
-}
-
 /* Minimal PE .rsrc walker for LdrResFindResource / LdrResFindResourceDirectory */
 struct gb_res_dir {
 	u32 characteristics;
@@ -5535,7 +5523,6 @@ static const struct nt_export_entry gb_win32k_rt_exports[] = {
 	{ "MmMapViewInSystemSpaceEx",                  (void *)rt_MmMapViewInSystemSpaceEx },
 	{ "MmCommitSessionMappedView",                 (void *)rt_MmCommitSessionMappedView },
 	{ "MmPrefetchVirtualAddresses",                (void *)rt_MmPrefetchVirtualAddresses },
-	{ "MmRotatePhysicalView",                      (void *)rt_MmRotatePhysicalView },
 	{ "RtlFindMessage",                            (void *)rt_RtlFindMessage },
 	{ "LdrResFindResource",                        (void *)rt_LdrResFindResource },
 	{ "LdrResSearchResource",                      (void *)rt_LdrResSearchResource },

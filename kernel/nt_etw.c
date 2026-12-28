@@ -40,6 +40,7 @@
 #include "nt_ob.h"
 #include "nt_ps.h"
 #include "nt_services.h"
+#include "nt_caller.h"
 
 /* ETWTRACECONTROLCODE */
 #define GB_ETW_START_LOGGER            1
