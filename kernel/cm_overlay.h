@@ -43,13 +43,16 @@ struct gb_cmo_layer;
 /* A change made outside ends the layer's transaction. Takes the layer: it has to close and free it. */
 typedef void (*gb_cmo_broken_fn)(struct gb_cmo_layer *l, void *owner);
 
-int  gb_cmo_init(void);
+/* Whether a hive has the key, whatever was changed since */
+typedef bool (*gb_cmo_in_hive_fn)(const WCHAR *path, size_t chars);
+
+void gb_cmo_init(gb_cmo_in_hive_fn in_hive);
 void gb_cmo_exit(void);
 
 /* The full path SYSTEM\CurrentControlSet links to (journal keys are rewritten through it) */
 void gb_cmo_set_control_set(const WCHAR *target, size_t chars);
 
-/* Persistence: opens (creating) the journal at `path` and replays it. */
+/* Persistence: opens (creating) the journal at `path` and replays it. When most of it is void it is written anew. */
 int  gb_cmo_attach_journal(const char *path, unsigned int *replayed);
 /* Replays the records of another journal (gbexec's former user_reg.bin) and persists them. */
 int  gb_cmo_import_journal(const char *path, unsigned int *imported);
@@ -58,11 +61,10 @@ int  gb_cmo_import_journal(const char *path, unsigned int *imported);
 
 struct file;
 /*
- * The hive loaded at `top` has its own log: changes to the key and below it go there from now on,
- * with paths relative to `top`. What the log has already is applied. An empty one takes over what
- * is known about these keys. The file belongs to the log then, unless this fails.
+ * The hive loaded at `top` has its own log, the file `path`: changes to the key and below it go there from now on, with paths
+ * relative to `top`. What the log has already is applied. A new one takes over what is known about these keys.
  */
-int  gb_cmo_attach_log(const WCHAR *top, size_t chars, struct file *file, unsigned int *replayed);
+int  gb_cmo_attach_log(const WCHAR *top, size_t chars, const char *path, unsigned int *replayed);
 void gb_cmo_detach_log(const WCHAR *top, size_t chars);
 /* Puts the log that has the key's changes on the disk. */
 void gb_cmo_flush(const WCHAR *path, size_t chars);

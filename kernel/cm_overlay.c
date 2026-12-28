@@ -2,18 +2,16 @@
 /*
  * Registry changes on top of the loaded hives (see cm_overlay.h).
  *
- * Journal format (shared with the journal gbexec kept before the registry
- * moved into the kernel): "GBREG001", then records
- * {u32 key_len, u32 value_len, u32 type, u32 data_len, key, value, data}
- * with key and value names in UTF-8. Special types: a deleted value, a
- * created key (data: its class, UTF-16LE), a deleted key and a key's security
- * (data: the self-relative descriptor). Later records win. What a transaction
- * changed is one record without names whose data are the records of its changes:
- * after a crash all of them count, or none.
+ * What is changed is written to a journal (cm_journal.h) that is read again at the next start. Special types of records: a
+ * deleted value, a created key (data: its class, UTF-16LE), a deleted key and a key's security (data: the self-relative
+ * descriptor). Later records win. The changes of a transaction are one group: after a crash all of them count, or none.
  *
  * A hive that is loaded later (NtLoadKey) has a log of its own in the same
  * format, next to its file, as Windows has. Its key names start at the hive's
  * root, because the hive may be loaded somewhere else the next time.
+ *
+ * Most of a journal is void after a while. When it is read, and what it says in the end fits into half of it, it is written
+ * anew: the new file has only the state.
  *
  * A transaction has a layer of its own above the registry's changes. It holds
  * the keys the transaction changed, each with its whole state (`own`), and
@@ -28,30 +26,30 @@
 #include <linux/hash.h>
 #include <linux/jhash.h>
 #include <linux/fs.h>
-#include <linux/nls.h>
 #include <linux/list.h>
+#include <linux/nls.h>
 #include <linux/timekeeping.h>
 
 #include "cm_hive.h"
+#include "cm_journal.h"
 #include "cm_overlay.h"
+#include "nt_file.h"
 
-#define GB_CMO_MAGIC          "GBREG001"
-#define GB_CMO_MAGIC_LEN      8
-#define GB_CMO_RECORD_HDR     16
 #define GB_CMO_TOMBSTONE       0xFFFFFFFFU
 #define GB_CMO_KEY_CREATE      0xFFFFFFFEU
 #define GB_CMO_KEY_DELETE      0xFFFFFFFDU
 #define GB_CMO_KEY_CREATE_LINK 0xFFFFFFFCU
 #define GB_CMO_KEY_SECURITY    0xFFFFFFFBU
-#define GB_CMO_GROUP           0xFFFFFFFAU /* a transaction: its records are the data */
 #define GB_CMO_HASH_BITS      14
 #define GB_CMO_TX_HASH_BITS   6
 #define GB_CMO_GROUP_FIRST    4096U /* bytes the buffer for a group starts with */
 #define GB_CMO_MAX_PATH       512
 #define GB_CMO_MAX_NAME       16383
 #define GB_CMO_MAX_DATA       (16U * 1024U * 1024U)
-#define GB_CMO_UTF8_PER_UTF16 3
-#define GB_CMO_MAX_JOURNAL    (1024LL * 1024 * 1024)
+#define GB_CMO_TIDY_FROM      (4LL * 1024 * 1024) /* bytes: a smaller journal stays as it is */
+#define GB_CMO_TIDY_SHARE     2                   /* one that is more than twice as big as its state is written anew */
+#define GB_CMO_NEW_SUFFIX     ".new"
+#define GB_CMO_FILE_MODE      0600
 #define GB_CMO_NT_EPOCH_100NS 116444736000000000ULL /* 1601 to 1970 in FILETIME units */
 #define GB_CMO_NS_PER_100NS   100U
 
@@ -134,6 +132,7 @@ static LIST_HEAD(gb_cmo_layers);
 		hlist_for_each_entry_safe(k, tmp, &(l)->keys[bkt], node)
 
 static struct file *gb_cmo_journal;
+static gb_cmo_in_hive_fn gb_cmo_in_hive;
 
 /* The records of a commit, until all are there: the buffer starts with the group's header */
 static struct {
@@ -499,24 +498,6 @@ static struct gb_cmo_key *gb_cmo_get(struct gb_cmo_layer *l, const WCHAR *p, siz
 
 /* ---- Journal ---- */
 
-static int gb_cmo_utf8(const WCHAR *s, size_t n, u8 **out, size_t *len)
-{
-	u8 *buf = kmalloc(n * GB_CMO_UTF8_PER_UTF16 + 1, GFP_KERNEL);
-	int got;
-
-	if (!buf)
-		return -ENOMEM;
-	got = utf16s_to_utf8s((const wchar_t *)s, n, UTF16_LITTLE_ENDIAN, buf,
-			      n * GB_CMO_UTF8_PER_UTF16);
-	if (got < 0) {
-		kfree(buf);
-		return got;
-	}
-	*out = buf;
-	*len = got;
-	return 0;
-}
-
 /* The log of the innermost hive that has the key, NULL for the hives of the boot. */
 static struct gb_cmo_log *gb_cmo_log_of(const WCHAR *p, size_t n)
 {
@@ -542,13 +523,13 @@ static void gb_cmo_end_group(void)
 {
 	const size_t len = gb_cmo_group.len;
 
-	if (len > GB_CMO_RECORD_HDR) {
-		const u32 hdr[4] = { 0, 0, GB_CMO_GROUP, (u32)(len - GB_CMO_RECORD_HDR) };
+	if (len > GB_CMJ_HEADER) {
+		const u32 hdr[4] = { 0, 0, GB_CMJ_GROUP, (u32)(len - GB_CMJ_HEADER) };
 
 		memcpy(gb_cmo_group.buf, hdr, sizeof(hdr));
 		gb_cmo_write_log(gb_cmo_group.file, gb_cmo_group.buf, len);
 	}
-	gb_cmo_group.len = GB_CMO_RECORD_HDR;
+	gb_cmo_group.len = GB_CMJ_HEADER;
 }
 
 /* Room for `more` bytes in the group of `file`; a commit in several files writes one group into each. */
@@ -583,9 +564,9 @@ static void gb_cmo_append(const WCHAR *key, size_t kn, const WCHAR *val, size_t 
 {
 	const struct gb_cmo_log *log = gb_cmo_log_of(key, kn);
 	struct file *file = log ? log->file : gb_cmo_journal;
-	u8 *kb = NULL, *vb = NULL, *rec;
-	size_t kl = 0, vl = 0, total;
-	u32 hdr[4];
+	struct gb_cmj_names names;
+	size_t total;
+	u8 *rec;
 
 	/* The changes of an app hive go into its own file. */
 	if (!file || gb_cmo_is_below(key, kn, gb_cmo_app_hives, ARRAY_SIZE(gb_cmo_app_hives) - 1))
@@ -594,32 +575,19 @@ static void gb_cmo_append(const WCHAR *key, size_t kn, const WCHAR *val, size_t 
 		key += log->chars;
 		kn -= log->chars;
 	}
-	if ((kn && gb_cmo_utf8(key, kn, &kb, &kl)) || (vn && gb_cmo_utf8(val, vn, &vb, &vl)))
-		goto out;
-	total = GB_CMO_RECORD_HDR + kl + vl + dlen;
+	if (gb_cmj_take_names(&names, key, kn, val, vn))
+		return;
+	total = gb_cmj_length(&names, dlen);
 	rec = gb_cmo_group.active ? gb_cmo_group_room(file, total) : kvmalloc(total, GFP_KERNEL);
-	if (!rec) {
+	if (rec)
+		gb_cmj_fill(rec, &names, type, data, dlen);
+	else
 		pr_warn_ratelimited("glassbone: a registry change is not in the journal\n");
-		goto out;
-	}
-	hdr[0] = (u32)kl;
-	hdr[1] = (u32)vl;
-	hdr[2] = type;
-	hdr[3] = dlen;
-	memcpy(rec, hdr, sizeof(hdr));
-	if (kl)
-		memcpy(rec + GB_CMO_RECORD_HDR, kb, kl);
-	if (vl)
-		memcpy(rec + GB_CMO_RECORD_HDR + kl, vb, vl);
-	if (dlen)
-		memcpy(rec + GB_CMO_RECORD_HDR + kl + vl, data, dlen);
-	if (!gb_cmo_group.active) {
+	if (rec && !gb_cmo_group.active) {
 		gb_cmo_write_log(file, rec, total);
 		kvfree(rec);
 	}
-out:
-	kfree(kb);
-	kfree(vb);
+	gb_cmj_free_names(&names);
 }
 
 /* ---- Changes (no journaling) ---- */
@@ -1021,6 +989,22 @@ static NTSTATUS gb_cmo_do(struct gb_cmo_layer *l, const WCHAR *p, size_t n, cons
 	}
 }
 
+/* The change is none: the journal says the same already. Many programs write what is there, some of them all the time. */
+static bool gb_cmo_is_known(const WCHAR *p, size_t n, const WCHAR *name, size_t nn, u32 type, const u8 *data, u32 len)
+{
+	struct gb_cmo_key *k = gb_cmo_entry(&gb_cmo_base, p, n);
+	const struct gb_cmo_val *v;
+
+	if (!k || k->is_volatile || type == GB_CMO_KEY_CREATE || type == GB_CMO_KEY_CREATE_LINK || type == GB_CMO_KEY_DELETE)
+		return false;
+	if (type == GB_CMO_KEY_SECURITY)
+		return k->sd && k->sd_len == len && !memcmp(k->sd, data, len);
+	v = gb_cmo_find_value(k, name, nn);
+	if (!v || v->deleted != (type == GB_CMO_TOMBSTONE))
+		return false;
+	return v->deleted || (v->type == type && v->len == len && (!len || !memcmp(v->data, data, len)));
+}
+
 /* Makes a change and keeps it: in the journal, or in the transaction for its commit. */
 static NTSTATUS gb_cmo_make(struct gb_cmo_layer *l, const WCHAR *p, size_t n, const WCHAR *name,
 			    size_t nn, u32 type, const u8 *data, u32 len, bool is_volatile,
@@ -1028,9 +1012,11 @@ static NTSTATUS gb_cmo_make(struct gb_cmo_layer *l, const WCHAR *p, size_t n, co
 {
 	struct gb_cmo_change *c = NULL;
 	NTSTATUS st = gb_cmo_claim(l, p, n, what);
+	bool is_known;
 
 	if (st)
 		return st;
+	is_known = !l && gb_cmo_is_known(p, n, name, nn, type, data, len);
 	if (l) {
 		c = gb_cmo_new_change(p, n, name, nn, type, data, len, is_volatile, is_new);
 		if (!c)
@@ -1041,7 +1027,7 @@ static NTSTATUS gb_cmo_make(struct gb_cmo_layer *l, const WCHAR *p, size_t n, co
 		kvfree(c);
 	else if (l)
 		list_add_tail(&c->link, &l->changes);
-	else if (!is_volatile)
+	else if (!is_volatile && !is_known)
 		gb_cmo_append(p, n, name, nn, type, data, len);
 	return st;
 }
@@ -1088,7 +1074,7 @@ NTSTATUS gb_cmo_set_value(struct gb_cmo_layer *l, const WCHAR *p, size_t n, cons
 			  size_t nn, u32 type, const u8 *data, u32 len, bool is_volatile)
 {
 	/* The last types mean something else in the journal. */
-	if (len > GB_CMO_MAX_DATA || nn > GB_CMO_MAX_NAME || type >= GB_CMO_GROUP)
+	if (len > GB_CMO_MAX_DATA || nn > GB_CMO_MAX_NAME || type >= GB_CMJ_GROUP)
 		return STATUS_INVALID_PARAMETER;
 	return gb_cmo_make(l, p, n, name, nn, type, data, len, is_volatile, false,
 			   GB_CMO_TOUCH_CHANGE);
@@ -1136,7 +1122,7 @@ void gb_cmo_begin_group(void)
 {
 	gb_cmo_group.active = true;
 	gb_cmo_group.file = NULL;
-	gb_cmo_group.len = GB_CMO_RECORD_HDR;
+	gb_cmo_group.len = GB_CMJ_HEADER;
 }
 
 void gb_cmo_commit_group(void)
@@ -1233,220 +1219,209 @@ static int gb_cmo_utf16(const u8 *s, size_t len, WCHAR *out, size_t cap, size_t 
 }
 
 /*
- * Applies the records of `buf`; returns the number applied. `log`: whose they are, or NULL.
- * `whole`: where the last complete record ends.
+ * Applies the records of `file`, counts them, and takes away what a crash left of one at the end. `log`: whose they are, or
+ * NULL. `persist`: they are new to the journal.
  */
-static unsigned int gb_cmo_replay(const u8 *buf, size_t len, bool persist,
-				  const struct gb_cmo_log *log, size_t *whole)
+static int gb_cmo_replay(struct file *file, bool persist, const struct gb_cmo_log *log, unsigned int *applied)
 {
 	const size_t base = log ? log->chars : 0;
 	WCHAR *key = kmalloc_array(GB_CMO_MAX_PATH, sizeof(WCHAR), GFP_KERNEL);
 	WCHAR *val = kmalloc_array(GB_CMO_MAX_NAME + 1, sizeof(WCHAR), GFP_KERNEL);
-	size_t off = GB_CMO_MAGIC_LEN, kn, vn;
-	unsigned int applied = 0;
+	struct gb_cmj_reader reader = {};
+	struct gb_cmj_record r;
+	size_t kn, vn;
+	int rc = key && val && base < GB_CMO_MAX_PATH ? gb_cmj_begin(&reader, file) : -ENOMEM;
 
-	*whole = len;
-	if (!key || !val || base >= GB_CMO_MAX_PATH)
+	if (rc)
 		goto out;
+	gb_cmo_replay_time = gb_cmo_filetime(inode_get_mtime(file_inode(file)));
 	if (base)
 		memcpy(key, log->top, base * sizeof(WCHAR));
-	while (off + GB_CMO_RECORD_HDR <= len) {
-		u32 hdr[4];
-		const u8 *body;
-		size_t end;
-
-		memcpy(hdr, buf + off, sizeof(hdr));
-		body = buf + off + GB_CMO_RECORD_HDR;
-		end = off + GB_CMO_RECORD_HDR + (size_t)hdr[0] + hdr[1] + hdr[3];
-		if (end > len)
-			break;  /* incomplete tail */
-		/* The changes of a transaction follow as records of their own; all of them are there. */
-		off = hdr[2] == GB_CMO_GROUP ? end - hdr[3] : end;
-		if (hdr[2] == GB_CMO_GROUP)
-			continue;
-		if (gb_cmo_utf16(body, hdr[0], key + base, GB_CMO_MAX_PATH - 1 - base, &kn) ||
-		    gb_cmo_utf16(body + hdr[0], hdr[1], val, GB_CMO_MAX_NAME, &vn))
+	while ((rc = gb_cmj_read(&reader, &r)) > 0) {
+		if (gb_cmo_utf16(r.key, r.key_len, key + base, GB_CMO_MAX_PATH - 1 - base, &kn) ||
+		    gb_cmo_utf16(r.name, r.name_len, val, GB_CMO_MAX_NAME, &vn))
 			continue;
 		kn += base;
 		if (!log)
 			gb_cmo_canonical(key, &kn);
-		body += hdr[0] + hdr[1];
-		if (gb_cmo_do(&gb_cmo_base, key, kn, val, vn, hdr[2], body, hdr[3], false, false))
+		if (gb_cmo_do(&gb_cmo_base, key, kn, val, vn, r.type, r.data, r.data_len, false, false))
 			pr_warn_ratelimited("glassbone: a change of the registry is lost\n");
 		else if (persist)
-			gb_cmo_append(key, kn, val, vn, hdr[2], body, hdr[3]);
-		applied++;
+			gb_cmo_append(key, kn, val, vn, r.type, r.data, r.data_len);
+		(*applied)++;
 	}
-	*whole = min(off, len);
+	gb_cmo_replay_time = 0;
+	if (!rc && !persist && reader.next < reader.size && vfs_truncate(&file->f_path, reader.next))
+		pr_warn("glassbone: cannot cut a registry journal\n");
 out:
+	gb_cmj_end(&reader);
 	kfree(key);
 	kfree(val);
-	return applied;
+	return rc;
 }
 
-/* What a crash left of a record at the end goes: the next one starts there. */
-static void gb_cmo_cut_log(struct file *f, size_t whole, size_t len)
+/* ---- Writing the state ---- */
+
+/* Whether the key's changes belong into the log, or into the journal without one */
+static bool gb_cmo_belongs(const struct gb_cmo_key *k, const struct gb_cmo_log *log)
 {
-	if (whole < len && vfs_truncate(&f->f_path, whole))
-		pr_warn("glassbone: cannot cut a registry journal\n");
+	return gb_cmo_log_of(k->path, k->chars) == log &&
+	       !gb_cmo_is_below(k->path, k->chars, gb_cmo_app_hives, ARRAY_SIZE(gb_cmo_app_hives) - 1);
 }
 
-static int gb_cmo_read_file(struct file *f, u8 **out, size_t *len)
+/* What is known about the keys of the log, or of the journal. Deletions first: they would hide the rest. */
+static void gb_cmo_put_state(struct gb_cmj_writer *w, const struct gb_cmo_log *log)
 {
-	loff_t size = i_size_read(file_inode(f)), pos = 0;
-	u8 *buf;
+	const size_t base = log ? log->chars : 0;
+	const struct gb_cmo_key *k;
+	const struct gb_cmo_val *v;
+	unsigned int bkt;
 
-	if (size > GB_CMO_MAX_JOURNAL)
-		return -EFBIG;
-	buf = vmalloc(size ? size : 1);
-	if (!buf)
-		return -ENOMEM;
-	while (pos < size) {
-		ssize_t got = kernel_read(f, buf + pos, size - pos, &pos);
-
-		if (got <= 0) {
-			vfree(buf);
-			return got < 0 ? (int)got : -EIO;
-		}
+	/* That a key is deleted only matters when a hive has it. */
+	gb_cmo_for_each_key(&gb_cmo_base, bkt, k)
+		if (k->masked && gb_cmo_belongs(k, log) && gb_cmo_in_hive(k->path, k->chars))
+			gb_cmj_put(w, k->path + base, k->chars - base, NULL, 0, GB_CMO_KEY_DELETE, NULL, 0);
+	gb_cmo_for_each_key(&gb_cmo_base, bkt, k) {
+		if (k->is_volatile || !gb_cmo_belongs(k, log))
+			continue;
+		if (k->created)
+			gb_cmj_put(w, k->path + base, k->chars - base, NULL, 0,
+				   k->is_link ? GB_CMO_KEY_CREATE_LINK : GB_CMO_KEY_CREATE, k->klass, k->class_len);
+		if (k->sd)
+			gb_cmj_put(w, k->path + base, k->chars - base, NULL, 0, GB_CMO_KEY_SECURITY, k->sd, k->sd_len);
+		/* The same goes for values that are deleted. */
+		list_for_each_entry(v, &k->values, link)
+			if (!v->deleted || !k->created)
+				gb_cmj_put(w, k->path + base, k->chars - base, v->name, v->name_chars,
+					   v->deleted ? GB_CMO_TOMBSTONE : v->type, v->data, v->len);
 	}
-	*out = buf;
-	*len = size;
-	return 0;
+}
+
+static int gb_cmo_write_state(const char *path, const struct gb_cmo_log *log)
+{
+	struct file *file = filp_open(path, O_RDWR | O_CREAT | O_TRUNC | O_LARGEFILE, GB_CMO_FILE_MODE);
+	struct gb_cmj_writer w;
+	int rc;
+
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	gb_cmj_start(&w, file);
+	gb_cmo_put_state(&w, log);
+	rc = gb_cmj_finish(&w);
+	filp_close(file, NULL);
+	return rc;
+}
+
+/*
+ * Writes the journal at `path` anew when most of it is void. If the machine stops meanwhile, the old one or the new one is
+ * there. Returns the file, open; the caller's is closed when it is another one.
+ */
+static struct file *gb_cmo_tidy(struct file *file, const char *path, const struct gb_cmo_log *log)
+{
+	const loff_t before = i_size_read(file_inode(file));
+	struct gb_cmj_writer count;
+	char *next;
+	int rc;
+
+	if (before < GB_CMO_TIDY_FROM)
+		return file;
+	gb_cmj_start(&count, NULL);
+	gb_cmo_put_state(&count, log);
+	rc = gb_cmj_finish(&count);
+	if (!rc && count.size > before / GB_CMO_TIDY_SHARE)
+		return file;
+	next = kasprintf(GFP_KERNEL, "%s" GB_CMO_NEW_SUFFIX, path);
+	if (!rc)
+		rc = next ? gb_cmo_write_state(next, log) : -ENOMEM;
+	if (!rc) {
+		filp_close(file, NULL);
+		rc = gb_cmj_replace(next, path);
+		file = filp_open(path, O_RDWR | O_LARGEFILE, 0);
+	}
+	if (rc) {
+		pr_warn("glassbone: cannot write a registry journal anew (%d)\n", rc);
+		if (next)
+			gb_file_unlink(next);
+	} else
+		pr_info("glassbone: a registry journal has %lld KB instead of %lld\n", count.size >> 10, before >> 10);
+	kfree(next);
+	return file;
+}
+
+/* Opens the file and applies it. An empty one begins with the state, if there is any. */
+static struct file *gb_cmo_open_journal(const char *path, const struct gb_cmo_log *log, unsigned int *replayed)
+{
+	struct file *file = filp_open(path, O_RDWR | O_CREAT | O_LARGEFILE, GB_CMO_FILE_MODE);
+	struct gb_cmj_writer w;
+	int rc;
+
+	if (IS_ERR(file))
+		return file;
+	/* What the log says counts, not what the journal knew about these keys before there was a log. */
+	if (log && !gb_cmj_is_empty(file))
+		gb_cmo_forget(log->top, log->chars);
+	rc = gb_cmo_replay(file, false, log, replayed);
+	if (rc == -ENODATA) {
+		rc = vfs_truncate(&file->f_path, 0);
+		gb_cmj_start(&w, file);
+		gb_cmo_put_state(&w, log);
+		rc = gb_cmj_finish(&w) ?: rc;
+	} else if (!rc) {
+		return gb_cmo_tidy(file, path, log);
+	}
+	if (rc) {
+		filp_close(file, NULL);
+		return ERR_PTR(rc);
+	}
+	return file;
 }
 
 int gb_cmo_attach_journal(const char *path, unsigned int *replayed)
 {
-	struct file *f = filp_open(path, O_RDWR | O_CREAT | O_LARGEFILE, 0600);
-	size_t len, whole;
-	u8 *buf;
-	int rc;
+	struct file *file;
 
 	*replayed = 0;
-	if (IS_ERR(f))
-		return PTR_ERR(f);
-	rc = gb_cmo_read_file(f, &buf, &len);
-	if (rc) {
-		filp_close(f, NULL);
-		return rc;
-	}
-	if (len == 0) {
-		loff_t pos = 0;
-
-		if (kernel_write(f, GB_CMO_MAGIC, GB_CMO_MAGIC_LEN, &pos) != GB_CMO_MAGIC_LEN)
-			rc = -EIO;
-	} else if (len < GB_CMO_MAGIC_LEN || memcmp(buf, GB_CMO_MAGIC, GB_CMO_MAGIC_LEN)) {
-		rc = -EINVAL;
-	} else {
-		gb_cmo_replay_time = gb_cmo_filetime(inode_get_mtime(file_inode(f)));
-		*replayed = gb_cmo_replay(buf, len, false, NULL, &whole);
-		gb_cmo_replay_time = 0;
-		gb_cmo_cut_log(f, whole, len);
-	}
-	vfree(buf);
-	if (rc) {
-		filp_close(f, NULL);
-		return rc;
-	}
-	gb_cmo_journal = f;
+	file = gb_cmo_open_journal(path, NULL, replayed);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	gb_cmo_journal = file;
 	return 0;
 }
 
 int gb_cmo_import_journal(const char *path, unsigned int *imported)
 {
-	struct file *f = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
-	u64 written;
-	size_t len, whole;
-	u8 *buf;
+	struct file *file = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
 	int rc;
 
 	*imported = 0;
-	if (IS_ERR(f))
-		return PTR_ERR(f);
-	written = gb_cmo_filetime(inode_get_mtime(file_inode(f)));
-	rc = gb_cmo_read_file(f, &buf, &len);
-	filp_close(f, NULL);
-	if (rc)
-		return rc;
-	if (len >= GB_CMO_MAGIC_LEN && !memcmp(buf, GB_CMO_MAGIC, GB_CMO_MAGIC_LEN)) {
-		gb_cmo_replay_time = written;
-		*imported = gb_cmo_replay(buf, len, true, NULL, &whole);
-		gb_cmo_replay_time = 0;
-	} else
-		rc = -EINVAL;
-	vfree(buf);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	rc = gb_cmo_replay(file, true, NULL, imported);
+	filp_close(file, NULL);
 	return rc;
 }
 
 /* ---- Logs of hives that are loaded later ---- */
 
-/* Everything known about the log's keys goes into it. Deletions first: they would hide the rest. */
-static void gb_cmo_fill_log(const struct gb_cmo_log *log)
-{
-	const struct gb_cmo_key *k;
-	const struct gb_cmo_val *v;
-	unsigned int bkt;
-
-	gb_cmo_for_each_key(&gb_cmo_base, bkt, k)
-		if (k->masked && !k->is_volatile &&
-		    gb_cmo_is_below(k->path, k->chars, log->top, log->chars))
-			gb_cmo_append(k->path, k->chars, NULL, 0, GB_CMO_KEY_DELETE, NULL, 0);
-	gb_cmo_for_each_key(&gb_cmo_base, bkt, k) {
-		if (k->is_volatile || !gb_cmo_is_below(k->path, k->chars, log->top, log->chars))
-			continue;
-		if (k->created)
-			gb_cmo_append(k->path, k->chars, NULL, 0,
-				      k->is_link ? GB_CMO_KEY_CREATE_LINK : GB_CMO_KEY_CREATE,
-				      k->klass, k->class_len);
-		if (k->sd)
-			gb_cmo_append(k->path, k->chars, NULL, 0, GB_CMO_KEY_SECURITY, k->sd, k->sd_len);
-		list_for_each_entry(v, &k->values, link)
-			gb_cmo_append(k->path, k->chars, v->name, v->name_chars,
-				      v->deleted ? GB_CMO_TOMBSTONE : v->type, v->data, v->len);
-	}
-}
-
-int gb_cmo_attach_log(const WCHAR *top, size_t chars, struct file *file, unsigned int *replayed)
+int gb_cmo_attach_log(const WCHAR *top, size_t chars, const char *path, unsigned int *replayed)
 {
 	struct gb_cmo_log *log = kzalloc(struct_size(log, top, chars), GFP_KERNEL);
-	size_t len, whole;
-	u8 *buf;
-	int rc;
+	struct file *file;
 
 	*replayed = 0;
 	if (!log)
 		return -ENOMEM;
-	rc = gb_cmo_read_file(file, &buf, &len);
-	if (rc) {
-		kfree(log);
-		return rc;
-	}
-	log->file = file;
 	log->chars = chars;
 	memcpy(log->top, top, chars * sizeof(WCHAR));
-	if (len > GB_CMO_MAGIC_LEN && !memcmp(buf, GB_CMO_MAGIC, GB_CMO_MAGIC_LEN)) {
-		gb_cmo_forget(top, chars);
-		gb_cmo_replay_time = gb_cmo_filetime(inode_get_mtime(file_inode(file)));
-		*replayed = gb_cmo_replay(buf, len, false, log, &whole);
-		gb_cmo_replay_time = 0;
-		gb_cmo_cut_log(file, whole, len);
-		list_add(&log->link, &gb_cmo_logs);
-	} else if (len > GB_CMO_MAGIC_LEN) {
-		rc = -EINVAL;
-	} else {
-		loff_t pos = 0;
-
-		/* New, or the machine stopped before anything was in it */
-		if (kernel_write(file, GB_CMO_MAGIC, GB_CMO_MAGIC_LEN, &pos) == GB_CMO_MAGIC_LEN) {
-			list_add(&log->link, &gb_cmo_logs);
-			gb_cmo_fill_log(log);
-		} else {
-			rc = -EIO;
-		}
-	}
-	vfree(buf);
-	if (rc)
+	list_add(&log->link, &gb_cmo_logs);
+	file = gb_cmo_open_journal(path, log, replayed);
+	if (IS_ERR(file)) {
+		list_del(&log->link);
 		kfree(log);
-	return rc;
+		return PTR_ERR(file);
+	}
+	log->file = file;
+	return 0;
 }
 
 static void gb_cmo_free_log(struct gb_cmo_log *log)
@@ -1502,9 +1477,9 @@ void gb_cmo_forget(const WCHAR *p, size_t n)
 			gb_cmo_free_key(k);
 }
 
-int gb_cmo_init(void)
+void gb_cmo_init(gb_cmo_in_hive_fn in_hive)
 {
-	return 0;
+	gb_cmo_in_hive = in_hive;
 }
 
 void gb_cmo_exit(void)

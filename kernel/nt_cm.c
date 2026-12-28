@@ -769,6 +769,28 @@ static void gb_cm_seed_boot_links(void)
 	kfree(tmp);
 }
 
+/* Whether the hive's file has the key, whatever was changed since. The path has no links in it. */
+static bool gb_cm_in_hive(const WCHAR *path, size_t chars)
+{
+	const struct gb_cm_mount *m = NULL;
+	size_t i, at;
+	u32 cell;
+
+	for (i = 0; i < gb_cm_mount_count; i++)
+		if ((!m || gb_cm_mounts[i].chars > m->chars) &&
+		    gb_prefix_ci(path, chars, gb_cm_mounts[i].path, gb_cm_mounts[i].chars))
+			m = &gb_cm_mounts[i];
+	if (!m)
+		return true; /* the hive may come later */
+	cell = m->hive->root;
+	for (at = m->chars; at < chars && cell != GB_HCELL_NIL; at = i) {
+		for (i = ++at; i < chars && path[i] != '\\'; i++)
+			;
+		cell = gb_hive_find_subkey(m->hive, cell, path + at, i - at);
+	}
+	return cell != GB_HCELL_NIL;
+}
+
 int gb_cm_boot(struct gb_boot *req)
 {
 	char *journal;
@@ -3050,16 +3072,9 @@ static void gb_cm_unload_named_hive(u32 index)
 static void gb_cm_start_log(struct gb_cm_mount *m)
 {
 	char *path = gb_cm_beside(m->from, GB_CM_LOG_SUFFIX);
-	struct file *log = path ? filp_open(path, O_RDWR | O_CREAT | O_LARGEFILE, 0600) :
-				  ERR_PTR(-ENOMEM);
 	unsigned int replayed = 0;
-	int rc = PTR_ERR_OR_ZERO(log);
+	const int rc = path ? gb_cmo_attach_log(m->path, m->chars, path, &replayed) : -ENOMEM;
 
-	if (!rc) {
-		rc = gb_cmo_attach_log(m->path, m->chars, log, &replayed);
-		if (rc)
-			filp_close(log, NULL);
-	}
 	m->from->has_log = !rc;
 	if (rc)
 		pr_warn("glassbone: a registry file has no log (%d)\n", rc);
@@ -4280,8 +4295,7 @@ int gb_cm_init(void)
 	gb_cm_stopping = false;
 	spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
 
-	if (gb_cmo_init())
-		return -ENOMEM;
+	gb_cmo_init(gb_cm_in_hive);
 	rc = gb_ob_create_type(L"Key", &gb_cm_key_type_init, &key_procs, &gb_cm_key_type) ? -ENOMEM
 											  : 0;
 	if (!rc)
