@@ -35,6 +35,7 @@
 #include "nt_ob.h"
 #include "../include/glassbone_uapi.h"
 #include "nt_services.h"
+#include "nt_iocp.h"
 #include "nt_ke.h"
 #include "nt_ps.h"
 #include "nt_se.h"
@@ -121,6 +122,7 @@ struct gb_ob_object {
 	WCHAR                 *name_buf;
 	u8                    *sd_buf;
 	u32                    sd_len;
+	u32                    creator_level; /* tokens and jobs */
 	ULONG                  attributes;
 	bool                   inserted;
 	void                 (*last_release)(PVOID);
@@ -449,12 +451,16 @@ NTSTATUS gb_ob_set_security_desc(PVOID object, const u8 *sd, u32 len)
 	u8 *copy = NULL, *old;
 	unsigned long flags;
 
-	if (!object || !gb_ob_is_object(object) || gb_ob_is_ps(object))
+	if (!object || (!gb_ob_is_ps(object) && !gb_ob_is_object(object)))
 		return STATUS_SUCCESS;
 	if (sd && len > 0) {
 		copy = kmemdup(sd, len, GFP_KERNEL);
 		if (!copy)
 			return STATUS_NO_MEMORY;
+	}
+	if (gb_ob_is_ps(object)) {
+		gb_ps_set_security(object, copy, len);
+		return STATUS_SUCCESS;
 	}
 	o = gb_ob_of(object);
 	spin_lock_irqsave(&gb_ob_lock, flags);
@@ -498,7 +504,9 @@ NTSTATUS gb_ob_get_security_desc(PVOID object, u8 **out_sd, u32 *out_len)
 
 	*out_sd = NULL;
 	*out_len = 0;
-	if (!object || !gb_ob_is_object(object) || gb_ob_is_ps(object))
+	if (object && gb_ob_is_ps(object))
+		return gb_ps_get_security(object, out_sd, out_len);
+	if (!object || !gb_ob_is_object(object))
 		return STATUS_SUCCESS;
 	o = gb_ob_of(object);
 	spin_lock_irqsave(&gb_ob_lock, flags);
@@ -512,6 +520,25 @@ NTSTATUS gb_ob_get_security_desc(PVOID object, u8 **out_sd, u32 *out_len)
 	*out_sd = copy;
 	*out_len = len;
 	return STATUS_SUCCESS;
+}
+
+bool gb_ob_has_security(PVOID object)
+{
+	const struct gb_ob_object *o;
+	POBJECT_TYPE type;
+
+	if (gb_ob_is_ps(object) || !gb_ob_is_object(object))
+		return true;
+	o = gb_ob_of(object);
+	type = gb_ob_type_of(object);
+	return o->sd_buf || o->name_buf ||
+	       (type != gb_ke_event_type && type != gb_ke_mutant_type && type != gb_ke_semaphore_type &&
+		type != gb_ke_timer_type && type != gb_mm_section_object_type && type != gb_io_completion_type);
+}
+
+u32 gb_ob_creator_level(PVOID object)
+{
+	return gb_ob_is_ps(object) || !gb_ob_is_object(object) ? 0 : gb_ob_of(object)->creator_level;
 }
 
 static void gb_ob_delete_now(struct gb_ob_object *o)
@@ -954,6 +981,8 @@ NTSTATUS gb_ob_create_object(POBJECT_TYPE type, const UNICODE_STRING *name, ULON
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
 	o->attributes = attributes;
+	if (type == gb_se_token_type || type == gb_ps_job_type)
+		o->creator_level = gb_se_current_level();
 	if (name && name->Length) {
 		/* Captured until ObInsertObject puts it into the namespace */
 		size_t chars = name->Length / sizeof(WCHAR);

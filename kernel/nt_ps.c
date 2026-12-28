@@ -259,6 +259,8 @@ struct gb_ps_object {
 	u32                  user_shadow_stack_policy;
 	u32                  redirection_trust_policy;
 	u32                  sehop_policy;
+	u8                  *sd; /* what somebody has set as its security */
+	u32                  sd_len;
 	u8                   header[GB_OBJECT_HEADER_SIZE] __aligned(16);
 	u8                   body[] __aligned(16);
 };
@@ -426,6 +428,7 @@ static void gb_ps_free_rcu(struct rcu_head *head)
 	put_pid(obj->pid);
 	kfree(obj->image_path);
 	kfree(obj->thread_name);
+	kfree(obj->sd);
 	gb_pause_free(&obj->pause);
 	kfree(obj->tls);
 	/* Process exit closed the handles (only module unload leaves entries) */
@@ -3029,6 +3032,59 @@ PVOID gb_ps_get_primary_token_session(PEPROCESS process, u32 *session_id)
 	}
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 	return tok;
+}
+
+/* The primary token of a process or of the process of a thread, referenced, or NULL */
+PVOID gb_ps_reference_token_of(PVOID object)
+{
+	struct gb_ps_object *obj;
+	PVOID token = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(object);
+	if (obj && !obj->is_process)
+		obj = obj->process;
+	if (obj && obj->primary_token) {
+		token = obj->primary_token;
+		gb_ob_reference(token);
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return token;
+}
+
+/* The security that somebody has set for a process or thread. Without that it is the usual one. */
+void gb_ps_set_security(PVOID object, u8 *sd, u32 len)
+{
+	struct gb_ps_object *obj;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(object);
+	if (obj) {
+		swap(obj->sd, sd);
+		obj->sd_len = len;
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	kfree(sd);
+}
+
+NTSTATUS gb_ps_get_security(PVOID object, u8 **sd, u32 *len)
+{
+	NTSTATUS st = STATUS_SUCCESS;
+	struct gb_ps_object *obj;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	obj = gb_ps_from_body(object);
+	if (obj && obj->sd) {
+		*sd = kmemdup(obj->sd, obj->sd_len, GFP_ATOMIC);
+		*len = obj->sd_len;
+		if (!*sd)
+			st = STATUS_NO_MEMORY;
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return st;
 }
 
 /* Publish the prepared primary token and its session in the same critical

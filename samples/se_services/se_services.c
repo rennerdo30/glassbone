@@ -2617,6 +2617,97 @@ static void test_security_attributes(void)
 	close_handle(base);
 }
 
+/* A self-relative descriptor that has nothing but one label, as Windows 11 returns it */
+struct labelled {
+	uint8_t revision, pad;
+	uint16_t control;
+	uint32_t owner, group, sacl, dacl;
+	uint8_t acl_revision, pad2;
+	uint16_t acl_size, aces, pad3;
+	uint8_t type, flags;
+	uint16_t size;
+	uint32_t mask;
+	uint8_t sid[8];
+	uint32_t level;
+};
+
+#define LABEL_INFORMATION 0x10U
+
+static int32_t label_of(uint64_t h, struct labelled *l)
+{
+	uint32_t need = 0;
+	uint64_t a[5] = { h, LABEL_INFORMATION, (uintptr_t)l, sizeof(*l), (uintptr_t)&need };
+
+	memset(l, 0, sizeof(*l));
+	return svc_call("NtQuerySecurityObject", a, 5);
+}
+
+/* Programs, threads, tokens and jobs have a label without anybody setting one, other objects do not. */
+static void test_labels(void)
+{
+	uint8_t integrity[64] = { 0 };
+	uint32_t need = 0, level = 0;
+	uint64_t token = 0, copy = 0, job = 0, event = 0;
+	struct labelled l;
+	size_t i;
+	int32_t st;
+
+	{
+		uint64_t a[3] = { CURRENT_PROCESS, 0xF01FF, (uintptr_t)&token };
+		uint64_t q[5] = { 0, 25, (uintptr_t)integrity, sizeof(integrity), (uintptr_t)&need };
+		uint64_t j[3] = { (uintptr_t)&job, 0x1F001F, 0 };
+		uint64_t e[5] = { (uintptr_t)&event, 0x1F0003, 0, 0, 0 };
+
+		(void)svc_call("NtOpenProcessToken", a, 3);
+		q[0] = token;
+		st = svc_call("NtQueryInformationToken", q, 5);
+		memcpy(&level, integrity + 16 + 8, sizeof(level));
+		CHECK(st == STATUS_SUCCESS && level, "own integrity level: 0x%x, %x", st, level);
+		(void)svc_call("NtCreateJobObject", j, 3);
+		(void)svc_call("NtCreateEvent", e, 5);
+		{
+			uint64_t d[6] = { token, 0xF01FF, 0, 0, TOKEN_PRIMARY, (uintptr_t)&copy };
+
+			(void)svc_call("NtDuplicateToken", d, 6); /* the other one can be from before a change of level */
+		}
+	}
+	{
+		const struct {
+			const char *what;
+			uint64_t h;
+			uint32_t mask;
+		} all[] = { { "process", CURRENT_PROCESS, 3 }, { "thread", CURRENT_THREAD, 3 }, { "token", copy, 1 }, { "job", job, 1 } };
+
+		for (i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+			st = label_of(all[i].h, &l);
+			CHECK(st == STATUS_SUCCESS && l.control == 0x8810 && l.aces == 1 && l.type == 0x11 && !l.flags &&
+			      l.mask == all[i].mask && l.level == level,
+			      "%s has a label: 0x%x control %x type %x mask %x level %x", all[i].what, st, l.control, l.type,
+			      l.mask, l.level);
+		}
+	}
+	st = label_of(event, &l);
+	CHECK(st == STATUS_SUCCESS && l.control == 0x8000 && !l.sacl, "an event has none: 0x%x control %x", st, l.control);
+
+	/* A browser makes its own label stricter: nobody below may start code in it either. */
+	(void)label_of(CURRENT_PROCESS, &l);
+	l.mask |= 4;
+	{
+		uint64_t a[3] = { CURRENT_PROCESS, LABEL_INFORMATION, (uintptr_t)&l };
+
+		st = svc_call("NtSetSecurityObject", a, 3);
+	}
+	CHECK(st == STATUS_SUCCESS, "a stricter label: 0x%x", st);
+	st = label_of(CURRENT_PROCESS, &l);
+	CHECK(st == STATUS_SUCCESS && l.mask == 7 && l.level == level, "is kept: 0x%x mask %x", st, l.mask);
+	st = label_of(CURRENT_THREAD, &l);
+	CHECK(st == STATUS_SUCCESS && l.mask == 3, "that of the thread is another one: 0x%x mask %x", st, l.mask);
+	close_handle(event);
+	close_handle(job);
+	close_handle(copy);
+	close_handle(token);
+}
+
 int main(void)
 {
 	g_fd = open(GLASSBONE_DEVICE_PATH, O_RDWR);
@@ -2641,6 +2732,7 @@ int main(void)
 	test_system_privileges();
 	test_security_attributes(); /* makes this a system process, what follows as well */
 	test_linked_sign_ins();
+	test_labels();
 
 	close(g_fd);
 	printf("se_services: %d passed, %d failed\n", g_pass, g_fail);

@@ -107,6 +107,9 @@
 #define GB_DACL_SECURITY_INFORMATION             0x00000004U
 #define GB_SACL_SECURITY_INFORMATION             0x00000008U
 #define GB_LABEL_SECURITY_INFORMATION            0x00000010U
+#define GB_LABEL_NO_WRITE_UP                     1U
+#define GB_LABEL_NO_READ_UP                      2U
+#define GB_SYSTEM_LEVEL                          0x4000U
 #define GB_UNPROTECTED_SACL_SECURITY_INFORMATION 0x10000000U
 #define GB_UNPROTECTED_DACL_SECURITY_INFORMATION 0x20000000U
 #define GB_PROTECTED_SACL_SECURITY_INFORMATION   0x40000000U
@@ -3435,6 +3438,25 @@ static u32 gb_se_integrity_rid_locked(const struct gb_se_token *tok)
 			memcpy(&rid, tok->integrity.bytes + off, sizeof(rid));
 	}
 	return rid;
+}
+
+/* Never makes a token: this is asked while one is made. A level is one word, so the lock is not needed. */
+u32 gb_se_current_level(void)
+{
+	PETHREAD thread = gb_ps_current_thread();
+	struct gb_se_token *tok = NULL;
+	BOOLEAN copy, effective;
+	u32 level = GB_SYSTEM_LEVEL, how;
+
+	if (thread)
+		tok = gb_se_reference_impersonation_token(thread, &copy, &effective, &how);
+	if (!tok)
+		tok = gb_ps_get_primary_token_session(gb_ps_current_process(), NULL);
+	if (tok) {
+		level = gb_se_integrity_rid_locked(tok);
+		gb_ob_dereference(tok);
+	}
+	return level;
 }
 
 static bool gb_se_caller_has_priv(u64 luid)
@@ -7183,6 +7205,10 @@ u8 *gb_se_build_default_object_sd(u32 *out_len)
 				   0, dacl, ARRAY_SIZE(dacl), NULL, 0, out_len);
 }
 
+struct gb_se_label {
+	u32 level, mask;
+};
+
 struct gb_se_rel_sd_view {
 	u16 ctrl;
 	struct gb_se_sid owner;
@@ -7495,6 +7521,78 @@ static NTSTATUS gb_se_parse_user_sd_set(u64 sd_ptr, u32 sec_info,
 	return STATUS_SUCCESS;
 }
 
+/*
+ * Processes, threads, tokens and jobs always have an integrity label, also when their security does not say so: the
+ * level of the program, or of the one who made the token or job (samples/se_services). Others cannot write to what is
+ * above their level, and not read processes. Browsers look the label up and make it stricter.
+ */
+static bool gb_se_usual_label(PVOID object, struct gb_se_label *label)
+{
+	struct gb_se_token *tok;
+
+	label->mask = GB_LABEL_NO_WRITE_UP;
+	if (gb_ps_is_process(object) || gb_ps_is_thread(object)) {
+		tok = gb_ps_reference_token_of(object);
+		label->level = tok ? gb_se_integrity_rid_locked(tok) : GB_SYSTEM_LEVEL;
+		label->mask |= GB_LABEL_NO_READ_UP;
+		if (tok)
+			gb_ob_dereference(tok);
+		return true;
+	}
+	if (!gb_ob_is_object(object) ||
+	    (gb_ob_type_of(object) != gb_se_token_type && gb_ob_type_of(object) != gb_ps_job_type))
+		return false;
+	label->level = gb_ob_creator_level(object);
+	return true;
+}
+
+static bool gb_se_has_label(const u8 *sacl, u32 len)
+{
+	const ACL *acl = (const ACL *)sacl;
+	u32 at = sizeof(ACL), i;
+
+	for (i = 0; sacl && i < acl->AceCount && at + sizeof(ACE_HEADER) <= len; i++) {
+		const ACE_HEADER *ace = (const ACE_HEADER *)(sacl + at);
+
+		if (ace->AceType == GB_SYSTEM_MANDATORY_LABEL_ACE_TYPE)
+			return true;
+		if (ace->AceSize < sizeof(*ace))
+			break;
+		at += ace->AceSize;
+	}
+	return false;
+}
+
+/* Adds a label to a list that has none, or makes one. */
+static NTSTATUS gb_se_add_label(const struct gb_se_label *label, u8 **sacl, u32 *len)
+{
+	struct {
+		ACL acl;
+		ACE_HEADER ace;
+		__le32 mask;
+		u8 sid[8];
+		__le32 level;
+	} __packed one = {
+		.acl = { .AclRevision = ACL_REVISION, .AclSize = sizeof(one), .AceCount = 1 },
+		.ace = { .AceType = GB_SYSTEM_MANDATORY_LABEL_ACE_TYPE, .AceSize = sizeof(one) - sizeof(ACL) },
+		.mask = cpu_to_le32(label->mask),
+		.level = cpu_to_le32(label->level),
+	};
+	u8 *merged = NULL;
+	u32 merged_len = 0;
+	bool present;
+	NTSTATUS st;
+
+	memcpy(one.sid, gb_sid_label_medium, sizeof(one.sid));
+	st = gb_se_merge_sacl(*sacl, *len, (const u8 *)&one, sizeof(one), false, true, &merged, &merged_len, &present);
+	if (NT_SUCCESS(st)) {
+		kfree(*sacl);
+		*sacl = merged;
+		*len = merged_len;
+	}
+	return st;
+}
+
 /* The descriptors of keys and files are stored with them, any other object carries its own. */
 static NTSTATUS gb_se_load_sd(PVOID object, u8 **sd, u32 *len)
 {
@@ -7525,6 +7623,8 @@ NTSTATUS gb_svc_NtQuerySecurityObject(const u64 *a)
 	u32 sd_len = 0, filt_sacl_len = 0;
 	bool filt_sacl_present = false;
 	struct gb_se_rel_sd_view v;
+	struct gb_se_label label;
+	bool labelled = false, secured;
 	u32 owner_off = 0, group_off = 0, dacl_off = 0, sacl_off = 0;
 	u32 total = sizeof(struct gb_sd_relative_u);
 	u16 out_ctrl = SE_SELF_RELATIVE;
@@ -7556,12 +7656,16 @@ NTSTATUS gb_svc_NtQuerySecurityObject(const u64 *a)
 	}
 
 	st = gb_se_load_sd(obj, &sd, &sd_len);
+	labelled = want_label && gb_se_usual_label(obj, &label);
+	secured = sd || gb_ob_has_security(obj);
 	if (deref)
 		gb_ob_dereference(obj);
 	if (!NT_SUCCESS(st))
 		return st;
 
-	if (!sd || sd_len == 0 || !gb_se_parse_rel_sd(sd, sd_len, &v)) {
+	if (!secured) {
+		memset(&v, 0, sizeof(v));
+	} else if (!sd || sd_len == 0 || !gb_se_parse_rel_sd(sd, sd_len, &v)) {
 		kfree(sd);
 		sd = gb_se_build_default_object_sd(&sd_len);
 		if (!sd)
@@ -7597,20 +7701,29 @@ NTSTATUS gb_svc_NtQuerySecurityObject(const u64 *a)
 					       &filt_sacl, &filt_sacl_len, &filt_sacl_present);
 			if (!NT_SUCCESS(st))
 				goto out_free;
-			if (filt_sacl_present) {
+			if (filt_sacl_present)
 				out_ctrl |= GB_SE_SACL_PRESENT |
 					    (v.ctrl & (GB_SE_SACL_DEFAULTED |
 						       GB_SE_SACL_AUTO_INHERITED |
 						       GB_SE_SACL_PROTECTED));
-				sacl_off = total;
-				total += filt_sacl_len;
-			}
 		} else if (want_sacl) {
 			out_ctrl |= GB_SE_SACL_PRESENT |
 				    (v.ctrl & (GB_SE_SACL_DEFAULTED |
 					       GB_SE_SACL_AUTO_INHERITED |
 					       GB_SE_SACL_PROTECTED));
 		}
+	}
+
+	if (labelled && !gb_se_has_label(filt_sacl, filt_sacl_len)) {
+		st = gb_se_add_label(&label, &filt_sacl, &filt_sacl_len);
+		if (!NT_SUCCESS(st))
+			goto out_free;
+		out_ctrl |= GB_SE_SACL_PRESENT | GB_SE_SACL_AUTO_INHERITED;
+		filt_sacl_present = true;
+	}
+	if (filt_sacl_present) {
+		sacl_off = total;
+		total += filt_sacl_len;
 	}
 
 	st = gb_se_write_ret_len(false, needed_ptr, total);

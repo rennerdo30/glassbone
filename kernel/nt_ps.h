@@ -376,6 +376,9 @@ void gb_ps_process_set_w32_callout_done(PEPROCESS process, bool done);
 /* Per-process primary token and per-thread impersonation token (referenced Token objects). */
 PVOID gb_ps_get_primary_token(PEPROCESS process);
 PVOID gb_ps_get_primary_token_session(PEPROCESS process, u32 *session_id);
+PVOID gb_ps_reference_token_of(PVOID object);
+void gb_ps_set_security(PVOID object, u8 *sd, u32 len); /* takes the descriptor over */
+NTSTATUS gb_ps_get_security(PVOID object, u8 **sd, u32 *len);
 NTSTATUS gb_ps_set_primary_token_session(PEPROCESS process, PVOID token, u32 session_id);
 NTSTATUS gb_ps_exchange_exception_port(PEPROCESS process, PVOID port, u32 state_flags,
 				       bool keep_state, PVOID *old_port);

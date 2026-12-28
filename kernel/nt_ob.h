@@ -163,6 +163,10 @@ NTSTATUS gb_ob_svc_open(u64 out_handle, ACCESS_MASK access, u64 oa_ptr,
 /* Per-object self-relative security descriptor storage */
 NTSTATUS gb_ob_set_security_desc(PVOID object, const u8 *sd, u32 len);
 NTSTATUS gb_ob_get_security_desc(PVOID object, u8 **out_sd, u32 *out_len);
+/* Whether an object has security without anybody setting it. An event and the like has none if it has no name. */
+bool gb_ob_has_security(PVOID object);
+/* The integrity level of the one who made a token or a job */
+u32 gb_ob_creator_level(PVOID object);
 struct gb_generic_mapping;
 bool gb_ob_generic_mapping(PVOID object, struct gb_generic_mapping *map);
 
