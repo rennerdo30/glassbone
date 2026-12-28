@@ -48,6 +48,7 @@
 #include <linux/bitops.h>
 #include <linux/swab.h>
 #include <linux/sort.h>
+#include <linux/bsearch.h>
 #include <linux/refcount.h>
 #include <linux/nls.h>
 #include <linux/sizes.h>
@@ -115,6 +116,8 @@
 #else
 #define gb_from_timer(var, cb_timer, field) from_timer(var, cb_timer, field)
 #endif
+
+#define GB_MAX_PROCESSORS 64U /* one group of processors */
 
 /* 100ns intervals between 1601-01-01 (NT epoch) and 1970-01-01 (Unix epoch) */
 #define NT_EPOCH_BIAS_100NS 116444736000000000ULL
@@ -795,7 +798,7 @@ void gb_nt_unregister_process(struct file *owner, u64 cookie)
 }
 
 /* Forward declaration for MmGetSystemRoutineAddress */
-static void *gb_lookup_ntoskrnl_symbol(const char *symbol_name);
+static void *gb_ntoskrnl_lookup(const char *symbol_name);
 
 /* ---------------- UTF-16LE <-> ASCII Helpers ---------------- */
 
@@ -2008,7 +2011,7 @@ static PVOID NTAPI nt_MmGetSystemRoutineAddress(PUNICODE_STRING routine_name)
 		return NULL;
 	if (gb_utf16_to_ascii(routine_name, sym, sizeof(sym)) <= 0)
 		return NULL;
-	fn = gb_lookup_ntoskrnl_symbol(sym);
+	fn = gb_ntoskrnl_lookup(sym);
 	if (unlikely(gb_trace_nt || (gb_trace_session && !fn)))
 		pr_info("glassbone[trace]: MmGetSystemRoutineAddress('%s') -> %px%s\n",
 			sym, fn, fn ? "" : " [MISSING]");
@@ -14290,18 +14293,6 @@ static void NTAPI nt_ExfTryToWakePushLock(PULONG_PTR push_lock)
 	(void)push_lock;
 }
 
-static ULONG NTAPI nt_ExAcquireRundownProtectionEx(PVOID run_ref, ULONG count)
-{
-	(void)count;
-	return nt_ExAcquireRundownProtection(run_ref);
-}
-
-static void NTAPI nt_ExReleaseRundownProtectionEx(PVOID run_ref, ULONG count)
-{
-	(void)count;
-	nt_ExReleaseRundownProtection(run_ref);
-}
-
 static void NTAPI nt_ExInitializeRundownProtectionCacheAware(PVOID run_ref, SIZE_T size)
 {
 	if (run_ref && size > 0)
@@ -17017,7 +17008,7 @@ static PVOID NTAPI nt_MmGetSystemRoutineAddressEx(PUNICODE_STRING mod_name,
 	if (mod_name && gb_utf16_to_ascii(mod_name, mod_a, sizeof(mod_a)) > 0)
 		fn = gb_resolve_nt_export(mod_a, fn_a, NULL);
 	else
-		fn = gb_lookup_ntoskrnl_symbol(fn_a);
+		fn = gb_ntoskrnl_lookup(fn_a);
 	if (unlikely(gb_trace_nt || (gb_trace_session && !fn)))
 		pr_info("glassbone[trace]: MmGetSystemRoutineAddressEx('%s'!%s) -> %px%s\n",
 			mod_a, fn_a, fn, fn ? "" : " [MISSING]");
@@ -22208,7 +22199,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ExRaiseDatatypeMisalignment",        (void *)gb_win64_raise_misalignment },
 	{ "NtQuerySystemInformation",           (void *)nt_ZwQuerySystemInformation },
 	{ "NtQueryInformationProcess",          (void *)nt_ZwQueryInformationProcess },
-	{ "ZwQueryVirtualMemory",               (void *)nt_ZwQueryVirtualMemory },
 	{ "NtQueryVirtualMemory",               (void *)nt_ZwQueryVirtualMemory },
 	{ "ZwReadVirtualMemory",                (void *)nt_ZwReadVirtualMemory },
 	{ "NtReadVirtualMemory",                (void *)nt_ZwReadVirtualMemory },
@@ -22282,12 +22272,8 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ExfWaitForRundownProtectionRelease", (void *)nt_ExWaitForRundownProtectionRelease },
 	{ "ExfAcquireRundownProtection",        (void *)nt_ExAcquireRundownProtection },
 	{ "ExfReleaseRundownProtection",        (void *)nt_ExReleaseRundownProtection },
-	{ "ExfAcquireRundownProtectionEx",      (void *)nt_ExAcquireRundownProtectionEx },
-	{ "ExfReleaseRundownProtectionEx",      (void *)nt_ExReleaseRundownProtectionEx },
 	{ "ExfReInitializeRundownProtection",   (void *)nt_ExReInitializeRundownProtection },
 	{ "ExfRundownCompleted",                (void *)nt_ExRundownCompleted },
-	{ "ExAcquireRundownProtectionEx",       (void *)nt_ExAcquireRundownProtectionEx },
-	{ "ExReleaseRundownProtectionEx",       (void *)nt_ExReleaseRundownProtectionEx },
 	{ "ExInitializeRundownProtectionCacheAware", (void *)nt_ExInitializeRundownProtectionCacheAware },
 	{ "ExAcquireRundownProtectionCacheAware",    (void *)nt_ExAcquireRundownProtection },
 	{ "ExReleaseRundownProtectionCacheAware",    (void *)nt_ExReleaseRundownProtection },
@@ -22723,21 +22709,11 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "FsRtlIsEcpFromUserMode",             (void *)nt_FsRtlIsEcpFromUserMode },
 };
 
-static void *lookup_in_table(const struct nt_export_entry *tbl,
-			     size_t count,
-			     const char *symbol_name)
-{
-	size_t i;
+static const struct gb_export_table gb_own_export_table = GB_EXPORT_TABLE(ntoskrnl_exports);
 
-	for (i = 0; i < count; i++) {
-		if (strcmp(tbl[i].name, symbol_name) == 0)
-			return tbl[i].fn;
-	}
-	return NULL;
-}
-
-/* The ntoskrnl.exe tables of the subsystem files */
-static const struct gb_export_table *const gb_ntoskrnl_extra_tables[] = {
+/* Every file has its functions for drivers in a table of its own. */
+static const struct gb_export_table *const gb_ntoskrnl_tables[] = {
+	&gb_own_export_table,
 	&gb_zw_export_table,
 	&gb_codepage_export_table,
 	&gb_status_error_export_table,
@@ -22758,23 +22734,53 @@ static const struct gb_export_table *const gb_ntoskrnl_extra_tables[] = {
 	&gb_hash_export_table,
 };
 
-/* The subsystem tables come first: they replace the older implementations in this file. */
-static void *gb_ntoskrnl_lookup(const char *symbol_name)
-{
-	void *fn = NULL;
-	size_t i;
+/* All functions by name. The compiler cannot see when two files offer the same one, so the start fails then. */
+static const struct nt_export_entry **gb_export_index;
+static size_t gb_export_count;
 
-	for (i = 0; !fn && i < ARRAY_SIZE(gb_ntoskrnl_extra_tables); i++)
-		fn = lookup_in_table(gb_ntoskrnl_extra_tables[i]->entries,
-				     gb_ntoskrnl_extra_tables[i]->count, symbol_name);
-	if (!fn)
-		fn = lookup_in_table(ntoskrnl_exports, ARRAY_SIZE(ntoskrnl_exports), symbol_name);
-	return fn;
+static int gb_export_order(const void *a, const void *b)
+{
+	const struct nt_export_entry *const *x = a, *const *y = b;
+
+	return strcmp((*x)->name, (*y)->name);
 }
 
-static void *gb_lookup_ntoskrnl_symbol(const char *symbol_name)
+static void gb_exports_drop_index(void)
 {
-	return gb_ntoskrnl_lookup(symbol_name);
+	kvfree(gb_export_index);
+	gb_export_index = NULL;
+	gb_export_count = 0;
+}
+
+static int gb_exports_index(void)
+{
+	size_t total = 0, i, j;
+	int rc = 0;
+
+	for (i = 0; i < ARRAY_SIZE(gb_ntoskrnl_tables); i++)
+		total += gb_ntoskrnl_tables[i]->count;
+	gb_export_index = kvmalloc_array(total, sizeof(*gb_export_index), GFP_KERNEL);
+	if (!gb_export_index)
+		return -ENOMEM;
+	for (i = 0; i < ARRAY_SIZE(gb_ntoskrnl_tables); i++)
+		for (j = 0; j < gb_ntoskrnl_tables[i]->count; j++)
+			gb_export_index[gb_export_count++] = &gb_ntoskrnl_tables[i]->entries[j];
+	sort(gb_export_index, gb_export_count, sizeof(*gb_export_index), gb_export_order, NULL);
+	for (i = 1; i < gb_export_count; i++) {
+		if (strcmp(gb_export_index[i - 1]->name, gb_export_index[i]->name))
+			continue;
+		pr_err("glassbone: %s is offered twice: %ps and %ps\n", gb_export_index[i]->name, gb_export_index[i - 1]->fn, gb_export_index[i]->fn);
+		rc = -EEXIST;
+	}
+	return rc;
+}
+
+static void *gb_ntoskrnl_lookup(const char *symbol_name)
+{
+	const struct nt_export_entry wanted = { .name = symbol_name }, *key = &wanted, **found;
+
+	found = gb_export_index ? bsearch(&key, gb_export_index, gb_export_count, sizeof(*gb_export_index), gb_export_order) : NULL;
+	return found ? (*found)->fn : NULL;
 }
 
 static bool mod_name_is_ntoskrnl(const char *mod)
@@ -22830,215 +22836,25 @@ void *gb_resolve_nt_export(const char *module_name,
 
 /* ---------------- Subsystem Init, Teardown & Per-Driver Cleanup ---------------- */
 
-int gb_nt_exports_init(void)
+/* ---- Clean-up of each topic: what belongs to @drv, or with NULL everything ---- */
+
+static void gb_timers_forget(struct gb_loaded_driver *drv)
 {
-	int rc;
-
-	atomic_set(&gb_trace_vmalloc_cnt, 0);
-	atomic_set(&gb_trace_mm_csec_cnt, 0);
-	gb_ke_number_processors = (CCHAR)min_t(unsigned int, num_online_cpus(), 64U);
-	rc = gb_ke_init();
-	if (rc)
-		return rc;
-	rc = gb_ps_init();
-	if (rc) {
-		gb_ke_exit();
-		return rc;
-	}
-	rc = gb_ob_init();
-	if (rc) {
-		gb_ps_exit();
-		gb_ke_exit();
-		return rc;
-	}
-	rc = gb_ps_types_init();
-	if (rc) {
-		gb_ps_exit();
-		gb_ob_exit();
-		gb_ke_exit();
-		return rc;
-	}
-	rc = gb_ke_obj_init();
-	if (rc) {
-		gb_ps_types_exit();
-		gb_ps_exit();
-		gb_ob_exit();
-		gb_ke_exit();
-		return rc;
-	}
-	rc = gb_se_init();
-	if (rc) {
-		gb_ke_obj_exit();
-		gb_ps_types_exit();
-		gb_ps_exit();
-		gb_ob_exit();
-		gb_ke_exit();
-		return rc;
-	}
-	rc = gb_iocp_init();
-	if (rc) {
-		gb_se_exit();
-		gb_ke_obj_exit();
-		gb_ps_types_exit();
-		gb_ps_exit();
-		gb_ob_exit();
-		gb_ke_exit();
-		return rc;
-	}
-	rc = gb_alpc_init();
-	if (rc) {
-		gb_iocp_exit();
-		gb_se_exit();
-		gb_ke_obj_exit();
-		gb_ps_types_exit();
-		gb_ps_exit();
-		gb_ob_exit();
-		gb_ke_exit();
-		return rc;
-	}
-	rc = gb_file_init();
-	if (rc) {
-		gb_alpc_exit();
-		gb_iocp_exit();
-		gb_se_exit();
-		gb_ke_obj_exit();
-		gb_ps_types_exit();
-		gb_ps_exit();
-		gb_ob_exit();
-		gb_ke_exit();
-		return rc;
-	}
-	rc = gb_section_init();
-	if (rc) {
-		gb_file_exit();
-		gb_alpc_exit();
-		gb_iocp_exit();
-		gb_se_exit();
-		gb_ke_obj_exit();
-		gb_ps_types_exit();
-		gb_ps_exit();
-		gb_ob_exit();
-		gb_ke_exit();
-		return rc;
-	}
-	rc = gb_zw_init();
-	if (!rc)
-		rc = gb_cm_init();
-	if (rc) {
-		gb_section_exit();
-		gb_file_exit();
-		gb_alpc_exit();
-		gb_iocp_exit();
-		gb_se_exit();
-		gb_ke_obj_exit();
-		gb_ps_types_exit();
-		gb_ps_exit();
-		gb_ob_exit();
-		gb_ke_exit();
-		return rc;
-	}
-	rc = gb_wnf_init();
-	if (rc) {
-		gb_cm_exit();
-		gb_section_exit();
-		gb_file_exit();
-		gb_alpc_exit();
-		gb_iocp_exit();
-		gb_se_exit();
-		gb_ke_obj_exit();
-		gb_ps_types_exit();
-		gb_ps_exit();
-		gb_ob_exit();
-		gb_ke_exit();
-		return rc;
-	}
-	rc = gb_etw_init();
-	if (rc) {
-		gb_wnf_exit();
-		gb_cm_exit();
-		gb_section_exit();
-		gb_file_exit();
-		gb_alpc_exit();
-		gb_iocp_exit();
-		gb_se_exit();
-		gb_ke_obj_exit();
-		gb_ps_types_exit();
-		gb_ps_exit();
-		gb_ob_exit();
-		gb_ke_exit();
-		return rc;
-	}
-	rc = gb_win32k_exports_init();
-	if (rc) {
-		gb_etw_exit();
-		gb_wnf_exit();
-		gb_cm_exit();
-		gb_section_exit();
-		gb_file_exit();
-		gb_alpc_exit();
-		gb_iocp_exit();
-		gb_se_exit();
-		gb_ke_obj_exit();
-		gb_ps_types_exit();
-		gb_ps_exit();
-		gb_ob_exit();
-		gb_ke_exit();
-		return rc;
-	}
-	gb_ps_initial_system_process = gb_ps_system_process();
-	gb_dpc_wq = alloc_workqueue("glassbone_dpc", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
-	gb_work_wq = alloc_workqueue("glassbone_work", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
-	if (!gb_dpc_wq || !gb_work_wq) {
-		if (gb_work_wq) {
-			destroy_workqueue(gb_work_wq);
-			gb_work_wq = NULL;
-		}
-		if (gb_dpc_wq) {
-			destroy_workqueue(gb_dpc_wq);
-			gb_dpc_wq = NULL;
-		}
-		gb_win32k_exports_exit();
-		gb_etw_exit();
-		gb_wnf_exit();
-		gb_cm_exit();
-		gb_section_exit();
-		gb_file_exit();
-		gb_alpc_exit();
-		gb_iocp_exit();
-		gb_se_exit();
-		gb_ke_obj_exit();
-		gb_ps_types_exit();
-		gb_ps_exit();
-		gb_ob_exit();
-		gb_ke_exit();
-		return -ENOMEM;
-	}
-	{
-		PVOID sys_tok = gb_se_reference_primary_token(gb_ps_initial_system_process);
-
-		if (sys_tok)
-			gb_se_dereference_token(sys_tok);
-	}
-	return 0;
-}
-
-void gb_nt_exports_quiesce_all(void)
-{
-	struct gb_timer_entry *te, *te_tmp;
-	struct gb_extimer_entry *et, *et_tmp;
-	LIST_HEAD(dead_timers);
-	LIST_HEAD(dead_extimers);
+	struct gb_extimer_entry *et, *et_next;
+	struct gb_timer_entry *te, *te_next;
+	LIST_HEAD(ex_timers);
+	LIST_HEAD(timers);
 	unsigned long flags;
 
-	/* Cancel all timers and EX_TIMERs while every driver image is still mapped */
 	spin_lock_irqsave(&gb_timer_lock, flags);
-	list_for_each_entry_safe(te, te_tmp, &gb_timers, list) {
+	list_for_each_entry_safe(te, te_next, &gb_timers, list) {
+		if (drv && te->owner != drv)
+			continue;
 		te->active = false;
-		list_move(&te->list, &dead_timers);
+		list_move(&te->list, &timers);
 	}
 	spin_unlock_irqrestore(&gb_timer_lock, flags);
-
-	list_for_each_entry_safe(te, te_tmp, &dead_timers, list) {
+	list_for_each_entry_safe(te, te_next, &timers, list) {
 		gb_timer_delete_sync(&te->ltimer);
 		cancel_work_sync(&te->dpc_work);
 		list_del(&te->list);
@@ -23046,365 +22862,409 @@ void gb_nt_exports_quiesce_all(void)
 	}
 
 	spin_lock_irqsave(&gb_extimer_lock, flags);
-	list_for_each_entry_safe(et, et_tmp, &gb_extimers, list) {
+	list_for_each_entry_safe(et, et_next, &gb_extimers, list) {
+		if (drv && et->owner != drv)
+			continue;
 		et->active = false;
-		list_move(&et->list, &dead_extimers);
+		list_move(&et->list, &ex_timers);
 	}
 	spin_unlock_irqrestore(&gb_extimer_lock, flags);
-
-	list_for_each_entry_safe(et, et_tmp, &dead_extimers, list) {
+	list_for_each_entry_safe(et, et_next, &ex_timers, list) {
 		gb_timer_delete_sync(&et->ltimer);
 		cancel_work_sync(&et->work);
 		list_del(&et->list);
 		kfree(et);
 	}
+}
 
-	/* Flush all pending DPC / IO_WORKITEM / EX_WORK_ITEM callbacks */
+/* Waits for the deferred calls and work items that are under way */
+static void gb_dpc_flush(void)
+{
 	if (gb_dpc_wq)
 		flush_workqueue(gb_dpc_wq);
 	if (gb_work_wq)
 		flush_workqueue(gb_work_wq);
-
-	/* Wake any sleeping ALPC / IOCP / WNF driver kthreads before joining them */
-	gb_wnf_quiesce();
-	gb_alpc_quiesce();
-	gb_iocp_quiesce();
-
-	/* Stop and join every driver system thread before any image is unmapped */
-	for (;;) {
-		struct gb_sys_thread *st = NULL, *iter;
-
-		spin_lock_irqsave(&gb_sthread_lock, flags);
-		list_for_each_entry(iter, &gb_sthreads, list) {
-			if (!iter->exited && iter->kthread && iter->kthread != current) {
-				refcount_inc(&iter->refcnt);
-				list_del_init(&iter->list);
-				st = iter;
-				break;
-			}
-		}
-		spin_unlock_irqrestore(&gb_sthread_lock, flags);
-
-		if (!st)
-			break;
-		kthread_stop(st->kthread);
-		gb_sthread_put(st);
-	}
 }
 
-void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
+static void gb_dpc_exit(void)
 {
-	struct gb_timer_entry *te, *te_tmp;
-	struct gb_extimer_entry *et, *et_tmp;
-	struct gb_notify_entry *ne, *ne_tmp;
-	struct gb_ob_callback_reg *ob, *ob_tmp;
-	struct gb_ex_callback_obj *cbo;
-	struct gb_ex_callback_reg *cbr, *cbr_tmp;
-	struct gb_eresource_entry *er, *er_tmp;
-	LIST_HEAD(dead_timers);
-	LIST_HEAD(dead_extimers);
+	if (gb_work_wq)
+		destroy_workqueue(gb_work_wq);
+	gb_work_wq = NULL;
+	if (gb_dpc_wq)
+		destroy_workqueue(gb_dpc_wq);
+	gb_dpc_wq = NULL;
+}
+
+static int gb_dpc_init(void)
+{
+	gb_dpc_wq = alloc_workqueue("glassbone_dpc", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+	gb_work_wq = alloc_workqueue("glassbone_work", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+	if (gb_dpc_wq && gb_work_wq)
+		return 0;
+	gb_dpc_exit();
+	return -ENOMEM;
+}
+
+/* Ends threads of the system that a driver started, and waits for them */
+static void gb_sys_threads_stop(struct gb_loaded_driver *drv)
+{
+	struct gb_sys_thread *t, *found;
 	unsigned long flags;
 
-	if (!drv)
-		return;
-
-	/* 1. Cancel and reclaim all active KTIMERs and EX_TIMERs owned by this driver */
-	spin_lock_irqsave(&gb_timer_lock, flags);
-	list_for_each_entry_safe(te, te_tmp, &gb_timers, list) {
-		if (te->owner == drv) {
-			te->active = false;
-			list_move(&te->list, &dead_timers);
-		}
-	}
-	spin_unlock_irqrestore(&gb_timer_lock, flags);
-
-	list_for_each_entry_safe(te, te_tmp, &dead_timers, list) {
-		gb_timer_delete_sync(&te->ltimer);
-		cancel_work_sync(&te->dpc_work);
-		list_del(&te->list);
-		kfree(te);
-	}
-
-	spin_lock_irqsave(&gb_extimer_lock, flags);
-	list_for_each_entry_safe(et, et_tmp, &gb_extimers, list) {
-		if (et->owner == drv) {
-			et->active = false;
-			list_move(&et->list, &dead_extimers);
-		}
-	}
-	spin_unlock_irqrestore(&gb_extimer_lock, flags);
-
-	list_for_each_entry_safe(et, et_tmp, &dead_extimers, list) {
-		gb_timer_delete_sync(&et->ltimer);
-		cancel_work_sync(&et->work);
-		list_del(&et->list);
-		kfree(et);
-	}
-
-	/* Flush any pending DPC/WorkItem callbacks before initialized driver code is freed */
-	if (drv->initialized) {
-		if (gb_dpc_wq)
-			flush_workqueue(gb_dpc_wq);
-		if (gb_work_wq)
-			flush_workqueue(gb_work_wq);
-	}
-
-	/* 1b. Stop and join any system threads still running in this driver before freeing code */
-	for (;;) {
-		struct gb_sys_thread *st = NULL, *iter;
-
+	do {
+		found = NULL;
 		spin_lock_irqsave(&gb_sthread_lock, flags);
-		list_for_each_entry(iter, &gb_sthreads, list) {
-			if (iter->owner == drv && !iter->exited && iter->kthread &&
-			    iter->kthread != current) {
-				refcount_inc(&iter->refcnt);
-				list_del_init(&iter->list);
-				st = iter;
-				break;
-			}
+		list_for_each_entry(t, &gb_sthreads, list) {
+			if ((drv && t->owner != drv) || t->exited || !t->kthread || t->kthread == current)
+				continue;
+			refcount_inc(&t->refcnt);
+			list_del_init(&t->list);
+			found = t;
+			break;
 		}
 		spin_unlock_irqrestore(&gb_sthread_lock, flags);
+		if (found) {
+			kthread_stop(found->kthread);
+			gb_sthread_put(found);
+		}
+	} while (found);
+}
 
-		if (!st)
-			break;
-		kthread_stop(st->kthread);
-		gb_sthread_put(st);
-	}
+static void gb_notify_forget(struct gb_loaded_driver *drv)
+{
+	struct gb_ob_callback_reg *ob, *ob_next;
+	struct gb_notify_entry *n, *next;
+	unsigned long flags;
 
-	/* 2. Remove notification, ObCallback, and ExCallback registrations */
 	spin_lock_irqsave(&gb_notify_lock, flags);
-	list_for_each_entry_safe(ne, ne_tmp, &gb_notifies, list) {
-		if (ne->owner == drv) {
-			list_del(&ne->list);
-			kfree(ne);
-		}
+	list_for_each_entry_safe(n, next, &gb_notifies, list) {
+		if (n->owner != drv)
+			continue;
+		list_del(&n->list);
+		kfree(n);
 	}
-	list_for_each_entry_safe(ob, ob_tmp, &gb_ob_callbacks, list) {
-		if (ob->owner == drv) {
-			list_del(&ob->list);
-			kfree(ob->ops);
-			kfree(ob);
-		}
+	list_for_each_entry_safe(ob, ob_next, &gb_ob_callbacks, list) {
+		if (ob->owner != drv)
+			continue;
+		list_del(&ob->list);
+		kfree(ob->ops);
+		kfree(ob);
 	}
 	spin_unlock_irqrestore(&gb_notify_lock, flags);
-	/* Wait for any in-flight PsNotify / ObCallback invocations to finish before driver code is freed */
+	/* One of them may be running, and the driver's code goes next. */
 	down_write(&gb_notify_exec_rwsem);
 	up_write(&gb_notify_exec_rwsem);
+}
+
+static void gb_excb_forget(struct gb_loaded_driver *drv)
+{
+	struct gb_ex_callback_obj *cb, *cb_next;
+	struct gb_ex_callback_reg *r, *next;
+	unsigned long flags;
 
 	spin_lock_irqsave(&gb_excb_lock, flags);
-	list_for_each_entry(cbo, &gb_excb_objs, list) {
-		list_for_each_entry_safe(cbr, cbr_tmp, &cbo->regs, list) {
-			if (cbr->owner == drv) {
-				list_del(&cbr->list);
-				kfree(cbr);
-			}
+	list_for_each_entry_safe(cb, cb_next, &gb_excb_objs, list) {
+		list_for_each_entry_safe(r, next, &cb->regs, list) {
+			if (drv && r->owner != drv)
+				continue;
+			list_del(&r->list);
+			kfree(r);
+		}
+		if (!drv) {
+			list_del(&cb->list);
+			kfree(cb);
 		}
 	}
 	spin_unlock_irqrestore(&gb_excb_lock, flags);
+}
 
-	{
-		struct gb_dev_iface_entry *di, *di_tmp;
-		struct gb_pnp_notif_entry *ne, *ne_tmp;
+static void gb_callbacks_exit(void)
+{
+	gb_excb_forget(NULL);
+}
 
-		spin_lock_irqsave(&gb_pnp_notif_lock, flags);
-		list_for_each_entry_safe(ne, ne_tmp, &gb_pnp_notifs, list) {
-			if (ne->owner == drv) {
-				list_del(&ne->list);
-				kfree(ne);
-			}
-		}
-		spin_unlock_irqrestore(&gb_pnp_notif_lock, flags);
+static void gb_pnp_forget(struct gb_loaded_driver *drv)
+{
+	struct gb_dev_iface_entry *di, *di_next;
+	struct gb_pnp_notif_entry *n, *next;
+	unsigned long flags;
 
-		spin_lock_irqsave(&gb_dev_iface_lock, flags);
-		list_for_each_entry_safe(di, di_tmp, &gb_dev_ifaces, list) {
-			if (di->owner == drv)
-				gb_dev_iface_remove_locked(di);
-		}
-		spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+	spin_lock_irqsave(&gb_pnp_notif_lock, flags);
+	list_for_each_entry_safe(n, next, &gb_pnp_notifs, list) {
+		if (drv && n->owner != drv)
+			continue;
+		list_del(&n->list);
+		kfree(n);
 	}
+	spin_unlock_irqrestore(&gb_pnp_notif_lock, flags);
 
-	if (drv->drv_obj) {
-		struct gb_drv_ext_entry *de, *de_tmp;
+	spin_lock_irqsave(&gb_dev_iface_lock, flags);
+	list_for_each_entry_safe(di, di_next, &gb_dev_ifaces, list)
+		if (!drv || di->owner == drv)
+			gb_dev_iface_remove_locked(di);
+	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+}
 
-		spin_lock_irqsave(&gb_drv_ext_lock, flags);
-		list_for_each_entry_safe(de, de_tmp, &gb_drv_exts, list) {
-			if (de->drv == drv->drv_obj) {
-				list_del(&de->list);
-				kfree(de);
-			}
-		}
-		spin_unlock_irqrestore(&gb_drv_ext_lock, flags);
+static void gb_pnp_exit(void)
+{
+	struct gb_pnp_prop_entry *p, *next;
+	unsigned long flags;
+
+	gb_pnp_forget(NULL);
+	spin_lock_irqsave(&gb_pnp_prop_lock, flags);
+	list_for_each_entry_safe(p, next, &gb_pnp_props, list) {
+		list_del(&p->list);
+		kfree(p->data);
+		kfree(p);
 	}
+	spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
+	spin_lock_irqsave(&gb_display_pdo_lock, flags);
+	gb_display_pdo_count = 0;
+	memset(gb_display_pdos, 0, sizeof(gb_display_pdos));
+	spin_unlock_irqrestore(&gb_display_pdo_lock, flags);
+}
 
-	/* 3. Reclaim any leaked ERESOURCE backing rw_semaphores */
+/* The memory that a driver attached to its driver object; NULL: that of all */
+static void gb_drv_ext_forget(PDRIVER_OBJECT driver)
+{
+	struct gb_drv_ext_entry *e, *next;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_drv_ext_lock, flags);
+	list_for_each_entry_safe(e, next, &gb_drv_exts, list) {
+		if (driver && e->drv != driver)
+			continue;
+		list_del(&e->list);
+		kfree(e);
+	}
+	spin_unlock_irqrestore(&gb_drv_ext_lock, flags);
+}
+
+static void gb_irp_exit(void)
+{
+	struct gb_irp_activity_entry *a, *next;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_irp_act_lock, flags);
+	list_for_each_entry_safe(a, next, &gb_irp_act_list, list) {
+		list_del(&a->list);
+		kfree(a);
+	}
+	spin_unlock_irqrestore(&gb_irp_act_lock, flags);
+	gb_drv_ext_forget(NULL);
+}
+
+static void gb_eres_forget(struct gb_loaded_driver *drv)
+{
+	struct gb_eresource_entry *e, *next;
+	unsigned long flags;
+
 	spin_lock_irqsave(&gb_eres_lock, flags);
-	list_for_each_entry_safe(er, er_tmp, &gb_eresources, list) {
-		if (er->owner == drv) {
-			list_del(&er->list);
-			gb_eres_clear_readers(er);
-			kfree(er);
-		}
+	list_for_each_entry_safe(e, next, &gb_eresources, list) {
+		if (e->owner != drv)
+			continue;
+		list_del(&e->list);
+		gb_eres_clear_readers(e);
+		kfree(e);
 	}
 	spin_unlock_irqrestore(&gb_eres_lock, flags);
 }
 
-void gb_nt_exports_exit(void)
+/* Memory of drivers that are gone and that nobody gave back */
+static void gb_pool_exit(void)
 {
-	struct gb_ex_callback_obj *cbo, *cbo_tmp;
-	struct gb_ex_callback_reg *cbr, *cbr_tmp;
-	struct gb_win_proc *wp, *wp_tmp;
-	LIST_HEAD(dead_procs);
+	struct gb_pool_alloc *rec, *next;
+	LIST_HEAD(orphans);
 	unsigned long flags;
 
-	/* Prevent new mm exit work before draining its queue. */
+	spin_lock_irqsave(&gb_pool_lock, flags);
+	list_splice_init(&gb_pool_orphans, &orphans);
+	list_for_each_entry(rec, &orphans, list)
+		hash_del(&rec->hnode);
+	spin_unlock_irqrestore(&gb_pool_lock, flags);
+	list_for_each_entry_safe(rec, next, &orphans, list) {
+		list_del(&rec->list);
+		kvfree(rec->ptr);
+		kfree(rec);
+	}
+}
+
+static void gb_mdl_exit(void)
+{
+	struct gb_alloc_mdl *am, *am_next;
+	struct gb_mdl_ext *me, *next;
+	LIST_HEAD(allocated);
+	LIST_HEAD(exts);
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_mdl_lock, flags);
+	list_splice_init(&gb_mdl_exts, &exts);
+	list_splice_init(&gb_alloc_mdls, &allocated);
+	spin_unlock_irqrestore(&gb_mdl_lock, flags);
+	list_for_each_entry_safe(me, next, &exts, list) {
+		list_del(&me->list);
+		if (me->shmem_backed) {
+			gb_mdl_release_shmem(me);
+		} else {
+			if (me->vmapped && me->vmap_base)
+				vunmap(me->vmap_base);
+			if (me->user_pinned && me->pages) {
+				unpin_user_pages(me->pages, me->nr_pages);
+				kvfree(me->pages);
+			}
+		}
+		kfree(me);
+	}
+	list_for_each_entry_safe(am, am_next, &allocated, list) {
+		list_del(&am->list);
+		kvfree(am->mdl);
+		kfree(am);
+	}
+}
+
+static void gb_win_procs_exit(void)
+{
+	struct gb_win_proc *wp, *next;
+	LIST_HEAD(gone);
+	unsigned long flags;
+
 	spin_lock_irqsave(&gb_win_proc_lock, flags);
-	list_splice_init(&gb_win_procs, &dead_procs);
+	list_splice_init(&gb_win_procs, &gone);
 	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
-	list_for_each_entry_safe(wp, wp_tmp, &dead_procs, list) {
+	list_for_each_entry_safe(wp, next, &gone, list) {
 		list_del(&wp->list);
 		gb_win_proc_put(wp);
 	}
+}
 
-	if (gb_work_wq) {
-		destroy_workqueue(gb_work_wq);
-		gb_work_wq = NULL;
-	}
-	if (gb_dpc_wq) {
-		destroy_workqueue(gb_dpc_wq);
-		gb_dpc_wq = NULL;
-	}
-	gb_driver_requests_drain();
-
-	spin_lock_irqsave(&gb_excb_lock, flags);
-	list_for_each_entry_safe(cbo, cbo_tmp, &gb_excb_objs, list) {
-		list_for_each_entry_safe(cbr, cbr_tmp, &cbo->regs, list) {
-			list_del(&cbr->list);
-			kfree(cbr);
-		}
-		list_del(&cbo->list);
-		kfree(cbo);
-	}
-	spin_unlock_irqrestore(&gb_excb_lock, flags);
-
-	{
-		struct gb_dev_iface_entry *di, *di_tmp;
-		struct gb_pnp_notif_entry *ne, *ne_tmp;
-
-		spin_lock_irqsave(&gb_pnp_notif_lock, flags);
-		list_for_each_entry_safe(ne, ne_tmp, &gb_pnp_notifs, list) {
-			list_del(&ne->list);
-			kfree(ne);
-		}
-		spin_unlock_irqrestore(&gb_pnp_notif_lock, flags);
-
-		spin_lock_irqsave(&gb_dev_iface_lock, flags);
-		list_for_each_entry_safe(di, di_tmp, &gb_dev_ifaces, list)
-			gb_dev_iface_remove_locked(di);
-		spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
-	}
-
-	{
-		LIST_HEAD(orphan_pool);
-		struct gb_pool_alloc *rec, *rtmp;
-
-		spin_lock_irqsave(&gb_pool_lock, flags);
-		list_splice_init(&gb_pool_orphans, &orphan_pool);
-		list_for_each_entry(rec, &orphan_pool, list)
-			hash_del(&rec->hnode);
-		spin_unlock_irqrestore(&gb_pool_lock, flags);
-
-		list_for_each_entry_safe(rec, rtmp, &orphan_pool, list) {
-			list_del(&rec->list);
-			kvfree(rec->ptr);
-			kfree(rec);
-		}
-	}
-
-	{
-		struct gb_drv_ext_entry *de, *de_tmp;
-		struct gb_irp_activity_entry *iae, *iae_tmp;
-		struct gb_pnp_prop_entry *pe, *pe_tmp;
-		struct gb_mdl_ext *me, *me_tmp;
-		struct gb_alloc_mdl *am, *am_tmp;
-		LIST_HEAD(dead_mdl_exts);
-		LIST_HEAD(dead_alloc_mdls);
-
-		spin_lock_irqsave(&gb_irp_act_lock, flags);
-		list_for_each_entry_safe(iae, iae_tmp, &gb_irp_act_list, list) {
-			list_del(&iae->list);
-			kfree(iae);
-		}
-		spin_unlock_irqrestore(&gb_irp_act_lock, flags);
-
-		spin_lock_irqsave(&gb_drv_ext_lock, flags);
-		list_for_each_entry_safe(de, de_tmp, &gb_drv_exts, list) {
-			list_del(&de->list);
-			kfree(de);
-		}
-		spin_unlock_irqrestore(&gb_drv_ext_lock, flags);
-
-		spin_lock_irqsave(&gb_pnp_prop_lock, flags);
-		list_for_each_entry_safe(pe, pe_tmp, &gb_pnp_props, list) {
-			list_del(&pe->list);
-			kfree(pe->data);
-			kfree(pe);
-		}
-		spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
-
-		spin_lock_irqsave(&gb_mdl_lock, flags);
-		list_splice_init(&gb_mdl_exts, &dead_mdl_exts);
-		list_splice_init(&gb_alloc_mdls, &dead_alloc_mdls);
-		spin_unlock_irqrestore(&gb_mdl_lock, flags);
-
-		list_for_each_entry_safe(me, me_tmp, &dead_mdl_exts, list) {
-			list_del(&me->list);
-			if (me->shmem_backed) {
-				gb_mdl_release_shmem(me);
-			} else {
-				if (me->vmapped && me->vmap_base)
-					vunmap(me->vmap_base);
-				if (me->user_pinned && me->pages) {
-					unpin_user_pages(me->pages, me->nr_pages);
-					kvfree(me->pages);
-				}
-			}
-			kfree(me);
-		}
-		{
-			unsigned long dflags;
-
-			spin_lock_irqsave(&gb_display_pdo_lock, dflags);
-			gb_display_pdo_count = 0;
-			memset(gb_display_pdos, 0, sizeof(gb_display_pdos));
-			spin_unlock_irqrestore(&gb_display_pdo_lock, dflags);
-		}
-		list_for_each_entry_safe(am, am_tmp, &dead_alloc_mdls, list) {
-			list_del(&am->list);
-			kvfree(am->mdl);
-			kfree(am);
-		}
-	}
-
-	gb_ps_initial_system_process = NULL;
-	gb_held_locks_reset();
-	gb_feat_exit();
-	gb_po_setting_exit();
+static void gb_boot_fb_exit(void)
+{
 	vfree(gb_boot_fb);
 	gb_boot_fb = NULL;
-	gb_win32k_exports_exit();
-	gb_section_exit();
-	gb_file_exit();
-	gb_power_exit();
-	gb_alpc_exit();
-	gb_wnf_exit();
-	gb_etw_exit();
-	gb_license_exit();
-	gb_ps_exit();
-	gb_cm_exit();
-	gb_ke_obj_exit();
-	gb_iocp_exit();
-	gb_se_exit();
-	gb_ps_types_exit();
-	gb_ob_exit();
-	gb_ke_exit();
+}
+
+/* PsInitialSystemProcess. Its token has to be there before the first driver. */
+static int gb_ps_init_driver_data(void)
+{
+	PVOID token;
+
+	gb_ps_initial_system_process = gb_ps_system_process();
+	token = gb_se_reference_primary_token(gb_ps_initial_system_process);
+	if (token)
+		gb_se_dereference_token(token);
+	return 0;
+}
+
+static void gb_ps_exit_driver_data(void)
+{
+	gb_ps_initial_system_process = NULL;
+}
+
+static int gb_ke_init_driver_data(void)
+{
+	gb_ke_number_processors = (CCHAR)min_t(unsigned int, num_online_cpus(), GB_MAX_PROCESSORS);
+	return 0;
+}
+
+/* ---- Start and end ---- */
+
+/* The order of the start, and what undoes each step */
+static const struct {
+	int  (*start)(void);
+	void (*end)(void);
+} gb_steps[] = {
+	{ gb_ke_init_driver_data, NULL },
+	{ gb_exports_index, gb_exports_drop_index },
+	{ gb_ke_init, gb_ke_exit },
+	{ gb_ps_init, gb_ps_exit },
+	{ gb_ob_init, gb_ob_exit },
+	{ gb_ps_types_init, gb_ps_types_exit },
+	{ gb_ke_obj_init, gb_ke_obj_exit },
+	{ gb_se_init, gb_se_exit },
+	{ gb_iocp_init, gb_iocp_exit },
+	{ gb_alpc_init, gb_alpc_exit },
+	{ gb_file_init, gb_file_exit },
+	{ gb_section_init, gb_section_exit },
+	{ gb_zw_init, NULL },
+	{ gb_cm_init, gb_cm_exit },
+	{ gb_wnf_init, gb_wnf_exit },
+	{ gb_etw_init, gb_etw_exit },
+	{ gb_win32k_exports_init, gb_win32k_exports_exit },
+	{ gb_dpc_init, gb_dpc_exit },
+	{ gb_ps_init_driver_data, gb_ps_exit_driver_data },
+};
+
+/* The end has an order of its own: what still holds something of others goes first. */
+static void (*const gb_ends[])(void) = {
+	gb_win_procs_exit, /* first, so that no process adds work to the queues that end next */
+	gb_dpc_exit, gb_driver_requests_drain, gb_callbacks_exit, gb_pnp_exit, gb_pool_exit, gb_irp_exit, gb_mdl_exit, gb_ps_exit_driver_data,
+	gb_held_locks_reset, gb_feat_exit, gb_po_setting_exit, gb_boot_fb_exit, gb_win32k_exports_exit, gb_section_exit, gb_file_exit,
+	gb_power_exit, gb_alpc_exit, gb_wnf_exit, gb_etw_exit, gb_license_exit, gb_ps_exit, gb_cm_exit, gb_ke_obj_exit, gb_iocp_exit, gb_se_exit,
+	gb_ps_types_exit, gb_ob_exit, gb_ke_exit, gb_exports_drop_index,
+};
+
+static bool gb_has_started(void (*end)(void), size_t steps)
+{
+	while (steps--)
+		if (gb_steps[steps].end == end)
+			return true;
+	return false;
+}
+
+int gb_nt_exports_init(void)
+{
+	size_t i, j;
+	int rc;
+
+	for (i = 0; i < ARRAY_SIZE(gb_steps); i++) {
+		rc = gb_steps[i].start();
+		if (!rc)
+			continue;
+		pr_err("glassbone: %ps failed: %d\n", gb_steps[i].start, rc);
+		/* The index of the functions is there even when it has mistakes. */
+		if (gb_steps[i].start == gb_exports_index)
+			gb_exports_drop_index();
+		for (j = 0; j < ARRAY_SIZE(gb_ends); j++)
+			if (gb_has_started(gb_ends[j], i))
+				gb_ends[j]();
+		return rc;
+	}
+	return 0;
+}
+
+void gb_nt_exports_exit(void)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(gb_ends); i++)
+		gb_ends[i]();
+}
+
+/* Before the first driver goes: nothing of them runs any more while all of their code is still there. */
+void gb_nt_exports_quiesce_all(void)
+{
+	gb_timers_forget(NULL);
+	gb_dpc_flush();
+	/* Threads of drivers may sleep in one of these. */
+	gb_wnf_quiesce();
+	gb_alpc_quiesce();
+	gb_iocp_quiesce();
+	gb_sys_threads_stop(NULL);
+}
+
+void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
+{
+	if (!drv)
+		return;
+	gb_timers_forget(drv);
+	if (drv->initialized)
+		gb_dpc_flush();
+	gb_sys_threads_stop(drv);
+	gb_notify_forget(drv);
+	gb_excb_forget(drv);
+	gb_pnp_forget(drv);
+	if (drv->drv_obj)
+		gb_drv_ext_forget(drv->drv_obj);
+	gb_eres_forget(drv);
 }

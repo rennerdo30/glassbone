@@ -4830,6 +4830,14 @@ NTSTATUS gb_svc_NtSetSystemInformation(const u64 *a)
 	return gb_host_ensure_win32k_session(gb_ps_process_session_id(gb_ps_current_process()));
 }
 
+static void gb_free_synth_images(void)
+{
+	vfree(gb_synth_ntoskrnl);
+	vfree(gb_synth_hal);
+	gb_synth_ntoskrnl = NULL;
+	gb_synth_hal = NULL;
+}
+
 int gb_driver_host_init(void)
 {
 	int rc;
@@ -4837,38 +4845,24 @@ int gb_driver_host_init(void)
 	rc = gb_exec_mem_init();
 	if (rc)
 		return rc;
-
 	gb_synth_ntoskrnl = gb_build_synth_pe64(GB_SYNTH_MOD_SIZE);
 	gb_synth_hal = gb_build_synth_pe64(GB_SYNTH_MOD_SIZE);
-	if (!gb_synth_ntoskrnl || !gb_synth_hal) {
-		vfree(gb_synth_ntoskrnl);
-		vfree(gb_synth_hal);
-		gb_synth_ntoskrnl = NULL;
-		gb_synth_hal = NULL;
-		return -ENOMEM;
-	}
-
-	rc = gb_kuser_shared_init();
-	if (rc) {
-		vfree(gb_synth_ntoskrnl);
-		vfree(gb_synth_hal);
-		gb_synth_ntoskrnl = NULL;
-		gb_synth_hal = NULL;
-		return rc;
-	}
-
+	rc = gb_synth_ntoskrnl && gb_synth_hal ? gb_kuser_shared_init() : -ENOMEM;
+	if (rc)
+		goto free_images;
 	atomic_set(&gb_pnp_unloading, 0);
 	gb_pnp_wq = alloc_workqueue("glassbone_pnp", WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
-	if (!gb_pnp_wq) {
-		gb_kuser_shared_exit();
-		vfree(gb_synth_ntoskrnl);
-		vfree(gb_synth_hal);
-		gb_synth_ntoskrnl = NULL;
-		gb_synth_hal = NULL;
-		return -ENOMEM;
-	}
-
-	return gb_nt_exports_init();
+	rc = gb_pnp_wq ? gb_nt_exports_init() : -ENOMEM;
+	if (!rc)
+		return 0;
+	/* The shared page has a timer, which must not outlive the module. */
+	if (gb_pnp_wq)
+		destroy_workqueue(gb_pnp_wq);
+	gb_pnp_wq = NULL;
+	gb_kuser_shared_exit();
+free_images:
+	gb_free_synth_images();
+	return rc;
 }
 
 void gb_driver_host_exit(void)
@@ -4994,8 +4988,5 @@ void gb_driver_host_exit(void)
 
 	gb_nt_exports_exit();
 	gb_kuser_shared_exit();
-	vfree(gb_synth_ntoskrnl);
-	vfree(gb_synth_hal);
-	gb_synth_ntoskrnl = NULL;
-	gb_synth_hal = NULL;
+	gb_free_synth_images();
 }
