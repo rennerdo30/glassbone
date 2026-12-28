@@ -628,6 +628,14 @@ the moment of the question. The layouts and the refusals are measured on Windows
   `FILE_CONTAINS_EXTENDED_CREATE_INFORMATION` puts a structure in place of the extended attributes, which then are
   in it. `CopyFile` says that way that it opens the source or the target of a copy. Without the structure the option
   is refused.
+- A handle that does not wait has to say where it reads and writes, except for a pipe. One that may only append does
+  that whatever it says (`samples/file_positions`).
+- Another name (`nt_rename.c`, `gb_file_rename_buf`, `samples/file_rename`) is a rename in Linux, so the file stays the
+  same one, and all who have it open get the new name.
+  - A folder keeps its name while anything in it is open, whatever that handle shares.
+  - A file that is open is only replaced with POSIX semantics, and if everybody lets others delete it. A folder is only
+    replaced that way, and has to be empty.
+  - What is in the Windows image is copied first. The original stays visible, because the image is not changed.
 - Console windows (`nt_condrv.c`, `samples/console_driver`): the driver only stands between programs and the
   console's server, which is the real `conhost.exe`. It has no idea of a screen or a keyboard.
   - A program that needs a console opens `\Server` and has the driver start `conhost.exe` with that handle

@@ -1,0 +1,90 @@
+asynchronous file, no position 0: write c000000d (5555), read c000000d (5555)
+asynchronous file, position 0: write 00000000 (40), read 00000000 (40)
+asynchronous file, position 100: write 00000000 (40), read 00000000 (40)
+asynchronous file, position -1: write 00000000 (40), read c000000d (5555)
+asynchronous file, position -2: write c000000d (5555), read c000000d (5555)
+asynchronous file, position -3: write c000000d (5555), read c000000d (5555)
+asynchronous file, position -9223372036854775808: write c000000d (5555), read c000000d (5555)
+asynchronous file: nothing without a position c000000d, position at a bad address c0000005
+synchronous file, no position 0: write 00000000 (40), read c0000011 (0)
+synchronous file, position 0: write 00000000 (40), read 00000000 (40)
+synchronous file, position 100: write 00000000 (40), read 00000000 (40)
+synchronous file, position -1: write 00000000 (40), read c000000d (5555)
+synchronous file, position -2: write 00000000 (40), read c0000011 (0)
+synchronous file, position -3: write c000000d (5555), read c000000d (5555)
+synchronous file, position -9223372036854775808: write c000000d (5555), read c000000d (5555)
+synchronous file: nothing without a position 00000000, position at a bad address c0000005
+asynchronous file to append, no position 0: write c000000d (5555), read c000000d (5555)
+asynchronous file to append, position 0: write 00000000 (40), read 00000000 (40)
+asynchronous file to append, position 100: write 00000000 (40), read 00000000 (1c)
+asynchronous file to append, position -1: write 00000000 (40), read c000000d (5555)
+asynchronous file to append, position -2: write 00000000 (40), read c000000d (5555)
+asynchronous file to append, position -3: write 00000000 (40), read c000000d (5555)
+asynchronous file to append, position -9223372036854775808: write 00000000 (40), read c000000d (5555)
+asynchronous file to append: nothing without a position c000000d, position at a bad address c0000005
+synchronous file to append, no position 0: write 00000000 (40), read c0000011 (0)
+synchronous file to append, position 0: write 00000000 (40), read 00000000 (40)
+synchronous file to append, position 100: write 00000000 (40), read 00000000 (40)
+synchronous file to append, position -1: write 00000000 (40), read c000000d (5555)
+synchronous file to append, position -2: write 00000000 (40), read c0000011 (0)
+synchronous file to append, position -3: write 00000000 (40), read c000000d (5555)
+synchronous file to append, position -9223372036854775808: write 00000000 (40), read c000000d (5555)
+synchronous file to append: nothing without a position 00000000, position at a bad address c0000005
+asynchronous null device, no position 0: write c000000d (5555), read c000000d (5555)
+asynchronous null device, position 0: write 00000000 (40), read c0000011 (5555)
+asynchronous null device, position 100: write 00000000 (40), read c0000011 (5555)
+asynchronous null device, position -1: write 00000000 (40), read c000000d (5555)
+asynchronous null device, position -2: write c000000d (5555), read c000000d (5555)
+asynchronous null device, position -3: write c000000d (5555), read c000000d (5555)
+asynchronous null device, position -9223372036854775808: write c000000d (5555), read c000000d (5555)
+asynchronous null device: nothing without a position c000000d, position at a bad address c0000005
+synchronous null device, no position 0: write 00000000 (40), read c0000011 (0)
+synchronous null device, position 0: write 00000000 (40), read c0000011 (0)
+synchronous null device, position 100: write 00000000 (40), read c0000011 (0)
+synchronous null device, position -1: write 00000000 (40), read c000000d (5555)
+synchronous null device, position -2: write 00000000 (40), read c0000011 (0)
+synchronous null device, position -3: write c000000d (5555), read c000000d (5555)
+synchronous null device, position -9223372036854775808: write c000000d (5555), read c000000d (5555)
+synchronous null device: nothing without a position 00000000, position at a bad address c0000005
+file, only to read: write without a position c0000022
+file, only to write: read without a position c0000022
+null device, only to read: write without a position c0000022
+null device, only to write: read without a position c0000022
+file, attributes with a good one: 00000000
+file, attributes with one that is needed: 00000000
+file, attributes with strange flags: 00000000
+file, attributes with no name: 00000000
+file, attributes with a bad letter: 00000000
+file, attributes with no end of the name: 80000014
+file, attributes with too long a value: 80000014
+file, attributes with no value: 00000000
+file, attributes with less than one: 80000014
+file, attributes with a head alone: 80000014
+file, attributes with the next too far: 80000014
+file, attributes with the next at an odd place: 80000014
+file, attributes with the next in the first: 80000014
+file, attributes with a second without a name: 00000000
+file, attributes with the next behind the end: 80000014
+file, attributes with a bad address: c0000005
+file, attributes with an address and no length: 00000000
+file, attributes with a length and no address: 00000000
+file, attributes with an odd address: 80000002
+null device, attributes with a good one: 00000000
+null device, attributes with one that is needed: 00000000
+null device, attributes with strange flags: 00000000
+null device, attributes with no name: 00000000
+null device, attributes with a bad letter: 00000000
+null device, attributes with no end of the name: 80000014
+null device, attributes with too long a value: 80000014
+null device, attributes with no value: 00000000
+null device, attributes with less than one: 80000014
+null device, attributes with a head alone: 80000014
+null device, attributes with the next too far: 80000014
+null device, attributes with the next at an odd place: 80000014
+null device, attributes with the next in the first: 80000014
+null device, attributes with a second without a name: 00000000
+null device, attributes with the next behind the end: 80000014
+null device, attributes with a bad address: c0000005
+null device, attributes with an address and no length: 00000000
+null device, attributes with a length and no address: 00000000
+null device, attributes with an odd address: 80000002

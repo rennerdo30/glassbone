@@ -2243,7 +2243,7 @@ int main(void)
 		uint64_t iocp_h = 0, afh = 0;
 		uint64_t comp_info[2];
 		uint64_t key_out = 0, apc_out = 0;
-		int64_t to = -10000000LL; /* 1s */
+		const int64_t to = -10000000LL, from_the_start = 0; /* 1s */
 		char rbuf[32];
 
 		memset(args, 0, sizeof(args));
@@ -2280,6 +2280,8 @@ int main(void)
 		args[4] = (uintptr_t)&io;
 		args[5] = (uintptr_t)rbuf;
 		args[6] = 13;
+		check(svc_call(s_read, args) == 0xc000000dU, "async NtReadFile has to say where");
+		args[7] = (uintptr_t)&from_the_start;
 		st = svc_call(s_read, args);
 		check(st == STATUS_SUCCESS, "async NtReadFile succeeds");
 

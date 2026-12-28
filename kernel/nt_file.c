@@ -48,6 +48,7 @@
 #include "nt_audio.h"
 #include "nt_cmnotify.h"
 #include "nt_dirindex.h"
+#include "nt_rename.h"
 #include "nt_condrv.h"
 #include "nt_cm.h"
 
@@ -132,6 +133,8 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_STATUS_DIRECTORY_NOT_EMPTY ((NTSTATUS)0xC0000101L)
 #define GB_STATUS_WRITE_PROTECTED     ((NTSTATUS)0xC00000A2L)
 #define GB_STATUS_NO_SUCH_RESERVE     ((NTSTATUS)0xC00004AEL)
+#define GB_STATUS_NOT_SAME_DEVICE     ((NTSTATUS)0xC00000D4L)
+#define GB_STATUS_EA_LIST_INCONSISTENT ((NTSTATUS)0x80000014L)
 
 #define GB_FILE_DEV_NONE              0U
 #define GB_FILE_DEV_CMAPI             1U
@@ -265,6 +268,11 @@ struct gb_file_view {
 	u32 tag; /* of a reparse point */
 };
 
+struct gb_old_name {
+	struct llist_node node;
+	void *text;
+};
+
 struct gb_file {
 	struct gb_nt_file_object fo;      /* MUST be at offset 0 for Ring-0 drivers */
 	PDEVICE_OBJECT held_device;       /* independent of the driver-visible FILE_OBJECT */
@@ -297,6 +305,8 @@ struct gb_file {
 	bool keep_written;                /* this handle does not change the time of writing */
 	struct timespec64 written;        /* which then is this one */
 	struct gb_share *share;           /* with the others that have the file open */
+	struct list_head share_link;
+	struct llist_head old_names;      /* somebody may still be reading them */
 	u8 share_access, share_mode;      /* GB_SHARE_* */
 	bool sync_io;
 	u8 dev_kind;                      /* GB_FILE_DEV_* for kernel-builtin devices */
@@ -2435,6 +2445,7 @@ static void gb_file_free_dir_cache(struct gb_file *f)
 struct gb_share {
 	struct hlist_node node;
 	const struct inode *inode; /* held by the open files */
+	struct list_head members;  /* these; gb_file.share_link */
 	u32 files;                 /* all opens */
 	u32 opens;                 /* those that read, write or delete */
 	u32 readers, writers, deleters;
@@ -2531,9 +2542,11 @@ static NTSTATUS gb_share_join(struct gb_file *f, u8 want, u8 mode, bool check)
 			s = fresh;
 			fresh = NULL;
 			s->inode = inode;
+			INIT_LIST_HEAD(&s->members);
 			hash_add(gb_shares, &s->node, (unsigned long)inode);
 		}
 		gb_share_count(s, want, mode, 1);
+		list_add_tail(&f->share_link, &s->members);
 		f->share = s;
 		f->share_access = want;
 		f->share_mode = mode;
@@ -2553,6 +2566,7 @@ static void gb_share_leave(struct gb_file *f, bool doom, struct path *gone)
 		return;
 	mutex_lock(&gb_share_lock);
 	f->share = NULL;
+	list_del(&f->share_link);
 	gb_share_count(s, f->share_access, f->share_mode, -1);
 	if (doom && !s->doomed.dentry && f->entry.dentry) {
 		s->doomed = f->entry;
@@ -2669,8 +2683,13 @@ static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 static void gb_file_delete(PVOID obj)
 {
 	struct gb_file *f = obj;
+	struct gb_old_name *old, *next;
 	struct path gone;
 
+	llist_for_each_entry_safe(old, next, llist_del_all(&f->old_names), node) {
+		kfree(old->text);
+		kfree(old);
+	}
 	if (f->held_device) {
 		gb_ob_dereference(f->held_device);
 		gb_host_release_request(&f->driver_pin);
@@ -3554,6 +3573,18 @@ static char gb_file_drive_letter(const char *nt_path)
 }
 
 /* FILE_OBJECT.FileName, and what FileNameInformation returns: the name on its volume. */
+/* A file can get another name while others read the old one. That one goes with the File object. */
+static void gb_file_retire_name(struct gb_file *f, void *text)
+{
+	struct gb_old_name *old;
+
+	if (!text)
+		return;
+	old = kmalloc(sizeof(*old), GFP_KERNEL | __GFP_NOFAIL);
+	old->text = text;
+	llist_add(&old->node, &f->old_names);
+}
+
 static bool gb_file_set_name(struct gb_file *f, const char *nt_path)
 {
 	char *full = kmalloc(PATH_MAX, GFP_KERNEL), *name = kstrdup(nt_path, GFP_KERNEL);
@@ -3563,8 +3594,8 @@ static bool gb_file_set_name(struct gb_file *f, const char *nt_path)
 
 	if (!full || !name)
 		goto no_memory;
-	kfree(f->nt_name);
-	kfree(f->nt_name_w);
+	gb_file_retire_name(f, f->nt_name);
+	gb_file_retire_name(f, f->nt_name_w);
 	f->nt_name = name;
 	f->nt_name_w = NULL;
 	if (!f->held_device)
@@ -4660,13 +4691,14 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 static ssize_t gb_file_kread_safe(struct file *filp, void *buf, size_t len, loff_t *pos);
 static ssize_t gb_file_kwrite_safe(struct file *filp, const void *buf, size_t len, loff_t *pos);
 
+/* The caller holds gb_share_lock: others who have the file open may be renaming it, too. */
 static void gb_file_update_names(struct gb_file *f, const char *new_linux, const char *new_nt)
 {
 	if (new_linux) {
 		char *nl = kstrdup(new_linux, GFP_KERNEL);
 
 		if (nl) {
-			kfree(f->linux_path);
+			gb_file_retire_name(f, f->linux_path);
 			f->linux_path = nl;
 		}
 	}
@@ -4718,199 +4750,328 @@ static bool gb_file_reopen_overlay_rw(struct gb_file *f)
 			gb_share_join(f, f->share_access, f->share_mode, false);
 	}
 	f->fo.write_access = 1;
+	mutex_lock(&gb_share_lock);
 	gb_file_update_names(f, ov_path, NULL);
+	mutex_unlock(&gb_share_lock);
 	kfree(ov_path);
 	return true;
 }
 
-static NTSTATUS gb_file_rename_buf(struct gb_file *f, bool is_ex, const u8 *buf, u32 len)
+/*
+ * ---- Another name for a file or folder ----
+ *
+ * samples/file_rename has what Windows 11 does, case by case. Nothing is copied: the file stays the same one, with its
+ * attributes, its security and all who have it open.
+ */
+#define GB_RENAME_INFO_BYTES      24U /* FILE_RENAME_INFORMATION; the name begins in front of its end */
+#define GB_RENAME_NAME_AT         20U
+#define GB_RENAME_REPLACE         0x01U
+#define GB_RENAME_POSIX           0x02U
+#define GB_RENAME_IGNORE_READONLY 0x40U
+#define GB_NTFS_NAME_CHARS        255U
+
+struct gb_new_name {
+	char paths[5][PATH_MAX];
+	char *linux_path;           /* the new one */
+	char *image_path;           /* the same place in the image of Windows, or empty */
+	char *nt_path, *folder_path, *scratch;
+	const char *name;           /* the end of linux_path */
+	char there[NAME_MAX + 1];   /* how the one that has the name now is spelled */
+	struct path folder, target; /* target: nothing if the name is free */
+	bool target_in_image;
+};
+
+/* Whether NTFS takes it for the name of a file. A colon would name a stream of the file, which is not possible here. */
+static bool gb_file_name_is_good(const char *name)
 {
-	u32 flags, name_len;
-	WCHAR *wide;
-	bool replace_if_exists;
-	HANDLE root_h;
-	char *dst_nt = NULL, *dst_raw = NULL, *dst_resolved = NULL, *dst_nt_full = NULL;
-	char *dst_ov = NULL, *old_path = NULL;
-	struct path dst_p;
-	bool dst_exists = false;
-	NTSTATUS st = STATUS_SUCCESS;
+	const char *p;
 
-	if (len < 20U)
-		return STATUS_INFO_LENGTH_MISMATCH;
-	if (!f->filp || !f->linux_path || f->is_volume)
-		return GB_STATUS_INVALID_DEV_REQ;
+	if (!name[0] || !strcmp(name, ".") || !strcmp(name, ".."))
+		return false;
+	for (p = name; *p; p++)
+		if ((u8)*p < ' ' || strchr("\"*/:<>?\\|", *p))
+			return false;
+	return gb_name_to_wide(name, strlen(name), NULL, 0) <= GB_NTFS_NAME_CHARS;
+}
 
-	memcpy(&flags, buf + 0, 4);
-	replace_if_exists = is_ex ? ((flags & 1U) != 0) : (buf[0] != 0);
-	memcpy(&root_h, buf + 8, sizeof(root_h));
-	memcpy(&name_len, buf + 16, 4);
-	if (name_len == 0 || (name_len & 1U) != 0 || name_len > U16_MAX || 20U + name_len > len)
-		return STATUS_INVALID_PARAMETER;
+/* The path of the folder that has @path */
+static void gb_file_folder_of(const char *path, char *folder, size_t cap)
+{
+	const char *slash = strrchr(path, '/');
 
-	wide = kvmalloc(name_len, GFP_KERNEL);
-	if (!wide)
-		return STATUS_NO_MEMORY;
-	memcpy(wide, buf + 20U, name_len);
-	st = gb_file_name_alloc(wide, name_len / sizeof(WCHAR), &dst_nt);
-	kvfree(wide);
+	snprintf(folder, cap, "%.*s", slash && slash > path ? (int)(slash - path) : 1, path);
+}
+
+static NTSTATUS gb_file_check_folder(HANDLE root)
+{
+	PVOID obj;
+	NTSTATUS st = gb_ob_reference_by_handle(root, gb_io_file_object_type, &obj, NULL);
+
 	if (!NT_SUCCESS(st))
 		return st;
-	dst_raw = kmalloc(PATH_MAX, GFP_KERNEL);
-	dst_resolved = kmalloc(PATH_MAX, GFP_KERNEL);
-	dst_nt_full = kmalloc(PATH_MAX, GFP_KERNEL);
-	dst_ov = kmalloc(PATH_MAX, GFP_KERNEL);
-	old_path = kstrdup(f->linux_path, GFP_KERNEL);
-	if (!dst_raw || !dst_resolved || !dst_nt_full || !dst_ov || !old_path) {
+	st = ((struct gb_file *)obj)->is_dir ? STATUS_SUCCESS : GB_STATUS_OBJECT_PATH_NOT_FND;
+	gb_ob_dereference(obj);
+	return st;
+}
+
+/* Reads what the program asks for: a name alone, a whole path, or a path in the folder @root. */
+static NTSTATUS gb_rename_read_name(const struct gb_file *f, HANDLE root, const char *name, struct gb_new_name *n)
+{
+	const char *slash;
+	NTSTATUS st;
+	size_t len;
+	char *last;
+
+	if (!root && name[0] != '\\') { /* it stays in its folder */
+		if (!gb_file_name_is_good(name))
+			return STATUS_OBJECT_NAME_INVALID;
+		gb_file_folder_of(f->linux_path, n->scratch, PATH_MAX);
+		snprintf(n->linux_path, PATH_MAX, "%s/%s", n->scratch, name);
+		slash = strrchr(f->nt_name, '\\');
+		snprintf(n->nt_path, PATH_MAX, "%.*s\\%s", slash ? (int)(slash - f->nt_name) : 0, f->nt_name, name);
+	} else {
+		if (root) {
+			if (name[0] == '\\')
+				return STATUS_INVALID_PARAMETER;
+			st = gb_file_check_folder(root);
+			if (!NT_SUCCESS(st))
+				return st;
+		}
+		if (strchr(name, '/'))
+			return STATUS_OBJECT_NAME_INVALID;
+		if (!gb_file_nt_to_linux(root, name, false, false, n->linux_path, PATH_MAX, n->nt_path, PATH_MAX)) {
+			st = gb_file_unmapped_status(root, name);
+			if (st != STATUS_NOT_IMPLEMENTED)
+				return st;
+			return strncasecmp(name, "\\Device\\", 8) && strncasecmp(name, "\\??\\", 4) ? STATUS_OBJECT_NAME_NOT_FOUND :
+												     GB_STATUS_NOT_SAME_DEVICE;
+		}
+	}
+	for (len = strlen(n->nt_path); len > 1 && n->nt_path[len - 1] == '\\'; len--)
+		n->nt_path[len - 1] = 0;
+	for (len = strlen(n->linux_path); len > 1 && n->linux_path[len - 1] == '/'; len--)
+		n->linux_path[len - 1] = 0;
+	/* A name in the path may be spelled as it is on disk by now. The last one gets the spelling that was asked for. */
+	last = strrchr(n->linux_path, '/');
+	slash = strrchr(n->nt_path, '\\');
+	if (!last || !slash || !gb_file_name_is_good(slash + 1))
+		return STATUS_OBJECT_NAME_INVALID;
+	if (strscpy(last + 1, slash + 1, n->linux_path + PATH_MAX - last - 1) < 0)
+		return STATUS_OBJECT_NAME_INVALID;
+	return STATUS_SUCCESS;
+}
+
+/*
+ * Looks up the folder and what has the name now. The image of Windows is not changed: what is new in it is in folders
+ * of our own, which are made as soon as there is something for them.
+ */
+static NTSTATUS gb_rename_look_up(struct gb_new_name *n)
+{
+	if (gb_file_ro_to_overlay(n->linux_path, n->image_path, PATH_MAX))
+		swap(n->linux_path, n->image_path);
+	else if (!gb_file_overlay_to_ro(n->linux_path, n->image_path, PATH_MAX))
+		n->image_path[0] = 0;
+	gb_file_folder_of(n->linux_path, n->scratch, PATH_MAX);
+	if (!gb_file_resolve_ci(n->scratch, n->folder_path, PATH_MAX, false)) {
+		if (!n->image_path[0])
+			return GB_STATUS_OBJECT_PATH_NOT_FND;
+		gb_file_folder_of(n->image_path, n->scratch, PATH_MAX);
+		if (!gb_file_resolve_ci(n->scratch, n->folder_path, PATH_MAX, false) || !gb_file_is_path_dir(n->folder_path))
+			return GB_STATUS_OBJECT_PATH_NOT_FND;
+		gb_file_ensure_parent_dirs(n->linux_path);
+		gb_file_folder_of(n->linux_path, n->scratch, PATH_MAX);
+		if (!gb_file_resolve_ci(n->scratch, n->folder_path, PATH_MAX, false))
+			return GB_STATUS_OBJECT_PATH_NOT_FND;
+	}
+	if (kern_path(n->folder_path, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &n->folder)) {
+		memset(&n->folder, 0, sizeof(n->folder));
+		return GB_STATUS_OBJECT_PATH_NOT_FND;
+	}
+	n->name = strrchr(n->linux_path, '/') + 1;
+	if (gb_dirindex_find(&n->folder, n->name, strlen(n->name), n->there, sizeof(n->there), true) == GB_DIRINDEX_FOUND)
+		snprintf(n->scratch, PATH_MAX, "%s/%s", n->folder_path, n->there);
+	else if (n->image_path[0] && gb_file_resolve_ci(n->image_path, n->scratch, PATH_MAX, false))
+		n->target_in_image = true;
+	else
+		return STATUS_SUCCESS;
+	if (kern_path(n->scratch, 0, &n->target))
+		memset(&n->target, 0, sizeof(n->target));
+	return STATUS_SUCCESS;
+}
+
+/* A folder keeps its name as long as anything in it is open. */
+static bool gb_share_is_used_below(struct dentry *folder)
+{
+	struct gb_share *s;
+	int i;
+
+	lockdep_assert_held(&gb_share_lock);
+	hash_for_each(gb_shares, i, s, node) {
+		struct dentry *open = list_first_entry(&s->members, struct gb_file, share_link)->filp->f_path.dentry;
+
+		if (open != folder && !d_unhashed(open) && is_subdir(open, folder))
+			return true;
+	}
+	return false;
+}
+
+/* Whether the file or folder that has the name may go */
+static NTSTATUS gb_rename_may_replace(const struct gb_file *f, const struct gb_new_name *n, u32 flags)
+{
+	const struct gb_share *s = gb_share_find(d_inode(n->target.dentry));
+	const bool is_dir = d_is_dir(n->target.dentry), posix = flags & GB_RENAME_POSIX;
+	struct gb_file_view view;
+
+	if (!(flags & GB_RENAME_REPLACE))
+		return STATUS_OBJECT_NAME_COLLISION;
+	if (s && s->doomed.dentry)
+		return STATUS_DELETE_PENDING;
+	if (posix && is_dir != f->is_dir)
+		return is_dir ? GB_STATUS_FILE_IS_A_DIRECTORY : GB_STATUS_NOT_A_DIRECTORY;
+	if (is_dir && (!posix || n->target_in_image))
+		return STATUS_ACCESS_DENIED;
+	gb_file_look(&n->target, n->target_in_image, &view);
+	if (!is_dir && (view.attrs & GB_FILE_ATTR_READONLY) && !(flags & GB_RENAME_IGNORE_READONLY))
+		return STATUS_ACCESS_DENIED;
+	if (!s || !s->files)
+		return STATUS_SUCCESS;
+	if (!posix)
+		return STATUS_ACCESS_DENIED;
+	return s->share_delete < s->opens ? STATUS_SHARING_VIOLATION : STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_rename_status(int err)
+{
+	switch (err) {
+	case 0:
+		return STATUS_SUCCESS;
+	case -EXDEV:
+		return GB_STATUS_NOT_SAME_DEVICE;
+	case -EEXIST:
+		return STATUS_OBJECT_NAME_COLLISION;
+	case -ENOENT:
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+	case -ENOTEMPTY:
+		return GB_STATUS_DIRECTORY_NOT_EMPTY;
+	case -ENAMETOOLONG:
+		return STATUS_OBJECT_NAME_INVALID;
+	case -ENOSPC:
+	case -EDQUOT:
+		return GB_STATUS_DISK_FULL;
+	case -ENOMEM:
+		return STATUS_NO_MEMORY;
+	default:
+		return STATUS_ACCESS_DENIED;
+	}
+}
+
+static NTSTATUS gb_rename_now(struct gb_file *f, struct gb_new_name *n, u32 flags)
+{
+	const struct path *from = &f->filp->f_path;
+	const bool same = n->target.dentry == from->dentry;
+	bool replace = n->target.dentry && !same;
+	NTSTATUS st;
+	int err;
+
+	lockdep_assert_held(&gb_share_lock);
+	if ((f->share && f->share->doomed.dentry) || (f->delete_on_close && f->delete_posix))
+		return STATUS_ACCESS_DENIED; /* it goes with its old name */
+	if (f->is_dir) {
+		if (is_subdir(n->folder.dentry, from->dentry))
+			return n->folder.dentry == from->dentry ? STATUS_INVALID_PARAMETER : STATUS_ACCESS_DENIED;
+		if (gb_share_is_used_below(from->dentry))
+			return STATUS_ACCESS_DENIED;
+	}
+	if (same && !strcmp(n->there, n->name))
+		return STATUS_SUCCESS;
+	if (replace) {
+		st = gb_rename_may_replace(f, n, flags);
+		if (!NT_SUCCESS(st))
+			return st;
+		/* Linux does not put a folder in place of a file, and takes two names of one file for the same. */
+		if (!n->target_in_image && !d_is_dir(n->target.dentry) &&
+		    (f->is_dir || d_inode(n->target.dentry) == file_inode(f->filp))) {
+			err = gb_vfs_remove(&n->target);
+			if (err)
+				return gb_rename_status(err);
+			replace = false;
+		}
+	}
+	return gb_rename_status(gb_vfs_rename(from, &n->folder, n->name, replace));
+}
+
+/* Everybody who has the file open sees the new name. */
+static void gb_rename_tell(struct gb_file *f, const struct gb_new_name *n)
+{
+	struct gb_file *other;
+
+	lockdep_assert_held(&gb_share_lock);
+	if (!f->share) {
+		gb_file_update_names(f, n->scratch, n->nt_path);
+		return;
+	}
+	list_for_each_entry(other, &f->share->members, share_link)
+		gb_file_update_names(other, n->scratch, n->nt_path);
+}
+
+static NTSTATUS gb_file_rename_buf(struct gb_file *f, ACCESS_MASK granted, bool is_ex, const u8 *buf, u32 len)
+{
+	struct gb_new_name *n = NULL;
+	char *name = NULL;
+	u32 flags, bytes;
+	HANDLE root;
+	NTSTATUS st;
+
+	if (len < GB_RENAME_INFO_BYTES)
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (!(granted & GB_ACCESS_DELETES))
+		return STATUS_ACCESS_DENIED;
+	if (!f->filp || !f->linux_path || !f->nt_name || f->is_volume)
+		return GB_STATUS_INVALID_DEV_REQ;
+	memcpy(&flags, buf, sizeof(flags));
+	if (!is_ex)
+		flags = buf[0] ? GB_RENAME_REPLACE : 0;
+	memcpy(&root, buf + 8, sizeof(root));
+	memcpy(&bytes, buf + 16, sizeof(bytes));
+	if (!bytes || bytes % sizeof(WCHAR) || bytes > len - GB_RENAME_NAME_AT)
+		return STATUS_INVALID_PARAMETER;
+	st = gb_file_name_alloc((const WCHAR *)(buf + GB_RENAME_NAME_AT), bytes / sizeof(WCHAR), &name);
+	if (!NT_SUCCESS(st))
+		return st;
+	n = kvzalloc(sizeof(*n), GFP_KERNEL);
+	if (!n) {
 		st = STATUS_NO_MEMORY;
 		goto out;
 	}
-
-	if (root_h != NULL) {
-		if (!gb_file_nt_to_linux(root_h, dst_nt, true, true, dst_raw, PATH_MAX,
-					 dst_nt_full, PATH_MAX)) {
-			st = STATUS_OBJECT_NAME_INVALID;
-			goto out;
-		}
-	} else if (dst_nt[0] == '\\' || dst_nt[0] == '/') {
-		if (!gb_file_nt_to_linux(NULL, dst_nt, true, true, dst_raw, PATH_MAX,
-					 dst_nt_full, PATH_MAX)) {
-			st = STATUS_OBJECT_NAME_INVALID;
-			goto out;
-		}
-	} else {
-		/* Simple rename within the same parent directory. */
-		char *slash = strrchr(old_path, '/');
-
-		if (slash && slash > old_path) {
-			snprintf(dst_raw, PATH_MAX, "%.*s/%s",
-				 (int)(slash - old_path), old_path, dst_nt);
-		} else {
-			snprintf(dst_raw, PATH_MAX, "/%s", dst_nt);
-		}
-		if (f->nt_name) {
-			const char *bslash = strrchr(f->nt_name, '\\');
-
-			if (bslash && bslash > f->nt_name)
-				snprintf(dst_nt_full, PATH_MAX, "%.*s\\%s",
-					 (int)(bslash - f->nt_name), f->nt_name, dst_nt);
-			else
-				strscpy(dst_nt_full, dst_nt, PATH_MAX);
-		} else {
-			strscpy(dst_nt_full, dst_nt, PATH_MAX);
-		}
-	}
-
-	/* Ensure destination is on the writable RAM overlay if mapped to the RO tree. */
-	if (gb_file_ro_to_overlay(dst_raw, dst_ov, PATH_MAX))
-		strscpy(dst_raw, dst_ov, PATH_MAX);
-	gb_file_ensure_parent_dirs(dst_raw);
-
-	if (!gb_file_resolve_ci(dst_raw, dst_resolved, PATH_MAX, true)) {
-		st = GB_STATUS_OBJECT_PATH_NOT_FND;
+	n->linux_path = n->paths[0];
+	n->image_path = n->paths[1];
+	n->nt_path = n->paths[2];
+	n->folder_path = n->paths[3];
+	n->scratch = n->paths[4];
+	st = gb_rename_read_name(f, root, name, n);
+	if (NT_SUCCESS(st))
+		st = gb_rename_look_up(n);
+	if (!NT_SUCCESS(st))
+		goto out;
+	/* A file of the image is copied, and the copy gets the name. That it is gone cannot be told. */
+	if (gb_file_in_image(f->linux_path) && !gb_file_reopen_overlay_rw(f)) {
+		st = STATUS_ACCESS_DENIED;
 		goto out;
 	}
-
-	if (strcmp(old_path, dst_resolved) == 0) {
-		gb_file_update_names(f, dst_resolved, dst_nt_full);
-		st = STATUS_SUCCESS;
-		goto out;
+	mutex_lock(&gb_share_lock);
+	st = gb_rename_now(f, n, flags);
+	if (NT_SUCCESS(st)) {
+		snprintf(n->scratch, PATH_MAX, "%s/%s", n->folder_path, n->name);
+		gb_rename_tell(f, n);
 	}
-
-	if (kern_path(dst_resolved, LOOKUP_FOLLOW, &dst_p) == 0) {
-		dst_exists = true;
-		path_put(&dst_p);
-	}
-	if (dst_exists && !replace_if_exists) {
-		st = STATUS_OBJECT_NAME_COLLISION;
-		goto out;
-	}
-
-	if (f->is_dir) {
-		if (gb_vfs_mkdir_p(dst_resolved) != 0) {
-			st = STATUS_ACCESS_DENIED;
-			goto out;
-		}
-		{
-			struct file *new_dir = filp_open(dst_resolved, O_RDONLY | O_DIRECTORY, 0);
-
-			if (IS_ERR(new_dir)) {
-				st = STATUS_ACCESS_DENIED;
-				goto out;
-			}
-			filp_close(f->filp, NULL);
-			f->filp = new_dir;
-		}
-		(void)gb_vfs_unlink_or_rmdir(old_path);
-		gb_file_update_names(f, dst_resolved, dst_nt_full);
-		st = STATUS_SUCCESS;
-		goto out;
-	}
-
-	/* Regular file rename via fresh inode copy + unlink (portable across Linux 6.x/7.x & COW). */
-	{
-		struct file *dst_filp;
-		u8 *kbuf;
-		size_t chunk_sz = SZ_64K;
-		loff_t rpos = 0, wpos = 0, saved_pos = f->filp->f_pos;
-		ssize_t nr;
-		int copy_err = 0;
-
-		if (dst_exists)
-			(void)gb_vfs_unlink_or_rmdir(dst_resolved);
-
-		dst_filp = filp_open(dst_resolved, O_RDWR | O_CREAT | O_EXCL, 0644);
-		if (IS_ERR(dst_filp) && PTR_ERR(dst_filp) == -EEXIST && replace_if_exists)
-			dst_filp = filp_open(dst_resolved, O_RDWR | O_CREAT | O_TRUNC, 0644);
-		if (IS_ERR(dst_filp)) {
-			long err = PTR_ERR(dst_filp);
-
-			st = (err == -EEXIST) ? STATUS_OBJECT_NAME_COLLISION : STATUS_ACCESS_DENIED;
-			goto out;
-		}
-		kbuf = kmalloc(chunk_sz, GFP_KERNEL);
-		if (!kbuf) {
-			chunk_sz = PAGE_SIZE;
-			kbuf = kmalloc(chunk_sz, GFP_KERNEL);
-		}
-		if (!kbuf) {
-			filp_close(dst_filp, NULL);
-			(void)gb_vfs_unlink_or_rmdir(dst_resolved);
-			st = STATUS_NO_MEMORY;
-			goto out;
-		}
-		while ((nr = gb_file_kread_safe(f->filp, kbuf, chunk_sz, &rpos)) > 0) {
-			ssize_t nw = gb_file_kwrite_safe(dst_filp, kbuf, (size_t)nr, &wpos);
-
-			if (nw != nr) {
-				copy_err = -EIO;
-				break;
-			}
-		}
-		if (nr < 0)
-			copy_err = (int)nr;
-		kfree(kbuf);
-		if (copy_err != 0) {
-			filp_close(dst_filp, NULL);
-			(void)gb_vfs_unlink_or_rmdir(dst_resolved);
-			st = STATUS_ACCESS_DENIED;
-			goto out;
-		}
-		dst_filp->f_pos = saved_pos;
-		filp_close(f->filp, NULL);
-		f->filp = dst_filp;
-		f->fo.write_access = 1;
-		(void)gb_vfs_unlink_or_rmdir(old_path);
-		gb_file_update_names(f, dst_resolved, dst_nt_full);
-		st = STATUS_SUCCESS;
-	}
-
+	mutex_unlock(&gb_share_lock);
 out:
-	kfree(dst_nt);
-	kfree(dst_raw);
-	kfree(dst_resolved);
-	kfree(dst_nt_full);
-	kfree(dst_ov);
-	kfree(old_path);
+	if (n && n->target.dentry)
+		path_put(&n->target);
+	if (n && n->folder.dentry)
+		path_put(&n->folder);
+	kvfree(n);
+	kfree(name);
 	return st;
 }
 
@@ -4941,9 +5102,9 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, ACCESS_MASK granted, u32
 		return gb_file_set_basic(f, granted, &bi);
 	}
 	case 10: /* FileRenameInformation */
-		return gb_file_rename_buf(f, false, buf, len);
+		return gb_file_rename_buf(f, granted, false, buf, len);
 	case 65: /* FileRenameInformationEx */
-		return gb_file_rename_buf(f, true, buf, len);
+		return gb_file_rename_buf(f, granted, true, buf, len);
 	case 13: /* FileDispositionInformation */
 		if (len < 1)
 			return STATUS_INFO_LENGTH_MISMATCH;
@@ -5651,6 +5812,47 @@ struct gb_extended_create {
 	u32 ea_length, pad;
 };
 
+#define GB_EA_HEAD_BYTES 8U /* FILE_FULL_EA_INFORMATION up to its name */
+#define GB_EA_MOST_BYTES SZ_64K
+
+/* The list of extended attributes has to be one, whether or not they are of use: name, zero, value, all in one line. */
+static NTSTATUS gb_file_check_ea(u64 user, u32 length)
+{
+	NTSTATUS st = GB_STATUS_EA_LIST_INCONSISTENT;
+	u32 at = 0, next, bytes;
+	u16 value;
+	u8 *list;
+
+	if (!user || !length)
+		return STATUS_SUCCESS;
+	if (user % sizeof(u32))
+		return STATUS_DATATYPE_MISALIGNMENT;
+	if (length > GB_EA_MOST_BYTES)
+		return GB_STATUS_EA_LIST_INCONSISTENT;
+	list = vmemdup_user(u64_to_user_ptr(user), length);
+	if (IS_ERR(list))
+		return PTR_ERR(list) == -ENOMEM ? STATUS_NO_MEMORY : STATUS_ACCESS_VIOLATION;
+	do {
+		const u8 *entry = list + at;
+		const u32 left = length - at;
+
+		if (left < GB_EA_HEAD_BYTES)
+			break;
+		memcpy(&next, entry, sizeof(next));
+		memcpy(&value, entry + 6, sizeof(value));
+		bytes = GB_EA_HEAD_BYTES + entry[5] + 1 + value;
+		if (bytes > left || entry[GB_EA_HEAD_BYTES + entry[5]])
+			break;
+		if (!next)
+			st = STATUS_SUCCESS;
+		else if (next != round_up(bytes, sizeof(u32)) || next > left)
+			break;
+		at += next;
+	} while (next);
+	kvfree(list);
+	return st;
+}
+
 static bool gb_file_arguments_valid(u32 rights, u32 attrs, u32 share, u32 disposition, u32 options)
 {
 	const u32 synchronous = options & (GB_FILE_SYNCHRONOUS_IO_ALERT | GB_FILE_SYNCHRONOUS_IO_NONALT);
@@ -5703,6 +5905,9 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 	if (!out_h_ptr || !gb_file_arguments_valid(desired, is_create ? (u32)a[5] : 0, (u32)a[is_create ? 6 : 4], create_disp,
 						    create_opts))
 		return STATUS_INVALID_PARAMETER;
+	st = gb_file_check_ea(ea, ea_length);
+	if (!NT_SUCCESS(st))
+		return st;
 	/* The name would be a number: files are not found by that. */
 	if (create_opts & GB_FILE_OPEN_BY_FILE_ID)
 		return STATUS_NOT_SUPPORTED;
@@ -5855,6 +6060,35 @@ static ssize_t gb_file_move_user(struct file *filp, u64 user, u32 len, loff_t *p
 #define GB_READ_ACCESS  1U
 #define GB_WRITE_ACCESS 2U
 
+#define GB_AT_THE_END      (-1LL) /* FILE_WRITE_TO_END_OF_FILE */
+#define GB_AT_THE_POSITION (-2LL) /* FILE_USE_FILE_POINTER_POSITION */
+
+/* A handle that may only add to the file does that, whatever position it is told. */
+static bool gb_file_only_appends(ACCESS_MASK granted)
+{
+	return (granted & (GB_FILE_WRITE_DATA | GB_FILE_RIGHT_APPEND)) == GB_FILE_RIGHT_APPEND;
+}
+
+/*
+ * Whether the handle may read or write, and the program says where (samples/file_positions): a handle that does not
+ * wait has no position of its own.
+ */
+static NTSTATUS gb_file_check_position(const struct gb_file *f, ACCESS_MASK granted, bool has_position, s64 position,
+				       bool write)
+{
+	bool good;
+
+	if (!(granted & (write ? GB_FILE_WRITE_DATA | GB_FILE_RIGHT_APPEND : GB_READ_ACCESS)))
+		return STATUS_ACCESS_DENIED;
+	if (!has_position)
+		good = f->sync_io || f->pipe;
+	else if (write && gb_file_only_appends(granted))
+		good = true;
+	else
+		good = position >= 0 || (position == GB_AT_THE_END && write) || (position == GB_AT_THE_POSITION && f->sync_io);
+	return good ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
 /* The null device: nothing to read, room for everything (samples/null_device). Takes over the reference. */
 static NTSTATUS gb_null_move(struct gb_file *f, ACCESS_MASK granted, const u64 *a, bool write)
 {
@@ -5863,10 +6097,9 @@ static NTSTATUS gb_null_move(struct gb_file *f, ACCESS_MASK granted, const u64 *
 
 	if (!(granted & (write ? GB_WRITE_ACCESS : GB_READ_ACCESS))) {
 		st = STATUS_ACCESS_DENIED;
-	} else if (!f->sync_io && !a[7]) {
-		st = STATUS_INVALID_PARAMETER;
 	} else {
-		gb_file_write_iosb_user(a[4], st, moved);
+		if (f->sync_io || (u32)st < GB_FILE_FIRST_ERROR)
+			gb_file_write_iosb_user(a[4], st, moved);
 		gb_file_complete_io(f, (HANDLE)(uintptr_t)a[1], a[2], a[3], a[4], st, moved);
 	}
 	gb_ob_dereference(f);
@@ -5908,6 +6141,11 @@ NTSTATUS gb_svc_NtReadFile(const u64 *a)
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
+	st = gb_file_check_position(f, granted, has_off, req_off, false);
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(obj);
+		return st;
+	}
 	if (f->pipe)
 		return gb_pipe_file_read(f, granted, a);
 	if (f->afd)
@@ -5994,6 +6232,11 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
+	st = gb_file_check_position(f, granted, has_off, req_off, true);
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(obj);
+		return st;
+	}
 	if (f->pipe)
 		return gb_pipe_file_write(f, granted, a);
 	if (f->afd)
@@ -6023,7 +6266,7 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 	}
 
 	mutex_lock(&f->io_lock);
-	if (has_off && req_off == -1LL)
+	if (gb_file_only_appends(granted) || (has_off && req_off == GB_AT_THE_END))
 		pos = i_size_read(file_inode(f->filp));
 	else if (has_off && req_off >= 0)
 		pos = (loff_t)req_off;

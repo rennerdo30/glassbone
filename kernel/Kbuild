@@ -24,6 +24,7 @@ glassbone-y += nt_package.o
 glassbone-y += nt_se_attr.o
 glassbone-y += nt_cmnotify.o
 glassbone-y += nt_dirindex.o
+glassbone-y += nt_rename.o
 glassbone-y += nt_audio.o
 glassbone-y += nt_condrv.o
 glassbone-y += nt_thread.o

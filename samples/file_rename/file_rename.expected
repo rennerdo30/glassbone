@@ -1,0 +1,346 @@
+file to a new name, plain: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+file to a new name, replace: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+file to a new name, ex: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+file to a new name, ex replace: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+file to a new name, ex posix: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+file to a new name, ex posix replace: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+file to a new name, ex replace read-only: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+file to a new name, ex posix replace read-only: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+file into a folder, plain: 00000000: b=B d{ e{ new=A y=Y } x=X } f{ g=G } o{ }
+file into a folder, replace: 00000000: b=B d{ e{ new=A y=Y } x=X } f{ g=G } o{ }
+file into a folder, ex: 00000000: b=B d{ e{ new=A y=Y } x=X } f{ g=G } o{ }
+file into a folder, ex replace: 00000000: b=B d{ e{ new=A y=Y } x=X } f{ g=G } o{ }
+file into a folder, ex posix: 00000000: b=B d{ e{ new=A y=Y } x=X } f{ g=G } o{ }
+file into a folder, ex posix replace: 00000000: b=B d{ e{ new=A y=Y } x=X } f{ g=G } o{ }
+file into a folder, ex replace read-only: 00000000: b=B d{ e{ new=A y=Y } x=X } f{ g=G } o{ }
+file into a folder, ex posix replace read-only: 00000000: b=B d{ e{ new=A y=Y } x=X } f{ g=G } o{ }
+file to one that is there, plain: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one that is there, replace: 00000000: b=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one that is there, ex: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one that is there, ex replace: 00000000: b=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one that is there, ex posix: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one that is there, ex posix replace: 00000000: b=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one that is there, ex replace read-only: 00000000: b=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one that is there, ex posix replace read-only: 00000000: b=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an open one, plain: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an open one, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an open one, ex: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an open one, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an open one, ex posix: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an open one, ex posix replace: 00000000: b=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an open one, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an open one, ex posix replace read-only: 00000000: b=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an open one that nobody may delete, plain: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an open one that nobody may delete, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an open one that nobody may delete, ex: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an open one that nobody may delete, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an open one that nobody may delete, ex posix: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an open one that nobody may delete, ex posix replace: c0000043: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an open one that nobody may delete, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an open one that nobody may delete, ex posix replace read-only: c0000043: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one opened for its attributes, plain: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one opened for its attributes, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one opened for its attributes, ex: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one opened for its attributes, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one opened for its attributes, ex posix: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one opened for its attributes, ex posix replace: 00000000: b=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one opened for its attributes, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one opened for its attributes, ex posix replace read-only: 00000000: b=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+open file to a new name, plain: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+open file to a new name, replace: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+open file to a new name, ex: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+open file to a new name, ex replace: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+open file to a new name, ex posix: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+open file to a new name, ex posix replace: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+open file to a new name, ex replace read-only: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+open file to a new name, ex posix replace read-only: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+file to an empty folder, plain: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an empty folder, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an empty folder, ex: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an empty folder, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an empty folder, ex posix: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an empty folder, ex posix replace: c00000ba: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an empty folder, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to an empty folder, ex posix replace read-only: c00000ba: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to a full folder, plain: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to a full folder, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to a full folder, ex: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to a full folder, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to a full folder, ex posix: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to a full folder, ex posix replace: c00000ba: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to a full folder, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to a full folder, ex posix replace read-only: c00000ba: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to a new name, plain: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder to a new name, replace: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder to a new name, ex: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder to a new name, ex replace: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder to a new name, ex posix: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder to a new name, ex posix replace: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder to a new name, ex replace read-only: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder to a new name, ex posix replace read-only: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder into a folder, plain: 00000000: a=A b=B f{ g=G new{ e{ y=Y } x=X } } o{ }
+folder into a folder, replace: 00000000: a=A b=B f{ g=G new{ e{ y=Y } x=X } } o{ }
+folder into a folder, ex: 00000000: a=A b=B f{ g=G new{ e{ y=Y } x=X } } o{ }
+folder into a folder, ex replace: 00000000: a=A b=B f{ g=G new{ e{ y=Y } x=X } } o{ }
+folder into a folder, ex posix: 00000000: a=A b=B f{ g=G new{ e{ y=Y } x=X } } o{ }
+folder into a folder, ex posix replace: 00000000: a=A b=B f{ g=G new{ e{ y=Y } x=X } } o{ }
+folder into a folder, ex replace read-only: 00000000: a=A b=B f{ g=G new{ e{ y=Y } x=X } } o{ }
+folder into a folder, ex posix replace read-only: 00000000: a=A b=B f{ g=G new{ e{ y=Y } x=X } } o{ }
+folder to an empty one, plain: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to an empty one, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to an empty one, ex: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to an empty one, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to an empty one, ex posix: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to an empty one, ex posix replace: 00000000: a=A b=B f{ g=G } o{ e{ y=Y } x=X }
+folder to an empty one, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to an empty one, ex posix replace read-only: 00000000: a=A b=B f{ g=G } o{ e{ y=Y } x=X }
+folder to a full one, plain: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to a full one, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to a full one, ex: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to a full one, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to a full one, ex posix: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to a full one, ex posix replace: c0000101: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to a full one, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to a full one, ex posix replace read-only: c0000101: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to a file, plain: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to a file, replace: 00000000: a=A b{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to a file, ex: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to a file, ex replace: 00000000: a=A b{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to a file, ex posix: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to a file, ex posix replace: c0000103: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to a file, ex replace read-only: 00000000: a=A b{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to a file, ex posix replace read-only: c0000103: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file, plain: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file, ex: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file, ex posix: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file, ex posix replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file, ex posix replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file that nobody may delete, plain: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file that nobody may delete, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file that nobody may delete, ex: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file that nobody may delete, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file that nobody may delete, ex posix: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file that nobody may delete, ex posix replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file that nobody may delete, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file that nobody may delete, ex posix replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with a file opened for its attributes, plain: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with a file opened for its attributes, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with a file opened for its attributes, ex: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with a file opened for its attributes, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with a file opened for its attributes, ex posix: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with a file opened for its attributes, ex posix replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with a file opened for its attributes, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with a file opened for its attributes, ex posix replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file further in, plain: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file further in, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file further in, ex: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file further in, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file further in, ex posix: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file further in, ex posix replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file further in, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file further in, ex posix replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open folder, plain: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open folder, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open folder, ex: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open folder, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open folder, ex posix: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open folder, ex posix replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open folder, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open folder, ex posix replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file to one that is there, plain: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file to one that is there, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file to one that is there, ex: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file to one that is there, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file to one that is there, ex posix: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file to one that is there, ex posix replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file to one that is there, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file to one that is there, ex posix replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder that is open, plain: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder that is open, replace: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder that is open, ex: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder that is open, ex replace: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder that is open, ex posix: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder that is open, ex posix replace: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder that is open, ex replace read-only: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder that is open, ex posix replace read-only: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder to an empty one that is open, plain: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to an empty one that is open, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to an empty one that is open, ex: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to an empty one that is open, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to an empty one that is open, ex posix: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to an empty one that is open, ex posix replace: 00000000: a=A b=B f{ g=G } o{ e{ y=Y } x=X }
+folder to an empty one that is open, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to an empty one that is open, ex posix replace read-only: 00000000: a=A b=B f{ g=G } o{ e{ y=Y } x=X }
+folder into itself, plain: c000000d: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder into itself, replace: c000000d: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder into itself, ex: c000000d: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder into itself, ex replace: c000000d: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder into itself, ex posix: c000000d: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder into itself, ex posix replace: c000000d: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder into itself, ex replace read-only: c000000d: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder into itself, ex posix replace read-only: c000000d: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder into its folder, plain: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder into its folder, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder into its folder, ex: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder into its folder, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder into its folder, ex posix: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder into its folder, ex posix replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder into its folder, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder into its folder, ex posix replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file in other letters, plain: 00000000: A=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file in other letters, replace: 00000000: A=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file in other letters, ex: 00000000: A=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file in other letters, ex replace: 00000000: A=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file in other letters, ex posix: 00000000: A=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file in other letters, ex posix replace: 00000000: A=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file in other letters, ex replace read-only: 00000000: A=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file in other letters, ex posix replace read-only: 00000000: A=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder in other letters, plain: 00000000: a=A b=B D{ e{ y=Y } x=X } f{ g=G } o{ }
+folder in other letters, replace: 00000000: a=A b=B D{ e{ y=Y } x=X } f{ g=G } o{ }
+folder in other letters, ex: 00000000: a=A b=B D{ e{ y=Y } x=X } f{ g=G } o{ }
+folder in other letters, ex replace: 00000000: a=A b=B D{ e{ y=Y } x=X } f{ g=G } o{ }
+folder in other letters, ex posix: 00000000: a=A b=B D{ e{ y=Y } x=X } f{ g=G } o{ }
+folder in other letters, ex posix replace: 00000000: a=A b=B D{ e{ y=Y } x=X } f{ g=G } o{ }
+folder in other letters, ex replace read-only: 00000000: a=A b=B D{ e{ y=Y } x=X } f{ g=G } o{ }
+folder in other letters, ex posix replace read-only: 00000000: a=A b=B D{ e{ y=Y } x=X } f{ g=G } o{ }
+file to itself, plain: 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to itself, replace: 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to itself, ex: 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to itself, ex replace: 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to itself, ex posix: 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to itself, ex posix replace: 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to itself, ex replace read-only: 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to itself, ex posix replace read-only: 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to itself, plain: 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to itself, replace: 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to itself, ex: 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to itself, ex replace: 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to itself, ex posix: 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to itself, ex posix replace: 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to itself, ex replace read-only: 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder to itself, ex posix replace read-only: 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file to itself, plain: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file to itself, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file to itself, ex: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file to itself, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file to itself, ex posix: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file to itself, ex posix replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file to itself, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file to itself, ex posix replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file in other letters, plain: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file in other letters, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file in other letters, ex: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file in other letters, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file in other letters, ex posix: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file in other letters, ex posix replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file in other letters, ex replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+folder with an open file in other letters, ex posix replace read-only: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to nowhere, plain: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to nowhere, replace: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to nowhere, ex: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to nowhere, ex replace: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to nowhere, ex posix: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to nowhere, ex posix replace: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to nowhere, ex replace read-only: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to nowhere, ex posix replace read-only: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file into a file, plain: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file into a file, replace: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file into a file, ex: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file into a file, ex replace: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file into a file, ex posix: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file into a file, ex posix replace: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file into a file, ex replace read-only: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file into a file, ex posix replace read-only: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to a name with a stroke at the end, plain: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+file to a name with a stroke at the end, replace: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+file to a name with a stroke at the end, ex: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+file to a name with a stroke at the end, ex replace: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+file to a name with a stroke at the end, ex posix: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+file to a name with a stroke at the end, ex posix replace: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+file to a name with a stroke at the end, ex replace read-only: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+file to a name with a stroke at the end, ex posix replace read-only: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+folder to a name with a stroke at the end, plain: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder to a name with a stroke at the end, replace: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder to a name with a stroke at the end, ex: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder to a name with a stroke at the end, ex replace: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder to a name with a stroke at the end, ex posix: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder to a name with a stroke at the end, ex posix replace: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder to a name with a stroke at the end, ex replace read-only: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+folder to a name with a stroke at the end, ex posix replace read-only: 00000000: a=A b=B f{ g=G } new{ e{ y=Y } x=X } o{ }
+file to a read-only one, plain: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one that is about to be deleted, plain: c0000035: a=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to a read-only one, replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one that is about to be deleted, replace: c0000056: a=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to a read-only one, ex: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one that is about to be deleted, ex: c0000035: a=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to a read-only one, ex replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one that is about to be deleted, ex replace: c0000056: a=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to a read-only one, ex posix: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one that is about to be deleted, ex posix: c0000035: a=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to a read-only one, ex posix replace: c0000022: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one that is about to be deleted, ex posix replace: c0000056: a=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to a read-only one, ex replace read-only: 00000000: b=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one that is about to be deleted, ex replace read-only: c0000056: a=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to a read-only one, ex posix replace read-only: 00000000: b=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+file to one that is about to be deleted, ex posix replace read-only: c0000056: a=A d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name 'new': 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new=A o{ }
+the name 'a*b': c0000033: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name 'a?b': c0000033: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name 'a<b': c0000033: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name 'a|b': c0000033: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name 'a"b': c0000033: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name 'a:b': c0000033: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name 'a/b': c0000033: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name 'd\new': c0000033: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name 'new ': 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new =A o{ }
+the name 'new.': 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } new.=A o{ }
+the name '.new': 00000000: .new=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name '.': c0000033: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name '..': c0000033: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name ' ': 00000000:  =A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name '(1)': c0000033: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name 'b': c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name 'a': 00000000: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name 'A': 00000000: A=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name '\new': c0000034: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+the name 'new\': c0000033: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+a name of 254 letters: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } (long)=A o{ }
+a name of 255 letters: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } (long)=A o{ }
+a name of 256 letters: c0000033: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+a name of 257 letters: c0000033: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+'new' in the folder d: 00000000: b=B d{ e{ y=Y } new=A x=X } f{ g=G } o{ }
+'e\new' in the folder d: 00000000: b=B d{ e{ new=A y=Y } x=X } f{ g=G } o{ }
+'\new' in the folder d: c000000d: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+'' in the folder d: c000000d: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+'x' in the folder d: c0000035: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+'none\new' in the folder d: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+in a file: c000003a: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+two letters in 0 bytes: c0000004: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+two letters in 8 bytes: c0000004: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+two letters in 16 bytes: c0000004: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+two letters in 20 bytes: c0000004: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+two letters in 22 bytes: c0000004: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+two letters in 23 bytes: c0000004: a=A b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+two letters in 24 bytes: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } ne=A o{ }
+two letters in 25 bytes: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } ne=A o{ }
+no letters c000000d, two and a half c000000d, more than there are c000000d
+without the right to delete c0000022
+a moved 00000000: attributes 2 and 2, times of creation same, of writing same, id same
+it is called \f\new
+by others \f\new
+others write 00000000
+moved again 00000000, now \again
+for others \again
+afterwards: again=Z b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+d moved 00000000: attributes 10 and 10, times of creation same, of writing same, id same
+it is called \f\new
+by others \f\new
+moved again 00000000, now \again
+for others \again
+afterwards: a=A again{ e{ y=Y } x=X } b=B f{ g=G } o{ }
+renamed when it is about to be deleted: c0000022: b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+deleted under its new name: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
+opened to be deleted at the end: 00000000: b=B d{ e{ y=Y } x=X } f{ g=G } o{ }
