@@ -16,5 +16,6 @@ NTSTATUS gb_zw_query_security_object(HANDLE handle, ULONG sec_info, PVOID sd, UL
 NTSTATUS gb_zw_set_handle_flags(HANDLE handle, PVOID flags);
 NTSTATUS gb_zw_query_firmware_variable(PUNICODE_STRING name, GUID *vendor, PVOID value, PULONG len, PULONG attributes);
 NTSTATUS gb_zw_set_firmware_variable(PUNICODE_STRING name, GUID *vendor, PVOID value, ULONG len, ULONG attributes);
+NTSTATUS gb_zw_query_license_value(PUNICODE_STRING name, PULONG type, PVOID value, ULONG len, PULONG needed);
 
 #endif

@@ -138,10 +138,59 @@ u32 gb_kuser_read_u32(u32 offset)
 	return READ_ONCE(*(u32 *)(gb_kuser_data_page + offset));
 }
 
+/* Fields of 1, 2, 4 or 8 bytes, each in one go */
+void gb_kuser_read(u32 offset, void *to, u32 bytes)
+{
+	const u8 *from = gb_kuser_data_page + offset;
+
+	if (!gb_kuser_data_page || offset + bytes > PAGE_SIZE) {
+		memset(to, 0, bytes);
+		return;
+	}
+	switch (bytes) {
+	case 1:
+		*(u8 *)to = READ_ONCE(*from);
+		break;
+	case 2:
+		*(u16 *)to = READ_ONCE(*(const u16 *)from);
+		break;
+	case 4:
+		*(u32 *)to = READ_ONCE(*(const u32 *)from);
+		break;
+	default:
+		*(u64 *)to = READ_ONCE(*(const u64 *)from);
+		break;
+	}
+}
+
+void gb_kuser_write(u32 offset, const void *from, u32 bytes)
+{
+	u8 *to = gb_kuser_data_page + offset;
+
+	if (!gb_kuser_data_page || offset + bytes > PAGE_SIZE)
+		return;
+	switch (bytes) {
+	case 1:
+		WRITE_ONCE(*to, *(const u8 *)from);
+		break;
+	case 2:
+		WRITE_ONCE(*(u16 *)to, *(const u16 *)from);
+		break;
+	case 4:
+		WRITE_ONCE(*(u32 *)to, *(const u32 *)from);
+		break;
+	default:
+		WRITE_ONCE(*(u64 *)to, *(const u64 *)from);
+		break;
+	}
+}
+
 #define GB_KUSER_SHARED_VA        0xFFFFF78000000000ULL
 #define GB_KUSER_PML4_IDX         ((GB_KUSER_SHARED_VA >> 39) & 0x1FFULL) /* 495 */
 #define GB_KUSER_PML5_IDX         ((GB_KUSER_SHARED_VA >> 48) & 0x1FFULL) /* 511 */
 #define GB_NT_EPOCH_100NS         116444736000000000ULL
+#define GB_KUSD_TIME_ZONE_BIAS    0x020U
+#define GB_KUSD_TIME_ZONE_ID      0x240U
 
 typedef unsigned long (*gb_kallsyms_lookup_fn)(const char *name);
 typedef void (*gb_flush_tlb_all_fn)(void);
@@ -392,6 +441,14 @@ NTSTATUS gb_host_ensure_win32k_session(u32 session_id)
 		gb_w32_mark_session_inited(session_id, false);
 	mutex_unlock(&gb_w32_sess_init_lock);
 	return st;
+}
+
+void gb_kuser_set_time_zone(s64 bias, u32 id)
+{
+	if (!gb_kuser_data_page)
+		return;
+	gb_kuser_write_ksystem_time(gb_kuser_data_page, GB_KUSD_TIME_ZONE_BIAS, (u64)bias);
+	WRITE_ONCE(*(u32 *)(gb_kuser_data_page + GB_KUSD_TIME_ZONE_ID), id);
 }
 
 void gb_kuser_set_active_console_id(u32 session_id)
@@ -1864,6 +1921,38 @@ out_unlock:
 	return found;
 }
 
+/* A key below the service of @driver, which @below names from its backslash on */
+NTSTATUS gb_host_open_driver_key(PVOID driver, const WCHAR *below, PHANDLE key)
+{
+	struct gb_loaded_driver *drv;
+	unsigned long flags;
+	WCHAR *path = kmalloc_array(GLASSBONE_MAX_WIN_PATH, sizeof(*path), GFP_KERNEL);
+	size_t chars = 0, more = 0;
+	NTSTATUS st;
+
+	if (!path)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	while (below[more])
+		more++;
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	list_for_each_entry(drv, &gb_drivers, list) {
+		if ((PVOID)drv->drv_obj == driver && drv->reg_path.Buffer &&
+		    drv->reg_path.Length / sizeof(WCHAR) + more <= GLASSBONE_MAX_WIN_PATH) {
+			chars = drv->reg_path.Length / sizeof(WCHAR);
+			memcpy(path, drv->reg_path.Buffer, chars * sizeof(*path));
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	st = STATUS_INVALID_PARAMETER;
+	if (chars) {
+		memcpy(path + chars, below, more * sizeof(*path));
+		st = gb_cm_open_key(NULL, path, chars + more, GB_OBJ_KERNEL_HANDLE, key);
+	}
+	kfree(path);
+	return st;
+}
+
 static void gb_image_base_name(const char *module, char *out, size_t out_sz);
 
 #define GB_SERVICE_FILE_SYSTEM   2U /* SERVICE_FILE_SYSTEM_DRIVER */
@@ -2133,6 +2222,22 @@ struct gb_module_ex {
 	ULONG checksum, time;
 	PVOID default_base;
 };
+
+/* Takes the addresses out of a list of one of the two kinds */
+void gb_host_hide_modules(void *list, bool extended)
+{
+	PRTL_PROCESS_MODULES plain = list;
+	struct gb_module_ex *m = list;
+	ULONG i;
+
+	if (!extended) {
+		for (i = 0; i < plain->NumberOfModules; i++)
+			plain->Modules[i].MappedBase = plain->Modules[i].ImageBase = NULL;
+		return;
+	}
+	for (; m->next; m = (struct gb_module_ex *)((u8 *)m + m->next))
+		m->module.MappedBase = m->module.ImageBase = m->default_base = NULL;
+}
 
 NTSTATUS gb_host_query_modules_ex(void *out, ULONG out_len, PULONG ret_len)
 {

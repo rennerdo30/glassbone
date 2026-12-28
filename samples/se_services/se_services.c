@@ -1812,6 +1812,38 @@ static void test_lowbox_handle_pinning(void)
 	close_handle(base_tok);
 }
 
+/* As AccessCheck on Windows 11: ERROR_NO_IMPERSONATION_TOKEN and ERROR_BAD_IMPERSONATION_LEVEL */
+static void test_access_check_wants_impersonation(void)
+{
+	const uint64_t anonymous = make_custom_token(TOKEN_IMPERSONATION, 0x3334ULL, 0);
+	struct sqos qos = { sizeof(qos), 0 /* SecurityAnonymous */, 0, 0, 0 };
+	struct generic_map map = { 0x0001, 0x0002, 0x0004, 0x000F };
+	uint32_t pset_len = 20, granted = 0;
+	uint8_t sd[20] = { 1 }, pset[20];
+	uint64_t primary = 0, nobody = 0;
+	int32_t status = 0, st;
+	struct oattr oa = { 0 };
+	uint64_t a[8] = { CURRENT_PROCESS, 0x000F01FFU, (uint64_t)(uintptr_t)&primary };
+
+	*(uint16_t *)(sd + 2) = 0x8000; /* SE_SELF_RELATIVE */
+	st = svc_call("NtOpenProcessToken", a, 3);
+	CHECK(st == STATUS_SUCCESS, "own token: 0x%x", st);
+	oa.length = sizeof(oa);
+	oa.sqos = &qos;
+	a[0] = anonymous; a[1] = 0x000F01FFU; a[2] = (uint64_t)(uintptr_t)&oa;
+	a[3] = 0; a[4] = TOKEN_IMPERSONATION; a[5] = (uint64_t)(uintptr_t)&nobody;
+	st = svc_call("NtDuplicateToken", a, 6);
+	CHECK(st == STATUS_SUCCESS, "anonymous copy: 0x%x", st);
+	a[0] = (uint64_t)(uintptr_t)sd; a[1] = primary; a[2] = 1; a[3] = (uint64_t)(uintptr_t)&map;
+	a[4] = (uint64_t)(uintptr_t)pset; a[5] = (uint64_t)(uintptr_t)&pset_len;
+	a[6] = (uint64_t)(uintptr_t)&granted; a[7] = (uint64_t)(uintptr_t)&status;
+	st = svc_call("NtAccessCheck", a, 8);
+	CHECK((uint32_t)st == 0xC000005CU, "access check with a primary token: 0x%x", st);
+	a[1] = nobody;
+	st = svc_call("NtAccessCheck", a, 8);
+	CHECK((uint32_t)st == 0xC00000A5U, "access check with an anonymous token: 0x%x", st);
+}
+
 static void test_anonymous_pseudo_token_access_check(void)
 {
 	uint64_t base_tok = 0, anon_tok = 0, zero = 0;
@@ -2725,6 +2757,7 @@ int main(void)
 	test_process_token_replace_and_handle_ioctl();
 	test_lowbox_anonymous_and_security_object();
 	test_lowbox_handle_pinning();
+	test_access_check_wants_impersonation();
 	test_anonymous_pseudo_token_access_check();
 	test_boot_dir_security_and_token_sizing();
 	test_creator_security_descriptor();

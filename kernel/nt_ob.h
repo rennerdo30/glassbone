@@ -189,7 +189,11 @@ bool gb_ob_generic_mapping(PVOID object, struct gb_generic_mapping *map);
  * Whether the calling thread may open an object with these rights: `granted` is what the handle gets. as_self: the
  * identity of the program counts, not that of the client a thread acts for.
  */
+#define GB_MAXIMUM_ALLOWED 0x02000000U
 NTSTATUS gb_ob_check_open(PVOID object, ACCESS_MASK desired, bool as_self, ACCESS_MASK *granted);
+struct gb_se_subject_context;
+NTSTATUS gb_ob_check_access(PVOID object, struct gb_se_subject_context *who, ACCESS_MASK wanted, ACCESS_MASK have, KPROCESSOR_MODE mode,
+			    ACCESS_MASK *granted);
 
 /* The kernel's own types */
 extern POBJECT_TYPE gb_ob_directory_type;

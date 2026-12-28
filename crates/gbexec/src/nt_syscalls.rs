@@ -6358,16 +6358,6 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         }
 
         // ---- Handles ----
-        "NtQueryDefaultLocale" => {
-            // (UserProfile: BOOLEAN, DefaultLocaleId: LCID*)
-            let user = (args[0] & 0xFF) != 0;
-            let out = args[1] as *mut u32;
-            if out.is_null() {
-                return STATUS_INVALID_PARAMETER;
-            }
-            unsafe { *out = default_locale_id(user) };
-            STATUS_SUCCESS
-        }
         "NtRaiseException" => {
             let er = args[0] as *const u8;
             let ctx = args[1] as *const u8;
@@ -7672,7 +7662,10 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
         | "NtCreateThreadStateChange"
         | "NtChangeThreadState"
         | "NtCreateProcessStateChange"
-        | "NtChangeProcessState" => crate::runtime::kernel_service(name)
+        | "NtChangeProcessState"
+        | "NtQueryDefaultLocale"
+        | "NtQueryDefaultUILanguage"
+        | "NtQueryInstallUILanguage" => crate::runtime::kernel_service(name)
             .map_or(STATUS_NOT_IMPLEMENTED, |id| {
                 crate::runtime::kernel_service_call(id, args)
             }),
@@ -7949,26 +7942,11 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
             status
         }
         "NtQueryMultipleValueKey" => STATUS_OBJECT_NAME_NOT_FOUND,
-        "NtQueryInstallUILanguage" | "NtQueryDefaultUILanguage" => {
-            // The kernel reads these from Control\Nls\Language at boot: InstallLanguage is the
-            // language Windows was installed in, Default the system UI language.
-            let out = args[0] as *mut u16;
-            if out.is_null() {
-                return STATUS_INVALID_PARAMETER;
-            }
-            let value = if name == "NtQueryInstallUILanguage" {
-                "installlanguage"
-            } else {
-                "default"
-            };
-            unsafe { *out = nls_language_id(value) };
-            STATUS_SUCCESS
-        }
         "NtIsUILanguageComitted" => STATUS_SUCCESS,
         // (InstallUILanguage, SetComittedFlag): commits the installation language. It is
         // committed since setup; changing it needs the MUI registry writer.
         "NtFlushInstallUILanguage" => {
-            if args[0] as u16 == nls_language_id("installlanguage") {
+            if args[0] as u16 == install_language() {
                 STATUS_SUCCESS
             } else {
                 STATUS_NOT_SUPPORTED
@@ -8656,7 +8634,7 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                             *out_base = mem as u64;
                         }
                         if !out_lcid.is_null() {
-                            *out_lcid = 0x0409;
+                            *out_lcid = system_locale();
                         }
                     }
                     return STATUS_SUCCESS;
@@ -9020,67 +8998,33 @@ pub fn set_event(h: u64) -> bool {
 
 /* ---------------- Kernel Driver Bridge (NtLoadDriver / /dev/glassbone) ---------------- */
 
-fn decode_utf16le_bytes(data: &[u8]) -> String {
-    let mut units = Vec::with_capacity(data.len() / 2);
-    for chunk in data.as_chunks::<2>().0 {
-        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
-        if u == 0 {
-            break;
-        }
-        units.push(u);
-    }
-    String::from_utf16_lossy(&units)
+/// The language Windows was installed in.
+fn install_language() -> u16 {
+    let mut language = 0u16;
+    ask_kernel(
+        "NtQueryInstallUILanguage",
+        &[ptr::from_mut(&mut language) as u64],
+    );
+    language
 }
 
-fn read_reg_value_raw(key_lower: &str, val_lower: &str) -> Option<(u32, Vec<u8>)> {
-    with_nt(|st| {
-        sync_persisted_user_reg(st);
-        let p = key_lower.trim_end_matches('\\').to_string();
-        let v = val_lower.to_string();
-        if let Some(found) = st.persisted_reg.get(&p, &v) {
-            return Some(found.clone());
-        }
-        if let Some(found) = st.reg_values.get(&(p.clone(), v.clone())) {
-            return Some(found.clone());
-        }
-        if let Some((hive, nk)) = resolve_hive_key(st, &p) {
-            return hive.query_value(nk, &v);
-        }
-        None
+/// The region of the system, which does not depend on the user.
+fn system_locale() -> u32 {
+    const SYSTEM: u64 = 0;
+    let mut locale = 0u32;
+    ask_kernel(
+        "NtQueryDefaultLocale",
+        &[SYSTEM, ptr::from_mut(&mut locale) as u64],
+    );
+    locale
+}
+
+fn ask_kernel(service: &str, given: &[u64]) -> i32 {
+    let mut args = [0u64; 11];
+    args[..given.len()].copy_from_slice(given);
+    crate::runtime::kernel_service(service).map_or(STATUS_NOT_IMPLEMENTED, |id| {
+        crate::runtime::kernel_service_call(id, &args)
     })
-}
-
-fn read_reg_string(key_lower: &str, val_lower: &str) -> Option<String> {
-    let (_, data) = read_reg_value_raw(key_lower, val_lower)?;
-    let s = decode_utf16le_bytes(&data);
-    if s.is_empty() { None } else { Some(s) }
-}
-
-/// Used only when the registry has no usable value (en-US).
-const FALLBACK_LANGID: u16 = 0x0409;
-
-/// A LANGID from `Control\Nls\Language` (hex string such as "0809"), as the kernel reads it.
-fn nls_language_id(value: &str) -> u16 {
-    const NLS_LANGUAGE_KEY: &str =
-        "\\registry\\machine\\system\\currentcontrolset\\control\\nls\\language";
-    read_reg_string(NLS_LANGUAGE_KEY, value)
-        .and_then(|s| u16::from_str_radix(s.trim(), 16).ok())
-        .unwrap_or(FALLBACK_LANGID)
-}
-
-/// The system locale (`Control\Nls\Locale` default value) or the user's locale
-/// (`Control Panel\International\Locale`), both hex LCID strings.
-fn default_locale_id(user: bool) -> u32 {
-    const SYSTEM_LOCALE_KEY: &str =
-        "\\registry\\machine\\system\\currentcontrolset\\control\\nls\\locale";
-    const USER_LOCALE_KEY: &str = "\\registry\\user\\.default\\control panel\\international";
-    let raw = if user {
-        read_reg_string(USER_LOCALE_KEY, "locale")
-    } else {
-        read_reg_string(SYSTEM_LOCALE_KEY, "")
-    };
-    raw.and_then(|s| u32::from_str_radix(s.trim(), 16).ok())
-        .unwrap_or(u32::from(FALLBACK_LANGID))
 }
 
 fn extract_nt_device_leaf(raw_name: &str) -> Option<&str> {

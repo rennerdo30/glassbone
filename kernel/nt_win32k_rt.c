@@ -888,6 +888,7 @@ struct gb_w32_frame {
 	bool in_callback; /* the driver waits for the caller's user mode code */
 	bool exit_call;   /* win32k's cleanup of a thread or process that is gone */
 	bool mm_used;
+	u32 ended_waits;  /* user waits that were cut short because the thread is gone */
 	struct completion caller_wait;
 	struct completion worker_resume;
 	struct completion worker_done;
@@ -1003,7 +1004,10 @@ bool gb_w32_current_user_wait_over(void)
 {
 	struct gb_w32_frame *f = gb_w32_active_current();
 
-	return f && (READ_ONCE(f->aborted) || READ_ONCE(f->terminating));
+	if (!f || (!READ_ONCE(f->aborted) && !READ_ONCE(f->terminating)))
+		return false;
+	WRITE_ONCE(f->ended_waits, f->ended_waits + 1);
+	return true;
 }
 
 bool gb_w32_current_aborted(void)
@@ -1571,6 +1575,11 @@ struct gb_w32_exit {
 #define GB_W32_EXIT_STEP_MS     50U
 #define GB_W32_EXIT_PATIENCE_MS 10000U /* then a call that does not return is thrown away */
 #define GB_W32_EXIT_LIMIT_MS    15000U
+/*
+ * The input thread of win32k and its like only leave their loop when Windows ends. When their program is gone they ask for the next
+ * event again and again. A call that returns has far fewer waits left.
+ */
+#define GB_W32_ENDED_WAITS      1000U
 #define GB_W32_GONE_SESSION_MS  3000U  /* for a cleanup when nobody is left who could answer it */
 
 static LIST_HEAD(gb_w32_exits);
@@ -1648,14 +1657,53 @@ static bool gb_w32_end_calls(PETHREAD thread, bool abort, bool parked_only)
 	return found;
 }
 
-/* Step 1: until every call of the thread has returned or is parked */
-static void gb_w32_settle_thread(PETHREAD thread)
+/*
+ * Whether win32k uses the thread for itself: csrss.exe gave it away with NtUserCreateSystemThreads, which only returns when Windows
+ * ends. The input thread is one of them.
+ */
+static bool gb_w32_thread_is_given_away(PETHREAD thread)
+{
+	unsigned long flags;
+	bool given = false;
+	int i;
+
+	spin_lock_irqsave(&gb_w32_active_lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(gb_w32_active_tasks) && !given; i++) {
+		struct gb_w32_frame *f = READ_ONCE(gb_w32_active_frames[i]);
+
+		given = READ_ONCE(gb_w32_active_tasks[i]) && f && f->caller_ethread == thread && !f->exit_call &&
+			f->ssn == GB_W32_SSN_NT_USER_CREATE_SYSTEM_THREADS;
+	}
+	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
+	return given;
+}
+
+/* Whether a call of the thread was told that it is over and goes in circles */
+static bool gb_w32_thread_circles(PETHREAD thread)
+{
+	unsigned long flags;
+	bool circles = false;
+	int i;
+
+	spin_lock_irqsave(&gb_w32_active_lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(gb_w32_active_tasks) && !circles; i++) {
+		struct gb_w32_frame *f = READ_ONCE(gb_w32_active_frames[i]);
+
+		circles = READ_ONCE(gb_w32_active_tasks[i]) && f && f->caller_ethread == thread && !f->exit_call &&
+			  READ_ONCE(f->ended_waits) > GB_W32_ENDED_WAITS;
+	}
+	spin_unlock_irqrestore(&gb_w32_active_lock, flags);
+	return circles;
+}
+
+/* Step 1: until every call of the thread has returned or is parked. @never_returns: nobody has to wait to find that out */
+static void gb_w32_settle_thread(PETHREAD thread, bool never_returns)
 {
 	u32 waited = 0;
 
 	while (gb_w32_thread_has_calls(thread, true) && !gb_ke_is_unloading() &&
 	       waited < GB_W32_EXIT_LIMIT_MS) {
-		bool abort = waited >= GB_W32_EXIT_PATIENCE_MS;
+		const bool abort = never_returns || waited >= GB_W32_EXIT_PATIENCE_MS || gb_w32_thread_circles(thread);
 
 		if (waited == GB_W32_EXIT_PATIENCE_MS)
 			pr_warn("glassbone: a window call of the ended thread %u does not return\n",
@@ -2021,8 +2069,13 @@ static void gb_w32_exit_fn(struct work_struct *work)
 	if (!gb_ps_reference(process))
 		return;
 	if (x->thread) {
-		gb_w32_settle_thread(x->thread);
-		if (x->session_ends)
+		const bool given_away = x->session_ends && gb_w32_thread_is_given_away(x->thread);
+
+		/* While others of the session are cleaned up, win32k still works with its own threads. */
+		if (given_away)
+			gb_w32_wait_turn(x);
+		gb_w32_settle_thread(x->thread, given_away);
+		if (x->session_ends && !given_away)
 			gb_w32_wait_turn(x);
 		if (gb_ps_is_window_thread(x->thread)) {
 			gb_w32_exit_callout(x->thread, x->mm, GB_W32_CALLOUT_THREAD, x->thread,

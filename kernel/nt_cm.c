@@ -33,6 +33,7 @@
 #include <asm/tsc.h>
 
 #include "nt_cm.h"
+#include "nt_time_zone.h"
 #include "nt_codepage.h"
 #include "nt_etw.h"
 #include "cm_hive.h"
@@ -92,7 +93,6 @@
 #define GB_KV_PARTIAL_HDR   0x0c
 #define GB_KV_PARTIAL64_HDR 0x08
 
-#define GB_REG_DWORD               4U
 #define GB_REG_LINK                6U
 #define GB_CM_MAX_LINK_DEPTH       16U
 #ifndef STATUS_OBJECT_PATH_INVALID
@@ -857,12 +857,75 @@ int gb_cm_boot(struct gb_boot *req)
 	kfree(journal);
 	(void)gb_host_load_apiset_schema(req->system_root);
 	gb_codepage_load(req->system_root);
+	gb_time_zone_changed();
 	gb_etw_boot();
 	req->nt_status = STATUS_SUCCESS;
 	pr_info("glassbone: booted on %s: %u hives, %u journal records, %u imported\n",
 		req->system_root, req->hives_loaded, req->records_replayed,
 		req->records_imported);
 	return 0;
+}
+
+#define GB_KEY_VALUE_PARTIAL       2U
+#define GB_KEY_VALUE_PARTIAL_HDR   12U
+#define GB_SETTING_CHARS           256U
+
+static NTSTATUS gb_cm_open_setting(const char *key, const char *value, WCHAR *wide, size_t *chars, HANDLE *h)
+{
+	const size_t n = strlen(key);
+	size_t i;
+	NTSTATUS st;
+
+	*chars = strlen(value);
+	if (WARN_ON_ONCE(n > GB_SETTING_CHARS || *chars > GB_SETTING_CHARS))
+		return STATUS_INVALID_PARAMETER;
+	for (i = 0; i < n; i++)
+		wide[i] = key[i];
+	st = gb_cm_open_key(NULL, wide, n, GB_OBJ_KERNEL_HANDLE, h);
+	for (i = 0; i < *chars; i++)
+		wide[i] = value[i];
+	return st;
+}
+
+u32 gb_cm_read(const char *key, const char *value, void *data, u32 room)
+{
+	u8 *buf = kmalloc(GB_KEY_VALUE_PARTIAL_HDR + room, GFP_KERNEL);
+	WCHAR *wide = kmalloc_array(GB_SETTING_CHARS, sizeof(*wide), GFP_KERNEL);
+	u32 needed = 0, len = 0;
+	HANDLE h = NULL;
+	size_t chars;
+	NTSTATUS st;
+
+	if (buf && wide && !gb_cm_open_setting(key, value, wide, &chars, &h)) {
+		st = gb_cm_query_value(h, wide, chars, GB_KEY_VALUE_PARTIAL, buf, GB_KEY_VALUE_PARTIAL_HDR + room, &needed);
+		if (!st || st == STATUS_BUFFER_OVERFLOW) {
+			memcpy(&len, buf + 8, sizeof(len));
+			len = min(len, room);
+			memcpy(data, buf + GB_KEY_VALUE_PARTIAL_HDR, len);
+		}
+		gb_ob_close_handle(h);
+	}
+	kfree(wide);
+	kfree(buf);
+	return len;
+}
+
+NTSTATUS gb_cm_write(const char *key, const char *value, u32 type, const void *data, u32 len)
+{
+	WCHAR *wide = kmalloc_array(GB_SETTING_CHARS, sizeof(*wide), GFP_KERNEL);
+	HANDLE h = NULL;
+	size_t chars;
+	NTSTATUS st;
+
+	if (!wide)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_cm_open_setting(key, value, wide, &chars, &h);
+	if (!st) {
+		st = gb_cm_set_value(h, wide, chars, type, data, len);
+		gb_ob_close_handle(h);
+	}
+	kfree(wide);
+	return st;
 }
 
 /* Provisioned WNF policy comes from the immutable SYSTEM hive. A dynamic

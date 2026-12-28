@@ -238,6 +238,8 @@ pid_t     gb_ps_process_linux_tgid(PEPROCESS process);
 bool      gb_ps_is_system_thread(PETHREAD thread);
 KPROCESSOR_MODE gb_ps_get_previous_mode(void);
 KPROCESSOR_MODE gb_ps_set_previous_mode(KPROCESSOR_MODE mode);
+bool gb_ps_thread_shows_hard_errors(void);
+bool gb_ps_thread_set_hard_errors(bool shown);
 
 /* Field access by layout offset */
 static inline void *gb_ps_field(PVOID object, u32 offset)

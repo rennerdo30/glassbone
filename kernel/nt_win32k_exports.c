@@ -284,31 +284,6 @@ static NTSTATUS NTAPI w32_ZwImpersonateAnonymousToken(HANDLE thread_h)
 	return st;
 }
 
-static USHORT gb_default_ui_lang = 0x0409; /* en-US */
-static ULONG  gb_default_locale  = 0x0409;
-
-static NTSTATUS NTAPI w32_ZwQueryDefaultUILanguage(USHORT *lang_id)
-{
-	if (!lang_id)
-		return STATUS_INVALID_PARAMETER;
-	*lang_id = gb_default_ui_lang;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI w32_ZwSetDefaultUILanguage(USHORT lang_id)
-{
-	if (lang_id)
-		gb_default_ui_lang = lang_id;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI w32_ZwSetDefaultLocale(BOOLEAN user_profile, ULONG locale_id)
-{
-	if (locale_id)
-		gb_default_locale = locale_id;
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI w32_ZwQuerySection(HANDLE sec_h, ULONG info_class, PVOID info,
 					 SIZE_T info_len, PSIZE_T ret_len)
 {
@@ -860,25 +835,6 @@ static NTSTATUS NTAPI w32_ObWaitForMultipleObjects(ULONG count, HANDLE *handles,
 	return st;
 }
 
-static ULONG NTAPI w32_ObCheckCreateObjectAccess(PVOID dir_obj, ACCESS_MASK create_access,
-						   PVOID access_state, PUNICODE_STRING name,
-						   BOOLEAN lock_held, KPROCESSOR_MODE mode,
-						   NTSTATUS *access_status)
-{
-	if (access_status)
-		*access_status = STATUS_SUCCESS;
-	return 1;
-}
-
-static ULONG NTAPI w32_ObCheckObjectAccess(PVOID object, PVOID access_state,
-					     BOOLEAN lock_held, KPROCESSOR_MODE mode,
-					     NTSTATUS *access_status)
-{
-	if (access_status)
-		*access_status = STATUS_SUCCESS;
-	return 1;
-}
-
 /* Minimal valid API_SET_NAMESPACE v6 header (0 entries) */
 static struct {
 	ULONG Version;
@@ -1088,16 +1044,6 @@ static NTSTATUS NTAPI w32_SeImpersonateClientEx(struct gb_sec_client_ctx *ctx, P
 	if (!ctx || !ctx->client_token)
 		return STATUS_SUCCESS;
 	return gb_se_impersonate_token_kernel(ctx->client_token, ctx->imp_level);
-}
-
-static ULONG NTAPI w32_SeTokenImpersonationLevel(PVOID token)
-{
-	return GB_SEC_IMPERSONATION;
-}
-
-static ULONG NTAPI w32_SeTokenIsRestricted(PVOID token)
-{
-	return 0;
 }
 
 static NTSTATUS NTAPI w32_SeSetSessionIdTokenWithLinked(PVOID token, ULONG session_id)
@@ -1814,15 +1760,6 @@ static void NTAPI w32_IoInvalidateDeviceState(PVOID pdo)
 {
 }
 
-static NTSTATUS NTAPI w32_IoOpenDriverRegistryKey(PVOID drv_obj, ULONG reg_key_type,
-						  ACCESS_MASK access, ULONG flags,
-						  PHANDLE key_h)
-{
-	if (key_h)
-		*key_h = NULL;
-	return STATUS_OBJECT_NAME_NOT_FOUND;
-}
-
 static NTSTATUS NTAPI w32_IoQueryDeviceDescription(PVOID bus_type, PULONG bus_num,
 						   PVOID ctrl_type, PULONG ctrl_num,
 						   PVOID periph_type, PULONG periph_num,
@@ -1835,10 +1772,13 @@ static void NTAPI w32_IoQueueThreadIrp(PVOID irp)
 {
 }
 
-static ULONG NTAPI w32_IoRaiseInformationalHardError(NTSTATUS status, PUNICODE_STRING str,
-						       PETHREAD thread)
+/* A message for the user, which nobody shows yet. The caller learns that. */
+static BOOLEAN NTAPI w32_IoRaiseInformationalHardError(NTSTATUS status, PUNICODE_STRING text, PETHREAD thread)
 {
-	return 1;
+	(void)text;
+	(void)thread;
+	pr_info("glassbone: a driver has a message for the user: %08x\n", (u32)status);
+	return false;
 }
 
 static NTSTATUS NTAPI w32_IoReportRootDevice(PVOID drv_obj)
@@ -2296,23 +2236,6 @@ static void NTAPI w32_RtlCopyLuid(u64 *dest, const u64 *src)
 		*dest = *src;
 }
 
-static NTSTATUS NTAPI w32_RtlCapabilityCheck(HANDLE token_h, PUNICODE_STRING cap_name,
-					     BOOLEAN *has_cap)
-{
-	if (has_cap)
-		*has_cap = 1;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI w32_RtlCapabilityCheckForSingleSessionSku(HANDLE token_h,
-								PUNICODE_STRING cap_name,
-								BOOLEAN *has_cap)
-{
-	if (has_cap)
-		*has_cap = 1;
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI w32_RtlCheckTokenMembership(HANDLE token_h, PVOID sid, BOOLEAN *is_member)
 {
 	NTSTATUS st = gb_se_check_token_membership_kernel(token_h, sid, is_member);
@@ -2479,13 +2402,6 @@ static NTSTATUS NTAPI w32_RtlSetConsoleSessionForegroundProcessId(ULONG_PTR pid)
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI w32_RtlGetAppContainerSidType(PVOID sid, PULONG type_out)
-{
-	if (type_out)
-		*type_out = 1; /* NotAppContainerSidType */
-	return STATUS_SUCCESS;
-}
-
 static ULONG NTAPI w32_RtlGetCurrentServiceSessionId(void)
 {
 	return GB_PS_SYSTEM_SESSION;
@@ -2504,13 +2420,6 @@ static NTSTATUS NTAPI w32_RtlGetMultiTimePrecise(u64 *times, ULONG mask, PULONG 
 	if (returned_mask)
 		*returned_mask = mask;
 	return STATUS_SUCCESS;
-}
-
-static ULONG NTAPI w32_RtlGetNtProductType(PULONG product_type)
-{
-	if (product_type)
-		*product_type = 1; /* NtProductWinNt (Workstation) */
-	return 1;
 }
 
 static const WCHAR gb_nt_system_root_w[] = {
@@ -2559,21 +2468,6 @@ static NTSTATUS NTAPI w32_RtlGetPersistedStateLocation(const WCHAR *src_id, cons
 	if (len)
 		memcpy(out_buf, def_path, len * sizeof(WCHAR));
 	out_buf[len] = 0;
-	return STATUS_SUCCESS;
-}
-
-static ULONG NTAPI w32_RtlGetSuiteMask(void)
-{
-	return 0x00000110U; /* VER_SUITE_SINGLEUSERTS | VER_SUITE_TERMINAL */
-}
-
-static NTSTATUS NTAPI w32_RtlGetThreadLangIdByIndex(PETHREAD thread, ULONG idx, USHORT *lang_id,
-						    PULONG flags)
-{
-	if (idx != 0)
-		return STATUS_NO_MORE_ENTRIES;
-	if (lang_id)
-		*lang_id = gb_default_ui_lang;
 	return STATUS_SUCCESS;
 }
 
@@ -2745,18 +2639,6 @@ static ULONG NTAPI w32_RtlNumberOfSetBitsInRange(const struct gb_rtl_bitmap *bm,
 	return count;
 }
 
-static NTSTATUS NTAPI w32_RtlQueryElevationFlags(PULONG flags)
-{
-	if (flags)
-		*flags = 0;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI w32_RtlSetSystemGlobalData(ULONG id, PVOID buf, ULONG size)
-{
-	return STATUS_SUCCESS;
-}
-
 /* =========================================================================
  * 9. CRT / Math / Unwind Exports (_local_unwind, rand, sqrt, sqrtf)
  * ========================================================================= */
@@ -2898,9 +2780,6 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "ZwAllocateVirtualMemoryEx",           (void *)w32_ZwAllocateVirtualMemoryEx },
 	{ "ZwSetInformationVirtualMemory",       (void *)w32_ZwSetInformationVirtualMemory },
 	{ "ZwImpersonateAnonymousToken",         (void *)w32_ZwImpersonateAnonymousToken },
-	{ "ZwQueryDefaultUILanguage",            (void *)w32_ZwQueryDefaultUILanguage },
-	{ "ZwSetDefaultUILanguage",              (void *)w32_ZwSetDefaultUILanguage },
-	{ "ZwSetDefaultLocale",                  (void *)w32_ZwSetDefaultLocale },
 	{ "ZwQuerySection",                      (void *)w32_ZwQuerySection },
 
 	/* ALPC / LPC */
@@ -2950,8 +2829,6 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	/* Ob / Ps / Se */
 	{ "ObWaitForMultipleObjects",            (void *)w32_ObWaitForMultipleObjects },
 	{ "ObAssignSecurity",                    (void *)gb_se_assign_to_object },
-	{ "ObCheckCreateObjectAccess",           (void *)w32_ObCheckCreateObjectAccess },
-	{ "ObCheckObjectAccess",                 (void *)w32_ObCheckObjectAccess },
 	{ "ObSetSecurityDescriptorInfo",         (void *)gb_se_set_info_of_object },
 	{ "ObSetSecurityObjectByPointer",        (void *)gb_se_set_object_sd_for_driver },
 	{ "PsImpersonateClient",                 (void *)w32_PsImpersonateClient },
@@ -2971,8 +2848,6 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "SeSecurityAttributePresent",          (void *)gb_package_attribute_present },
 	{ "SeSetAuditParameter",                 (void *)w32_SeSetAuditParameter },
 	{ "SeSetSessionIdTokenWithLinked",       (void *)w32_SeSetSessionIdTokenWithLinked },
-	{ "SeTokenImpersonationLevel",           (void *)w32_SeTokenImpersonationLevel },
-	{ "SeTokenIsRestricted",                 (void *)w32_SeTokenIsRestricted },
 
 	/* Io / CSQ / PnP / WMI */
 	{ "IoAddBugcheckTriageThread",           (void *)w32_IoAddBugcheckTriageThread },
@@ -2990,7 +2865,6 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "IoGetIommuInterfaceEx",               (void *)w32_IoGetIommuInterfaceEx },
 	{ "IoInvalidateDeviceRelations",         (void *)w32_IoInvalidateDeviceRelations },
 	{ "IoInvalidateDeviceState",             (void *)w32_IoInvalidateDeviceState },
-	{ "IoOpenDriverRegistryKey",             (void *)w32_IoOpenDriverRegistryKey },
 	{ "IoQueryDeviceDescription",            (void *)w32_IoQueryDeviceDescription },
 	{ "IoQueueThreadIrp",                    (void *)w32_IoQueueThreadIrp },
 	{ "IoRaiseInformationalHardError",       (void *)w32_IoRaiseInformationalHardError },
@@ -3057,8 +2931,6 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "RtlAddMandatoryAce",                  (void *)w32_RtlAddMandatoryAce },
 	{ "RtlAreAllAccessesGranted",            (void *)w32_RtlAreAllAccessesGranted },
 	{ "RtlAreAnyAccessesGranted",            (void *)w32_RtlAreAnyAccessesGranted },
-	{ "RtlCapabilityCheck",                  (void *)w32_RtlCapabilityCheck },
-	{ "RtlCapabilityCheckForSingleSessionSku",(void *)w32_RtlCapabilityCheckForSingleSessionSku },
 	{ "RtlCaptureContext",                   (void *)w32_RtlCaptureContext },
 	{ "RtlCheckTokenMembership",             (void *)w32_RtlCheckTokenMembership },
 	{ "RtlConvertHostPerfCounterToPerfCounter",(void *)w32_RtlConvertHostPerfCounterToPerfCounter },
@@ -3071,14 +2943,10 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "RtlGenerateClass5Guid",               (void *)w32_RtlGenerateClass5Guid },
 	{ "RtlGetAcesBufferSize",                (void *)w32_RtlGetAcesBufferSize },
 	{ "RtlGetActiveConsoleId",               (void *)w32_RtlGetActiveConsoleId },
-	{ "RtlGetAppContainerSidType",           (void *)w32_RtlGetAppContainerSidType },
 	{ "RtlGetCurrentServiceSessionId",       (void *)w32_RtlGetCurrentServiceSessionId },
 	{ "RtlGetMultiTimePrecise",              (void *)w32_RtlGetMultiTimePrecise },
-	{ "RtlGetNtProductType",                 (void *)w32_RtlGetNtProductType },
 	{ "RtlGetNtSystemRoot",                  (void *)w32_RtlGetNtSystemRoot },
 	{ "RtlGetPersistedStateLocation",        (void *)w32_RtlGetPersistedStateLocation },
-	{ "RtlGetSuiteMask",                     (void *)w32_RtlGetSuiteMask },
-	{ "RtlGetThreadLangIdByIndex",           (void *)w32_RtlGetThreadLangIdByIndex },
 	{ "RtlInitCodePageTable",                (void *)w32_RtlInitCodePageTable },
 	{ "RtlInitializeSidEx",                  (void *)w32_RtlInitializeSidEx },
 	{ "RtlIntegerToChar",                    (void *)w32_RtlIntegerToChar },
@@ -3091,12 +2959,10 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "RtlLogUnexpectedCodepath",            (void *)w32_RtlLogUnexpectedCodepath },
 	{ "RtlMapSecurityErrorToNtStatus",       (void *)w32_RtlMapSecurityErrorToNtStatus },
 	{ "RtlNumberOfSetBitsInRange",           (void *)w32_RtlNumberOfSetBitsInRange },
-	{ "RtlQueryElevationFlags",              (void *)w32_RtlQueryElevationFlags },
 	{ "RtlQueryPackageClaims",               (void *)gb_package_claims },
 	{ "RtlQueryPackageIdentity",             (void *)gb_package_identity },
 	{ "RtlSetActiveConsoleId",               (void *)w32_RtlSetActiveConsoleId },
 	{ "RtlSetConsoleSessionForegroundProcessId",(void *)w32_RtlSetConsoleSessionForegroundProcessId },
-	{ "RtlSetSystemGlobalData",              (void *)w32_RtlSetSystemGlobalData },
 	{ "RtlUnicodeToCustomCPN",               (void *)w32_RtlUnicodeToCustomCPN },
 
 	/* CRT / Math */

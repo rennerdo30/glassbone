@@ -162,6 +162,7 @@ NTSTATUS gb_host_create_driver(PUNICODE_STRING drv_name,
 NTSTATUS gb_host_register_shutdown(PDEVICE_OBJECT dev_obj);
 void     gb_host_unregister_shutdown(PDEVICE_OBJECT dev_obj);
 NTSTATUS gb_host_query_modules_ex(void *out, ULONG out_len, PULONG ret_len);
+void gb_host_hide_modules(void *list, bool extended);
 NTSTATUS gb_host_query_modules(PRTL_PROCESS_MODULES out,
 			       ULONG out_len,
 			       PULONG ret_len);
@@ -172,6 +173,11 @@ int gb_kuser_mmap(struct vm_area_struct *vma);
 extern ULONG gb_nt_build_number;
 void gb_kuser_set_build(u32 build);
 u32 gb_kuser_read_u32(u32 offset);
+void gb_kuser_read(u32 offset, void *to, u32 bytes);
+void gb_kuser_write(u32 offset, const void *from, u32 bytes);
+void gb_kuser_set_time_zone(s64 bias, u32 id);
+/* \Registry\...\Services\<name><below> of a driver */
+NTSTATUS gb_host_open_driver_key(PVOID driver, const WCHAR *below, PHANDLE key);
 void gb_kuser_set_active_console_id(u32 session_id);
 /* KUSER_SHARED_DATA.ActiveConsoleId (public KUSER_SHARED_DATA layout) */
 #define GB_KUSD_ACTIVE_CONSOLE_ID 0x2D8U

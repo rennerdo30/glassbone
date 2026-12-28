@@ -123,6 +123,12 @@ struct gb_access_state {
 	UNICODE_STRING object_type_name;          /* +0x90 */
 };
 
+#ifndef STATUS_NOT_APPCONTAINER
+#define STATUS_NOT_APPCONTAINER        ((NTSTATUS)0xC000A200L)
+#endif
+#define GB_SE_DEBUG_PRIVILEGE          20U
+#define GB_SE_TIME_ZONE_PRIVILEGE      34U
+
 /* The Object Manager Token type */
 extern POBJECT_TYPE gb_se_token_type;
 
@@ -155,6 +161,8 @@ u32      gb_se_token_type_of(PVOID token);
 #define GB_SE_SID_TEXT 184U /* the longest SID as text */
 /* The SID of the app container a process runs in, as text; false for other processes */
 bool     gb_se_app_container_name(PEPROCESS process, char *text, size_t room);
+/* The SID of the user that the current thread works for, which is also the name of the user's part of the registry */
+bool     gb_se_current_user_name(char *text, size_t room);
 BOOLEAN  gb_se_token_is_admin(PVOID token);
 NTSTATUS gb_se_query_modified_id(PVOID token, u64 *modified_id);
 NTSTATUS gb_se_query_auth_id(PVOID token, u64 *auth_id);
@@ -181,6 +189,12 @@ BOOLEAN NTAPI gb_se_check_tokens(PVOID sd, PVOID primary, PVOID client, u32 desi
 				 const struct gb_generic_mapping *mapping, u8 mode, u32 *granted, NTSTATUS *status);
 NTSTATUS NTAPI gb_se_token_from_info(const struct gb_token_info *info, struct gb_token_stand_in *token, ULONG size, PULONG needed);
 u8      *gb_se_build_default_object_sd(u32 *out_len);
+/* SeCaptureSecurityDescriptor and its end, SeTokenImpersonationLevel, SeTokenIsRestricted */
+NTSTATUS NTAPI gb_se_capture_for_driver(PVOID from, KPROCESSOR_MODE mode, ULONG pool_type, BOOLEAN force, PVOID *out);
+void     NTAPI gb_se_release_for_driver(PVOID sd, KPROCESSOR_MODE mode, BOOLEAN force);
+ULONG    NTAPI gb_se_token_level(PVOID token);
+BOOLEAN  NTAPI gb_se_token_is_restricted(PVOID token);
+NTSTATUS gb_se_needs_capability(HANDLE token);
 /* ObGetObjectSecurity, ObSetSecurityObjectByPointer, ZwSetSecurityObject and SeSetSecurityDescriptorInfo */
 NTSTATUS NTAPI gb_se_object_sd_for_driver(PVOID object, PVOID *sd, BOOLEAN *allocated);
 NTSTATUS NTAPI gb_se_set_object_sd_for_driver(PVOID object, ULONG info, const void *sd);

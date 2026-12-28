@@ -378,7 +378,29 @@ static NTSTATUS NTAPI ps_PsTlsSetValue(ULONG index, PVOID value)
 
 /* ---- Exports (PsJobType points at the real OB Job type in nt_ps.c) ---- */
 
+static BOOLEAN NTAPI ps_IoGetThreadHardErrorMode(void)
+{
+	return gb_ps_thread_shows_hard_errors();
+}
+
+static BOOLEAN NTAPI ps_IoSetThreadHardErrorMode(BOOLEAN shown)
+{
+	return gb_ps_thread_set_hard_errors(shown);
+}
+
+/* 32-bit programs get their APCs through wow64.dll, which knows a 32-bit routine by its form: negative and times four. */
+static NTSTATUS NTAPI ps_PsWrapApcWow64Thread(PVOID *context, PVOID *routine)
+{
+	(void)context;
+	if (gb_win_proc_peb32(gb_ps_current_process()))
+		*routine = (PVOID)(uintptr_t)(-(u64)(uintptr_t)*routine << 2);
+	return STATUS_SUCCESS;
+}
+
 static const struct nt_export_entry gb_ps_exports[] = {
+	{ "IoGetThreadHardErrorMode",           (void *)ps_IoGetThreadHardErrorMode },
+	{ "IoSetThreadHardErrorMode",           (void *)ps_IoSetThreadHardErrorMode },
+	{ "PsWrapApcWow64Thread",               (void *)ps_PsWrapApcWow64Thread },
 	{ "PsGetCurrentThreadPreviousMode",     (void *)ps_PsGetCurrentThreadPreviousMode },
 	{ "PsGetCurrentThreadWin32Thread",      (void *)ps_PsGetCurrentThreadWin32Thread },
 	{ "PsGetCurrentThreadWin32ThreadAndEnterCriticalRegion",

@@ -711,6 +711,63 @@ static NTSTATUS gb_topo_emit_ex(const struct gb_topo_snapshot *snap, u32 rel,
 	return st;
 }
 
+static u32 gb_topo_keep(u64 *masks, u32 *ids, u32 count, u64 wanted)
+{
+	u32 i, kept = 0;
+
+	for (i = 0; i < count; i++) {
+		if (!(masks[i] & wanted))
+			continue;
+		if (ids)
+			ids[kept] = ids[i];
+		masks[kept++] = masks[i];
+	}
+	return kept;
+}
+
+/* Only what the processor @cpu belongs to. Its group stays whole. */
+static void gb_topo_only(struct gb_topo_snapshot *snap, u32 cpu)
+{
+	const u64 wanted = BIT_ULL(cpu);
+	u32 i, kept = 0;
+
+	snap->core_count = gb_topo_keep(snap->core_masks, NULL, snap->core_count, wanted);
+	snap->pkg_count = gb_topo_keep(snap->pkg_masks, NULL, snap->pkg_count, wanted);
+	snap->die_count = gb_topo_keep(snap->die_masks, NULL, snap->die_count, wanted);
+	snap->module_count = gb_topo_keep(snap->module_masks, NULL, snap->module_count, wanted);
+	snap->numa_count = gb_topo_keep(snap->numa_masks, snap->numa_nodes, snap->numa_count, wanted);
+	for (i = 0; i < snap->cache_count; i++)
+		if (snap->caches[i].mask & wanted)
+			snap->caches[kept++] = snap->caches[i];
+	snap->cache_count = kept;
+}
+
+NTSTATUS gb_topology_of_processor(u32 cpu, u32 relation, void *output, u32 output_len, u32 *return_len)
+{
+	struct gb_topo_snapshot *snap;
+	NTSTATUS st;
+	int err;
+
+	if (relation > GB_REL_PROCESSOR_MODULE && relation != GB_REL_ALL)
+		return STATUS_INVALID_PARAMETER;
+	snap = kzalloc(sizeof(*snap), GFP_KERNEL);
+	if (!snap)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	err = gb_topo_capture(snap, relation == GB_REL_CACHE || relation == GB_REL_ALL);
+	if (err) {
+		st = err == -ENOMEM ? STATUS_INSUFFICIENT_RESOURCES : STATUS_UNSUCCESSFUL;
+	} else if (cpu != GB_TOPO_ALL_CPUS && cpu >= snap->ncpus) {
+		st = STATUS_INVALID_PARAMETER;
+	} else {
+		if (cpu != GB_TOPO_ALL_CPUS)
+			gb_topo_only(snap, cpu);
+		st = gb_topo_emit_ex(snap, relation, true, output, output_len, return_len);
+	}
+	kfree(snap->caches);
+	kfree(snap);
+	return st;
+}
+
 NTSTATUS gb_topology_query(bool extended, bool kernel, const void *input,
 			   u32 input_len, void *output, u32 output_len,
 			   u32 *return_len)

@@ -30,6 +30,8 @@
 #include "nt_section.h"
 #include "nt_image.h"
 #include "nt_codepage.h"
+#include "nt_locale.h"
+#include "nt_time_zone.h"
 #include "nt_nls.h"
 #include "nt_cm.h"
 #include "nt_input.h"
@@ -822,11 +824,13 @@ static void __exit glassbone_exit(void)
 	gb_input_exit();
 	gb_wddm_quiesce();
 	gb_volume_exit();
+	gb_time_zone_exit();
 	gb_driver_host_exit();
 	gb_wddm_exit();
 	gb_wfpu_exit_module();
 	gb_nls_exit();
 	gb_codepage_exit();
+	gb_locale_exit();
 	pr_info("glassbone: unloaded cleanly\n");
 }
 

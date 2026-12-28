@@ -141,6 +141,7 @@ const struct gb_ps_layout gb_ps_layout = {
 #define GB_ETHREAD_CROSS_TERMINATED        BIT(0)
 #define GB_ETHREAD_CROSS_INSERTED          BIT(1)
 #define GB_ETHREAD_CROSS_IMPERSONATING     BIT(3)
+#define GB_ETHREAD_CROSS_NO_HARD_ERRORS    BIT(4)
 
 /* EPROCESS.Flags bits */
 #define GB_EPROCESS_FLAG_EXITING BIT(2)
@@ -4430,4 +4431,26 @@ void gb_ps_exit(void)
 	gb_ps_system = NULL;
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 	rcu_barrier();
+}
+
+/* Whether the current thread shows messages for hard errors (IoGetThreadHardErrorMode) */
+bool gb_ps_thread_shows_hard_errors(void)
+{
+	PETHREAD thread = gb_ps_current_thread();
+
+	return !thread || !(READ_ONCE(*(u32 *)gb_ps_at(thread, L.ethread_cross_thread_flags)) & GB_ETHREAD_CROSS_NO_HARD_ERRORS);
+}
+
+/* Returns what was valid before */
+bool gb_ps_thread_set_hard_errors(bool shown)
+{
+	PETHREAD thread = gb_ps_current_thread();
+	atomic_t *flags;
+	int before;
+
+	if (!thread)
+		return true;
+	flags = (atomic_t *)gb_ps_at(thread, L.ethread_cross_thread_flags);
+	before = shown ? atomic_fetch_andnot(GB_ETHREAD_CROSS_NO_HARD_ERRORS, flags) : atomic_fetch_or(GB_ETHREAD_CROSS_NO_HARD_ERRORS, flags);
+	return !(before & GB_ETHREAD_CROSS_NO_HARD_ERRORS);
 }

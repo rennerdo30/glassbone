@@ -80,6 +80,13 @@ for csrss. The stages without that dependency go first:
 2. K5 registry (done), K2 waits and unnamed dispatcher objects (done), K4 security and tokens (done), K3 process & thread objects and core services (done; `NtCreateUserProcess` and the threads a program starts in itself stay in `gbexec` until PE mapping moves or delegates cleanly), K6 WNF, I/O completion, worker factories, and ALPC (done), K7 kernel Section and File objects, mapped views, and file I/O (done).
 3. Real boot through smss.exe; then the namespace switch and named objects.
 
+### The end of a session
+
+When a whole session ends, all its programs are killed at once. The input thread of win32k belongs to `csrss.exe` and never leaves
+its loop, because on a PC it runs until Windows ends. It stays until the other programs of the session are cleaned up and is thrown
+away then, without waiting. The same happens to a call that was told that its thread is gone and asks for the next event a
+thousand times.
+
 ### The end of a program with windows
 
 Windows ends a program in a fixed order; Linux reports the ends of its threads in any order, and the
@@ -219,7 +226,21 @@ of the device's interfaces and its registry key come from it.
   (`nt_root.h`).
 - With the module's parameter `trace_session` the log has every service that refused a driver (`glassbone[zw]`) and every file that a
   driver could not open.
-- Not done: APCs, thread and handle callbacks, and filter drivers are accepted and never called.
+- Checks of versions, access lists, descriptors and SIDs follow rules without any state (`nt_fact_rules.h`).
+  `tests/test_fact_rules.c` asks Windows and our code the same 214 questions.
+- A descriptor that a program passes to a driver is copied first (`SeCaptureSecurityDescriptor`), and `ObCheckObjectAccess` looks at
+  the security of the object: a user who lists the desktops of the window station does not see the one of the sign-in.
+- Not done: APCs, thread and handle callbacks, and filter drivers are accepted and never called. A driver that asks for the registry
+  key of its state gets none (`IoOpenDriverRegistryKey`), because it is not documented where Windows has it.
+
+### Languages, regions and the time zone
+
+- The kernel has the languages and regions for programs and drivers (`nt_locale.c`): those of the system from `Control\Nls`, and for
+  each session those of its user, which win32k sets at the sign-in. A list of preferred languages is not looked at yet.
+- The time zone comes from `Control\TimeZoneInformation` (`nt_time_zone.c`). The kernel works out which half of the year it is and
+  writes the difference from UTC to the page that all programs read. `GetLocalTime` takes it from there. It looks again when the zone
+  changes, at the next change between summer and winter, and at least once an hour, because the clock can be set.
+- `samples/locale_time` sets zones of both halves of the world and compares with the C library.
 
 ### K5: the configuration manager
 

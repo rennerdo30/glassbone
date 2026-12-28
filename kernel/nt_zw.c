@@ -91,12 +91,15 @@ unsigned long gb_clear_for_kernel_caller(void *to, unsigned long bytes)
 	X(OpenThreadTokenEx) \
 	X(ProtectVirtualMemory) \
 	X(PulseEvent) \
+	X(QueryDefaultLocale) \
+	X(QueryDefaultUILanguage) \
 	X(QueryDirectoryFile) \
 	X(QueryDirectoryFileEx) \
 	X(QueryDirectoryObject) \
 	X(QueryEvent) \
 	X(QueryInformationJobObject) \
 	X(QueryInformationThread) \
+	X(QueryInstallUILanguage) \
 	X(QueryIoCompletion) \
 	X(QueryLicenseValue) \
 	X(QueryMutant) \
@@ -216,4 +219,9 @@ NTSTATUS gb_zw_set_firmware_variable(PUNICODE_STRING name, GUID *vendor, PVOID v
 {
 	return call_service(ZW_SetSystemEnvironmentValueEx, KernelMode,
 			    (const u64[11]){ ARG(name), ARG(vendor), ARG(value), len, attributes });
+}
+
+NTSTATUS gb_zw_query_license_value(PUNICODE_STRING name, PULONG type, PVOID value, ULONG len, PULONG needed)
+{
+	return call_service(ZW_QueryLicenseValue, KernelMode, (const u64[11]){ ARG(name), ARG(type), ARG(value), len, ARG(needed) });
 }

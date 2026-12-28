@@ -138,6 +138,11 @@ NTSTATUS gb_svc_NtPowerInformation(const u64 *a);
 /* Plug and Play (driver_host.c) */
 NTSTATUS gb_svc_NtSerializeBoot(const u64 *a);
 
+/* Languages and regions (nt_locale.c) */
+NTSTATUS gb_svc_NtQueryDefaultLocale(const u64 *a);
+NTSTATUS gb_svc_NtQueryDefaultUILanguage(const u64 *a);
+NTSTATUS gb_svc_NtQueryInstallUILanguage(const u64 *a);
+
 /* License values (nt_license.c) */
 NTSTATUS gb_svc_NtQueryLicenseValue(const u64 *a);
 void gb_license_exit(void);

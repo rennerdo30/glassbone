@@ -48,6 +48,10 @@ NTSTATUS gb_topology_query(bool extended,
 			   u32 output_len,
 			   u32 *return_len);
 
+/* For drivers: what one processor belongs to, or all of them */
+#define GB_TOPO_ALL_CPUS U32_MAX
+NTSTATUS gb_topology_of_processor(u32 cpu, u32 relation, void *output, u32 output_len, u32 *return_len);
+
 static inline bool gb_topology_class_ex(u32 info_class)
 {
 	return info_class == GB_SYSINFO_LOGICAL_PROCESSOR_INFO_EX ||

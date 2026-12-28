@@ -35,6 +35,13 @@ NTSTATUS gb_cm_set_value(HANDLE h, const WCHAR *name, size_t chars, u32 type, co
 NTSTATUS gb_cm_delete_value(HANDLE h, const WCHAR *name, size_t chars);
 NTSTATUS gb_cm_delete_key(HANDLE h);
 NTSTATUS gb_cm_flush_key(HANDLE h);
+
+#define GB_REG_SZ     1U
+#define GB_REG_BINARY 3U
+#define GB_REG_DWORD  4U
+/* One value of the kernel's own settings. gb_cm_read: how many bytes were there, at most @room. Without the value @data stays. */
+u32      gb_cm_read(const char *key, const char *value, void *data, u32 room);
+NTSTATUS gb_cm_write(const char *key, const char *value, u32 type, const void *data, u32 len);
 /* The security of the key that a Key object stands for. The caller frees a loaded one. */
 bool gb_cm_is_key_object(PVOID object);
 NTSTATUS gb_cm_load_security(PVOID object, u8 **sd, u32 *len);

@@ -41,7 +41,9 @@
 #include <asm/processor.h>
 #endif
 
+#include "driver_host.h"
 #include "nt_system_info.h"
+#include "nt_time_zone.h"
 #include "nt_cm.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
@@ -372,79 +374,6 @@ static u64 gb_sysinfo_online_cpu_mask_locked(u32 *out_count)
 	return count == 64 ? U64_MAX : BIT_ULL(count) - 1;
 }
 
-/* RTL_DYNAMIC_TIME_ZONE_INFORMATION. RTL_TIME_ZONE_INFORMATION is its first part. */
-#define GB_TZ_NAME_CHARS 32
-#define GB_TZ_KEY_CHARS  128
-
-struct gb_sysinfo_time_zone {
-	s32   bias;                              /* 0x000 minutes, UTC = local + bias */
-	WCHAR standard_name[GB_TZ_NAME_CHARS];   /* 0x004 */
-	s16   standard_start[8];                 /* 0x044 TIME_FIELDS */
-	s32   standard_bias;                     /* 0x054 */
-	WCHAR daylight_name[GB_TZ_NAME_CHARS];   /* 0x058 */
-	s16   daylight_start[8];                 /* 0x098 */
-	s32   daylight_bias;                     /* 0x0a8 */
-	WCHAR key_name[GB_TZ_KEY_CHARS];         /* 0x0ac */
-	u8    dynamic_daylight_disabled;         /* 0x1ac */
-	u8    reserved[3];
-};
-#define GB_TZ_BASIC_SIZE offsetof(struct gb_sysinfo_time_zone, key_name)
-static_assert(GB_TZ_BASIC_SIZE == 0xac);
-static_assert(sizeof(struct gb_sysinfo_time_zone) == 0x1b0);
-
-#define GB_KEY_VALUE_PARTIAL     2U
-#define GB_KEY_VALUE_PARTIAL_HDR 12U
-
-/* Copies the data of one value. A missing value leaves dst as it is. */
-static void gb_sysinfo_registry_value(HANDLE key, const char *name, void *dst, u32 cap)
-{
-	u8 buf[GB_KEY_VALUE_PARTIAL_HDR + GB_TZ_KEY_CHARS * sizeof(WCHAR)];
-	WCHAR wide[32];
-	size_t n = strlen(name), i;
-	u32 needed = 0, len;
-
-	if (WARN_ON_ONCE(n > ARRAY_SIZE(wide) || cap > sizeof(buf) - GB_KEY_VALUE_PARTIAL_HDR))
-		return;
-	for (i = 0; i < n; i++)
-		wide[i] = name[i];
-	if (gb_cm_query_value(key, wide, n, GB_KEY_VALUE_PARTIAL, buf, sizeof(buf), &needed))
-		return;
-	memcpy(&len, buf + 8, sizeof(len));
-	memcpy(dst, buf + GB_KEY_VALUE_PARTIAL_HDR, min(len, cap));
-}
-
-/* The zone Windows was set to. A system without one runs on UTC. */
-static void gb_sysinfo_snapshot_time_zone(struct gb_sysinfo_time_zone *out)
-{
-	static const char path[] =
-		"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\TimeZoneInformation";
-	WCHAR wide[ARRAY_SIZE(path)];
-	HANDLE key = NULL;
-	u32 disabled = 0;
-	size_t i;
-
-	memset(out, 0, sizeof(*out));
-	for (i = 0; i < ARRAY_SIZE(path); i++)
-		wide[i] = path[i];
-	if (!NT_SUCCESS(gb_cm_open_key(NULL, wide, ARRAY_SIZE(path) - 1, GB_OBJ_KERNEL_HANDLE, &key)))
-		return;
-	gb_sysinfo_registry_value(key, "Bias", &out->bias, sizeof(out->bias));
-	gb_sysinfo_registry_value(key, "StandardName", out->standard_name, sizeof(out->standard_name));
-	gb_sysinfo_registry_value(key, "StandardStart", out->standard_start, sizeof(out->standard_start));
-	gb_sysinfo_registry_value(key, "StandardBias", &out->standard_bias, sizeof(out->standard_bias));
-	gb_sysinfo_registry_value(key, "DaylightName", out->daylight_name, sizeof(out->daylight_name));
-	gb_sysinfo_registry_value(key, "DaylightStart", out->daylight_start, sizeof(out->daylight_start));
-	gb_sysinfo_registry_value(key, "DaylightBias", &out->daylight_bias, sizeof(out->daylight_bias));
-	gb_sysinfo_registry_value(key, "TimeZoneKeyName", out->key_name, sizeof(out->key_name));
-	gb_sysinfo_registry_value(key, "DynamicDaylightTimeDisabled", &disabled, sizeof(disabled));
-	out->dynamic_daylight_disabled = disabled != 0;
-	/* Truncated names stay terminated */
-	out->standard_name[GB_TZ_NAME_CHARS - 1] = 0;
-	out->daylight_name[GB_TZ_NAME_CHARS - 1] = 0;
-	out->key_name[GB_TZ_KEY_CHARS - 1] = 0;
-	gb_ob_close_handle(key);
-}
-
 #define GB_TICK_100NS 156250U    /* as KeQueryTimeIncrement */
 #define GB_CLOCK_HZ   10000000U  /* of the performance counter */
 
@@ -474,6 +403,8 @@ bool gb_sysinfo_handles_class(u32 info_class)
 	case GB_SYSINFO_BASIC:
 	case GB_SYSINFO_TIME_OF_DAY:
 	case GB_SYSINFO_DEVICES:
+	case GB_SYSINFO_MODULES:
+	case GB_SYSINFO_MODULES_EX:
 	case GB_SYSINFO_TIME_ADJUSTMENT:
 	case GB_SYSINFO_REGISTRY_QUOTA:
 	case GB_SYSINFO_RANGE_START:
@@ -778,6 +709,30 @@ u32 gb_sysinfo_snapshot_processor_performance(
 	return filled;
 }
 
+/* The modules of the kernel. Where they are is only for those who may debug others. */
+static NTSTATUS gb_sysinfo_modules(bool extended, const struct gb_sysinfo_dst *dst, u32 len)
+{
+	const bool show = !dst->is_user || gb_se_single_privilege_check(GB_SE_DEBUG_PRIVILEGE, gb_caller_mode());
+	ULONG bytes = 0;
+	void *list = NULL;
+	NTSTATUS st;
+
+	/* Others may load a driver meanwhile. */
+	while ((st = extended ? gb_host_query_modules_ex(list, bytes, &bytes) : gb_host_query_modules(list, bytes, &bytes)) ==
+	       STATUS_INFO_LENGTH_MISMATCH) {
+		kvfree(list);
+		list = len < bytes ? NULL : kvmalloc(bytes, GFP_KERNEL);
+		if (!list)
+			return len < bytes ? gb_sysinfo_complete_mismatch(dst, bytes) : STATUS_INSUFFICIENT_RESOURCES;
+	}
+	if (!st && !show)
+		gb_host_hide_modules(list, extended);
+	if (!st)
+		st = gb_sysinfo_complete_copy(dst, list, bytes);
+	kvfree(list);
+	return st;
+}
+
 static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 					const struct gb_sysinfo_dst *dst,
 					u32 len)
@@ -787,6 +742,9 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 	if (refusal)
 		return refusal;
 	switch (info_class) {
+	case GB_SYSINFO_MODULES:
+	case GB_SYSINFO_MODULES_EX:
+		return gb_sysinfo_modules(info_class == GB_SYSINFO_MODULES_EX, dst, len);
 	case GB_SYSINFO_DEVICES: {
 		const struct { u32 disks, floppies, cdroms, tapes, serial_ports, parallel_ports; } devices = { .disks = 1 };
 
@@ -817,6 +775,7 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 			return gb_sysinfo_complete_mismatch(dst, sizeof(info));
 		info.current_time = 116444736000000000ULL + div_u64(now, 100);
 		info.boot_time = info.current_time - div_u64(uptime, 100);
+		info.time_zone_bias = (u64)gb_time_zone_now(&info.time_zone_id);
 		return gb_sysinfo_complete_copy(dst, &info, len);
 	}
 	case GB_SYSINFO_CODEINTEGRITY_POLICY: {
@@ -1258,8 +1217,8 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 	case GB_SYSINFO_TIME_ZONE:
 	case GB_SYSINFO_DYNAMIC_TIME_ZONE: {
 		const u32 size = info_class == GB_SYSINFO_TIME_ZONE ? GB_TZ_BASIC_SIZE :
-				 sizeof(struct gb_sysinfo_time_zone);
-		struct gb_sysinfo_time_zone *zone;
+				 sizeof(struct gb_time_zone);
+		struct gb_time_zone *zone;
 		NTSTATUS st;
 
 		if (len < size)
@@ -1267,7 +1226,7 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 		zone = kmalloc(sizeof(*zone), GFP_KERNEL);
 		if (!zone)
 			return STATUS_INSUFFICIENT_RESOURCES;
-		gb_sysinfo_snapshot_time_zone(zone);
+		gb_time_zone_read(zone);
 		st = gb_sysinfo_complete_copy(dst, zone, size);
 		kfree(zone);
 		return st;
@@ -1407,6 +1366,8 @@ bool gb_sysinfo_handles_set_class(u32 info_class)
 	return info_class == GB_SYSINFO_CRASH_DUMP_STATE ||
 	       info_class == GB_SYSINFO_PRIORITY_SEPARATION ||
 	       info_class == GB_SYSINFO_CONSOLE ||
+	       info_class == GB_SYSINFO_TIME_ZONE ||
+	       info_class == GB_SYSINFO_DYNAMIC_TIME_ZONE ||
 	       info_class == GB_SYSINFO_ALLOWED_CPU_SETS ||
 	       info_class == GB_SYSINFO_WORKLOAD_ALLOWED_CPU_SETS;
 }
@@ -1426,6 +1387,24 @@ NTSTATUS gb_sysinfo_set_user(const u64 *a)
 	u32 len = (u32)a[2];
 
 	switch (info_class) {
+	case GB_SYSINFO_TIME_ZONE:
+	case GB_SYSINFO_DYNAMIC_TIME_ZONE: {
+		const u32 size = info_class == GB_SYSINFO_TIME_ZONE ? GB_TZ_BASIC_SIZE : sizeof(struct gb_time_zone);
+		struct gb_time_zone *zone;
+		NTSTATUS st;
+
+		if (len != size)
+			return STATUS_INFO_LENGTH_MISMATCH;
+		if (!gb_se_single_privilege_check(GB_SE_TIME_ZONE_PRIVILEGE, gb_caller_mode()))
+			return STATUS_PRIVILEGE_NOT_HELD;
+		zone = kzalloc(sizeof(*zone), GFP_KERNEL);
+		if (!zone)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		st = copy_from_user(zone, (const void __user *)(uintptr_t)buf_ptr, size) ? STATUS_ACCESS_VIOLATION :
+		     gb_time_zone_write(zone, size);
+		kfree(zone);
+		return st;
+	}
 	case GB_SYSINFO_CONSOLE: {
 		u32 val = 0;
 

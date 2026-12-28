@@ -1,0 +1,214 @@
+condition 3 for 0 in 0: 0
+condition 0 for 1 in 0: 8000000000000000
+condition 1 for 1 in 0: 8000000000000001
+condition 7 for 1 in 0: 8000000000000007
+condition 8 for 1 in 0: 8000000000000000
+condition 9 for 1 in 0: 8000000000000001
+condition 3 for 2 in 0: 8000000000000018
+condition 5 for 3 in 0: 8000000000000028
+condition 1 for 80 in 0: 8000000000200000
+condition 1 for 81 in 0: 8000000000200000
+condition 2 for ff in 0: 8000000000400000
+condition 3 for 100 in 0: 8000000003000000
+condition 3 for 300 in 0: 8000000018000000
+condition 3 for 80000 in 0: 8600000000000000
+condition 3 for 100000 in 0: b000000000000000
+condition 3 for 200000 in 0: 8000000000000000
+condition 3 for 80000000 in 0: 8000000060000000
+condition 4 for 1 in 3: 8000000000000007
+condition 4 for 1 in 10000000000: 8000010000000004
+versions, kinds 1: 49152 fit, e0df5dc5
+versions, kinds 2: 61440 fit, a4a82dc5
+versions, kinds 3: 37376 fit, a502d1c5
+versions, kinds 4: 61440 fit, f0562dc5
+versions, kinds 5: 37376 fit, a23851c5
+versions, kinds 6: 43776 fit, 518a12c5
+versions, kinds 7: 31520 fit, 7f822d45
+versions, kinds 8: 30720 fit, 3c4d25c5
+versions, kinds 9: 25856 fit, bc7b2dc5
+versions, kinds a: 26496 fit, 483c2645
+versions, kinds b: 25680 fit, 4b02b845
+versions, kinds c: 26496 fit, 9d1e0e45
+versions, kinds d: 25680 fit, 3f5b65c5
+versions, kinds e: 26232 fit, 7e71bf3d
+versions, kinds f: 25669 fit, df4978ce
+build 1: no no yes yes no no no no
+build 99999: no no no no yes yes no no
+platform 1: no no yes yes no no no no
+platform 2: no yes no yes no yes no no
+platform 3: no no no no yes yes no no
+product 0: no no yes yes no no no no
+product 1: no yes no yes no yes no no
+product 3: no no no no yes yes no no
+suite 0: yes yes yes yes yes yes yes yes
+suite 100: bad bad bad bad bad bad yes yes
+suite 200: bad bad bad bad bad bad no no
+suite 300: bad bad bad bad bad bad no yes
+nothing to compare: c000000d
+a kind that does not exist: 00000000
+6.1 or later, build 1 or later: 00000000
+S-1-15-0 with 0 parts: type 0
+S-1-15-2 with 1 parts: type 0
+S-1-15-2 with 2 parts: type 3
+S-1-15-3 with 2 parts: type 0
+S-1-15-2 with 7 parts: type 3
+S-1-15-2 with 8 parts: type 2
+S-1-15-3 with 8 parts: type 0
+S-1-15-2 with 9 parts: type 3
+S-1-15-2 with 11 parts: type 3
+S-1-15-2 with 12 parts: type 1
+S-1-15-3 with 12 parts: type 0
+S-1-15-2 with 13 parts: type 3
+S-1-15-2 with 15 parts: type 3
+S-1-5-2 with 8 parts: type 0
+S-1-5-18 with 1 parts: type 0
+S-1-1-0 with 1 parts: type 0
+list revision 0, 8 bytes, 0 entries of 0, type 0: 0
+list revision 1, 8 bytes, 0 entries of 0, type 0: 0
+list revision 2, 8 bytes, 0 entries of 0, type 0: 1
+list revision 3, 8 bytes, 0 entries of 0, type 0: 1
+list revision 4, 8 bytes, 0 entries of 0, type 0: 1
+list revision 5, 8 bytes, 0 entries of 0, type 0: 0
+list revision 2, 0 bytes, 0 entries of 0, type 0: 0
+list revision 2, 4 bytes, 0 entries of 0, type 0: 0
+list revision 2, 7 bytes, 0 entries of 0, type 0: 0
+list revision 2, 9 bytes, 0 entries of 0, type 0: 1
+list revision 2, 10 bytes, 0 entries of 0, type 0: 1
+list revision 2, 12 bytes, 0 entries of 0, type 0: 1
+list revision 2, 8 bytes, 1 entries of 4, type 0: 0
+list revision 2, 10 bytes, 1 entries of 4, type 0: 0
+list revision 2, 12 bytes, 1 entries of 0, type 0: 0
+list revision 2, 12 bytes, 1 entries of 2, type 0: 0
+list revision 2, 12 bytes, 1 entries of 4, type 0: 0
+list revision 2, 12 bytes, 1 entries of 8, type 0: 0
+list revision 2, 16 bytes, 1 entries of 5, type 0: 0
+list revision 2, 16 bytes, 1 entries of 6, type 0: 0
+list revision 2, 16 bytes, 1 entries of 8, type 0: 0
+list revision 2, 16 bytes, 2 entries of 4, type 0: 0
+list revision 2, 16 bytes, 2 entries of 8, type 0: 0
+list revision 2, 28 bytes, 1 entries of 20, type 0: 1
+list revision 2, 24 bytes, 1 entries of 20, type 0: 0
+list revision 2, 28 bytes, 2 entries of 20, type 0: 0
+list revision 2, 16 bytes, 1 entries of 0, type 40: 0
+list revision 2, 16 bytes, 1 entries of 3, type 40: 0
+list revision 2, 16 bytes, 1 entries of 4, type 40: 1
+list revision 2, 16 bytes, 1 entries of 5, type 40: 1
+list revision 2, 16 bytes, 1 entries of 6, type 40: 1
+list revision 2, 16 bytes, 1 entries of 7, type 40: 1
+list revision 2, 16 bytes, 1 entries of 8, type 40: 1
+list revision 2, 16 bytes, 1 entries of 12, type 40: 0
+list revision 2, 16 bytes, 2 entries of 4, type 40: 1
+list revision 2, 14 bytes, 1 entries of 6, type 40: 1
+entry of type 00, SID at 8: 0 0 0 0 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 00, SID at 12: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 00, SID at 28: 0 0 0 1 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 00, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 01, SID at 8: 0 0 0 0 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 01, SID at 12: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 01, SID at 28: 0 0 0 1 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 01, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 02, SID at 8: 0 0 0 0 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 02, SID at 12: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 02, SID at 28: 0 0 0 1 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 02, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 03, SID at 8: 0 0 0 0 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 03, SID at 12: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 03, SID at 28: 0 0 0 1 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 03, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 04, SID at 8: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 04, SID at 12: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 04, SID at 28: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 04, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 05, SID at 8: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 05, SID at 12: 0 0 0 0 0 0 0 0 1 0 1 1 1 1 1 1
+entry of type 05, SID at 28: 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 1
+entry of type 05, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1
+entry of type 06, SID at 8: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 06, SID at 12: 0 0 0 0 0 0 0 0 1 0 1 1 1 1 1 1
+entry of type 06, SID at 28: 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 1
+entry of type 06, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1
+entry of type 07, SID at 8: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 07, SID at 12: 0 0 0 0 0 0 0 0 1 0 1 1 1 1 1 1
+entry of type 07, SID at 28: 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 1
+entry of type 07, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1
+entry of type 08, SID at 8: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 08, SID at 12: 0 0 0 0 0 0 0 0 1 0 1 1 1 1 1 1
+entry of type 08, SID at 28: 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 1
+entry of type 08, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1
+entry of type 09, SID at 8: 0 0 0 0 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 09, SID at 12: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 09, SID at 28: 0 0 0 1 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 09, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 0a, SID at 8: 0 0 0 0 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 0a, SID at 12: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 0a, SID at 28: 0 0 0 1 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 0a, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 0b, SID at 8: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 0b, SID at 12: 0 0 0 0 0 0 0 0 1 0 1 1 1 1 1 1
+entry of type 0b, SID at 28: 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 1
+entry of type 0b, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1
+entry of type 0c, SID at 8: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 0c, SID at 12: 0 0 0 0 0 0 0 0 1 0 1 1 1 1 1 1
+entry of type 0c, SID at 28: 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 1
+entry of type 0c, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1
+entry of type 0d, SID at 8: 0 0 0 0 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 0d, SID at 12: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 0d, SID at 28: 0 0 0 1 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 0d, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 0e, SID at 8: 0 0 0 0 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 0e, SID at 12: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 0e, SID at 28: 0 0 0 1 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 0e, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 0f, SID at 8: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 0f, SID at 12: 0 0 0 0 0 0 0 0 1 0 1 1 1 1 1 1
+entry of type 0f, SID at 28: 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 1
+entry of type 0f, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1
+entry of type 10, SID at 8: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 10, SID at 12: 0 0 0 0 0 0 0 0 1 0 1 1 1 1 1 1
+entry of type 10, SID at 28: 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 1
+entry of type 10, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1
+entry of type 11, SID at 8: 0 0 0 0 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 11, SID at 12: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 11, SID at 28: 0 0 0 1 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 11, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 12, SID at 8: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 12, SID at 12: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 12, SID at 28: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 12, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 13, SID at 8: 0 0 0 0 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 13, SID at 12: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 13, SID at 28: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 13, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 14, SID at 8: 0 0 0 0 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 14, SID at 12: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 14, SID at 28: 0 0 0 1 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 14, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 15, SID at 8: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 15, SID at 12: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 15, SID at 28: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 15, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 16, SID at 8: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 16, SID at 12: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 16, SID at 28: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 16, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 17, SID at 8: 0 0 0 0 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 17, SID at 12: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 17, SID at 28: 0 0 0 1 0 1 0 0 1 0 1 1 1 1 1 1
+entry of type 17, SID at 44: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+entry of type 18, SID at 8: 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+entry of type 18, SID at 12: 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+entry of type 18, SID at 28: 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+entry of type 18, SID at 44: 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+no descriptor: 0
+empty: 1
+revision 2: 0
+bad access list that is not there: 1
+bad access list: 0
+good access list: 1
+access list without address: 1
+bad audit list: 0
+bad owner: 0
+bad group: 0
+one block, empty: 1
+one block, owner with 16 parts: 0
+one block, owner: 1

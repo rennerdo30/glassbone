@@ -2680,8 +2680,32 @@ static bool gb_se_state_restricted_access(const struct gb_se_captured_sd *sd,
 }
 
 static void gb_se_sid_summary(const struct gb_se_sid *sid, char *out, size_t cap);
+static struct gb_se_token *gb_se_ref_effective_token(void);
 
 #define GB_SID_HEADER 8U /* revision, count, authority */
+
+static void gb_se_sid_text(const struct gb_se_sid *id, char *text, size_t room)
+{
+	const u8 *sid = id->bytes;
+	const u32 parts = min_t(u32, sid[1], (id->len - GB_SID_HEADER) / sizeof(u32));
+	size_t at = scnprintf(text, room, "S-%u-%llu", sid[0], (unsigned long long)get_unaligned_be48(sid + 2));
+	u32 i;
+
+	for (i = 0; i < parts; i++)
+		at += scnprintf(text + at, room - at, "-%u", get_unaligned_le32(sid + GB_SID_HEADER + i * sizeof(u32)));
+}
+
+bool gb_se_current_user_name(char *text, size_t room)
+{
+	struct gb_se_token *tok = gb_se_ref_effective_token();
+	const bool known = tok && tok->user.len >= GB_SID_HEADER;
+
+	if (known)
+		gb_se_sid_text(&tok->user, text, room);
+	if (tok)
+		gb_se_dereference_token(tok);
+	return known;
+}
 
 bool gb_se_app_container_name(PEPROCESS process, char *text, size_t room)
 {
@@ -2692,15 +2716,7 @@ bool gb_se_app_container_name(PEPROCESS process, char *text, size_t room)
 		return false;
 	down_read(&tok->lock);
 	if (tok->is_app_container && tok->app_container_sid.len >= GB_SID_HEADER) {
-		const u8 *sid = tok->app_container_sid.bytes;
-		const u32 parts = min_t(u32, sid[1], (tok->app_container_sid.len - GB_SID_HEADER) / sizeof(u32));
-		size_t at = scnprintf(text, room, "S-%u-%llu", sid[0],
-				      (unsigned long long)get_unaligned_be48(sid + 2));
-		u32 i;
-
-		for (i = 0; i < parts; i++)
-			at += scnprintf(text + at, room - at, "-%u",
-					get_unaligned_le32(sid + GB_SID_HEADER + i * sizeof(u32)));
+		gb_se_sid_text(&tok->app_container_sid, text, room);
 		contained = true;
 	}
 	up_read(&tok->lock);
@@ -2817,6 +2833,17 @@ u32 gb_se_token_type_of(PVOID token)
 	if (!tok || !gb_ob_is_object(tok))
 		return GB_TOKEN_PRIMARY;
 	return READ_ONCE(tok->token_type);
+}
+
+ULONG NTAPI gb_se_token_level(PVOID token)
+{
+	return READ_ONCE(((struct gb_se_token *)token)->impersonation_level);
+}
+
+/* With a second list of SIDs that must allow everything too */
+BOOLEAN NTAPI gb_se_token_is_restricted(PVOID token)
+{
+	return READ_ONCE(((struct gb_se_token *)token)->restricted_sid_count) != 0;
 }
 
 BOOLEAN gb_se_token_is_admin(PVOID token)
@@ -5646,6 +5673,22 @@ NTSTATUS gb_se_check_token_membership_kernel(HANDLE token_h, PVOID sid,
 	return STATUS_SUCCESS;
 }
 
+/* Whether a program with this token needs capabilities, STATUS_NOT_APPCONTAINER if not. NULL: the caller's */
+NTSTATUS gb_se_needs_capability(HANDLE token)
+{
+	struct gb_se_token *tok = NULL;
+	NTSTATUS st = gb_se_ref_token_handle(token ? token : GB_CURRENT_EFFECTIVE_TOKEN_HANDLE, &tok, NULL);
+
+	if (st)
+		return st;
+	if (token && tok->token_type != GB_TOKEN_IMPERSONATION)
+		st = STATUS_NO_IMPERSONATION_TOKEN;
+	else if (!tok->is_app_container)
+		st = STATUS_NOT_APPCONTAINER;
+	gb_ob_dereference(tok);
+	return st;
+}
+
 /* ---- NtSetInformationToken ---- */
 
 struct gb_se_attrs *gb_se_token_attrs(PVOID token)
@@ -6675,13 +6718,29 @@ static NTSTATUS gb_se_access_check_user(u64 sd_ptr, u64 principal_sid_ptr,
 	return STATUS_SUCCESS;
 }
 
+/* The token of somebody else, whom a server asks about: it has to be one to play that user with. */
+static NTSTATUS gb_se_ref_client_token(u64 handle, struct gb_se_token **tok)
+{
+	NTSTATUS st = gb_se_ref_token_handle((HANDLE)(uintptr_t)handle, tok, NULL);
+
+	if (st || (s64)handle < 0) /* the caller's own tokens have fixed handles */
+		return st;
+	if ((*tok)->token_type != GB_TOKEN_IMPERSONATION)
+		st = STATUS_NO_IMPERSONATION_TOKEN;
+	else if ((*tok)->impersonation_level == GB_SEC_ANONYMOUS)
+		st = STATUS_BAD_IMPERSONATION_LEVEL;
+	if (st)
+		gb_ob_dereference(*tok);
+	return st;
+}
+
 NTSTATUS gb_svc_NtAccessCheck(const u64 *a)
 {
 	/* (SD, ClientToken, DesiredAccess, GenericMapping, PrivSet, PrivSetLen, Granted, Status) */
 	struct gb_se_token *tok = NULL;
 	NTSTATUS st;
 
-	st = gb_se_ref_token_handle((HANDLE)(uintptr_t)a[1], &tok, NULL);
+	st = gb_se_ref_client_token(a[1], &tok);
 	if (!NT_SUCCESS(st)) {
 		if (unlikely(gb_trace_session))
 			pr_info_ratelimited("glassbone[session]: NtAccessCheck bad-tok pid=%d h=%#llx st=%08x\n",
@@ -6708,7 +6767,7 @@ NTSTATUS gb_svc_NtAccessCheckByType(const u64 *a)
 	struct gb_se_token *tok = NULL;
 	NTSTATUS st;
 
-	st = gb_se_ref_token_handle((HANDLE)(uintptr_t)a[2], &tok, NULL);
+	st = gb_se_ref_client_token(a[2], &tok);
 	if (!NT_SUCCESS(st))
 		return st;
 	st = gb_se_access_check_user(a[0], a[1], a[2], tok, (u32)a[3], a[6], true,
@@ -6877,7 +6936,7 @@ NTSTATUS gb_svc_NtAccessCheckByTypeResultList(const u64 *a)
 	struct gb_se_token *tok = NULL;
 	NTSTATUS st;
 
-	st = gb_se_ref_token_handle((HANDLE)(uintptr_t)a[2], &tok, NULL);
+	st = gb_se_ref_client_token(a[2], &tok);
 	if (!NT_SUCCESS(st))
 		return st;
 	st = gb_se_access_check_result_list_user(a[0], a[1], a[2], tok, (u32)a[3], (u32)a[5],
@@ -8302,6 +8361,48 @@ NTSTATUS NTAPI gb_se_set_handle_sd_for_driver(HANDLE h, ULONG info, const void *
 	st = gb_se_set_object_sd_for_driver(object, info, sd);
 	gb_ob_dereference(object);
 	return st;
+}
+
+/*
+ * SeCaptureSecurityDescriptor: what a program passed, in one piece in the pool, where nobody changes it any more. The kernel's
+ * own descriptors stay where they are, unless the driver wants a copy.
+ */
+NTSTATUS NTAPI gb_se_capture_for_driver(PVOID from, KPROCESSOR_MODE mode, ULONG pool_type, BOOLEAN force, PVOID *out)
+{
+	struct gb_se_sid owner = { }, group = { };
+	bool has_owner, has_group, has_dacl, has_sacl;
+	u32 dacl_len = 0, sacl_len = 0, len = 0;
+	u8 *dacl = NULL, *sacl = NULL, *packed;
+	KPROCESSOR_MODE before;
+	u16 control;
+	NTSTATUS st;
+
+	(void)pool_type;
+	*out = from;
+	if (!from || (mode == KernelMode && !force))
+		return STATUS_SUCCESS;
+	*out = NULL;
+	before = gb_ps_set_previous_mode(mode);
+	st = gb_se_parse_user_sd_set((u64)(uintptr_t)from, GB_OWNER_SECURITY_INFORMATION | GB_GROUP_SECURITY_INFORMATION |
+				     GB_DACL_SECURITY_INFORMATION | GB_SACL_SECURITY_INFORMATION, &control, &owner, &has_owner, &group,
+				     &has_group, &has_dacl, &dacl, &dacl_len, &has_sacl, &sacl, &sacl_len);
+	gb_ps_set_previous_mode(before);
+	if (st)
+		return gb_se_note("SeCaptureSecurityDescriptor", st);
+	packed = gb_se_pack_sd(control | SE_SELF_RELATIVE, &owner, &group, dacl, dacl_len, sacl, sacl_len, &len);
+	kfree(dacl);
+	kfree(sacl);
+	*out = packed ? gb_nt_pool_alloc(len, GB_SD_POOL_TAG, false) : NULL;
+	if (*out)
+		memcpy(*out, packed, len);
+	kfree(packed);
+	return *out ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+}
+
+void NTAPI gb_se_release_for_driver(PVOID sd, KPROCESSOR_MODE mode, BOOLEAN force)
+{
+	if (sd && (mode != KernelMode || force))
+		gb_nt_pool_free(sd);
 }
 
 /* Gives the driver a new descriptor for its object. The old one stays the caller's. */

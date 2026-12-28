@@ -6,7 +6,6 @@
  * Every exported function uses NTAPI (__attribute__((ms_abi))) so PE64
  * drivers call directly into Linux Ring 0 without trampoline overhead.
  */
-#include <crypto/sha2.h>
 #include <linux/kernel.h>
 #include <linux/hashtable.h>
 #include <linux/slab.h>
@@ -62,6 +61,10 @@
 #include "nt_nls.h"
 #include "nt_codepage.h"
 #include "nt_status_error.h"
+#include "nt_locale.h"
+#include "nt_security_exports.h"
+#include "nt_time_zone.h"
+#include "nt_version.h"
 #include "nt_zw.h"
 
 #define STATUS_NO_SECURITY_ON_OBJECT ((NTSTATUS)0xC00000D7L)
@@ -13345,18 +13348,6 @@ static void NTAPI nt_ExfReleasePushLock(PULONG_PTR push_lock)
 		nt_ExReleasePushLockSharedEx(push_lock, 0);
 }
 
-static void NTAPI nt_ExSystemTimeToLocalTime(PLARGE_INTEGER sys_time, PLARGE_INTEGER local_time)
-{
-	if (sys_time && local_time)
-		local_time->QuadPart = sys_time->QuadPart;
-}
-
-static void NTAPI nt_ExLocalTimeToSystemTime(PLARGE_INTEGER local_time, PLARGE_INTEGER sys_time)
-{
-	if (local_time && sys_time)
-		sys_time->QuadPart = local_time->QuadPart;
-}
-
 /*
  * An exception nobody handles (seh.c) stops Windows. Here it ends the driver's thread, or the
  * driver call with the status. The locks go, or the next call would wait for them forever.
@@ -14587,46 +14578,6 @@ static ULONG NTAPI nt_RtlComputeCrc32(ULONG partial_crc, const void *buf, SIZE_T
 			crc = (crc >> 1) ^ (0xEDB88320U & (u32)(-(s32)(crc & 1)));
 	}
 	return ~crc;
-}
-
-static ULONG_PTR NTAPI nt_RtlGetSystemGlobalData(ULONG id, PVOID buf, ULONG size)
-{
-	(void)id;
-	if (buf && size > 0)
-		memset(buf, 0, size);
-	return 0;
-}
-
-static ULONGLONG NTAPI nt_VerSetConditionMask(ULONGLONG mask, ULONG type_mask, UCHAR cond)
-{
-	ULONG bit;
-	ULONGLONG mul = 1ULL;
-
-	for (bit = 0; bit < 8; bit++) {
-		if (type_mask & BIT(bit))
-			mask = (mask & ~(7ULL * mul)) | ((ULONGLONG)(cond & 7) * mul);
-		mul *= 8ULL;
-	}
-	return mask;
-}
-
-static NTSTATUS NTAPI nt_RtlVerifyVersionInfo(PRTL_OSVERSIONINFOEXW ver,
-					      ULONG type_mask,
-					      ULONGLONG cond_mask)
-{
-	(void)ver;
-	(void)type_mask;
-	(void)cond_mask;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_RtlQueryModuleInformation(PULONG info_len, ULONG sz_per_mod, PVOID buf)
-{
-	(void)sz_per_mod;
-	(void)buf;
-	if (info_len)
-		*info_len = 0;
-	return STATUS_SUCCESS;
 }
 
 static ULONG NTAPI nt_vDbgPrintEx(ULONG comp_id, ULONG level, const char *fmt, __builtin_ms_va_list ap)
@@ -17816,98 +17767,6 @@ static ULONG NTAPI nt_RtlValidSid(PVOID sid)
 	return (s && s[0] == 1 && s[1] <= 15) ? 1 : 0;
 }
 
-static ULONG NTAPI nt_RtlValidSecurityDescriptor(PVOID sd)
-{
-	const u8 *s = (const u8 *)sd;
-
-	return (s && s[0] == 1) ? 1 : 0;
-}
-
-static bool gb_valid_sid_within(const u8 *sid, u32 room)
-{
-	return room >= 8U && sid[0] == 1 && sid[1] <= 15 && room >= 8U + sid[1] * 4U;
-}
-
-static bool gb_valid_acl_within(const u8 *acl, u32 room)
-{
-	return room >= 8U && acl[0] >= 2 && acl[0] <= 4 && *(const u16 *)(acl + 2) >= 8U && *(const u16 *)(acl + 2) <= room;
-}
-
-/* A descriptor in one piece of @length bytes, with the parts that @required (SECURITY_INFORMATION) names */
-static BOOLEAN NTAPI nt_RtlValidRelativeSecurityDescriptor(PVOID sd, ULONG length, ULONG required)
-{
-	const u8 *s = sd;
-	const u32 *at = sd;
-	u16 control;
-
-	if (!s || length < 20U || s[0] != 1)
-		return false;
-	control = *(const u16 *)(s + 2);
-	if (!(control & 0x8000U)) /* SE_SELF_RELATIVE */
-		return false;
-	if (at[1] ? at[1] >= length || !gb_valid_sid_within(s + at[1], length - at[1]) : required & 1U)
-		return false;
-	if (at[2] ? at[2] >= length || !gb_valid_sid_within(s + at[2], length - at[2]) : required & 2U)
-		return false;
-	/* A list that is said to be there and is not lets everybody in. */
-	if ((control & 0x0010U) && at[3] && (at[3] >= length || !gb_valid_acl_within(s + at[3], length - at[3])))
-		return false;
-	return !((control & 0x0004U) && at[4] && (at[4] >= length || !gb_valid_acl_within(s + at[4], length - at[4])));
-}
-
-/*
- * The two SIDs of a capability: those for groups, S-1-5-32-..., and for app packages, S-1-15-3-1024-..., with the
- * SHA-256 of the name in capitals. The oldest capabilities have a number of their own in the second.
- */
-static NTSTATUS NTAPI nt_RtlDeriveCapabilitySidsFromName(PUNICODE_STRING name, PVOID group, PVOID capability)
-{
-	static const char *const numbered[] = {
-		"INTERNETCLIENT", "INTERNETCLIENTSERVER", "PRIVATENETWORKCLIENTSERVER", "PICTURESLIBRARY", "VIDEOSLIBRARY",
-		"MUSICLIBRARY", "DOCUMENTSLIBRARY", "ENTERPRISEAUTHENTICATION", "SHAREDUSERCERTIFICATES", "REMOVABLESTORAGE",
-		"APPOINTMENTS", "CONTACTS",
-	};
-	const u32 chars = name ? name->Length / sizeof(WCHAR) : 0;
-	u8 hash[SHA256_DIGEST_SIZE], *sid;
-	WCHAR *upper;
-	u32 i, j;
-
-	if (!chars || !name->Buffer || !group || !capability)
-		return STATUS_INVALID_PARAMETER;
-	upper = kmalloc_array(chars, sizeof(*upper), GFP_KERNEL);
-	if (!upper)
-		return STATUS_NO_MEMORY;
-	for (i = 0; i < chars; i++)
-		upper[i] = nt_RtlUpcaseUnicodeChar(name->Buffer[i]);
-	sha256((const u8 *)upper, chars * sizeof(*upper), hash);
-
-	sid = group;
-	memcpy(sid, "\x01\x09\0\0\0\0\0\x05", 8);
-	*(u32 *)(sid + 8) = 32U; /* SECURITY_BUILTIN_DOMAIN_RID */
-	memcpy(sid + 12, hash, sizeof(hash));
-	sid = capability;
-	memcpy(sid, "\x01\x0a\0\0\0\0\0\x0f", 8);
-	*(u32 *)(sid + 8) = 3U; /* SECURITY_CAPABILITY_BASE_RID */
-	*(u32 *)(sid + 12) = 1024U; /* SECURITY_CAPABILITY_APP_RID */
-	memcpy(sid + 16, hash, sizeof(hash));
-	for (i = 0; i < ARRAY_SIZE(numbered); i++) {
-		for (j = 0; j < chars && numbered[i][j] && upper[j] == (u8)numbered[i][j]; j++)
-			;
-		if (j == chars && !numbered[i][j]) {
-			sid[1] = 2;
-			*(u32 *)(sid + 12) = i + 1;
-		}
-	}
-	kfree(upper);
-	return STATUS_SUCCESS;
-}
-
-static ULONG NTAPI nt_RtlValidAcl(PVOID acl)
-{
-	const u8 *a = (const u8 *)acl;
-
-	return (a && (a[0] == 2 || a[0] == 4)) ? 1 : 0;
-}
-
 static NTSTATUS NTAPI nt_RtlCopySid(ULONG dst_len, PVOID dst_sid, PVOID src_sid)
 {
 	ULONG need;
@@ -18684,14 +18543,6 @@ static NTSTATUS NTAPI nt_ZwPowerInformation(ULONG level, PVOID in_buf, ULONG in_
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI nt_ZwQueryDefaultLocale(BOOLEAN user_profile, PULONG locale_id)
-{
-	(void)user_profile;
-	if (locale_id)
-		*locale_id = 0x0409U; /* en-US */
-	return STATUS_SUCCESS;
-}
-
 static LONG NTAPI nt_KeReadStateMutex(PVOID mutex)
 {
 	return mutex ? gb_ke_read_state(&((PKMUTANT)mutex)->Header) : 1;
@@ -18986,27 +18837,6 @@ static void NTAPI nt_SeDeleteAccessState(PVOID access_state)
 
 	if (as)
 		gb_se_release_subject_context(&as->subject_ctx);
-}
-
-static NTSTATUS NTAPI nt_SeCaptureSecurityDescriptor(PVOID in_sd, KPROCESSOR_MODE req_mode,
-						     ULONG pool_type, BOOLEAN force_capture,
-						     PVOID *out_sd)
-{
-	(void)req_mode;
-	(void)pool_type;
-	(void)force_capture;
-	if (!out_sd)
-		return STATUS_INVALID_PARAMETER;
-	*out_sd = in_sd;
-	return STATUS_SUCCESS;
-}
-
-static void NTAPI nt_SeReleaseSecurityDescriptor(PVOID cap_sd, KPROCESSOR_MODE req_mode,
-						 BOOLEAN force_capture)
-{
-	(void)cap_sd;
-	(void)req_mode;
-	(void)force_capture;
 }
 
 static ULONG NTAPI nt_SeAccessCheck(PVOID sd, PVOID subj_ctx, BOOLEAN locked,
@@ -19662,13 +19492,6 @@ static NTSTATUS NTAPI nt_PsResumeProcess(PEPROCESS proc)
 	return gb_pause_process(proc, false);
 }
 
-static NTSTATUS NTAPI nt_PsWrapApcWow64Thread(PVOID *apc_ctx, PVOID *apc_routine)
-{
-	(void)apc_ctx;
-	(void)apc_routine;
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI nt_ObReferenceObjectByHandleWithTag(HANDLE h, ACCESS_MASK access,
 							  PVOID obj_type, KPROCESSOR_MODE mode,
 							  ULONG tag, PVOID *obj, PVOID hinfo)
@@ -19835,17 +19658,6 @@ static NTSTATUS NTAPI nt_IoVerifyVolume(PDEVICE_OBJECT dev, BOOLEAN allow_raw)
 	return STATUS_SUCCESS;
 }
 
-static ULONG NTAPI nt_IoGetThreadHardErrorMode(void)
-{
-	return 1;
-}
-
-static ULONG NTAPI nt_IoSetThreadHardErrorMode(BOOLEAN enable)
-{
-	(void)enable;
-	return 1;
-}
-
 static NTSTATUS NTAPI nt_IoWMIOpenBlock(GUID *guid, ULONG access, PVOID *data_blk)
 {
 	(void)guid;
@@ -19972,17 +19784,6 @@ static ULONG NTAPI nt_KeTestSpinLock(PVOID lock)
 static ULONG NTAPI nt_KeGetRecommendedSharedDataAlignment(void)
 {
 	return 64;
-}
-
-static NTSTATUS NTAPI nt_KeQueryLogicalProcessorRelationship(PVOID proc_num, ULONG rel_type,
-							     PVOID info, PULONG len)
-{
-	(void)proc_num;
-	(void)rel_type;
-	(void)info;
-	if (len)
-		*len = 0;
-	return STATUS_NOT_SUPPORTED;
 }
 
 static void NTAPI nt_KeQueryNodeActiveAffinity(USHORT node, PGROUP_AFFINITY aff, PUSHORT count)
@@ -21797,13 +21598,6 @@ static NTSTATUS NTAPI nt_ZwEnumerateBootEntries(PVOID buf, PULONG len)
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI nt_ZwQueryInstallUILanguage(PUSHORT lang_id)
-{
-	if (lang_id)
-		*lang_id = 0x0409U;
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI nt_ZwSetSystemTime(PLARGE_INTEGER new_t, PLARGE_INTEGER prev_t)
 {
 	(void)new_t;
@@ -21847,18 +21641,6 @@ static NTSTATUS NTAPI nt_ExGetSystemFirmwareTable(ULONG prov_sig, ULONG tbl_id, 
 	if (ret_len)
 		*ret_len = 0;
 	return STATUS_NOT_FOUND;
-}
-
-static ULONG NTAPI nt_RtlGetProductInfo(ULONG major, ULONG minor, ULONG sp_maj, ULONG sp_min,
-					  PULONG prod_type)
-{
-	(void)major;
-	(void)minor;
-	(void)sp_maj;
-	(void)sp_min;
-	if (prod_type)
-		*prod_type = 0x00000030U; /* PRODUCT_PROFESSIONAL */
-	return 1;
 }
 
 static LONG NTAPI nt_RtlCompareUnicodeStrings(const WCHAR *s1, SIZE_T len1,
@@ -23783,8 +23565,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ExReleasePushLockExclusive",         (void *)nt_ExReleasePushLockExclusive },
 	{ "ExAcquirePushLockShared",            (void *)nt_ExAcquirePushLockShared },
 	{ "ExReleasePushLockShared",            (void *)nt_ExReleasePushLockShared },
-	{ "ExSystemTimeToLocalTime",            (void *)nt_ExSystemTimeToLocalTime },
-	{ "ExLocalTimeToSystemTime",            (void *)nt_ExLocalTimeToSystemTime },
 	{ "ExRaiseStatus",                      (void *)gb_win64_raise_status },
 	{ "ExRaiseAccessViolation",             (void *)gb_win64_raise_access_violation },
 	{ "ExRaiseDatatypeMisalignment",        (void *)gb_win64_raise_misalignment },
@@ -23855,10 +23635,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "RtlTimeToSecondsSince1970",          (void *)nt_RtlTimeToSecondsSince1970 },
 	{ "RtlHashUnicodeString",               (void *)nt_RtlHashUnicodeString },
 	{ "RtlComputeCrc32",                    (void *)nt_RtlComputeCrc32 },
-	{ "RtlGetSystemGlobalData",             (void *)nt_RtlGetSystemGlobalData },
-	{ "RtlVerifyVersionInfo",               (void *)nt_RtlVerifyVersionInfo },
-	{ "VerSetConditionMask",                (void *)nt_VerSetConditionMask },
-	{ "RtlQueryModuleInformation",          (void *)nt_RtlQueryModuleInformation },
 	{ "vDbgPrintEx",                        (void *)nt_vDbgPrintEx },
 	{ "vDbgPrintExWithPrefix",              (void *)nt_vDbgPrintExWithPrefix },
 
@@ -23976,10 +23752,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "MmForceSectionClosed",               (void *)nt_MmForceSectionClosed },
 	{ "RtlInitUnicodeStringEx",             (void *)nt_RtlInitUnicodeStringEx },
 	{ "RtlValidSid",                        (void *)nt_RtlValidSid },
-	{ "RtlValidSecurityDescriptor",         (void *)nt_RtlValidSecurityDescriptor },
-	{ "RtlValidRelativeSecurityDescriptor", (void *)nt_RtlValidRelativeSecurityDescriptor },
-	{ "RtlDeriveCapabilitySidsFromName",    (void *)nt_RtlDeriveCapabilitySidsFromName },
-	{ "RtlValidAcl",                        (void *)nt_RtlValidAcl },
 	{ "RtlCopySid",                         (void *)nt_RtlCopySid },
 	{ "RtlSubAuthorityCountSid",            (void *)nt_RtlSubAuthorityCountSid },
 	{ "RtlSetOwnerSecurityDescriptor",      (void *)nt_RtlSetOwnerSecurityDescriptor },
@@ -24029,7 +23801,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ZwQuerySystemTime",                  (void *)nt_ZwQuerySystemTime },
 	{ "ZwCreateDirectoryObject",            (void *)nt_ZwCreateDirectoryObject },
 	{ "ZwPowerInformation",                 (void *)nt_ZwPowerInformation },
-	{ "ZwQueryDefaultLocale",               (void *)nt_ZwQueryDefaultLocale },
 	{ "KeReadStateMutex",                   (void *)nt_KeReadStateMutex },
 	{ "KeReadStateSemaphore",               (void *)nt_KeReadStateSemaphore },
 	{ "KeQueryPriorityThread",              (void *)nt_KeQueryPriorityThread },
@@ -24070,8 +23841,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "SeCreateAccessState",                (void *)nt_SeCreateAccessState },
 	{ "SeCreateAccessStateEx",              (void *)nt_SeCreateAccessStateEx },
 	{ "SeDeleteAccessState",                (void *)nt_SeDeleteAccessState },
-	{ "SeCaptureSecurityDescriptor",        (void *)nt_SeCaptureSecurityDescriptor },
-	{ "SeReleaseSecurityDescriptor",        (void *)nt_SeReleaseSecurityDescriptor },
 	{ "SeAccessCheck",                      (void *)nt_SeAccessCheck },
 	{ "SeLockSubjectContext",               (void *)nt_SeLockSubjectContext },
 	{ "SeUnlockSubjectContext",             (void *)nt_SeUnlockSubjectContext },
@@ -24119,7 +23888,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "PsIsProcessBeingDebugged",           (void *)nt_PsIsProcessBeingDebugged },
 	{ "PsSuspendProcess",                   (void *)nt_PsSuspendProcess },
 	{ "PsResumeProcess",                    (void *)nt_PsResumeProcess },
-	{ "PsWrapApcWow64Thread",               (void *)nt_PsWrapApcWow64Thread },
 	{ "ObReferenceObjectByHandleWithTag",   (void *)nt_ObReferenceObjectByHandleWithTag },
 	{ "ObReferenceObjectByPointerWithTag",  (void *)nt_ObReferenceObjectByPointerWithTag },
 	{ "ObDereferenceObjectWithTag",         (void *)nt_ObDereferenceObjectWithTag },
@@ -24133,8 +23901,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "IoVolumeDeviceToGuidPath",           (void *)nt_IoVolumeDeviceToGuidPath },
 	{ "IoReplaceFileObjectName",            (void *)nt_IoReplaceFileObjectName },
 	{ "IoVerifyVolume",                     (void *)nt_IoVerifyVolume },
-	{ "IoGetThreadHardErrorMode",           (void *)nt_IoGetThreadHardErrorMode },
-	{ "IoSetThreadHardErrorMode",           (void *)nt_IoSetThreadHardErrorMode },
 	{ "IoWMIOpenBlock",                     (void *)nt_IoWMIOpenBlock },
 	{ "IoWMIQueryAllData",                  (void *)nt_IoWMIQueryAllData },
 	{ "IoWMIQuerySingleInstance",           (void *)nt_IoWMIQuerySingleInstance },
@@ -24150,7 +23916,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "KePulseEvent",                       (void *)nt_KePulseEvent },
 	{ "KeTestSpinLock",                     (void *)nt_KeTestSpinLock },
 	{ "KeGetRecommendedSharedDataAlignment",(void *)nt_KeGetRecommendedSharedDataAlignment },
-	{ "KeQueryLogicalProcessorRelationship",(void *)nt_KeQueryLogicalProcessorRelationship },
 	{ "KeQueryNodeActiveAffinity",          (void *)nt_KeQueryNodeActiveAffinity },
 	{ "KeQueryRuntimeThread",               (void *)nt_KeQueryRuntimeThread },
 	{ "KeRegisterBoundCallback",            (void *)nt_KeRegisterBoundCallback },
@@ -24306,7 +24071,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ZwQueryBootEntryOrder",              (void *)nt_ZwQueryBootEntryOrder },
 	{ "ZwQueryBootOptions",                 (void *)nt_ZwQueryBootOptions },
 	{ "ZwEnumerateBootEntries",             (void *)nt_ZwEnumerateBootEntries },
-	{ "ZwQueryInstallUILanguage",           (void *)nt_ZwQueryInstallUILanguage },
 	{ "ZwSetSystemTime",                    (void *)nt_ZwSetSystemTime },
 	{ "ZwShutdownSystem",                   (void *)nt_ZwShutdownSystem },
 	{ "ZwDisplayString",                    (void *)nt_ZwDisplayString },
@@ -24314,7 +24078,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "NtOpenPartition",                    (void *)nt_ZwOpenPartition },
 	{ "ExGetSystemFirmwareTable",           (void *)nt_ExGetSystemFirmwareTable },
 	{ "NtSetSystemInformation",             (void *)nt_ZwSetSystemInformation },
-	{ "RtlGetProductInfo",                  (void *)nt_RtlGetProductInfo },
 	{ "RtlCompareUnicodeStrings",           (void *)nt_RtlCompareUnicodeStrings },
 	{ "RtlInitializeGenericTableAvl",       (void *)nt_RtlInitializeGenericTableAvl },
 	{ "RtlInsertElementGenericTableAvl",    (void *)nt_RtlInsertElementGenericTableAvl },
@@ -24521,6 +24284,10 @@ static const struct gb_export_table *const gb_ntoskrnl_extra_tables[] = {
 	&gb_zw_export_table,
 	&gb_codepage_export_table,
 	&gb_status_error_export_table,
+	&gb_version_export_table,
+	&gb_time_zone_export_table,
+	&gb_locale_export_table,
+	&gb_security_export_table,
 	&gb_ps_export_table,
 	&gb_ob_export_table,
 	&gb_cm_export_table,

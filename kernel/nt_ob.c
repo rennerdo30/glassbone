@@ -99,7 +99,6 @@
 #define GB_GENERIC_WRITE    0x40000000U
 #define GB_GENERIC_EXECUTE  0x20000000U
 #define GB_GENERIC_ALL      0x10000000U
-#define GB_MAXIMUM_ALLOWED  0x02000000U
 
 struct gb_ob_name_info {          /* _OBJECT_HEADER_NAME_INFO */
 	PVOID          Directory;
@@ -332,6 +331,37 @@ static NTSTATUS gb_ob_check_more_rights(PVOID object, const struct gb_object_typ
 	ok = gb_se_access_check_kernel(sd, &ctx, 0, wanted, have & wanted, NULL, &gm, UserMode, &granted, &status);
 	gb_se_release_subject_context(&ctx);
 	kfree(sd);
+	return ok ? STATUS_SUCCESS : status;
+}
+
+/* For drivers: whether @who may have @wanted besides @have. An object without security is open to everybody. */
+NTSTATUS gb_ob_check_access(PVOID object, struct gb_se_subject_context *who, ACCESS_MASK wanted, ACCESS_MASK have, KPROCESSOR_MODE mode,
+			    ACCESS_MASK *granted)
+{
+	struct gb_ob_type_rec *rec = gb_ob_rec_any(object);
+	const struct gb_object_type_initializer *init = rec && rec->body ? gb_ob_init_of(rec) : NULL;
+	struct gb_generic_mapping gm;
+	NTSTATUS st, status = STATUS_ACCESS_DENIED;
+	u32 len = 0, rights = 0;
+	u8 *sd = NULL;
+	BOOLEAN ok;
+
+	*granted = 0;
+	if (!init)
+		return STATUS_INVALID_PARAMETER;
+	gm = (struct gb_generic_mapping){ init->GenericMapping[0], init->GenericMapping[1], init->GenericMapping[2],
+					  init->GenericMapping[3] };
+	st = gb_ob_get_security_desc(object, &sd, &len);
+	if (st)
+		return st;
+	if (!sd || mode == KernelMode) {
+		kfree(sd);
+		*granted = wanted & GB_MAXIMUM_ALLOWED ? init->GenericMapping[3] : gb_ob_map_grant(rec, wanted);
+		return STATUS_SUCCESS;
+	}
+	ok = gb_se_access_check_kernel(sd, who, 0, wanted, have, NULL, &gm, mode, &rights, &status);
+	kfree(sd);
+	*granted = ok ? rights & ~GB_MAXIMUM_ALLOWED : 0;
 	return ok ? STATUS_SUCCESS : status;
 }
 
@@ -2123,7 +2153,7 @@ NTSTATUS gb_ob_capture_inheritance(PEPROCESS source, u64 handles, u32 count,
 	struct gb_ob_handle_entry *entries = NULL;
 	u64 __user *list = (u64 __user *)(uintptr_t)handles;
 	unsigned long *selected = NULL, flags;
-	size_t i, cap = 0, end = 0, next = 0, transferred = 0;
+	size_t i, cap = 0, end = 0, next = 0, transferred = 0, known;
 	NTSTATUS st = STATUS_SUCCESS;
 
 	*result = NULL;
@@ -2138,7 +2168,9 @@ NTSTATUS gb_ob_capture_inheritance(PEPROCESS source, u64 handles, u32 count,
 		goto out;
 	}
 	if (list) {
-		selected = bitmap_zalloc(GB_OB_TABLE_MAX, GFP_KERNEL);
+		/* A mark for each handle there is. 128 kB in one piece for all there can be is more than a busy system has. */
+		known = min_t(size_t, READ_ONCE(src->count), GB_OB_TABLE_MAX);
+		selected = kvcalloc(BITS_TO_LONGS(known) + 1, sizeof(*selected), GFP_KERNEL);
 		if (!selected) {
 			st = STATUS_INSUFFICIENT_RESOURCES;
 			goto out;
@@ -2152,7 +2184,7 @@ NTSTATUS gb_ob_capture_inheritance(PEPROCESS source, u64 handles, u32 count,
 				goto out;
 			}
 			at = gb_ob_handle_index((HANDLE)(uintptr_t)h);
-			if (h >> 31 || at < 0 || at >= GB_OB_TABLE_MAX) {
+			if (h >> 31 || at < 0 || (size_t)at >= known) {
 				if (unlikely(gb_trace_session))
 					pr_info("glassbone: inherit list rejects handle %#llx (not a table handle)\n",
 						h);
@@ -2231,7 +2263,7 @@ unlock:
 		goto out;
 
 out:
-	bitmap_free(selected);
+	kvfree(selected);
 	table->entries = entries;
 	table->next = next;
 	table->cap = cap;
