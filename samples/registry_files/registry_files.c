@@ -62,6 +62,9 @@
 #define DEPTH              44U    /* keys in each other, each with a name of 40 characters */
 #define MERGED             600U
 #define LOGGED             30U
+#define TIDY_CHANGES       3000U
+#define TIDY_BYTES         4000U
+#define TIDY_MOST          (5 * 1024 * 1024)
 
 /* KEY_* */
 #define QUERY_VALUE        0x01U
@@ -858,6 +861,35 @@ static void test_watches(void)
 	release(root);
 }
 
+/* A log that says the same value again and again is written anew while the hive is in use. */
+static void test_tidy(void)
+{
+	static const char top[] = "\\REGISTRY\\USER\\gb-tidy";
+	uint64_t root;
+	uint32_t i;
+
+	unlink(path_of("tidy.dat"));
+	unlink(path_of("tidy.dat.gblog"));
+	check_status(load_named(top, "tidy.dat"), SUCCESS, "a hive with many changes");
+	root = create_key(0, top, 0);
+	for (i = 0; i < TIDY_CHANGES; i++)
+		set_value(root, "Value", 3, big + i % 100, TIDY_BYTES);
+	check_status(CALL("NtFlushKey", root), SUCCESS, "write them");
+	for (i = 0; i < 100 && size_of("tidy.dat.gblog") > TIDY_MOST; i++)
+		usleep(20000);
+	check(size_of("tidy.dat.gblog") < TIDY_MOST, "the log does not grow forever");
+	check(has_value(root, "Value", 3, big + (TIDY_CHANGES - 1) % 100, TIDY_BYTES), "the last change counts");
+	copy_file("tidy.dat", "tidy2.dat", "");
+	copy_file("tidy.dat.gblog", "tidy2.dat.gblog", "");
+	release(root);
+	check_status(unload(top, 0), SUCCESS, "unload it");
+	check_status(load_named(top, "tidy2.dat"), SUCCESS, "load what a crash would leave");
+	root = create_key(0, top, 0);
+	check(has_value(root, "Value", 3, big + (TIDY_CHANGES - 1) % 100, TIDY_BYTES), "the last change is in the log");
+	release(root);
+	check_status(unload(top, 0), SUCCESS, "unload it");
+}
+
 static uint32_t rename_key(uint64_t key, const char *name)
 {
 	uint16_t wide[MAX_CHARS];
@@ -1388,6 +1420,7 @@ int main(int argc, char **argv)
 	test_value_order(0);
 	test_value_order(1);
 	test_damage();
+	test_tidy();
 	test_rename();
 	printf("registry_files: %d passed, %d failed\n", passed, failed);
 	return failed != 0;

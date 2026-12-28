@@ -22,6 +22,7 @@
 #include "nt_file.h"
 #include "nt_nls.h"
 #include "nt_rename.h"
+#include "nt_root.h"
 
 #define MAGIC_OLD      "GBREG001"
 #define MAGIC          "GBREG002"
@@ -596,12 +597,15 @@ static void write_journal(struct work_struct *work)
 {
 	struct gb_cmj *j = container_of(to_delayed_work(work), struct gb_cmj, work);
 	unsigned int again = 0;
+	int rc = 0;
 
 	mutex_lock(&j->io);
 	if (write_pending(j))
 		again = RETRY_MS;
 	if (READ_ONCE(j->behind) || j->good > j->tidy_at) {
-		switch (write_anew(j, false)) {
+		gb_with_real_root()
+			rc = write_anew(j, false);
+		switch (rc) {
 		case 0: again = 0; break;
 		case -EAGAIN: again = LOCK_DELAY_MS; break;
 		default: again = READ_ONCE(j->behind) ? RETRY_MS : again; break;

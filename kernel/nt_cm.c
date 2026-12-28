@@ -44,6 +44,7 @@
 #include "nt_nls.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
+#include "nt_root.h"
 #include "nt_services.h"
 #include "nt_se.h"
 #include "nt_exports.h"
@@ -3194,7 +3195,10 @@ static void gb_cm_unload_named_hive(u32 index)
 	int rc;
 
 	if (m->from->has_log) {
-		rc = gb_cmo_changed_below(m->path, m->chars) ? gb_cm_save_loaded(m) : 0;
+		rc = 0;
+		if (gb_cmo_changed_below(m->path, m->chars)) /* the last key can be closed on a kernel thread */
+			gb_with_real_root()
+				rc = gb_cm_save_loaded(m);
 		gb_cmo_detach_log(m->path, m->chars);
 		gb_cmo_forget(m->path, m->chars);
 		path = gb_cm_beside(m->from, GB_CM_LOG_SUFFIX);
@@ -4283,6 +4287,16 @@ static NTSTATUS NTAPI cm_ZwFlushKey(HANDLE h)
 static const struct nt_export_entry gb_cm_exports[] = {
 	{ "ZwOpenKey",           (void *)cm_ZwOpenKey },
 	{ "ZwOpenKeyEx",         (void *)cm_ZwOpenKeyEx },
+	{ "NtOpenKeyEx",         (void *)cm_ZwOpenKeyEx },
+	{ "NtOpenKey",           (void *)cm_ZwOpenKey },
+	{ "NtCreateKey",         (void *)cm_ZwCreateKey },
+	{ "NtQueryValueKey",     (void *)cm_ZwQueryValueKey },
+	{ "NtSetValueKey",       (void *)cm_ZwSetValueKey },
+	{ "NtEnumerateKey",      (void *)cm_ZwEnumerateKey },
+	{ "NtEnumerateValueKey", (void *)cm_ZwEnumerateValueKey },
+	{ "NtDeleteKey",         (void *)cm_ZwDeleteKey },
+	{ "NtDeleteValueKey",    (void *)cm_ZwDeleteValueKey },
+	{ "NtQueryKey",          (void *)cm_ZwQueryKey },
 	{ "ZwCreateKey",         (void *)cm_ZwCreateKey },
 	{ "ZwQueryKey",          (void *)cm_ZwQueryKey },
 	{ "ZwEnumerateKey",      (void *)cm_ZwEnumerateKey },

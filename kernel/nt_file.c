@@ -73,6 +73,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #include "nt_icmp.h"
 #include "nt_nsi.h"
 #include "nt_pipe.h"
+#include "nt_root.h"
 #include "nt_services.h"
 #include "nt_wow64.h"
 
@@ -5954,11 +5955,12 @@ NTSTATUS gb_file_create_kernel(PHANDLE out_handle, ACCESS_MASK desired_access,
 	if (!NT_SUCCESS(st))
 		return st;
 
-	st = gb_file_open_common(obj_attr->RootDirectory, nt_path,
-				 obj_attr->Attributes | GB_OBJ_KERNEL_HANDLE,
-				 desired_access, share_mode, create_disp, create_opts, file_attrs, 0, 0,
-				 (const u8 *)obj_attr->ObjectName->Buffer,
-				 obj_attr->ObjectName->Length, &h, &info);
+	gb_with_real_root()
+		st = gb_file_open_common(obj_attr->RootDirectory, nt_path,
+					 obj_attr->Attributes | GB_OBJ_KERNEL_HANDLE,
+					 desired_access, share_mode, create_disp, create_opts, file_attrs, 0, 0,
+					 (const u8 *)obj_attr->ObjectName->Buffer,
+					 obj_attr->ObjectName->Length, &h, &info);
 	kfree(nt_path);
 	if (iosb) {
 		iosb->Status = st;
