@@ -3733,11 +3733,16 @@ u32 gb_ps_most_threads(PEPROCESS process)
 	return READ_ONCE(container_of((u8 *)process, struct gb_ps_object, body[0])->most_threads);
 }
 
+u32 gb_ps_active_threads(PEPROCESS process)
+{
+	return READ_ONCE(*(u32 *)gb_ps_field(process, L.eprocess_active_threads));
+}
+
 bool gb_ps_am_last_thread(PETHREAD thread)
 {
 	PEPROCESS process = gb_ps_thread_process(thread);
 
-	return process && READ_ONCE(*(u32 *)gb_ps_field(process, L.eprocess_active_threads)) == 1;
+	return process && gb_ps_active_threads(process) == 1;
 }
 
 static void gb_ps_job_add_usage(struct gb_ps_job_usage *sum, const struct gb_ps_job_usage *u)

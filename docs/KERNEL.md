@@ -152,7 +152,11 @@ on each other. The firewall gets `mpsdrv.sys` this way.
   missing functions.
 - `NtUnloadDriver` works for drivers that have an unload routine.
 - Both need the privilege to load drivers.
-- Not done: starting drivers that nobody asks for by their load order group, and checking signatures.
+- `http.sys` finds all its functions (`nt_server_exports.c`). How it reads addresses and host names is compared with
+  Windows 11 (`tests/test_address_text.c`, `tests/test_host_names.c`). It does not start yet, because it wants to have
+  sockets of the kernel (WSK).
+- Not done: starting drivers that nobody asks for by their load order group, checking signatures, and signing somebody in
+  from inside a driver (`LsaLogonUser`).
 
 ### Events of drivers (WMI)
 
@@ -738,6 +742,9 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
 - There are two volumes (`nt_volume.c`): C: is `\Device\HarddiskVolume1`, and Z:, the Linux file system, is
   `\Device\HarddiskVolume2`. Programs translate between letter, device and GUID through the mount manager
   (`nt_mountmgr.c`), for example the service that asks for administrator rights.
+- What is asked about a volume (`nt_volume_info.c`, `samples/volume_info`) is answered as for NTFS on Windows 11, with the
+  sizes of the Linux file system. It claims only what works here: hard links, reparse points, POSIX renames and access
+  lists, but no streams, compression, quotas or transactions. The serial number comes from `/etc/machine-id`.
 - Another name (`nt_rename.c`, `gb_file_rename_buf`, `samples/file_rename`) is a rename in Linux, so the file stays the
   same one, and all who have it open get the new name.
   - A folder keeps its name while anything in it is open, whatever that handle shares.

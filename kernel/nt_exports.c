@@ -10420,6 +10420,8 @@ static void NTAPI nt_ExReleasePushLockExclusiveEx(PEX_PUSH_LOCK push_lock, ULONG
 		__sync_lock_test_and_set(push_lock, 0ULL);
 }
 
+#define GB_PUSH_LOCK_TAG 0x4C507845U /* ExPL */
+
 static void NTAPI nt_ExAcquirePushLockSharedEx(PEX_PUSH_LOCK push_lock, ULONG flags)
 {
 	u32 spins = 0;
@@ -10486,6 +10488,34 @@ static void NTAPI nt_ExReleasePushLockSharedEx(PEX_PUSH_LOCK push_lock, ULONG fl
 		if (__sync_bool_compare_and_swap(push_lock, cur, next))
 			return;
 	}
+}
+
+/* On Windows such a lock has a part for each processor. Here one part serves all of them. */
+static PEX_PUSH_LOCK NTAPI nt_ExAllocateCacheAwarePushLock(void)
+{
+	return gb_nt_pool_alloc(sizeof(EX_PUSH_LOCK), GB_PUSH_LOCK_TAG, true);
+}
+
+static void NTAPI nt_ExFreeCacheAwarePushLock(PEX_PUSH_LOCK lock)
+{
+	gb_nt_pool_free(lock);
+}
+
+static void NTAPI nt_ExAcquireCacheAwarePushLockExclusive(PEX_PUSH_LOCK lock)
+{
+	nt_ExAcquirePushLockExclusiveEx(lock, 0);
+}
+
+static void NTAPI nt_ExReleaseCacheAwarePushLockExclusive(PEX_PUSH_LOCK lock)
+{
+	nt_ExReleasePushLockExclusiveEx(lock, 0);
+}
+
+/* Returns the part that is to be released. */
+static PEX_PUSH_LOCK NTAPI nt_ExAcquireCacheAwarePushLockSharedEx(PEX_PUSH_LOCK lock, ULONG flags)
+{
+	nt_ExAcquirePushLockSharedEx(lock, flags);
+	return lock;
 }
 
 /* Rundown protection: bit 0 = rundown active, bits [63:1] = ref count */
@@ -20386,97 +20416,6 @@ static WCHAR *NTAPI nt_RtlIpv6AddressToStringW(const u8 *addr, WCHAR *s)
 	return s + (n > 0 ? n : 0);
 }
 
-static NTSTATUS NTAPI nt_RtlIpv4StringToAddressA(const char *s, BOOLEAN strict,
-						 const char **term, u8 *addr)
-{
-	unsigned int a, b, c, d;
-
-	(void)strict;
-	if (!s || !addr)
-		return STATUS_INVALID_PARAMETER;
-	if (sscanf(s, "%u.%u.%u.%u", &a, &b, &c, &d) != 4 ||
-	    a > 255 || b > 255 || c > 255 || d > 255)
-		return STATUS_INVALID_PARAMETER;
-	addr[0] = (u8)a;
-	addr[1] = (u8)b;
-	addr[2] = (u8)c;
-	addr[3] = (u8)d;
-	if (term)
-		*term = s + strlen(s);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_RtlIpv4StringToAddressW(const WCHAR *s, BOOLEAN strict,
-						 const WCHAR **term, u8 *addr)
-{
-	char tmp[32];
-	size_t i = 0;
-	NTSTATUS st;
-
-	if (!s || !addr)
-		return STATUS_INVALID_PARAMETER;
-	while (i + 1 < sizeof(tmp) && s[i] && s[i] < 128) {
-		tmp[i] = (char)s[i];
-		i++;
-	}
-	tmp[i] = '\0';
-	st = nt_RtlIpv4StringToAddressA(tmp, strict, NULL, addr);
-	if (NT_SUCCESS(st) && term)
-		*term = s + i;
-	return st;
-}
-
-static NTSTATUS NTAPI nt_ZwQueryVolumeInformationFile(HANDLE file_h, PIO_STATUS_BLOCK iosb,
-						      PVOID fs_info, ULONG len, ULONG info_class)
-{
-	ULONG written = 0;
-	NTSTATUS st = STATUS_SUCCESS;
-
-	(void)file_h;
-	if (!fs_info)
-		return STATUS_INVALID_PARAMETER;
-
-	memset(fs_info, 0, len);
-	switch (info_class) {
-	case 4: /* FileFsDeviceInformation */
-		if (len < 8) {
-			st = STATUS_INFO_LENGTH_MISMATCH;
-			break;
-		}
-		*(ULONG *)((u8 *)fs_info + 0) = 7U;    /* FILE_DEVICE_DISK */
-		*(ULONG *)((u8 *)fs_info + 4) = 0x20U; /* FILE_DEVICE_IS_MOUNTED */
-		written = 8;
-		break;
-	case 5: { /* FileFsAttributeInformation */
-		static const WCHAR ntfs_w[4] = { 'N', 'T', 'F', 'S' };
-
-		if (len < 12) {
-			st = STATUS_INFO_LENGTH_MISMATCH;
-			break;
-		}
-		*(ULONG *)((u8 *)fs_info + 0) = 0x0003000FU; /* CASE_PRESERVED | UNICODE | ACLS */
-		*(LONG *)((u8 *)fs_info + 4) = 255;
-		*(ULONG *)((u8 *)fs_info + 8) = sizeof(ntfs_w);
-		if (len >= 12 + sizeof(ntfs_w)) {
-			memcpy((u8 *)fs_info + 12, ntfs_w, sizeof(ntfs_w));
-			written = 12 + sizeof(ntfs_w);
-		} else {
-			written = 12;
-		}
-		break;
-	}
-	default:
-		written = len;
-		break;
-	}
-
-	if (iosb) {
-		iosb->Status = st;
-		iosb->Information = written;
-	}
-	return st;
-}
-
 static NTSTATUS NTAPI nt_ZwSetEvent(HANDLE ev_h, PLONG prev_state)
 {
 	PVOID obj = NULL;
@@ -21298,8 +21237,8 @@ static ULONG NTAPI nt_KeInvalidateAllCaches(void)
 	return 1;
 }
 
-static NTSTATUS NTAPI nt_SeCreateAccessState(PVOID access_state, PVOID aux_data,
-					     ACCESS_MASK desired, PVOID generic_map)
+static NTSTATUS NTAPI nt_SeCreateAccessStateEx(PETHREAD thread, PEPROCESS process, PVOID access_state,
+					       PVOID aux_data, ACCESS_MASK desired, PVOID generic_map)
 {
 	struct gb_access_state *as = access_state;
 	const u32 *gm = generic_map;
@@ -21309,7 +21248,7 @@ static NTSTATUS NTAPI nt_SeCreateAccessState(PVOID access_state, PVOID aux_data,
 	if (!as)
 		return STATUS_SUCCESS;
 	memset(as, 0, sizeof(*as));
-	gb_se_capture_subject_context(&as->subject_ctx);
+	gb_se_capture_subject_context_ex(thread, process, &as->subject_ctx);
 	as->original_desired_access = desired;
 	if (gm) {
 		if (mapped & 0x80000000U)
@@ -21329,6 +21268,11 @@ static NTSTATUS NTAPI nt_SeCreateAccessState(PVOID access_state, PVOID aux_data,
 	as->remaining_desired_access = mapped;
 	as->aux_data = aux_data;
 	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_SeCreateAccessState(PVOID access_state, PVOID aux_data, ACCESS_MASK desired, PVOID generic_map)
+{
+	return nt_SeCreateAccessStateEx(gb_ps_current_thread(), gb_ps_current_process(), access_state, aux_data, desired, generic_map);
 }
 
 static void NTAPI nt_SeDeleteAccessState(PVOID access_state)
@@ -26101,6 +26045,12 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ExAcquirePushLockExclusiveEx",       (void *)nt_ExAcquirePushLockExclusiveEx },
 	{ "ExReleasePushLockExclusiveEx",       (void *)nt_ExReleasePushLockExclusiveEx },
 	{ "ExAcquirePushLockSharedEx",          (void *)nt_ExAcquirePushLockSharedEx },
+	{ "ExAllocateCacheAwarePushLock",       (void *)nt_ExAllocateCacheAwarePushLock },
+	{ "ExFreeCacheAwarePushLock",           (void *)nt_ExFreeCacheAwarePushLock },
+	{ "ExAcquireCacheAwarePushLockExclusive", (void *)nt_ExAcquireCacheAwarePushLockExclusive },
+	{ "ExReleaseCacheAwarePushLockExclusive", (void *)nt_ExReleaseCacheAwarePushLockExclusive },
+	{ "ExAcquireCacheAwarePushLockSharedEx", (void *)nt_ExAcquireCacheAwarePushLockSharedEx },
+	{ "ExReleaseCacheAwarePushLockSharedEx", (void *)nt_ExReleasePushLockSharedEx },
 	{ "ExReleasePushLockSharedEx",          (void *)nt_ExReleasePushLockSharedEx },
 	{ "ExInitializeRundownProtection",      (void *)nt_ExInitializeRundownProtection },
 	{ "ExReInitializeRundownProtection",    (void *)nt_ExReInitializeRundownProtection },
@@ -26587,9 +26537,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "RtlGetCompressionWorkSpaceSize",     (void *)nt_RtlGetCompressionWorkSpaceSize },
 	{ "RtlIpv4AddressToStringA",            (void *)nt_RtlIpv4AddressToStringA },
 	{ "RtlIpv4AddressToStringW",            (void *)nt_RtlIpv4AddressToStringW },
-	{ "RtlIpv4StringToAddressA",            (void *)nt_RtlIpv4StringToAddressA },
-	{ "RtlIpv4StringToAddressW",            (void *)nt_RtlIpv4StringToAddressW },
-	{ "ZwQueryVolumeInformationFile",       (void *)nt_ZwQueryVolumeInformationFile },
 	{ "ZwSetSecurityObject",                (void *)gb_se_set_handle_sd_for_driver },
 	{ "NtCreateFile",                       (void *)nt_ZwCreateFile },
 	{ "NtOpenFile",                         (void *)nt_ZwOpenFile },
@@ -26688,6 +26635,7 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "SeTokenObjectType",                  (void *)&gb_se_token_type },
 	{ "CmKeyObjectType",                    (void *)&gb_cm_key_obj_type },
 	{ "SeCreateAccessState",                (void *)nt_SeCreateAccessState },
+	{ "SeCreateAccessStateEx",              (void *)nt_SeCreateAccessStateEx },
 	{ "SeDeleteAccessState",                (void *)nt_SeDeleteAccessState },
 	{ "SeCaptureSecurityDescriptor",        (void *)nt_SeCaptureSecurityDescriptor },
 	{ "SeReleaseSecurityDescriptor",        (void *)nt_SeReleaseSecurityDescriptor },
@@ -26900,7 +26848,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "NtQueryDirectoryObject",             (void *)nt_ZwQueryDirectoryObject },
 	{ "NtOpenSymbolicLinkObject",           (void *)nt_ZwOpenSymbolicLinkObject },
 	{ "NtQuerySymbolicLinkObject",          (void *)nt_ZwQuerySymbolicLinkObject },
-	{ "NtQueryVolumeInformationFile",       (void *)nt_ZwQueryVolumeInformationFile },
 	{ "NtFlushBuffersFile",                 (void *)nt_ZwFlushBuffersFile },
 	{ "NtCancelIoFile",                     (void *)nt_ZwCancelIoFile },
 	{ "NtCancelIoFileEx",                   (void *)nt_ZwCancelIoFileEx },
@@ -27173,6 +27120,7 @@ static const struct gb_export_table *const gb_ntoskrnl_extra_tables[] = {
 	&gb_win32k_rt_export_table,
 	&gb_win32k_export_table,
 	&gb_net_export_table,
+	&gb_server_export_table,
 	&gb_hash_export_table,
 };
 

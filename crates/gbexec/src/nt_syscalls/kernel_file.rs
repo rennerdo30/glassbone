@@ -165,6 +165,7 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
         | "NtWriteFileGather"
         | "NtQueryInformationFile"
         | "NtSetInformationFile"
+        | "NtQueryVolumeInformationFile"
         | "NtFlushBuffersFile"
         | "NtFlushBuffersFileEx"
         | "NtQueryDirectoryFile"
@@ -196,8 +197,8 @@ pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
             args,
             CREATE_NAMED_PIPE_ARGS,
         )),
-        // Devices and volumes are still served here: the kernel says so for their handles.
-        "NtFsControlFile" | "NtQueryVolumeInformationFile" => {
+        // Some requests to devices are still served here: the kernel says so for their handles.
+        "NtFsControlFile" => {
             if !kernel_sync::is_kernel_handle(args[0]) {
                 return None;
             }

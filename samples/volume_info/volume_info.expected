@@ -1,0 +1,55 @@
+open: 00000000
+a file
+  label: 00000000, status 0, 18 bytes and the label, time yes, serial number yes, objects 1, then 00
+  size: 00000000, status 0, 24 bytes, 8 sectors of 512, some free: yes
+  device: 00000000, status 0, 8 bytes, type 7, flags 220020
+  attributes: 00000000, status 0, 20 bytes, can do 0040048f, names of 255, 8: NTFS, then ee
+  full size: 00000000, status 0, 32 bytes, 8 sectors of 512, for the caller at most what is free: yes
+  sectors: 00000000, status 0, 28 bytes, 512, physical a multiple: yes, flags 3, 0, 0
+  kind 0: c0000003, status 5555, 0 bytes
+  kind 2: c0000003, status 5555, 0 bytes
+  kind 6: c0000022, status 5555, 0 bytes
+  kind 8: 00000000, status 0, 64 bytes
+  kind 9: c000000d, status 5555, 0 bytes
+  kind 10: c000000d, status 5555, 0 bytes
+  kind 12: 00000000, status 0, 4 bytes
+  kind 13: c000000d, status 5555, 0 bytes
+  kind 14: 00000000, status 0, 96 bytes
+  kind 15: c000000d, status 5555, 0 bytes
+open: 00000000
+a folder
+  label: 00000000, status 0, 18 bytes and the label, time yes, serial number yes, objects 1, then 00
+  size: 00000000, status 0, 24 bytes, 8 sectors of 512, some free: yes
+  device: 00000000, status 0, 8 bytes, type 7, flags 220020
+  attributes: 00000000, status 0, 20 bytes, can do 0040048f, names of 255, 8: NTFS, then ee
+  full size: 00000000, status 0, 32 bytes, 8 sectors of 512, for the caller at most what is free: yes
+  sectors: 00000000, status 0, 28 bytes, 512, physical a multiple: yes, flags 3, 0, 0
+  kind 0: c0000003, status 5555, 0 bytes
+  kind 2: c0000003, status 5555, 0 bytes
+  kind 6: c0000022, status 5555, 0 bytes
+  kind 8: 00000000, status 0, 64 bytes
+  kind 9: c000000d, status 5555, 0 bytes
+  kind 10: c000000d, status 5555, 0 bytes
+  kind 12: 00000000, status 0, 4 bytes
+  kind 13: c000000d, status 5555, 0 bytes
+  kind 14: 00000000, status 0, 96 bytes
+  kind 15: c000000d, status 5555, 0 bytes
+  kind 1 in 0 bytes: c0000004
+  kind 1 in 17 bytes: c0000004
+  kind 1 in 18 bytes: c0000004
+  kind 1 in 24 bytes: 00000000
+  kind 3 in 0 bytes: c0000004, status 5555, 21845 bytes, last 000000, next ee
+  kind 3 in 23 bytes: c0000004, status 5555, 21845 bytes, last 000000, next ee
+  kind 3 in 24 bytes: 00000000, status 0, 24 bytes, last 000000, next ee
+  kind 4 in 7 bytes: c0000004, status 5555, 21845 bytes, last 000000, next ee
+  kind 4 in 8 bytes: 00000000, status 0, 8 bytes, last 000000, next ee
+  kind 5 in 11 bytes: c0000004, status 5555, 21845 bytes, last eeeeee, next ee
+  kind 5 in 12 bytes: c0000004, status 5555, 21845 bytes, last eeeeee, next ee
+  kind 5 in 14 bytes: c0000004, status 5555, 21845 bytes, last eeeeee, next ee
+  kind 5 in 16 bytes: 80000005, status 80000005, 16 bytes, last 4e54ee, next ee
+  kind 5 in 19 bytes: 80000005, status 80000005, 19 bytes, last 4e5453, next ee
+  kind 5 in 20 bytes: 00000000, status 0, 20 bytes, last 4e5453, next ee
+  kind 7 in 31 bytes: c0000004, status 5555, 21845 bytes, last 000000, next ee
+  kind 7 in 32 bytes: 00000000, status 0, 32 bytes, last 000000, next ee
+  kind 11 in 27 bytes: c0000004, status 5555, 21845 bytes, last 000000, next ee
+  kind 11 in 28 bytes: 00000000, status 0, 28 bytes, last 000000, next ee

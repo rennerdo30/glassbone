@@ -5,7 +5,6 @@
  *
  * What concerns network cards has nothing to do here, because NDIS never gets one: such a function says so.
  */
-#include <linux/inet.h>
 #include <linux/kernel.h>
 #include <linux/kernel_stat.h>
 #include <linux/list.h>
@@ -358,27 +357,6 @@ static void NTAPI net_RtlPrefetchMemoryNonTemporal(const void *at, SIZE_T bytes)
 	prefetch_range((void *)at, bytes);
 }
 
-#define IPV6_TEXT 46
-
-static NTSTATUS NTAPI net_RtlIpv6StringToAddressW(const WCHAR *text, const WCHAR **end, u8 *address)
-{
-	char narrow[IPV6_TEXT + 1];
-	const char *stop;
-	u8 found[16];
-	int n = 0;
-
-	while (n < IPV6_TEXT && text[n] && text[n] < 0x80 && (isxdigit(text[n]) || text[n] == ':' || text[n] == '.')) {
-		narrow[n] = (char)text[n];
-		n++;
-	}
-	narrow[n] = 0;
-	if (!in6_pton(narrow, n, found, -1, &stop))
-		return STATUS_INVALID_PARAMETER;
-	memcpy(address, found, sizeof(found));
-	*end = text + (stop - narrow);
-	return STATUS_SUCCESS;
-}
-
 /* ---- Requests ---- */
 
 struct sync_call {
@@ -632,7 +610,6 @@ static const struct nt_export_entry net_exports[] = {
 	{ "RtlFindClearBitsAndSetEx",             (void *)net_RtlFindClearBitsAndSetEx },
 	{ "RtlRunOnceInitialize",                 (void *)net_RtlRunOnceInitialize },
 	{ "RtlPrefetchMemoryNonTemporal",         (void *)net_RtlPrefetchMemoryNonTemporal },
-	{ "RtlIpv6StringToAddressW",              (void *)net_RtlIpv6StringToAddressW },
 	{ "IoSynchronousCallDriver",              (void *)net_IoSynchronousCallDriver },
 	{ "IoGetDeviceNumaNode",                  (void *)net_IoGetDeviceNumaNode },
 	{ "IoRegisterDriverReinitialization",     (void *)net_IoRegisterDriverReinitialization },

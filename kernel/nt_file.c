@@ -348,7 +348,7 @@ struct gb_file_network_open_info_u {
 
 /* ---- Linux 6.x / 7.x portable VFS helpers ---- */
 
-static u64 gb_ts_to_filetime(struct timespec64 ts)
+u64 gb_ts_to_filetime(struct timespec64 ts)
 {
 	if (ts.tv_sec < 0)
 		return GB_EPOCH_DIFF_100NS;
@@ -10960,12 +10960,6 @@ static NTSTATUS gb_pipe_file_set(struct gb_file *f, ACCESS_MASK granted, u32 inf
 	return gb_pipe_set(f->pipe, info_class, buf, len);
 }
 
-#define GB_VOLUME_LABEL        1U
-#define GB_VOLUME_SIZE         3U
-#define GB_VOLUME_SET_LABEL    2U
-#define GB_VOLUME_DEVICE       4U
-#define GB_VOLUME_ATTRIBUTES   5U
-#define GB_VOLUME_FULL_SIZE    7U
 #define GB_PIPE_DEVICE_TYPE    0x11U    /* FILE_DEVICE_NAMED_PIPE */
 #define GB_PIPE_DEVICE_FLAGS   0x20000U /* FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL */
 #define GB_PIPE_FS_FLAGS       2U       /* names keep upper and lower case */
@@ -10976,68 +10970,111 @@ static NTSTATUS gb_pipe_file_set(struct gb_file *f, ACCESS_MASK granted, u32 inf
  * NtQueryVolumeInformationFile(FileHandle, IoStatusBlock, FsInformation, Length, FsInformationClass): of the
  * pipes and the null device. STATUS_NOT_IMPLEMENTED leaves the volumes to gbexec.
  */
-NTSTATUS gb_svc_NtQueryVolumeInformationFile(const u64 *a)
+/* About the devices that the kernel serves itself and those of drivers */
+static NTSTATUS gb_file_device_volume(struct gb_file *f, PDEVICE_OBJECT device, u32 kind, struct gb_volume_answer *answer)
 {
 	static const WCHAR label[] = { 'N', 'a', 'm', 'e', 'd', 'P', 'i', 'p', 'e' }, system[] = { 'N', 'P', 'F', 'S' };
-	u32 v[16] = {}, size = 0;
-	bool pipes, null_device, console;
-	PDEVICE_OBJECT device;
-	struct gb_file *f;
-	PVOID obj;
-	NTSTATUS st;
+	const bool pipes = f->dev_kind == GB_FILE_DEV_PIPE || f->dev_kind == GB_FILE_DEV_PIPES, console = f->condrv;
+	const bool null_device = f->dev_kind == GB_FILE_DEV_NULL;
+	u32 *v = answer->v;
 
-	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_io_file_object_type, &obj, NULL);
-	if (!NT_SUCCESS(st))
-		return st;
-	f = obj;
-	pipes = f->dev_kind == GB_FILE_DEV_PIPE || f->dev_kind == GB_FILE_DEV_PIPES;
-	null_device = f->dev_kind == GB_FILE_DEV_NULL;
-	console = f->condrv;
-	device = gb_file_open_device(f);
-	if (device) {
-		v[4] = device->DeviceType;
-		v[5] = device->Characteristics;
-	}
-	gb_ob_dereference(obj);
-	if (!pipes && !null_device && !console && !device)
-		return STATUS_NOT_IMPLEMENTED;
-	if (console && (u32)a[4] == GB_VOLUME_SET_LABEL)
+	memset(answer, 0, sizeof(*answer));
+	if (console && kind == GB_VOLUME_SET_LABEL)
 		return STATUS_INVALID_INFO_CLASS;
-	if (!pipes && (u32)a[4] != GB_VOLUME_DEVICE)
+	if (!pipes && kind != GB_VOLUME_DEVICE)
 		return GB_STATUS_INVALID_DEV_REQ;
-	switch ((u32)a[4]) {
+	switch (kind) {
 	case GB_VOLUME_LABEL: /* the time it was made, the serial number, then the label */
 		v[3] = sizeof(label);
 		memcpy((u8 *)v + 18, label, sizeof(label));
-		size = 18 + sizeof(label);
+		answer->size = 18 + sizeof(label);
 		break;
 	case GB_VOLUME_SIZE: /* no units of one sector of one byte */
 		v[4] = v[5] = 1;
-		size = 24;
+		answer->size = 24;
 		break;
 	case GB_VOLUME_DEVICE:
-		v[0] = device ? v[4] : console ? GB_CONDRV_DEVICE_TYPE : null_device ? GB_NULL_DEVICE_TYPE : GB_PIPE_DEVICE_TYPE;
-		v[1] = device ? v[5] : console ? GB_CONDRV_DEVICE_FLAGS : null_device ? GB_NULL_DEVICE_FLAGS : GB_PIPE_DEVICE_FLAGS;
-		size = 8;
+		v[0] = device ? device->DeviceType : console ? GB_CONDRV_DEVICE_TYPE : null_device ? GB_NULL_DEVICE_TYPE : GB_PIPE_DEVICE_TYPE;
+		v[1] = device ? device->Characteristics : console ? GB_CONDRV_DEVICE_FLAGS : null_device ? GB_NULL_DEVICE_FLAGS :
+		       GB_PIPE_DEVICE_FLAGS;
+		answer->size = 8;
 		break;
 	case GB_VOLUME_ATTRIBUTES:
 		v[0] = GB_PIPE_FS_FLAGS;
 		v[1] = U32_MAX; /* the longest name */
 		v[2] = sizeof(system);
 		memcpy(v + 3, system, sizeof(system));
-		size = 12 + sizeof(system);
+		answer->size = 12 + sizeof(system);
 		break;
 	case GB_VOLUME_FULL_SIZE:
-		size = 32;
+		answer->size = 32;
 		break;
 	default:
 		return STATUS_NOT_SUPPORTED;
 	}
-	if ((u32)a[3] < size)
-		return STATUS_INFO_LENGTH_MISMATCH;
-	if (copy_to_user(u64_to_user_ptr(a[2]), v, size) || !gb_file_write_iosb_user(a[1], STATUS_SUCCESS, size))
-		return STATUS_ACCESS_VIOLATION;
+	answer->least = answer->size;
 	return STATUS_SUCCESS;
+}
+
+/* A file that was only opened for its attributes may have no open file of Linux behind it. */
+static NTSTATUS gb_file_disk_volume(struct gb_file *f, u32 kind, struct gb_volume_answer *answer)
+{
+	const char letter = f->nt_name ? gb_file_drive_letter(f->nt_name) : 0;
+	struct path where;
+	NTSTATUS st;
+
+	if (f->filp)
+		return gb_volume_information(letter, &f->filp->f_path, kind, answer);
+	if (!f->linux_path || kern_path(f->linux_path, LOOKUP_FOLLOW, &where)) {
+		if (kern_path("/", LOOKUP_FOLLOW, &where))
+			return STATUS_UNSUCCESSFUL;
+	}
+	st = gb_volume_information(letter, &where, kind, answer);
+	path_put(&where);
+	return st;
+}
+
+/* The device of a driver may belong to another kind of file, too: it comes first. */
+NTSTATUS gb_file_volume_information(PVOID object, u32 kind, void *buf, u32 len, u32 *written)
+{
+	PDEVICE_OBJECT device = gb_file_open_device(object);
+	struct gb_volume_answer answer;
+	struct gb_file *f = object;
+	NTSTATUS st;
+
+	*written = 0;
+	if (device || f->condrv || f->dev_kind == GB_FILE_DEV_PIPE || f->dev_kind == GB_FILE_DEV_PIPES || f->dev_kind == GB_FILE_DEV_NULL)
+		st = gb_file_device_volume(f, device, kind, &answer);
+	else if (f->dev_kind != GB_FILE_DEV_NONE)
+		return GB_STATUS_INVALID_DEV_REQ;
+	else
+		st = gb_file_disk_volume(f, kind, &answer);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (len < answer.least)
+		return STATUS_INFO_LENGTH_MISMATCH;
+	*written = min(len, answer.size);
+	memcpy(buf, answer.bytes, *written);
+	return len < answer.size ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+}
+
+NTSTATUS gb_svc_NtQueryVolumeInformationFile(const u64 *a)
+{
+	u8 answer[sizeof_field(struct gb_volume_answer, bytes)];
+	u32 written;
+	PVOID obj;
+	NTSTATUS st;
+
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_io_file_object_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_file_volume_information(obj, (u32)a[4], answer, min_t(u32, (u32)a[3], sizeof(answer)), &written);
+	gb_ob_dereference(obj);
+	if (!NT_SUCCESS(st) && st != STATUS_BUFFER_OVERFLOW)
+		return st;
+	if (copy_to_user(u64_to_user_ptr(a[2]), answer, written) || !gb_file_write_iosb_user(a[1], st, written))
+		return STATUS_ACCESS_VIOLATION;
+	return st;
 }
 
 /* The path a file was opened with, with the device in place of the drive letter. */

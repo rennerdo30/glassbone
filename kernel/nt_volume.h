@@ -34,4 +34,34 @@ const struct gb_volume *gb_volume_of_path(const char *path, const char **rest);
 bool gb_volume_device_path(const char *path, char *out, size_t cap);
 bool gb_volume_dos_path(const char *path, char *out, size_t cap);
 
+/* FS_INFORMATION_CLASS */
+#define GB_VOLUME_LABEL        1U
+#define GB_VOLUME_SET_LABEL    2U
+#define GB_VOLUME_SIZE         3U
+#define GB_VOLUME_DEVICE       4U
+#define GB_VOLUME_ATTRIBUTES   5U
+#define GB_VOLUME_CONTROL      6U
+#define GB_VOLUME_FULL_SIZE    7U
+#define GB_VOLUME_OBJECT_ID    8U
+#define GB_VOLUME_DRIVER_PATH  9U
+#define GB_VOLUME_FLAGS        10U
+#define GB_VOLUME_SECTORS      11U
+#define GB_VOLUME_COPIES       12U
+#define GB_VOLUME_METADATA     13U
+#define GB_VOLUME_FULL_SIZE_EX 14U
+#define GB_VOLUME_LAST         15U
+
+struct gb_volume_answer {
+	u32 size;  /* of all there is to say */
+	u32 least; /* room that the caller must have at least */
+	union {
+		u8 bytes[128];
+		u32 v[32];
+	};
+};
+
+/* About the volume with a drive letter; @where is on it (nt_volume_info.c). */
+struct path;
+NTSTATUS gb_volume_information(char letter, const struct path *where, u32 kind, struct gb_volume_answer *answer);
+
 #endif

@@ -1,0 +1,216 @@
+decode "example.com" flags 0, length -1, room 300: 00000000 12
+  example.com<0>
+prepare "example.com" flags 0, length -1, room 300: 00000000 12
+  example.com<0>
+decode "EXAMPLE.Com" flags 0, length -1, room 300: 00000000 12
+  EXAMPLE.Com<0>
+prepare "EXAMPLE.Com" flags 0, length -1, room 300: 00000000 12
+  EXAMPLE.Com<0>
+decode "a" flags 0, length -1, room 300: 00000000 2
+  a<0>
+prepare "a" flags 0, length -1, room 300: 00000000 2
+  a<0>
+decode "" flags 0, length -1, room 300: c0000716 300
+prepare "" flags 0, length -1, room 300: c0000716 0
+decode "." flags 0, length -1, room 300: c0000716 300
+prepare "." flags 0, length -1, room 300: c0000716 0
+decode "a." flags 0, length -1, room 300: 00000000 3
+  a.<0>
+prepare "a." flags 0, length -1, room 300: 00000000 3
+  a.<0>
+decode "a..b" flags 0, length -1, room 300: c0000716 300
+prepare "a..b" flags 0, length -1, room 300: c0000716 0
+decode ".a" flags 0, length -1, room 300: c0000716 300
+prepare ".a" flags 0, length -1, room 300: c0000716 0
+decode "a.." flags 0, length -1, room 300: c0000716 300
+prepare "a.." flags 0, length -1, room 300: c0000716 0
+decode "-a" flags 0, length -1, room 300: 00000000 3
+  -a<0>
+prepare "-a" flags 0, length -1, room 300: 00000000 3
+  -a<0>
+decode "a-" flags 0, length -1, room 300: 00000000 3
+  a-<0>
+prepare "a-" flags 0, length -1, room 300: 00000000 3
+  a-<0>
+decode "a--b" flags 0, length -1, room 300: 00000000 5
+  a--b<0>
+prepare "a--b" flags 0, length -1, room 300: 00000000 5
+  a--b<0>
+decode "ab--c" flags 0, length -1, room 300: 00000000 6
+  ab--c<0>
+prepare "ab--c" flags 0, length -1, room 300: 00000000 6
+  ab--c<0>
+decode "a<20>b" flags 0, length -1, room 300: 00000000 4
+  a<20>b<0>
+prepare "a<20>b" flags 0, length -1, room 300: 00000000 4
+  a<20>b<0>
+decode "a_b" flags 0, length -1, room 300: 00000000 4
+  a_b<0>
+prepare "a_b" flags 0, length -1, room 300: 00000000 4
+  a_b<0>
+decode "a/b" flags 0, length -1, room 300: 00000000 4
+  a/b<0>
+prepare "a/b" flags 0, length -1, room 300: 00000000 4
+  a/b<0>
+decode "*" flags 0, length -1, room 300: 00000000 2
+  *<0>
+prepare "*" flags 0, length -1, room 300: 00000000 2
+  *<0>
+decode "1.2.3.4" flags 0, length -1, room 300: 00000000 8
+  1.2.3.4<0>
+prepare "1.2.3.4" flags 0, length -1, room 300: 00000000 8
+  1.2.3.4<0>
+decode "::1" flags 0, length -1, room 300: 00000000 4
+  ::1<0>
+prepare "::1" flags 0, length -1, room 300: 00000000 4
+  ::1<0>
+decode "a<9>b" flags 0, length -1, room 300: c0000716 300
+prepare "a<9>b" flags 0, length -1, room 300: c0000716 0
+decode "a<7f>b" flags 0, length -1, room 300: c0000716 300
+prepare "a<7f>b" flags 0, length -1, room 300: c0000716 0
+decode "~" flags 0, length -1, room 300: 00000000 2
+  ~<0>
+prepare "~" flags 0, length -1, room 300: 00000000 2
+  ~<0>
+decode "xn--mnchen-3ya.de" flags 0, length -1, room 300: 00000000 11
+  m<fc>nchen.de<0>
+prepare "xn--mnchen-3ya.de" flags 0, length -1, room 300: 00000000 18
+  xn--mnchen-3ya.de<0>
+decode "XN--MNCHEN-3YA.de" flags 0, length -1, room 300: 00000000 11
+  m<fc>nchen.de<0>
+prepare "XN--MNCHEN-3YA.de" flags 0, length -1, room 300: 00000000 18
+  XN--MNCHEN-3YA.de<0>
+decode "www.Xn--mnchen-3ya" flags 0, length -1, room 300: 00000000 12
+  www.m<fc>nchen<0>
+prepare "www.Xn--mnchen-3ya" flags 0, length -1, room 300: 00000000 19
+  www.Xn--mnchen-3ya<0>
+decode "xn--mnchen-3yaa" flags 0, length -1, room 300: 00000000 9
+  m<fc><fc>nchen<0>
+prepare "xn--mnchen-3yaa" flags 0, length -1, room 300: 00000000 16
+  xn--mnchen-3yaa<0>
+decode "xn--" flags 0, length -1, room 300: c0000716 300
+prepare "xn--" flags 0, length -1, room 300: 00000000 5
+  xn--<0>
+decode "xn--a" flags 0, length -1, room 300: c0000716 300
+prepare "xn--a" flags 0, length -1, room 300: 00000000 6
+  xn--a<0>
+decode "xn--abc-" flags 0, length -1, room 300: c0000716 300
+prepare "xn--abc-" flags 0, length -1, room 300: 00000000 9
+  xn--abc-<0>
+decode "xn---" flags 0, length -1, room 300: c0000716 300
+prepare "xn---" flags 0, length -1, room 300: 00000000 6
+  xn---<0>
+decode "xn--fsq.x" flags 0, length -1, room 300: 00000000 4
+  <4f8b>.x<0>
+prepare "xn--fsq.x" flags 0, length -1, room 300: 00000000 10
+  xn--fsq.x<0>
+decode "xn--n3h" flags 0, length -1, room 300: 00000000 2
+  <2603><0>
+prepare "xn--n3h" flags 0, length -1, room 300: 00000000 8
+  xn--n3h<0>
+decode "xn--e1afmkfd" flags 0, length -1, room 300: 00000000 7
+  <43f><440><438><43c><435><440><0>
+prepare "xn--e1afmkfd" flags 0, length -1, room 300: 00000000 13
+  xn--e1afmkfd<0>
+decode "xn--e28h" flags 0, length -1, room 300: 00000000 3
+  <d83d><de00><0>
+prepare "xn--e28h" flags 0, length -1, room 300: 00000000 9
+  xn--e28h<0>
+decode "xn--mnchen-3y!" flags 0, length -1, room 300: c0000716 300
+prepare "xn--mnchen-3y!" flags 0, length -1, room 300: 00000000 15
+  xn--mnchen-3y!<0>
+decode "xn--fiq228c" flags 0, length -1, room 300: 00000000 3
+  <4e2d><6587><0>
+prepare "xn--fiq228c" flags 0, length -1, room 300: 00000000 12
+  xn--fiq228c<0>
+decode "xn-a" flags 0, length -1, room 300: 00000000 5
+  xn-a<0>
+prepare "xn-a" flags 0, length -1, room 300: 00000000 5
+  xn-a<0>
+decode "xn--80ac.xn--4db" flags 0, length -1, room 300: 00000000 5
+  <430><431>.<5d0><0>
+prepare "xn--80ac.xn--4db" flags 0, length -1, room 300: 00000000 17
+  xn--80ac.xn--4db<0>
+decode "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" flags 0, length -1, room 300: 00000000 64
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa<0>
+prepare "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" flags 0, length -1, room 300: 00000000 64
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa<0>
+decode "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" flags 0, length -1, room 300: c0000716 300
+prepare "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" flags 0, length -1, room 300: c0000716 0
+decode "a_b" flags 2, length -1, room 300: c0000716 300
+prepare "a_b" flags 2, length -1, room 300: c0000716 0
+decode "-a" flags 2, length -1, room 300: c0000716 300
+prepare "-a" flags 2, length -1, room 300: c0000716 0
+decode "a-" flags 2, length -1, room 300: c0000716 300
+prepare "a-" flags 2, length -1, room 300: c0000716 0
+decode "a-b" flags 2, length -1, room 300: 00000000 4
+  a-b<0>
+prepare "a-b" flags 2, length -1, room 300: 00000000 4
+  a-b<0>
+decode "a-.b" flags 2, length -1, room 300: c0000716 300
+prepare "a-.b" flags 2, length -1, room 300: c0000716 0
+decode "a<20>b" flags 2, length -1, room 300: c0000716 300
+prepare "a<20>b" flags 2, length -1, room 300: c0000716 0
+decode "*" flags 2, length -1, room 300: c0000716 300
+prepare "*" flags 2, length -1, room 300: c0000716 0
+decode "a." flags 2, length -1, room 300: 00000000 3
+  a.<0>
+prepare "a." flags 2, length -1, room 300: 00000000 3
+  a.<0>
+decode "xn--mnchen-3ya" flags 2, length -1, room 300: 00000000 8
+  m<fc>nchen<0>
+prepare "xn--mnchen-3ya" flags 2, length -1, room 300: 00000000 15
+  xn--mnchen-3ya<0>
+decode "a" flags 8, length -1, room 300: 00000000 2
+  a<0>
+prepare "a" flags 8, length -1, room 300: c000000d 300
+decode "a" flags 7, length -1, room 300: 00000000 2
+  a<0>
+prepare "a" flags 7, length -1, room 300: 00000000 2
+  a<0>
+decode "a" flags f, length -1, room 300: 00000000 2
+  a<0>
+prepare "a" flags f, length -1, room 300: c000000d 300
+decode "a" flags 10, length -1, room 300: c000000d 300
+prepare "a" flags 10, length -1, room 300: c000000d 300
+decode "a" flags ffffffff, length -1, room 300: c000000d 300
+prepare "a" flags ffffffff, length -1, room 300: c000000d 300
+decode "a" flags 0, length 3, room 300: c0000716 300
+prepare "a" flags 0, length 3, room 300: c0000716 0
+decode "example.com" flags 0, length 7, room 300: 00000000 7
+  example
+prepare "example.com" flags 0, length 7, room 300: 00000000 7
+  example
+decode "example.com" flags 0, length 8, room 300: 00000000 8
+  example.
+prepare "example.com" flags 0, length 8, room 300: 00000000 8
+  example.
+decode "example.com" flags 0, length 0, room 300: c0000716 300
+prepare "example.com" flags 0, length 0, room 300: c0000716 0
+decode "example.com" flags 0, length -2, room 300: c000000d 300
+prepare "example.com" flags 0, length -2, room 300: c000000d 300
+decode "example.com" flags 0, length 12, room 300: 00000000 12
+  example.com<0>
+prepare "example.com" flags 0, length 12, room 300: 00000000 12
+  example.com<0>
+decode "example.com" flags 0, length -1, room 0: 00000000 12
+prepare "example.com" flags 0, length -1, room 0: 00000000 12
+decode "example.com" flags 0, length -1, room 5: c0000023 5
+prepare "example.com" flags 0, length -1, room 5: c0000023 0
+decode "example.com" flags 0, length -1, room 11: c0000023 11
+prepare "example.com" flags 0, length -1, room 11: c0000023 0
+decode "example.com" flags 0, length -1, room 12: 00000000 12
+  example.com<0>
+prepare "example.com" flags 0, length -1, room 12: 00000000 12
+  example.com<0>
+decode "xn--mnchen-3ya.de" flags 0, length -1, room 0: 00000000 11
+prepare "xn--mnchen-3ya.de" flags 0, length -1, room 0: 00000000 18
+decode "xn--mnchen-3ya.de" flags 0, length -1, room 5: c0000023 5
+prepare "xn--mnchen-3ya.de" flags 0, length -1, room 5: c0000023 0
+decode "xn--mnchen-3ya.de" flags 0, length 17, room 300: 00000000 10
+  m<fc>nchen.de
+prepare "xn--mnchen-3ya.de" flags 0, length 17, room 300: 00000000 17
+  xn--mnchen-3ya.de
+decode "xn--mnchen-3ya.de" flags 0, length 17, room 10: 00000000 10
+  m<fc>nchen.de
+prepare "xn--mnchen-3ya.de" flags 0, length 17, room 10: c0000023 0

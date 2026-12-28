@@ -525,6 +525,7 @@ void gb_ps_usage(PEPROCESS process, struct gb_ps_job_usage *out);
 void gb_ps_thread_times(PETHREAD thread, u64 *user_ns, u64 *kernel_ns);
 u32  gb_ps_most_threads(PEPROCESS process);
 bool gb_ps_am_last_thread(PETHREAD thread);
+u32 gb_ps_active_threads(PEPROCESS process);
 u64  gb_ps_cycles(u64 run_ns);
 /* Windows system time at which a task started */
 u64  gb_ps_task_start_time(struct task_struct *task);

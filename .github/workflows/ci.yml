@@ -23,7 +23,11 @@ jobs:
         run: |
           cc -O1 -Wall -Wextra -Werror tests/test_wddm_dma.c -o "$RUNNER_TEMP/test_wddm_dma"
           "$RUNNER_TEMP/test_wddm_dma"
-          for name in ps_query ob_services ps_services se_services hard_error ps_resume ps_child section_image image_layout section_services process_memory alpc_services alpc_names registry_files device_query file_names job_services network_info network_changes network_neighbours transactions driver_memory pipe_services pipe_waits null_device file_rename file_positions device_requests thread_pause open_options console_driver socket_services socket_waits process_image wow64_requests alpc_attributes folder_watch token_security info_classes privileged_calls thread_requests object_names ps_tls; do
+          for name in test_address_text test_host_names; do
+            cc -O1 -fsanitize=address,undefined -Wall -Wextra -Werror "tests/$name.c" -o "$RUNNER_TEMP/$name"
+            "$RUNNER_TEMP/$name" "tests/$name.expected"
+          done
+          for name in ps_query ob_services ps_services se_services hard_error ps_resume ps_child section_image image_layout section_services process_memory alpc_services alpc_names registry_files device_query file_names job_services network_info network_changes network_neighbours transactions driver_memory pipe_services pipe_waits null_device file_rename file_positions device_requests thread_pause open_options console_driver socket_services socket_waits process_image wow64_requests alpc_attributes folder_watch token_security info_classes privileged_calls thread_requests object_names ps_tls volume_info; do
             cc -O2 -Wall -Wextra -Werror -pthread -Iinclude "samples/$name/$name.c" -o "$RUNNER_TEMP/$name"
           done
 

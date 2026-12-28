@@ -9,6 +9,7 @@
 #include "nt_abi.h"
 
 struct file;
+struct timespec64;
 struct gb_file;
 struct gb_service_call;
 
@@ -52,6 +53,9 @@ NTSTATUS gb_file_store_security(PVOID object, const u8 *sd, u32 len);
 /* Copies a File object's NT path into `out`; returns false if not a File object or unnamed. */
 bool gb_file_query_object_name(PVOID object, char *out, size_t cap);
 NTSTATUS gb_file_name_information(PVOID object, void *buf, u32 len, u32 *written);
+/* What NtQueryVolumeInformationFile says about the volume or the device of a File object */
+NTSTATUS gb_file_volume_information(PVOID object, u32 kind, void *buf, u32 len, u32 *written);
+u64 gb_ts_to_filetime(struct timespec64 ts);
 
 /* The file belongs to the Windows image, which nobody changes. */
 bool gb_file_in_image(const char *linux_path);

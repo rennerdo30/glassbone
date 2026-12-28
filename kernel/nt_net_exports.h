@@ -7,6 +7,7 @@
 
 extern const struct gb_export_table gb_net_export_table;
 extern const struct gb_export_table gb_hash_export_table;
+extern const struct gb_export_table gb_server_export_table; /* nt_server_exports.c */
 
 /* Objects that drivers have attached to a thread or a job. Any context */
 struct gb_property;
