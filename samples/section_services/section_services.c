@@ -136,6 +136,27 @@ static uint32_t query_vm(uint64_t proc, uint64_t addr, uint32_t cls, void *out,
 	return svc_call(g_query_vm, a);
 }
 
+/* The Linux kernel's own pages in this process are taken, but not memory that a program could read. */
+static void query_kernel_pages(void)
+{
+	FILE *maps = fopen("/proc/self/maps", "r");
+	uint64_t from = 0, to = 0, actual = 0;
+	struct vm_basic basic;
+	char line[512];
+	int found = 0;
+
+	while (maps && fgets(line, sizeof(line), maps)) {
+		if (!strstr(line, "[vvar") || sscanf(line, "%lx-%lx", &from, &to) != 2)
+			continue;
+		found = 1;
+		check(!query_vm(UINT64_MAX, from, 0, &basic, sizeof(basic), &actual) && basic.base == from &&
+		      basic.size == to - from && basic.state == MEM_RESERVE && !basic.protect, "[vvar] is only reserved");
+	}
+	if (maps)
+		fclose(maps);
+	check(found, "there is a [vvar]");
+}
+
 static void query_section(uint64_t base, uint64_t size)
 {
 	struct vm_region region;
@@ -558,6 +579,7 @@ int main(void)
 	      s_unmap >= 0 && s_unmap_ex >= 0 && s_query >= 0 && s_extend >= 0 &&
 	      s_same >= 0 && g_query_vm >= 0, "all section services registered");
 
+	query_kernel_pages();
 	private_accounting();
 	kernel_private_accounting();
 	kernel_private_reserve_commit_decommit();

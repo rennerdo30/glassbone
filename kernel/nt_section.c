@@ -3854,7 +3854,7 @@ static NTSTATUS gb_sec_query_mm(struct gb_ps_vm_target *target, u64 addr, u32 cl
 	u64 lower = 0, upper = GB_VM_USER_END;
 	struct vm_area_struct *vma;
 	struct file *file;
-	bool saved;
+	bool saved, foreign = false;
 
 	/* The image watcher validates and counts under one mmap read lock. */
 	if (gb_nt_query_registered_image(target->task, mm, addr, info,
@@ -3888,7 +3888,15 @@ static NTSTATUS gb_sec_query_mm(struct gb_ps_vm_target *target, u64 addr, u32 cl
 			info->base = max_t(u64, vma->vm_start, lower);
 			info->size = min_t(u64, vma->vm_end, upper) - info->base;
 			basic->AllocationProtect = gb_sec_current_protect(vma);
-			if (vma->vm_file) {
+			/* Pages of the Linux kernel, [vvar] for example. Reading them can fail in ways that no program
+			 * for Windows expects from memory that it is told it can read. For it they are only taken.
+			 */
+			foreign = !vma->vm_file && !vma_is_anonymous(vma);
+			if (foreign) {
+				basic->AllocationProtect = GB_PAGE_NOACCESS;
+				basic->Type = MEM_PRIVATE;
+				q->region_type = GB_REGION_PRIVATE;
+			} else if (vma->vm_file) {
 				basic->Type = MEM_MAPPED;
 				q->region_type = GB_REGION_FILE;
 				if (!(vma->vm_flags & VM_MAYSHARE) &&
@@ -3902,7 +3910,7 @@ static NTSTATUS gb_sec_query_mm(struct gb_ps_vm_target *target, u64 addr, u32 cl
 		}
 		basic->AllocationBase = (PVOID)info->base;
 		basic->RegionSize = min_t(u64, vma->vm_end, info->base + info->size) - page;
-		if (q->region_type & GB_REGION_PLACEHOLDER) {
+		if (q->region_type & GB_REGION_PLACEHOLDER || foreign) {
 			basic->State = MEM_RESERVE;
 		} else {
 			basic->State = MEM_COMMIT;
