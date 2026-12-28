@@ -165,6 +165,7 @@ static inline bool gb_alpc_kthread_stopping(void)
 #define GB_STATUS_KERNEL_APC              ((NTSTATUS)0x00000100L)
 #define GB_STATUS_PORT_CONNECTION_REFUSED ((NTSTATUS)0xC0000041L)
 #define GB_STATUS_PORT_DISCONNECTED       ((NTSTATUS)0xC0000037L)
+#define GB_ALPC_SENDER_IS_GONE            ((NTSTATUS)0xE0000037L) /* never leaves this file */
 #define GB_STATUS_PORT_ALREADY_SET        ((NTSTATUS)0xC0000048L)
 #define GB_STATUS_MESSAGE_NOT_FOUND       ((NTSTATUS)0xC0000109L)
 #define GB_STATUS_MESSAGE_LOST            ((NTSTATUS)0xC0000701L)
@@ -2235,8 +2236,10 @@ static NTSTATUS gb_alpc_record_delivery(struct gb_alpc_port *port, struct gb_alp
 	/* A port that is only disconnected still hands out what waits for it. */
 	if (port->ended || (connecting && (!sender || sender->delivered)) ||
 		(view && m->conn && m->conn->disconnected)) {
+		const NTSTATUS st = port->ended ? GB_STATUS_PORT_DISCONNECTED : GB_ALPC_SENDER_IS_GONE;
+
 		mutex_unlock(&gb_alpc_lock);
-		return GB_STATUS_PORT_DISCONNECTED;
+		return st;
 	}
 	if (view) {
 		view->owner.port = port;
@@ -4557,6 +4560,38 @@ static struct gb_alpc_msg *gb_alpc_pop_matching(struct gb_alpc_inbox *in, u32 hd
 	return NULL;
 }
 
+/* Where a receive wants its message */
+struct gb_alpc_receiver {
+	bool   from_kernel, wow;
+	u32    header;
+	size_t most;
+	u64    message, length, attributes, port_context;
+};
+
+/*
+ * The next message for the port, if there is one. The sender may have gone since it was sent. Nobody would hear an answer then, and
+ * for a request to connect there is nothing to accept: it is as if it had never come, and no error of the receiver.
+ */
+static bool gb_alpc_receive_next(const struct gb_alpc_receiver *to, struct gb_alpc_port *port, u64 only_conn, size_t *need, NTSTATUS *st)
+{
+	struct gb_alpc_msg *m;
+
+	while ((m = gb_alpc_pop_matching(port->inbox, to->header, only_conn, to->most, need))) {
+		*st = gb_alpc_deliver_msg(to->from_kernel, to->wow, to->header, port, m, to->message, to->length, to->attributes,
+					  to->most);
+		if (*st == GB_ALPC_SENDER_IS_GONE) {
+			gb_alpc_msg_free(m);
+			continue;
+		}
+		if (NT_SUCCESS(*st) && to->port_context &&
+		    gb_alpc_copy_out(to->from_kernel, to->port_context, &m->port_context, sizeof(m->port_context)))
+			*st = STATUS_ACCESS_VIOLATION;
+		gb_alpc_end_receive(port, m, *st);
+		return true;
+	}
+	return false;
+}
+
 static bool gb_alpc_inbox_has_matching(struct gb_alpc_inbox *in, u64 only_conn_id)
 {
 	struct gb_alpc_msg *m;
@@ -5238,6 +5273,8 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 						st = gb_alpc_deliver_msg(from_kernel, wow, hdr_len, port, sw.reply,
 									 recv_msg_ptr, buf_len_ptr,
 									 recv_attr_ptr, max_total);
+						if (st == GB_ALPC_SENDER_IS_GONE)
+							st = GB_STATUS_PORT_DISCONNECTED;
 						gb_alpc_msg_free(sw.reply);
 					} else if (sw.err) {
 						st = sw.err;
@@ -5281,26 +5318,19 @@ after_send:
 	{
 		u64 only_conn = (port->kind == GB_ALPC_SERVER_COMM && port->conn) ?
 				port->conn->id : 0;
+		const struct gb_alpc_receiver to = {
+			.from_kernel = from_kernel, .wow = wow, .header = hdr_len, .most = max_total, .message = recv_msg_ptr,
+			.length = buf_len_ptr, .attributes = recv_attr_ptr, .port_context = port_ctx_out_ptr,
+		};
 		ktime_t deadline = 0;
 		bool has_deadline = false;
 
 		if (timeout) {
 			if (!gb_ke_compute_deadline(*timeout, &deadline)) {
 				size_t need = 0;
-				struct gb_alpc_msg *m = gb_alpc_pop_matching(port->inbox, hdr_len,
-									     only_conn, max_total,
-									     &need);
 
-				if (m) {
-					st = gb_alpc_deliver_msg(from_kernel, wow, hdr_len, port, m, recv_msg_ptr,
-								 buf_len_ptr, recv_attr_ptr,
-								 max_total);
-					if (NT_SUCCESS(st) && port_ctx_out_ptr &&
-					    gb_alpc_copy_out(from_kernel, port_ctx_out_ptr,
-							     &m->port_context,
-							     sizeof(m->port_context)))
-						st = STATUS_ACCESS_VIOLATION;
-					gb_alpc_end_receive(port, m, st);
+				if (gb_alpc_receive_next(&to, port, only_conn, &need, &st)) {
+					/* that was it */
 				} else if (need) {
 					if (buf_len_ptr &&
 					    gb_alpc_copy_out(from_kernel, buf_len_ptr, &need, sizeof(need)))
@@ -5321,21 +5351,10 @@ after_send:
 
 		for (;;) {
 			size_t need = 0;
-			struct gb_alpc_msg *m;
 			int rc;
 
-			m = gb_alpc_pop_matching(port->inbox, hdr_len, only_conn, max_total, &need);
-			if (m) {
-				st = gb_alpc_deliver_msg(from_kernel, wow, hdr_len, port, m, recv_msg_ptr, buf_len_ptr,
-							 recv_attr_ptr, max_total);
-				if (NT_SUCCESS(st) && port_ctx_out_ptr &&
-				    gb_alpc_copy_out(from_kernel, port_ctx_out_ptr,
-						     &m->port_context,
-						     sizeof(m->port_context)))
-					st = STATUS_ACCESS_VIOLATION;
-				gb_alpc_end_receive(port, m, st);
+			if (gb_alpc_receive_next(&to, port, only_conn, &need, &st))
 				break;
-			}
 			if (need) {
 				if (buf_len_ptr &&
 				    gb_alpc_copy_out(from_kernel, buf_len_ptr, &need,

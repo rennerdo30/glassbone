@@ -538,8 +538,10 @@ static void *alpc_sid_srv_thread(void *arg)
 			usleep(1000);
 			continue;
 		}
-		if (st != STATUS_SUCCESS)
+		if (st != STATUS_SUCCESS) {
+			fprintf(stderr, "  the server's receive ends with %08x\n", (unsigned int)st);
 			break;
+		}
 		{
 			struct port_msg *rm = (struct port_msg *)rbuf;
 
@@ -980,6 +982,7 @@ alpc_srv_exit:
 				uint64_t ch = HANDLE_SENTINEL;
 				uint8_t cmsg[128];
 				struct port_msg *cm = (struct port_msg *)cmsg;
+				int32_t st;
 				uint64_t clen = sizeof(cmsg);
 				int64_t to = -20000000LL;
 				uint64_t a[11] = { PTR(&ch), PTR(&u_name), 0, 0, ALPC_MSGFLG_SYNC_REQUEST,
@@ -990,10 +993,14 @@ alpc_srv_exit:
 				memcpy(cmsg + sizeof(*cm), "ALPC-SID-OK", 12);
 				cm->data_len = 12;
 				cm->total_len = (uint16_t)(sizeof(*cm) + 12);
-				CHECK(svc_call11(s_conn, a) == STATUS_SUCCESS &&
-				      ch != HANDLE_SENTINEL && ch != 0 &&
-				      strcmp((char *)(cmsg + sizeof(*cm)), "ALPC-SID-ACK") == 0,
+				st = svc_call11(s_conn, a);
+				CHECK(st == STATUS_SUCCESS && ch != HANDLE_SENTINEL && ch != 0,
 				      "NtAlpcConnectPort with matching primary SID succeeds");
+				CHECK(strcmp((char *)(cmsg + sizeof(*cm)), "ALPC-SID-ACK") == 0,
+				      "with the answer of the server");
+				if (st || strcmp((char *)(cmsg + sizeof(*cm)), "ALPC-SID-ACK"))
+					fprintf(stderr, "  status %08x, handle %llx, type %x, %u bytes: %.*s\n", (unsigned int)st, (unsigned long long)ch,
+					       cm->type, cm->data_len, 16, (char *)(cmsg + sizeof(*cm)));
 				if (ch != HANDLE_SENTINEL && ch != 0)
 					close_handle(ch);
 			}
