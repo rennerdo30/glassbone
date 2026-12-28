@@ -34,7 +34,7 @@ static int start(void)
 }
 
 /* A folder for the test's files, as an NT path */
-static void test_folder(uint16_t *path, size_t room, const char *name)
+static inline void test_folder(uint16_t *path, size_t room, const char *name)
 {
 	wchar_t temp[MAX_PATH], full[MAX_PATH] = L"";
 
@@ -74,7 +74,7 @@ static int start(void)
 	return g_fd >= 0;
 }
 
-static void test_folder(uint16_t *path, size_t room, const char *name)
+static inline void test_folder(uint16_t *path, size_t room, const char *name)
 {
 	char text[128];
 	size_t i;

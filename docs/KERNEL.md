@@ -422,6 +422,21 @@ apps from a package get a `CoreWindow` in the window bands of the shell.
   itself, `WIN://ISMULTISESSIONSKU`. `samples/se_services` checks the answers as measured on
   Windows.
 
+#### The security of tokens
+
+A token is an object with a security descriptor of its own (`gb_se_secure_token`, `samples/token_security`):
+
+- One that a program makes or copies gets the descriptor in the caller's attributes, else the default list of the
+  *caller*. The token of a new process gets the default list of the *token itself*, so a service that runs as another
+  user can open its own token. Without a list of its own, administrators may always look at the token.
+- Opening the token of a process or thread is checked against that list, and so is a duplicate handle with more rights.
+- A thread that acts for a client gets a new copy each time it opens the client's token. Its own user, the client,
+  administrators and the system may do everything with it.
+- The access list of a program may have unused room behind its last entry. New entries go right behind the last one.
+
+`NtQuerySecurityObject` and `NtSetSecurityObject` need the rights on the handle: READ_CONTROL to read, WRITE_DAC and
+WRITE_OWNER to change, ACCESS_SYSTEM_SECURITY for the audit list.
+
 ### K6: WNF, I/O completion, worker factories, and ALPC
 
 - **K6a — Windows Notification Facility (`nt_wnf.c`):** System-, session-, and process-scoped

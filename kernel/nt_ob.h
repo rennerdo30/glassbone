@@ -169,6 +169,11 @@ bool gb_ob_has_security(PVOID object);
 u32 gb_ob_creator_level(PVOID object);
 struct gb_generic_mapping;
 bool gb_ob_generic_mapping(PVOID object, struct gb_generic_mapping *map);
+/*
+ * Whether the calling thread may open an object with these rights: `granted` is what the handle gets. as_self: the
+ * identity of the program counts, not that of the client a thread acts for.
+ */
+NTSTATUS gb_ob_check_open(PVOID object, ACCESS_MASK desired, bool as_self, ACCESS_MASK *granted);
 
 /* The kernel's own types */
 extern POBJECT_TYPE gb_ob_directory_type;

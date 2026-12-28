@@ -716,6 +716,10 @@ static const struct gb_ob_native_procs gb_se_token_procs = {
 	.delete_proc = gb_se_token_delete,
 };
 
+static NTSTATUS gb_se_secure_token(struct gb_se_token *tok, struct gb_se_token *creator, u64 sd_ptr);
+static NTSTATUS gb_se_copy_client_token(PETHREAD thread, PVOID *token);
+static NTSTATUS gb_se_acl_allow(u8 **acl, u32 *len, const void *sid, u32 sid_len, u32 rights);
+
 static NTSTATUS gb_se_alloc_token(struct gb_se_token **out)
 {
 	PVOID obj = NULL;
@@ -873,6 +877,8 @@ static NTSTATUS gb_se_create_builtin_token(bool system, struct gb_se_token **out
 
 	gb_se_derive_integrity(tok);
 	st = gb_se_build_default_dacl(&tok->user, &tok->default_dacl, &tok->default_dacl_len);
+	if (NT_SUCCESS(st))
+		st = gb_se_secure_token(tok, tok, 0);
 	if (!NT_SUCCESS(st)) {
 		gb_ob_dereference(tok);
 		return st;
@@ -1080,6 +1086,12 @@ static NTSTATUS gb_se_duplicate_token_obj(struct gb_se_token *src, u32 new_type,
 	}
 	up_read(&src->lock);
 
+	/* A program's own token. One that a program makes gets the creator's security instead. */
+	st = gb_se_secure_token(dst, dst, 0);
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(dst);
+		return st;
+	}
 	*out = dst;
 	return STATUS_SUCCESS;
 }
@@ -3713,6 +3725,7 @@ static NTSTATUS gb_se_open_proc_token_common(HANDLE proc_h, ACCESS_MASK access,
 	PVOID proc_obj = NULL;
 	PVOID tok;
 	HANDLE h = NULL;
+	ACCESS_MASK granted;
 	NTSTATUS st;
 
 	if (!out_ptr)
@@ -3733,7 +3746,9 @@ static NTSTATUS gb_se_open_proc_token_common(HANDLE proc_h, ACCESS_MASK access,
 	if (!tok)
 		return STATUS_NO_MEMORY;
 
-	st = gb_ob_create_handle(tok, access, handle_attrs & GB_OBJ_INHERIT, &h);
+	st = gb_ob_check_open(tok, access, false, &granted);
+	if (NT_SUCCESS(st))
+		st = gb_ob_create_handle(tok, granted, handle_attrs & GB_OBJ_INHERIT, &h);
 	gb_ob_dereference(tok);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -3792,11 +3807,12 @@ static NTSTATUS gb_se_open_thread_token_common(HANDLE thread_h, ACCESS_MASK acce
 	PETHREAD thread = NULL;
 	PVOID thread_obj = NULL;
 	PVOID tok;
+	BOOLEAN copy = 0;
+	ACCESS_MASK granted;
 	u32 level = 0;
 	HANDLE h = NULL;
 	NTSTATUS st;
 
-	(void)open_as_self;
 	if (!out_ptr)
 		return STATUS_ACCESS_VIOLATION;
 	if (thread_h == GB_CURRENT_THREAD_HANDLE) {
@@ -3810,7 +3826,15 @@ static NTSTATUS gb_se_open_thread_token_common(HANDLE thread_h, ACCESS_MASK acce
 		thread = thread_obj;
 	}
 
-	tok = gb_se_reference_impersonation_token(thread, NULL, NULL, &level);
+	tok = gb_se_reference_impersonation_token(thread, &copy, NULL, &level);
+	if (tok && copy && level != GB_SEC_ANONYMOUS) {
+		st = gb_se_copy_client_token(thread, &tok);
+		if (!NT_SUCCESS(st)) {
+			if (thread_obj)
+				gb_ob_dereference(thread_obj);
+			return st;
+		}
+	}
 	if (thread_obj)
 		gb_ob_dereference(thread_obj);
 	if (!tok)
@@ -3820,8 +3844,9 @@ static NTSTATUS gb_se_open_thread_token_common(HANDLE thread_h, ACCESS_MASK acce
 		return STATUS_CANT_OPEN_ANONYMOUS;
 	}
 
-	st = gb_ob_create_handle(tok, access ? access : GB_TOKEN_ALL_ACCESS,
-				 handle_attrs & GB_OBJ_INHERIT, &h);
+	st = gb_ob_check_open(tok, access, open_as_self, &granted);
+	if (NT_SUCCESS(st))
+		st = gb_ob_create_handle(tok, granted, handle_attrs & GB_OBJ_INHERIT, &h);
 	gb_ob_dereference(tok);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -3844,10 +3869,11 @@ NTSTATUS gb_svc_NtOpenThreadTokenEx(const u64 *a)
 }
 
 static NTSTATUS gb_se_read_oa_sqos(u64 oa_ptr, ULONG *handle_attrs,
-				   bool *has_sqos, struct gb_sqos_u *sqos)
+				   bool *has_sqos, struct gb_sqos_u *sqos, u64 *sd_ptr)
 {
 	OBJECT_ATTRIBUTES oa;
 
+	*sd_ptr = 0;
 	*handle_attrs = 0;
 	*has_sqos = false;
 	memset(sqos, 0, sizeof(*sqos));
@@ -3856,6 +3882,7 @@ static NTSTATUS gb_se_read_oa_sqos(u64 oa_ptr, ULONG *handle_attrs,
 	if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
 		return STATUS_ACCESS_VIOLATION;
 	*handle_attrs = oa.Attributes;
+	*sd_ptr = (u64)(uintptr_t)oa.SecurityDescriptor;
 	if (oa.SecurityQualityOfService) {
 		if (copy_from_user(sqos, (const void __user *)oa.SecurityQualityOfService,
 				   sizeof(*sqos)))
@@ -3879,6 +3906,7 @@ NTSTATUS gb_svc_NtDuplicateToken(const u64 *a)
 	bool has_sqos = false;
 	struct gb_sqos_u sqos;
 	u32 new_level = GB_SEC_IMPERSONATION;
+	u64 sd_ptr = 0;
 	HANDLE h = NULL;
 	NTSTATUS st;
 
@@ -3887,7 +3915,7 @@ NTSTATUS gb_svc_NtDuplicateToken(const u64 *a)
 	if (new_type != GB_TOKEN_PRIMARY && new_type != GB_TOKEN_IMPERSONATION)
 		return STATUS_INVALID_PARAMETER;
 
-	st = gb_se_read_oa_sqos(oa_ptr, &handle_attrs, &has_sqos, &sqos);
+	st = gb_se_read_oa_sqos(oa_ptr, &handle_attrs, &has_sqos, &sqos, &sd_ptr);
 	if (!NT_SUCCESS(st))
 		return st;
 	if (has_sqos) {
@@ -3920,8 +3948,11 @@ NTSTATUS gb_svc_NtDuplicateToken(const u64 *a)
 	if (!NT_SUCCESS(st))
 		return st;
 
-	st = gb_ob_create_handle(dst, access ? access : granted,
-				 handle_attrs & GB_OBJ_INHERIT, &h);
+	if (access & GB_MAXIMUM_ALLOWED)
+		access = GB_TOKEN_ALL_ACCESS;
+	st = gb_se_secure_token(dst, NULL, sd_ptr);
+	if (NT_SUCCESS(st))
+		st = gb_ob_create_handle(dst, access ? access : granted, handle_attrs & GB_OBJ_INHERIT, &h);
 	gb_ob_dereference(dst);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -4034,7 +4065,7 @@ static NTSTATUS gb_se_create_token_common(const u64 *a, bool is_ex)
 	bool has_sqos = false;
 	struct gb_sqos_u sqos;
 	HANDLE h = NULL;
-	u64 auth_id;
+	u64 auth_id, sd_ptr = 0;
 	NTSTATUS st;
 
 	if (!out_ptr || !auth_id_ptr || !user_ptr)
@@ -4042,7 +4073,7 @@ static NTSTATUS gb_se_create_token_common(const u64 *a, bool is_ex)
 	if (token_type != GB_TOKEN_PRIMARY && token_type != GB_TOKEN_IMPERSONATION)
 		return STATUS_INVALID_PARAMETER;
 
-	st = gb_se_read_oa_sqos(oa_ptr, &handle_attrs, &has_sqos, &sqos);
+	st = gb_se_read_oa_sqos(oa_ptr, &handle_attrs, &has_sqos, &sqos, &sd_ptr);
 	if (!NT_SUCCESS(st))
 		return st;
 
@@ -4165,8 +4196,10 @@ static NTSTATUS gb_se_create_token_common(const u64 *a, bool is_ex)
 	gb_se_derive_integrity(tok);
 	tok->elevated = gb_se_grants_elevation(tok);
 
-	st = gb_ob_create_handle(tok, access ? access : GB_TOKEN_ALL_ACCESS,
-				 handle_attrs & GB_OBJ_INHERIT, &h);
+	st = gb_se_secure_token(tok, NULL, sd_ptr);
+	if (NT_SUCCESS(st))
+		st = gb_ob_create_handle(tok, access ? access : GB_TOKEN_ALL_ACCESS,
+					 handle_attrs & GB_OBJ_INHERIT, &h);
 	gb_ob_dereference(tok);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -4312,7 +4345,9 @@ NTSTATUS gb_svc_NtFilterToken(const u64 *a)
 		dst->privilege_count = keep;
 	}
 
-	st = gb_ob_create_handle(dst, GB_TOKEN_ALL_ACCESS, 0, &h);
+	st = gb_se_secure_token(dst, NULL, 0);
+	if (NT_SUCCESS(st))
+		st = gb_ob_create_handle(dst, GB_TOKEN_ALL_ACCESS, 0, &h);
 	gb_ob_dereference(dst);
 	if (NT_SUCCESS(st)) {
 		st = gb_se_write_handle_user(out_ptr, h);
@@ -4351,6 +4386,7 @@ NTSTATUS gb_svc_NtCreateLowBoxToken(const u64 *a)
 	PVOID *pinned = NULL;
 	u32 pinned_cnt = 0;
 	ULONG handle_attrs = 0;
+	u64 sd_ptr = 0;
 	HANDLE h = NULL;
 	u32 i, keep;
 	NTSTATUS st;
@@ -4370,6 +4406,7 @@ NTSTATUS gb_svc_NtCreateLowBoxToken(const u64 *a)
 		if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
 			return STATUS_ACCESS_VIOLATION;
 		handle_attrs = oa.Attributes & GB_OBJ_INHERIT;
+		sd_ptr = (u64)(uintptr_t)oa.SecurityDescriptor;
 	}
 
 	st = gb_se_copy_sid_from_user(pkg_sid_ptr, &pkg_sid);
@@ -4508,7 +4545,13 @@ NTSTATUS gb_svc_NtCreateLowBoxToken(const u64 *a)
 		pinned_cnt = 0;
 	}
 
-	st = gb_ob_create_handle(dst, desired ? desired : GB_TOKEN_ALL_ACCESS, handle_attrs, &h);
+	/* What the program in the container makes, it may use. */
+	st = dst->default_dacl ? gb_se_acl_allow(&dst->default_dacl, &dst->default_dacl_len, pkg_sid.bytes, pkg_sid.len,
+						 GB_GENERIC_ALL) : STATUS_SUCCESS;
+	if (NT_SUCCESS(st))
+		st = gb_se_secure_token(dst, dst, sd_ptr);
+	if (NT_SUCCESS(st))
+		st = gb_ob_create_handle(dst, desired ? desired : GB_TOKEN_ALL_ACCESS, handle_attrs, &h);
 	gb_ob_dereference(dst);
 	if (NT_SUCCESS(st)) {
 		st = gb_se_write_handle_user(out_ptr, h);
@@ -6785,7 +6828,7 @@ NTSTATUS gb_se_impersonate_token_kernel(PVOID token, u32 level)
 		return STATUS_NO_TOKEN;
 	if (src->token_type == GB_TOKEN_IMPERSONATION &&
 	    src->impersonation_level <= level) {
-		gb_ps_set_impersonation_token(cur, src, 0, 0, src->impersonation_level);
+		gb_ps_set_impersonation_token(cur, src, 1, 0, src->impersonation_level);
 		return STATUS_SUCCESS;
 	}
 	if (src->token_type == GB_TOKEN_IMPERSONATION)
@@ -6793,7 +6836,7 @@ NTSTATUS gb_se_impersonate_token_kernel(PVOID token, u32 level)
 	st = gb_se_duplicate_token_obj(src, GB_TOKEN_IMPERSONATION, level, false, false, &imp);
 	if (!NT_SUCCESS(st))
 		return st;
-	gb_ps_set_impersonation_token(cur, imp, 0, 0, level);
+	gb_ps_set_impersonation_token(cur, imp, 1, 0, level);
 	gb_ob_dereference(imp);
 	return STATUS_SUCCESS;
 }
@@ -7604,6 +7647,21 @@ static NTSTATUS gb_se_load_sd(PVOID object, u8 **sd, u32 *len)
 	return NT_SUCCESS(st) && !*sd ? gb_ob_get_security_desc(object, sd, len) : st;
 }
 
+/* The rights that a handle needs to read or change parts of a descriptor */
+static ACCESS_MASK gb_se_rights_for(u32 sec_info, bool change)
+{
+	const u32 plain = GB_OWNER_SECURITY_INFORMATION | GB_GROUP_SECURITY_INFORMATION | GB_LABEL_SECURITY_INFORMATION;
+	ACCESS_MASK rights = 0;
+
+	if (sec_info & plain)
+		rights |= change ? GB_WRITE_OWNER : GB_READ_CONTROL;
+	if (sec_info & GB_DACL_SECURITY_INFORMATION)
+		rights |= change ? GB_WRITE_DAC : GB_READ_CONTROL;
+	if (sec_info & GB_SACL_SECURITY_INFORMATION)
+		rights |= GB_ACCESS_SYSTEM_SECURITY;
+	return rights;
+}
+
 /* NtQuerySecurityObject(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, ULONG, PULONG) */
 NTSTATUS gb_svc_NtQuerySecurityObject(const u64 *a)
 {
@@ -7649,9 +7707,15 @@ NTSTATUS gb_svc_NtQuerySecurityObject(const u64 *a)
 		obj = tok;
 		deref = true;
 	} else {
-		st = gb_ob_reference_by_handle(h, NULL, &obj, NULL);
+		ACCESS_MASK granted = 0, needed = gb_se_rights_for(sec_info, false);
+
+		st = gb_ob_reference_by_handle(h, NULL, &obj, &granted);
 		if (!NT_SUCCESS(st))
 			return st;
+		if ((granted & needed) != needed && !gb_ob_is_kernel_handle(h)) {
+			gb_ob_dereference(obj);
+			return STATUS_ACCESS_DENIED;
+		}
 		deref = true;
 	}
 
@@ -7933,9 +7997,15 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 		obj = tok;
 		deref = true;
 	} else {
-		st = gb_ob_reference_by_handle(h, NULL, &obj, NULL);
+		ACCESS_MASK granted = 0, needed = gb_se_rights_for(sec_info, true);
+
+		st = gb_ob_reference_by_handle(h, NULL, &obj, &granted);
 		if (!NT_SUCCESS(st))
 			return st;
+		if ((granted & needed) != needed && !gb_ob_is_kernel_handle(h)) {
+			gb_ob_dereference(obj);
+			return STATUS_ACCESS_DENIED;
+		}
 		deref = true;
 	}
 
@@ -8168,10 +8238,9 @@ bool gb_se_creator_has_sd(const struct gb_se_creator *c)
 	return c && c->has_sd;
 }
 
-NTSTATUS gb_se_capture_creator(u64 sd_ptr, struct gb_se_creator **out)
+static NTSTATUS gb_se_capture_creator_token(struct gb_se_token *tok, u64 sd_ptr, struct gb_se_creator **out)
 {
 	struct gb_se_creator *c = kzalloc(sizeof(*c), GFP_KERNEL);
-	struct gb_se_token *tok = NULL;
 	NTSTATUS st = STATUS_SUCCESS;
 
 	*out = NULL;
@@ -8188,8 +8257,6 @@ NTSTATUS gb_se_capture_creator(u64 sd_ptr, struct gb_se_creator **out)
 					     &c->has_sacl, &c->sacl, &c->sacl_len);
 		c->has_sd = true;
 	}
-	if (NT_SUCCESS(st))
-		st = gb_se_ref_token_handle(GB_CURRENT_EFFECTIVE_TOKEN_HANDLE, &tok, NULL);
 	if (NT_SUCCESS(st)) {
 		down_read(&tok->lock);
 		if (!c->has_owner)
@@ -8204,12 +8271,25 @@ NTSTATUS gb_se_capture_creator(u64 sd_ptr, struct gb_se_creator **out)
 				st = STATUS_NO_MEMORY;
 		}
 		up_read(&tok->lock);
-		gb_ob_dereference(tok);
 	}
 	if (NT_SUCCESS(st))
 		*out = c;
 	else
 		gb_se_free_creator(c);
+	return st;
+}
+
+NTSTATUS gb_se_capture_creator(u64 sd_ptr, struct gb_se_creator **out)
+{
+	struct gb_se_token *tok = NULL;
+	NTSTATUS st;
+
+	*out = NULL;
+	st = gb_se_ref_token_handle(GB_CURRENT_EFFECTIVE_TOKEN_HANDLE, &tok, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_se_capture_creator_token(tok, sd_ptr, out);
+	gb_ob_dereference(tok);
 	return st;
 }
 
@@ -8408,6 +8488,141 @@ u8 *gb_se_new_container_sd(const u8 *parent, u32 parent_len, const struct gb_se_
 	if (sd && gb_se_parse_rel_sd(sd, *len, &v) && v.dacl)
 		gb_se_map_acl((u8 *)v.dacl, v.dacl_len, map);
 	return sd;
+}
+
+/* Whether a list lets administrators look at a token */
+static bool gb_se_admins_may_query(const u8 *dacl, u32 len)
+{
+	u32 off = sizeof(ACL), i;
+
+	for (i = 0; i < ((const ACL *)dacl)->AceCount && off + GB_SE_ACE_SID <= len; i++) {
+		const ACE_HEADER *ace = (const ACE_HEADER *)(dacl + off);
+		u32 mask;
+
+		if (ace->AceSize < GB_SE_ACE_SID || off + ace->AceSize > len)
+			break;
+		memcpy(&mask, ace + 1, sizeof(mask));
+		if (ace->AceType == GB_ACCESS_ALLOWED_ACE_TYPE && (mask & (GB_TOKEN_QUERY | GB_GENERIC_ALL)) &&
+		    ace->AceSize == GB_SE_ACE_SID + sizeof(gb_sid_administrators) &&
+		    !memcmp((const u8 *)ace + GB_SE_ACE_SID, gb_sid_administrators, sizeof(gb_sid_administrators)))
+			return true;
+		off += ace->AceSize;
+	}
+	return false;
+}
+
+/* Where the entries of a list end. There may be unused room behind them. */
+static u32 gb_se_acl_used(const u8 *acl, u32 len)
+{
+	u32 used = sizeof(ACL), i;
+
+	for (i = 0; i < ((const ACL *)acl)->AceCount && used + sizeof(ACE_HEADER) <= len; i++) {
+		const u32 size = ((const ACE_HEADER *)(acl + used))->AceSize;
+
+		if (size < sizeof(ACE_HEADER) || used + size > len)
+			break;
+		used += size;
+	}
+	return used;
+}
+
+/* Appends an entry that allows something to a list in memory of its own. */
+static NTSTATUS gb_se_acl_allow(u8 **acl, u32 *len, const void *sid, u32 sid_len, u32 rights)
+{
+	const u32 size = GB_SE_ACE_SID + sid_len, used = gb_se_acl_used(*acl, *len);
+	ACE_HEADER *ace;
+	u8 *grown;
+
+	if (used + size > GB_SE_MAX_ACL_SIZE)
+		return STATUS_INVALID_PARAMETER;
+	grown = krealloc(*acl, used + size, GFP_KERNEL);
+	if (!grown)
+		return STATUS_NO_MEMORY;
+	ace = (ACE_HEADER *)(grown + used);
+	*ace = (ACE_HEADER){ .AceType = GB_ACCESS_ALLOWED_ACE_TYPE, .AceSize = (USHORT)size };
+	memcpy(ace + 1, &rights, sizeof(rights));
+	memcpy((u8 *)ace + GB_SE_ACE_SID, sid, sid_len);
+	*acl = grown;
+	*len = used + size;
+	((ACL *)grown)->AclSize = (USHORT)*len;
+	((ACL *)grown)->AceCount++;
+	return STATUS_SUCCESS;
+}
+
+/*
+ * The security of a token, as on Windows 11 (samples/token_security): the descriptor at `sd_ptr` in user memory if there
+ * is one, else what the creator gives out by default. Administrators may always look at the token then. The creator is
+ * the calling thread; the token of a process counts as its own.
+ */
+static NTSTATUS gb_se_secure_token(struct gb_se_token *tok, struct gb_se_token *creator, u64 sd_ptr)
+{
+	struct gb_se_creator *c = NULL;
+	struct gb_generic_mapping map;
+	u32 len = 0;
+	NTSTATUS st;
+	u8 *sd;
+
+	st = creator ? gb_se_capture_creator_token(creator, sd_ptr, &c) : gb_se_capture_creator(sd_ptr, &c);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (!c->has_dacl && c->default_dacl && !gb_se_admins_may_query(c->default_dacl, c->default_dacl_len))
+		st = gb_se_acl_allow(&c->default_dacl, &c->default_dacl_len, gb_sid_administrators,
+				     sizeof(gb_sid_administrators), GB_TOKEN_QUERY);
+	if (NT_SUCCESS(st)) {
+		sd = gb_ob_generic_mapping(tok, &map) ? gb_se_new_container_sd(NULL, 0, c, &map, &len) : NULL;
+		st = sd ? gb_ob_set_security_desc(tok, sd, len) : STATUS_NO_MEMORY;
+		kfree(sd);
+	}
+	gb_se_free_creator(c);
+	return st;
+}
+
+static struct gb_se_ace_spec gb_se_all_token_rights(const struct gb_se_sid *sid)
+{
+	return (struct gb_se_ace_spec){ GB_ACCESS_ALLOWED_ACE_TYPE, 0, GB_TOKEN_ALL_ACCESS, sid->bytes, sid->len };
+}
+
+/*
+ * A thread that acts for a client and opens the client's token gets a token of its own each time. Everything with it
+ * may do the server's user, the client, administrators and the system.
+ */
+static NTSTATUS gb_se_copy_client_token(PETHREAD thread, PVOID *token)
+{
+	struct gb_se_token *client = *token, *own = NULL, *primary;
+	struct gb_se_sid server;
+	struct gb_se_ace_spec dacl[4];
+	u32 len = 0;
+	NTSTATUS st;
+	u8 *sd;
+
+	primary = gb_se_reference_primary_token(gb_ps_thread_process(thread));
+	if (!primary)
+		return STATUS_NO_TOKEN;
+	down_read(&primary->lock);
+	server = primary->user;
+	up_read(&primary->lock);
+	gb_ob_dereference(primary);
+	st = gb_se_duplicate_token_obj(client, GB_TOKEN_IMPERSONATION, client->impersonation_level, false, false, &own);
+	if (!NT_SUCCESS(st))
+		goto out;
+	dacl[0] = gb_se_all_token_rights(&server);
+	dacl[1] = gb_se_all_token_rights(&own->user);
+	dacl[2] = (struct gb_se_ace_spec){ GB_ACCESS_ALLOWED_ACE_TYPE, 0, GB_TOKEN_ALL_ACCESS, gb_sid_administrators,
+					   sizeof(gb_sid_administrators) };
+	dacl[3] = (struct gb_se_ace_spec){ GB_ACCESS_ALLOWED_ACE_TYPE, 0, GB_TOKEN_ALL_ACCESS, gb_sid_local_system,
+					   sizeof(gb_sid_local_system) };
+	sd = gb_se_pack_sd_specs(own->owner.bytes, own->owner.len, own->primary_group.bytes, own->primary_group.len, 0,
+				 dacl, ARRAY_SIZE(dacl), NULL, 0, &len);
+	st = sd ? gb_ob_set_security_desc(own, sd, len) : STATUS_NO_MEMORY;
+	kfree(sd);
+	if (!NT_SUCCESS(st)) {
+		gb_ob_dereference(own);
+		own = NULL;
+	}
+out:
+	gb_ob_dereference(client);
+	*token = own;
+	return st;
 }
 
 /* NtSetUuidSeed(PUCHAR Seed) */

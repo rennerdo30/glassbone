@@ -333,6 +333,36 @@ static NTSTATUS gb_ob_check_more_rights(PVOID object, const struct gb_object_typ
 	return ok ? STATUS_SUCCESS : status;
 }
 
+NTSTATUS gb_ob_check_open(PVOID object, ACCESS_MASK desired, bool as_self, ACCESS_MASK *granted)
+{
+	struct gb_ob_type_rec *rec = gb_ob_rec_any(object);
+	const struct gb_object_type_initializer *init = rec && rec->body ? gb_ob_init_of(rec) : NULL;
+	struct gb_se_subject_context ctx;
+	struct gb_generic_mapping gm;
+	NTSTATUS st, status = STATUS_ACCESS_DENIED;
+	u32 sd_len = 0, rights = 0;
+	u8 *sd = NULL;
+	BOOLEAN ok;
+
+	*granted = 0;
+	if (!init || (desired & GB_OB_NO_SUCH_RIGHTS))
+		return STATUS_ACCESS_DENIED;
+	gm = (struct gb_generic_mapping){ init->GenericMapping[0], init->GenericMapping[1], init->GenericMapping[2],
+					  init->GenericMapping[3] };
+	desired = gb_ob_map_grant(rec, desired & ~GB_MAXIMUM_ALLOWED) | (desired & GB_MAXIMUM_ALLOWED);
+	if (!desired || (desired & ~(init->ValidAccessMask | GB_OB_SYSTEM_SECURITY | GB_MAXIMUM_ALLOWED)))
+		return STATUS_ACCESS_DENIED;
+	st = gb_ob_get_security_desc(object, &sd, &sd_len);
+	if (!NT_SUCCESS(st))
+		return st;
+	gb_se_capture_subject_context_ex(as_self ? NULL : gb_ps_current_thread(), gb_ps_current_process(), &ctx);
+	ok = gb_se_access_check_kernel(sd, &ctx, 0, desired, 0, NULL, &gm, UserMode, &rights, &status);
+	gb_se_release_subject_context(&ctx);
+	kfree(sd);
+	*granted = ok ? rights & ~GB_MAXIMUM_ALLOWED : 0;
+	return ok ? STATUS_SUCCESS : status;
+}
+
 /*
  * The rights of a duplicate. As on Windows 11 it may have more of them than its source if the object's security allows
  * it. MAXIMUM_ALLOWED and what the type does not know are left out. Types with a security procedure of their own (keys,

@@ -1,0 +1,59 @@
+the program's token: 00000000
+usual default list: 00000000
+copy with the same rights: 00000000, rights a, its security c0000022
+copy: 00000000, rights f01ff, control 8004, owner user, user:f01ff system:f01ff admins:8
+default list of copy: 00000000 user:10000000 system:10000000
+strict default list for the copy: 00000000
+copy of the copy: 00000000, rights f01ff, control 8004, owner user, user:f01ff system:f01ff admins:8
+copy, duplicate with f01ff: 00000000, rights f01ff
+copy, duplicate with 8: 00000000, rights 8
+copy, duplicate with f00ff: 00000000, rights f00ff
+copy, duplicate with 20000: 00000000, rights 20000
+copy, duplicate with 40000: 00000000, rights 40000
+copy, duplicate with 80: 00000000, rights 80
+copy, duplicate with 10000000: 00000000, rights f01ff
+copy, duplicate with 80000000: 00000000, rights 2001a
+copy, duplicate with 2000000: 00000000, rights 0
+copy, duplicate with 20008: 00000000, rights 20008
+copy with a list: 00000000, rights f01ff, control 8004, owner user, everyone:8
+copy with a list, duplicate with f01ff: c0000022, rights 0
+copy with a list, duplicate with 8: 00000000, rights 8
+copy with a list, duplicate with f00ff: c0000022, rights 0
+copy with a list, duplicate with 20000: 00000000, rights 20000
+copy with a list, duplicate with 40000: 00000000, rights 40000
+copy with a list, duplicate with 80: c0000022, rights 0
+copy with a list, duplicate with 10000000: c0000022, rights 0
+copy with a list, duplicate with 80000000: c0000022, rights 0
+copy with a list, duplicate with 2000000: 00000000, rights 0
+copy with a list, duplicate with 20008: 00000000, rights 20008
+strict default list: 00000000
+copy: 00000000, rights f01ff, control 8004, owner user, everyone:2001a admins:8
+strict copy, duplicate with f01ff: c0000022, rights 0
+strict copy, duplicate with 8: 00000000, rights 8
+strict copy, duplicate with f00ff: c0000022, rights 0
+strict copy, duplicate with 20000: 00000000, rights 20000
+strict copy, duplicate with 40000: 00000000, rights 40000
+strict copy, duplicate with 80: c0000022, rights 0
+strict copy, duplicate with 10000000: c0000022, rights 0
+strict copy, duplicate with 80000000: 00000000, rights 2001a
+strict copy, duplicate with 2000000: 00000000, rights 0
+strict copy, duplicate with 20008: 00000000, rights 20008
+filtered: 00000000, rights f01ff, control 8004, owner user, everyone:2001a admins:8
+usual default list: 00000000
+app container: 00000000, rights f01ff, control 8004, owner user, user:f01ff system:f01ff package:f01ff admins:8
+default list of app container: 00000000 user:10000000 system:10000000 package:10000000
+thread acts with a token of its own list: 00000000
+open it with everything: c0000022
+open it: 00000000, rights 20008, control 8004, owner user, everyone:8
+open it with nothing: c0000022
+another list for the program's token: 00000000
+program, open with 8: c0000022, rights 0
+program, open with 20: 00000000, rights 20
+program, open with 60000: 00000000, rights 60000
+program, open with f01ff: c0000022, rights 0
+program, open with 80000000: c0000022, rights 0
+program, open with 2000000: 00000000, rights 60020
+program, open with 0: c0000022, rights 0
+program, open with 8000: c0000022, rights 0
+program, open with 4000000: c0000022, rights 0
+program: 00000000, rights f01ff, control 8004, owner user, everyone:20
