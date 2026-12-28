@@ -251,6 +251,7 @@ static DECLARE_WAIT_QUEUE_HEAD(gb_fast_mutex_wq);
 static DECLARE_WAIT_QUEUE_HEAD(gb_run_once_wq);
 static unsigned long gb_w32_desktop_ready_mask;
 static unsigned long gb_w32_user_init_done_mask;
+static unsigned long gb_w32_ended_sessions; /* their csrss.exe is gone */
 static PEPROCESS gb_w32_user_init_owner[BITS_PER_LONG];
 static atomic_t gb_w32_user_init_in_progress = ATOMIC_INIT(0);
 static PEPROCESS gb_w32_user_init_proc;
@@ -705,8 +706,10 @@ static void gb_w32_user_init_leave(PEPROCESS proc, NTSTATUS st)
 	if (proc && NT_SUCCESS(st)) {
 		u32 sid = gb_ps_process_session_id(proc);
 
-		if (sid < BITS_PER_LONG)
+		if (sid < BITS_PER_LONG) {
+			clear_bit(sid, &gb_w32_ended_sessions);
 			set_bit(sid, &gb_w32_user_init_done_mask);
+		}
 		WRITE_ONCE(gb_ps_process_attrs(proc)->window_server, true);
 	}
 	if (atomic_dec_and_test(&gb_w32_user_init_in_progress))
@@ -1552,6 +1555,7 @@ struct gb_w32_exit {
 #define GB_W32_EXIT_STEP_MS     50U
 #define GB_W32_EXIT_PATIENCE_MS 10000U /* then a call that does not return is thrown away */
 #define GB_W32_EXIT_LIMIT_MS    15000U
+#define GB_W32_GONE_SESSION_MS  3000U  /* for a cleanup when nobody is left who could answer it */
 
 static LIST_HEAD(gb_w32_exits);
 static DEFINE_SPINLOCK(gb_w32_exit_lock);
@@ -1675,6 +1679,35 @@ static void gb_w32_release_parked(PETHREAD thread)
 }
 
 /* Step 3: a callout of win32k in the name of a thread that is gone */
+static bool gb_w32_session_is_gone(PETHREAD thread)
+{
+	const u32 sid = gb_ps_process_session_id(gb_ps_thread_process(thread));
+
+	return sid < BITS_PER_LONG && test_bit(sid, &gb_w32_ended_sessions);
+}
+
+/*
+ * Waits for a cleanup as long as it takes. But to clean a thread up win32k can want something from another program,
+ * for example a font from fontdrvhost.exe, which winlogon.exe starts again if it is not there. When the whole session
+ * was killed, nobody does that. On a PC this is a blue screen.
+ */
+static void gb_w32_await_cleanup(struct gb_w32_frame *frame, PETHREAD thread)
+{
+	u32 waited = 0;
+
+	while (!wait_for_completion_timeout(&frame->worker_done, msecs_to_jiffies(GB_W32_GONE_SESSION_MS))) {
+		waited += GB_W32_GONE_SESSION_MS;
+		if (gb_w32_session_is_gone(thread)) {
+			pr_warn_ratelimited("glassbone: win32k's cleanup (%u) of thread %u waits for a program that is gone\n",
+					    frame->ssn, (u32)(uintptr_t)gb_ps_thread_id(thread));
+			gb_w32_wake_aborted_frame(frame);
+		} else if (!(waited % GB_W32_EXIT_LIMIT_MS)) {
+			pr_warn_ratelimited("glassbone: win32k's cleanup (%u) of thread %u is still running\n",
+					    frame->ssn, (u32)(uintptr_t)gb_ps_thread_id(thread));
+		}
+	}
+}
+
 static void gb_w32_exit_callout(PETHREAD thread, struct mm_struct *mm, u32 callout, PVOID object,
 				u32 flags)
 {
@@ -1706,10 +1739,7 @@ static void gb_w32_exit_callout(PETHREAD thread, struct mm_struct *mm, u32 callo
 	init_completion(&frame->worker_resume);
 	init_completion(&frame->worker_done);
 	if (gb_w32_frame_submit(w, frame)) {
-		while (!wait_for_completion_timeout(&frame->worker_done,
-						    msecs_to_jiffies(GB_W32_EXIT_LIMIT_MS)))
-			pr_warn_ratelimited("glassbone: win32k's cleanup (%u) of thread %u is still running\n",
-					    callout, (u32)(uintptr_t)gb_ps_thread_id(thread));
+		gb_w32_await_cleanup(frame, thread);
 		if (!NT_SUCCESS((NTSTATUS)(u32)frame->ret) || unlikely(gb_trace_session))
 			pr_info("glassbone: win32k's cleanup (%u) of thread %u -> 0x%08x\n", callout,
 				(u32)(uintptr_t)gb_ps_thread_id(thread), (u32)frame->ret);
@@ -2021,6 +2051,8 @@ bool gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm
 			  (process_dead ||
 			   ((READ_ONCE(current->signal->flags) & SIGNAL_GROUP_EXIT) &&
 			    gb_ps_process_id(process) == gb_ps_encode_cid(task_tgid_nr(current))));
+	if (x->session_ends && gb_ps_process_session_id(process) < BITS_PER_LONG)
+		set_bit(gb_ps_process_session_id(process), &gb_w32_ended_sessions);
 	if (thread && gb_ps_reference(thread))
 		x->thread = thread;
 	if (mm) {
@@ -5079,6 +5111,7 @@ int gb_win32k_exports_init(void)
 	memset(gb_host_silo_slots, 0, sizeof(gb_host_silo_slots));
 	gb_w32_desktop_ready_mask = 0;
 	gb_w32_user_init_done_mask = 0;
+	gb_w32_ended_sessions = 0;
 	memset(gb_w32_user_init_owner, 0, sizeof(gb_w32_user_init_owner));
 	atomic_set(&gb_w32_user_init_in_progress, 0);
 	gb_w32_user_init_proc = NULL;
@@ -5183,6 +5216,7 @@ void gb_win32k_exports_exit(void)
 	gb_win32k_kwnf_exit();
 	gb_w32_desktop_ready_mask = 0;
 	gb_w32_user_init_done_mask = 0;
+	gb_w32_ended_sessions = 0;
 	memset(gb_w32_user_init_owner, 0, sizeof(gb_w32_user_init_owner));
 	atomic_set(&gb_w32_user_init_in_progress, 0);
 	gb_w32_user_init_proc = NULL;
