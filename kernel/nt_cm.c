@@ -3769,6 +3769,12 @@ static NTSTATUS gb_cm_wait_for_change(struct gb_cm_key *k, struct gb_cm_watch *w
 	return st;
 }
 
+/* Unlike with files, wow64.dll passes the address of a 32-bit program's own status block, which is shorter. */
+static u64 gb_cm_notify_iosb(u64 iosb)
+{
+	return iosb && gb_wow64_caller() ? iosb | GB_IOSB_NARROW : iosb;
+}
+
 static NTSTATUS gb_cm_notify_common(const struct gb_cm_notify_args *a)
 {
 	const HANDLE event = (HANDLE)((uintptr_t)a->event & ~(uintptr_t)1U);
@@ -3826,7 +3832,8 @@ static NTSTATUS gb_cm_notify_common(const struct gb_cm_notify_args *a)
 NTSTATUS gb_svc_NtNotifyChangeKey(const u64 *a)
 {
 	const struct gb_cm_notify_args args = {
-		.key = (HANDLE)(uintptr_t)a[0], .event = (HANDLE)(uintptr_t)a[1], .apc_routine = a[2], .apc_context = a[3], .iosb = a[4],
+		.key = (HANDLE)(uintptr_t)a[0], .event = (HANDLE)(uintptr_t)a[1], .apc_routine = a[2], .apc_context = a[3],
+		.iosb = gb_cm_notify_iosb(a[4]),
 		.filter = (u32)a[5], .tree = (u8)a[6], .asynchronous = (u8)a[9],
 	};
 
@@ -3840,7 +3847,8 @@ NTSTATUS gb_svc_NtNotifyChangeMultipleKeys(const u64 *a)
 {
 	/* Only a[0..10] get here, not the last argument. Who wants to be told has said how. */
 	const struct gb_cm_notify_args args = {
-		.key = (HANDLE)(uintptr_t)a[0], .event = (HANDLE)(uintptr_t)a[3], .apc_routine = a[4], .apc_context = a[5], .iosb = a[6],
+		.key = (HANDLE)(uintptr_t)a[0], .event = (HANDLE)(uintptr_t)a[3], .apc_routine = a[4], .apc_context = a[5],
+		.iosb = gb_cm_notify_iosb(a[6]),
 		.filter = (u32)a[7], .tree = (u8)a[8], .asynchronous = a[3] || a[4],
 	};
 

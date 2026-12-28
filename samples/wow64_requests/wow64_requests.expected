@@ -110,3 +110,10 @@ a wait with 24 bytes: 00000103
   cancel in 3 bytes: c000000d
   cancel: c0000225
   it: ended 0 block 5555/5555
+registry
+  watch: 00000103
+  a change: ended 1 block 10c/0
+  watch after a change: 00000000
+  it: ended 1 block 10c/0
+  watch: 00000103
+  the end of the handle: ended 1 block 10b/0

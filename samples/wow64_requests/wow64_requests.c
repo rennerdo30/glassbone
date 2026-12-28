@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Device requests of 32-bit programs, told line by line: sockets, pipes and the network store.
+ * Requests of 32-bit programs, told line by line: sockets, pipes, the network store and the registry.
  *
  * wow64.dll translates the arguments of a call, but not the structures that a request points to. They have
  * pointers and handles of 4 bytes, and so has the status block of a request that ends later.
@@ -9,7 +9,7 @@
  * glassbone.ko, where it does what wow64.dll does. wow64_requests.expected is what Windows 11 x64 prints.
  * It talks to itself over the loopback card only. Ports are not printed, they differ.
  *
- * Windows: cl /O2 wow64_requests.c (32-bit), then wow64_requests.exe > wow64_requests.expected
+ * Windows: cl /O2 wow64_requests.c advapi32.lib (32-bit), then wow64_requests.exe > wow64_requests.expected
  * Linux:   cc -O2 -Wall -Wextra -I../../include -o wow64_requests wow64_requests.c
  *          ./wow64_requests wow64_requests.expected
  */
@@ -47,6 +47,7 @@ typedef LONG (NTAPI *call_2)(u, u);
 typedef LONG (NTAPI *call_3)(u, u, u);
 typedef LONG (NTAPI *call_4)(u, u, u, u);
 typedef LONG (NTAPI *call_5)(u, u, u, u, u);
+typedef LONG (NTAPI *call_6)(u, u, u, u, u, u);
 typedef LONG (NTAPI *call_9)(u, u, u, u, u, u, u, u, u);
 typedef LONG (NTAPI *call_10)(u, u, u, u, u, u, u, u, u, u);
 typedef LONG (NTAPI *call_11)(u, u, u, u, u, u, u, u, u, u, u);
@@ -62,6 +63,7 @@ static uint32_t call(const char *name, size_t n, const uintptr_t *a)
 	case 3: return ((call_3)f)(a[0], a[1], a[2]);
 	case 4: return ((call_4)f)(a[0], a[1], a[2], a[3]);
 	case 5: return ((call_5)f)(a[0], a[1], a[2], a[3], a[4]);
+	case 6: return ((call_6)f)(a[0], a[1], a[2], a[3], a[4], a[5]);
 	case 9: return ((call_9)f)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
 	case 10: return ((call_10)f)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]);
 	case 11: return ((call_11)f)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]);
@@ -997,6 +999,66 @@ static void networks(void)
 	shut(store);
 }
 
+/* ---- The registry ---- */
+
+#define CHANGE_LAST_SET 4U
+
+/* A key that is gone after the test */
+#ifdef _WIN32
+static uintptr_t fresh_key(void)
+{
+	HKEY k = NULL;
+
+	RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\glassbone wow64_requests", 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &k, NULL);
+	return (uintptr_t)k;
+}
+#else
+static uintptr_t fresh_key(void)
+{
+	uint16_t wide[100];
+	struct ustr name;
+	struct oattr oa = named("\\REGISTRY\\MACHINE\\SOFTWARE\\glassbone wow64_requests", &name, wide);
+	uintptr_t h = 0;
+
+	CALL("NtCreateKey", A(&h), 0xF003F, A(&oa), 0, 0, 1 /* volatile */, 0);
+	return h;
+}
+#endif
+
+static uint32_t watch(uintptr_t key, int n)
+{
+	/* wow64.dll leaves this block to the kernel. */
+	return CALL("NtNotifyChangeKey", key, fresh(n)->event, 0, 0, A(&g->r[n].io), CHANGE_LAST_SET, 0, 0, 0, 1);
+}
+
+static void put_value(uintptr_t key, uint32_t value)
+{
+	uint16_t wide[100];
+	struct ustr name;
+
+	named("value", &name, wide);
+	CALL("NtSetValueKey", key, A(&name), 0, 4, A(&value), sizeof(value));
+}
+
+/* Watching a key: the status block is the program's short one, whether the answer comes later or at once. */
+static void registry(void)
+{
+	const uintptr_t key = fresh_key();
+
+	say("registry");
+	put_value(key, 1);
+	say("  watch: %08x", watch(key, 1));
+	put_value(key, 2);
+	later("  a change", 1, 0);
+	put_value(key, 3);
+	say("  watch after a change: %08x", watch(key, 1));
+	later("  it", 1, 0);
+	say("  watch: %08x", watch(key, 1));
+	CALL("NtDeleteKey", key);
+	shut(key);
+	later("  the end of the handle", 1, 0);
+}
+
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -1023,6 +1085,7 @@ int main(int argc, char **argv)
 	pipes(0);
 	pipes(0x20);
 	networks();
+	registry();
 	if (g_expected)
 		printf("wow64_requests: %u passed, %u failed\n", g_same, g_different);
 	return g_different != 0;
