@@ -7047,6 +7047,11 @@ static NTSTATUS gb_file_stat_common(HANDLE root_h, const char *nt_name,
 		st = GB_STATUS_NOT_A_DIRECTORY;
 		goto out_free;
 	}
+	st = gb_share_check(inode, 0, GB_SHARE_ALL); /* nobody finds a file that is about to be deleted */
+	if (!NT_SUCCESS(st)) {
+		path_put(&p);
+		goto out_free;
+	}
 	gb_file_look(&p, gb_file_in_image(resolved), &view);
 	fsz = S_ISDIR(inode->i_mode) ? 0 : (u64)i_size_read(inode);
 	alloc_sz = ALIGN(fsz, 4096ULL);
