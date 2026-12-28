@@ -2329,8 +2329,8 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, bool wow, u32 hdr_len,
 		if (gb_alpc_copy_out(from_kernel, (recv_msg_ptr + hdr_len), m->data, m->data_len))
 			return STATUS_ACCESS_VIOLATION;
 	}
-	if (buf_len_ptr &&
-	    gb_alpc_copy_out(from_kernel, buf_len_ptr, &total, sizeof(total)))
+	/* Whoever waits for an answer gets its size. For others the size of the buffer stays; the message has its own. */
+	if (is_reply && buf_len_ptr && gb_alpc_copy_out(from_kernel, buf_len_ptr, &total, sizeof(total)))
 		return STATUS_ACCESS_VIOLATION;
 
 	if (recv_attr_ptr) {

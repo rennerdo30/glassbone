@@ -148,6 +148,7 @@
 #define GB_ETW_REG_HANDLE     0x18
 #define GB_ETW_REG_CONTEXT    0x20
 #define GB_ETW_REG_INPUT_MIN  (GB_ETW_REG_CONTEXT + sizeof(u64))
+#define GB_ETW_REG_INFO_SIZE  0x2c /* behind the input: what sessions want, with its size */
 
 #define GB_ETW_GUID_SIZE      16
 #define GB_ETW_HANDLE_SIZE    4
@@ -1061,8 +1062,9 @@ static NTSTATUS gb_etw_register(bool narrow, u64 in, u32 in_len, u64 out, u32 ou
 	/* Populate initial enable info @0x28..0x9f if any session already enabled this GUID. That is all the
 	 * provider hears about it: a notification on top would start a pool thread in every program (measured).
 	 */
-	memset(buf + GB_ETW_REG_HANDLE, 0, sizeof(buf) - GB_ETW_REG_HANDLE);
+	memset(buf + GB_ETW_REG_INPUT_MIN, 0, sizeof(buf) - GB_ETW_REG_INPUT_MIN);
 	*(u64 *)(buf + GB_ETW_REG_HANDLE) = (u64)(uintptr_t)handle;
+	*(u32 *)(buf + GB_ETW_REG_INFO_SIZE) = GB_ETW_REG_BUFFER;
 	{
 		struct gb_etw_wish total;
 
@@ -1073,7 +1075,6 @@ static NTSTATUS gb_etw_register(bool narrow, u64 in, u32 in_len, u64 out, u32 ou
 			WRITE_ONCE(reg->enable_property, total.property);
 			WRITE_ONCE(reg->match_any, total.match_any);
 			WRITE_ONCE(reg->match_all, total.match_all);
-			*(u32 *)(buf + 0x2c) = GB_ETW_REG_BUFFER;
 			*(u32 *)(buf + 0x70) = 1U;
 			buf[0x74] = total.level;
 			*(u32 *)(buf + 0x78) = total.property;
@@ -1181,7 +1182,7 @@ static NTSTATUS gb_etw_activity_id(u64 out, u32 out_len, u32 *ret)
 {
 	u8 guid[GB_ETW_GUID_SIZE];
 
-	*ret = sizeof(guid);
+	*ret = 0;
 	if (!out || out_len < sizeof(guid))
 		return STATUS_BUFFER_TOO_SMALL;
 	get_random_bytes(guid, sizeof(guid));
