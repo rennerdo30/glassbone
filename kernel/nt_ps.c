@@ -4249,8 +4249,8 @@ int gb_ps_types_init(void)
 	init.Length = sizeof(init);
 	init.ObjectTypeFlags = GB_OBTYPE_UNNAMED_ONLY | GB_OBTYPE_MAINTAIN_HANDLES;
 	init.GenericMapping[0] = 0x00020410U; /* STANDARD_RIGHTS_READ | VM_READ | QUERY_INFO */
-	init.GenericMapping[1] = 0x00020BEBU; /* STANDARD_RIGHTS_WRITE | CREATE/VM_WRITE/SET_INFO */
-	init.GenericMapping[2] = 0x00120000U; /* STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE */
+	init.GenericMapping[1] = 0x00020BEAU; /* STANDARD_RIGHTS_WRITE | CREATE/VM_WRITE/SET_INFO */
+	init.GenericMapping[2] = 0x00121001U; /* STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE | QUERY_LIMITED | TERMINATE */
 	init.GenericMapping[3] = 0x001FFFFFU; /* PROCESS_ALL_ACCESS */
 	init.ValidAccessMask = 0x001FFFFFU;
 	init.DefaultNonPagedPoolCharge = L.eprocess_size;
@@ -4263,7 +4263,7 @@ int gb_ps_types_init(void)
 	init.ObjectTypeFlags = GB_OBTYPE_UNNAMED_ONLY | GB_OBTYPE_MAINTAIN_HANDLES;
 	init.GenericMapping[0] = 0x00020048U; /* STANDARD_RIGHTS_READ | GET_CONTEXT | QUERY_INFO */
 	init.GenericMapping[1] = 0x00020037U; /* STANDARD_RIGHTS_WRITE | TERMINATE/SUSPEND/SET */
-	init.GenericMapping[2] = 0x00120000U; /* STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE */
+	init.GenericMapping[2] = 0x00121800U; /* STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE | QUERY_LIMITED | RESUME */
 	init.GenericMapping[3] = 0x001FFFFFU; /* THREAD_ALL_ACCESS */
 	init.ValidAccessMask = 0x001FFFFFU;
 	init.DefaultNonPagedPoolCharge = L.ethread_size;

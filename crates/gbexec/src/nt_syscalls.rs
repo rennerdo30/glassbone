@@ -63,6 +63,7 @@ pub const STATUS_INVALID_DEVICE_REQUEST: i32 = 0xC000_0010u32 as i32;
 pub const STATUS_HANDLE_NOT_CLOSABLE: i32 = 0xC000_0235u32 as i32;
 /// OBJECT_INFORMATION_CLASS values used by NtQueryObject / NtSetInformationObject.
 const OBJECT_BASIC_INFORMATION_CLASS: u32 = 0;
+const OBJECT_TYPES_INFORMATION: u32 = 3;
 const OBJECT_HANDLE_FLAG_INFORMATION_CLASS: u32 = 4;
 /// sizeof(OBJECT_HANDLE_FLAG_INFORMATION) = { BOOLEAN Inherit; BOOLEAN ProtectFromClose; }
 const OBJECT_HANDLE_FLAG_INFO_LEN: usize = 2;
@@ -7048,6 +7049,10 @@ fn dispatch_nt_syscall_inner(name: &str, raw_ssn: u32, args: &[u64; 11]) -> i32 
                 unsafe { *dst = new_h };
             }
             STATUS_SUCCESS
+        }
+        // The list of all object types needs no handle.
+        "NtQueryObject" if args[1] as u32 == OBJECT_TYPES_INFORMATION => {
+            kernel_sync::call(name, args)
         }
         "NtQueryObject" | "NtSetInformationObject" if args[0] == 0 => STATUS_INVALID_HANDLE,
         "NtQueryObject" if kernel_sync::routes(name, args) => kernel_sync::call(name, args),

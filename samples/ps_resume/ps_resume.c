@@ -30,6 +30,7 @@
 #define QUERY 0x40
 #define LIMITED_QUERY 0x800
 #define RESUME 0x1000
+#define SYNCHRONIZE 0x100000
 
 static int fd;
 
@@ -221,7 +222,7 @@ int main(void)
 	query_only = duplicate(original, 0, LIMITED_QUERY, 0);
 	resume_only = duplicate(original, 0, RESUME, 0);
 	control = duplicate(original, 0, SUSPEND_RESUME, 0);
-	zero = open_target(child, 1, 0);
+	zero = duplicate(original, 0, SYNCHRONIZE, 0); /* no right to the thread itself */
 	drop(original);
 	CHECK(change(original, 0, NULL) == INVALID);
 	CHECK(change(thread | 0xffffffff80000000ULL, 0, NULL) == INVALID);
@@ -232,7 +233,6 @@ int main(void)
 	CHECK(change(zero, 0, NULL) == DENIED);
 	CHECK(change(query_only, 0, &old) == DENIED && old == 99);
 	CHECK(change(resume_only, 1, NULL) == DENIED);
-	duplicate(query_only, 0, SUSPEND_RESUME, DENIED);
 	CHECK(change(thread, 0, (uint32_t *)1) == FAULT);
 	CHECK(change(thread, 1, (uint32_t *)1) == FAULT);
 	CHECK(count_of(thread) == 1);

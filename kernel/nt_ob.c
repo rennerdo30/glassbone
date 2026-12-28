@@ -293,65 +293,81 @@ static ACCESS_MASK gb_ob_map_grant(struct gb_ob_type_rec *rec, ACCESS_MASK acces
 			access |= 0x1000U; /* PROCESS_QUERY_LIMITED_INFORMATION */
 		if (access & 0x0200U) /* PROCESS_SET_INFORMATION */
 			access |= 0x2000U; /* PROCESS_SET_LIMITED_INFORMATION */
+		if ((access & 0x0028U) == 0x0028U) /* PROCESS_VM_OPERATION and PROCESS_VM_WRITE together */
+			access |= 0x1000U;
 	}
 	return access;
 }
 
+#define GB_OB_NO_SUCH_RIGHTS     0x0CE00000U /* bits of an ACCESS_MASK without a meaning */
+#define GB_OB_SYSTEM_SECURITY    0x01000000U
+
+/* Whether the caller may have these rights to an object that it already has a handle of */
+static NTSTATUS gb_ob_check_more_rights(PVOID object, const struct gb_object_type_initializer *init,
+					ACCESS_MASK have, ACCESS_MASK wanted)
+{
+	struct gb_generic_mapping gm = {
+		.generic_read = init->GenericMapping[0],
+		.generic_write = init->GenericMapping[1],
+		.generic_execute = init->GenericMapping[2],
+		.generic_all = init->GenericMapping[3],
+	};
+	struct gb_se_subject_context ctx;
+	u32 sd_len = 0, granted = 0;
+	NTSTATUS st, status = STATUS_ACCESS_DENIED;
+	u8 *sd = NULL;
+	BOOLEAN ok;
+
+	st = gb_ob_get_security_desc(object, &sd, &sd_len);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (!sd || !sd_len) {
+		kfree(sd);
+		/* Nothing protects an event without a name, for example. The security of files and keys is elsewhere. */
+		return gb_ob_is_ps(object) || !gb_ob_has_security(object) ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+	}
+	gb_se_capture_subject_context(&ctx);
+	ok = gb_se_access_check_kernel(sd, &ctx, 0, wanted, have & wanted, NULL, &gm, UserMode, &granted, &status);
+	gb_se_release_subject_context(&ctx);
+	kfree(sd);
+	return ok ? STATUS_SUCCESS : status;
+}
+
+/*
+ * The rights of a duplicate. As on Windows 11 it may have more of them than its source if the object's security allows
+ * it. MAXIMUM_ALLOWED and what the type does not know are left out. Types with a security procedure of their own (keys,
+ * files) never give more.
+ */
 static NTSTATUS gb_ob_duplicate_grant_obj(struct gb_ob_type_rec *rec, PVOID object,
 					  bool no_rights_upgrade,
 					  KPROCESSOR_MODE mode, ULONG options,
 					  ACCESS_MASK desired, ACCESS_MASK *granted)
 {
-	ACCESS_MASK requested, extra;
+	const struct gb_object_type_initializer *init = rec->body ? gb_ob_init_of(rec) : NULL;
+	ACCESS_MASK wanted;
 
 	if (options & GB_DUPLICATE_SAME_ACCESS)
 		return STATUS_SUCCESS;
 	if (mode != KernelMode) {
-		const struct gb_object_type_initializer *ti = rec->body ? gb_ob_init_of(rec) : NULL;
-		u32 valid_mask = (ti && ti->ValidAccessMask) ? (ti->ValidAccessMask | 0x01000000U) : ~0U;
+		if (desired & GB_OB_NO_SUCH_RIGHTS)
+			return STATUS_ACCESS_DENIED;
+		wanted = gb_ob_map_grant(rec, desired & ~GB_MAXIMUM_ALLOWED);
+		if (init && init->ValidAccessMask)
+			wanted &= init->ValidAccessMask | GB_OB_SYSTEM_SECURITY;
+		if (wanted & ~*granted) {
+			NTSTATUS st;
 
-		requested = gb_ob_map_grant(rec, desired & ~GB_MAXIMUM_ALLOWED);
-		requested &= valid_mask;
-		extra = requested & ~*granted;
-		if (extra) {
-			struct gb_se_subject_context ctx;
-			struct gb_generic_mapping gm;
-			u8 *sd = NULL;
-			u32 sd_len = 0, checked_granted = 0;
-			NTSTATUS sd_st, acc_st = STATUS_ACCESS_DENIED;
-			BOOLEAN ok;
-
-			if (no_rights_upgrade || !ti || ti->SecurityProcedure ||
-			    !object || gb_ob_is_ps(object) || !gb_ob_is_object(object))
+			if (no_rights_upgrade || !init || init->SecurityProcedure || !object ||
+			    !(gb_ob_is_ps(object) || gb_ob_is_object(object)))
 				return STATUS_ACCESS_DENIED;
-			sd_st = gb_ob_get_security_desc(object, &sd, &sd_len);
-			if (!NT_SUCCESS(sd_st) || !sd || !sd_len) {
-				kfree(sd);
-				return STATUS_ACCESS_DENIED;
-			}
-			gm.generic_read = ti->GenericMapping[0];
-			gm.generic_write = ti->GenericMapping[1];
-			gm.generic_execute = ti->GenericMapping[2];
-			gm.generic_all = ti->GenericMapping[3];
-			gb_se_capture_subject_context(&ctx);
-			ok = gb_se_access_check_kernel(sd, &ctx, 0,
-						       requested | (desired & GB_MAXIMUM_ALLOWED),
-						       *granted & requested,
-						       NULL, &gm, UserMode,
-						       &checked_granted, &acc_st);
-			gb_se_release_subject_context(&ctx);
-			kfree(sd);
-			if (!ok || !NT_SUCCESS(acc_st))
-				return STATUS_ACCESS_DENIED;
-			if (desired & GB_MAXIMUM_ALLOWED)
-				requested = checked_granted & valid_mask;
-		} else if (desired & GB_MAXIMUM_ALLOWED) {
-			requested = *granted;
+			st = gb_ob_check_more_rights(object, init, *granted, wanted);
+			if (!NT_SUCCESS(st))
+				return st;
 		}
 	} else {
-		requested = gb_ob_map_grant(rec, desired);
+		wanted = gb_ob_map_grant(rec, desired);
 	}
-	*granted = requested;
+	*granted = wanted;
 	return STATUS_SUCCESS;
 }
 
@@ -895,6 +911,77 @@ static struct gb_ob_object *gb_ob_alloc(unsigned int type_index, ULONG body_size
 	return o;
 }
 
+/* The rights of the object types, as NtQueryObject(ObjectTypesInformation) tells them on Windows 11: what the generic
+ * rights to read, write, execute and do everything mean, and which rights exist.
+ */
+static const struct {
+	const char *name;
+	ACCESS_MASK generic[4];
+	ACCESS_MASK valid;
+} gb_ob_type_rights[] = {
+	{ "ALPC Port", { 0x020001, 0x010001, 0x000000, 0x1f0001 }, 0x1f0001 },
+	{ "ActivationObject", { 0x020001, 0x020002, 0x020000, 0x0f0003 }, 0x0f0003 },
+	{ "Composition", { 0x020001, 0x020002, 0x020000, 0x0f0003 }, 0x0f0003 },
+	{ "CoreMessaging", { 0x020000, 0x020000, 0x020000, 0x0f0000 }, 0x0f0000 },
+	{ "Desktop", { 0x020041, 0x0200be, 0x020100, 0x0f01ff }, 0x0f01ff },
+	{ "Device", { 0x120089, 0x120116, 0x1200a0, 0x1f01ff }, 0x1f01ff },
+	{ "Directory", { 0x020003, 0x02000c, 0x020003, 0x0f000f }, 0x0f000f },
+	{ "Driver", { 0x120089, 0x120116, 0x1200a0, 0x1f01ff }, 0x1f01ff },
+	{ "DxgkCompositionObject", { 0x020001, 0x020002, 0x020000, 0x0f0003 }, 0x1f0003 },
+	{ "DxgkDisplayManagerObject", { 0x020000, 0x020000, 0x020000, 0x1f0000 }, 0x1f0000 },
+	{ "DxgkDisplayMuxSwitch", { 0x020000, 0x020000, 0x020000, 0x1f0000 }, 0x1f0000 },
+	{ "DxgkSharedBundleObject", { 0x020001, 0x020003, 0x120000, 0x1f0003 }, 0x1f0003 },
+	{ "DxgkSharedKeyedMutexObject", { 0x020000, 0x020000, 0x020000, 0x1f0000 }, 0x1f0000 },
+	{ "DxgkSharedProtectedSessionObject", { 0x020000, 0x020000, 0x020000, 0x1f0000 }, 0x1f0000 },
+	{ "DxgkSharedResource", { 0x020000, 0x020001, 0x020000, 0x0f0001 }, 0x1f0001 },
+	{ "DxgkSharedSwapChainObject", { 0x020000, 0x020000, 0x020000, 0x1f0000 }, 0x1f0000 },
+	{ "DxgkSharedSyncObject", { 0x020001, 0x020002, 0x120000, 0x1f0003 }, 0x1f0003 },
+	{ "Event", { 0x020001, 0x020002, 0x120000, 0x1f0003 }, 0x1f0003 },
+	{ "File", { 0x120089, 0x120116, 0x1200a0, 0x1f01ff }, 0x1f01ff },
+	{ "IoCompletion", { 0x020001, 0x020002, 0x120000, 0x1f0003 }, 0x1f0003 },
+	{ "IoCompletionReserve", { 0x020001, 0x020002, 0x020000, 0x0f0003 }, 0x0f0003 },
+	{ "Job", { 0x020004, 0x02000b, 0x120000, 0x1f003f }, 0x1f003f },
+	{ "Key", { 0x020019, 0x020006, 0x020039, 0x0f003f }, 0x1f003f },
+	{ "Mutant", { 0x020001, 0x020000, 0x120000, 0x1f0001 }, 0x1f0001 },
+	{ "Partition", { 0x020001, 0x020002, 0x120001, 0x1f0003 }, 0x1f0003 },
+	{ "PcwObject", { 0x000001, 0x000002, 0x000000, 0x0f0003 }, 0x1f0003 },
+	{ "Process", { 0x020410, 0x020bea, 0x121001, 0x1fffff }, 0x1fffff },
+	{ "ProcessStateChange", { 0x020000, 0x020001, 0x020001, 0x0f0001 }, 0x1f0001 },
+	{ "RawInputManager", { 0x020001, 0x020002, 0x020000, 0x0f0003 }, 0x0f0003 },
+	{ "RegistryTransaction", { 0x120001, 0x12003e, 0x120018, 0x1f003f }, 0x1f003f },
+	{ "SchedulerSharedData", { 0x020000, 0x020001, 0x020001, 0x0f0001 }, 0x1f0001 },
+	{ "Section", { 0x020005, 0x020002, 0x020008, 0x0f001f }, 0x1f001f },
+	{ "Semaphore", { 0x020001, 0x020002, 0x120000, 0x1f0003 }, 0x1f0003 },
+	{ "Session", { 0x020001, 0x020002, 0x120001, 0x0f0003 }, 0x1f0003 },
+	{ "SymbolicLink", { 0x020001, 0x020000, 0x020001, 0x0f0001 }, 0x0fffff },
+	{ "Thread", { 0x020048, 0x020437, 0x121800, 0x1fffff }, 0x1fffff },
+	{ "ThreadStateChange", { 0x020000, 0x020001, 0x020001, 0x0f0001 }, 0x1f0001 },
+	{ "Timer", { 0x020001, 0x020002, 0x120000, 0x1f0003 }, 0x1f0003 },
+	{ "TmTx", { 0x120001, 0x12003e, 0x120018, 0x1f007f }, 0x1f007f },
+	{ "Token", { 0x02001a, 0x0201e0, 0x020005, 0x0f01ff }, 0x1f01ff },
+	{ "TpWorkerFactory", { 0x020008, 0x020004, 0x020003, 0x0f00ff }, 0x0f00ff },
+	{ "Type", { 0x020000, 0x020000, 0x020000, 0x0f0001 }, 0x1f0001 },
+	{ "UserApcReserve", { 0x020001, 0x020002, 0x020000, 0x0f0003 }, 0x0f0003 },
+	{ "WaitCompletionPacket", { 0x020001, 0x020001, 0x020001, 0x0f0001 }, 0x1f0001 },
+	{ "WindowStation", { 0x020303, 0x02001c, 0x020060, 0x0f037f }, 0x0f037f },
+};
+
+static void gb_ob_set_type_rights(const WCHAR *name, struct gb_object_type_initializer *init)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(gb_ob_type_rights); i++) {
+		const char *known = gb_ob_type_rights[i].name;
+		size_t n = 0;
+
+		while (known[n] && name[n] == (WCHAR)known[n])
+			n++;
+		if (known[n] || name[n])
+			continue;
+		memcpy(init->GenericMapping, gb_ob_type_rights[i].generic, sizeof(init->GenericMapping));
+		init->ValidAccessMask = gb_ob_type_rights[i].valid;
+		return;
+	}
+}
+
 NTSTATUS gb_ob_create_type(const WCHAR *name, const struct gb_object_type_initializer *init,
 			   const struct gb_ob_native_procs *native, POBJECT_TYPE *out)
 {
@@ -923,6 +1010,7 @@ NTSTATUS gb_ob_create_type(const WCHAR *name, const struct gb_object_type_initia
 	uname->MaximumLength = (USHORT)((chars + 1) * sizeof(WCHAR));
 	o->body[GB_OBT_INDEX] = (u8)index;
 	memcpy(o->body + GB_OBT_TYPE_INFO, init, sizeof(*init));
+	gb_ob_set_type_rights(rec->name, (struct gb_object_type_initializer *)(o->body + GB_OBT_TYPE_INFO));
 	rec->body = o->body;
 	if (native)
 		rec->native = *native;
@@ -1726,9 +1814,6 @@ static NTSTATUS gb_ob_duplicate_user(const u64 *a, struct gb_handle_op *legacy)
 
 	if (legacy)
 		legacy->kind = GB_HANDLE_KIND_NONE;
-	if (options & ~(GB_DUPLICATE_SAME_ACCESS | GB_DUPLICATE_CLOSE_SOURCE |
-			GB_OB_DUP_SAME_ATTRIBUTES | GB_OB_DUP_NO_RIGHTS_UPGRADE))
-		return STATUS_INVALID_PARAMETER;
 	st = gb_ob_dup_process(caller, a[0], !!legacy, &source);
 	if (st)
 		return st;
@@ -3796,6 +3881,74 @@ NTSTATUS gb_svc_NtCompareObjects(const u64 *a)
 	return st;
 }
 
+#define GB_OB_TYPE_INFO_SIZE 0x68U /* PUBLIC_OBJECT_TYPE_INFORMATION; the name follows */
+
+static u32 gb_ob_type_info_size(struct gb_ob_type_rec *rec)
+{
+	const UNICODE_STRING *name = gb_ob_type_name(rec->body);
+
+	return ALIGN(GB_OB_TYPE_INFO_SIZE + (name ? name->Length : 0) + sizeof(WCHAR), 8);
+}
+
+/* `info` is zeroed; `at` is where the program will see it. */
+static void gb_ob_fill_type_info(struct gb_ob_type_rec *rec, u8 *info, u8 __user *at)
+{
+	const UNICODE_STRING *name = gb_ob_type_name(rec->body);
+	const struct gb_object_type_initializer *init;
+	UNICODE_STRING *out = (UNICODE_STRING *)info;
+
+	if (name && name->Length) {
+		out->Length = name->Length;
+		out->MaximumLength = (USHORT)(name->Length + sizeof(WCHAR));
+		out->Buffer = (WCHAR __force *)(at + GB_OB_TYPE_INFO_SIZE);
+		memcpy(info + GB_OB_TYPE_INFO_SIZE, name->Buffer, name->Length);
+	}
+	if (!rec->body)
+		return;
+	init = gb_ob_init_of(rec);
+	*(u32 *)(info + 0x10) = (u32)atomic_read((atomic_t *)((u8 *)rec->body + GB_OBT_OBJECTS));
+	*(u32 *)(info + 0x14) = (u32)atomic_read((atomic_t *)((u8 *)rec->body + GB_OBT_HANDLES));
+	*(u32 *)(info + 0x28) = (u32)atomic_read((atomic_t *)((u8 *)rec->body + GB_OBT_HW_OBJECTS));
+	*(u32 *)(info + 0x2c) = (u32)atomic_read((atomic_t *)((u8 *)rec->body + GB_OBT_HW_HANDLES));
+	*(u32 *)(info + 0x40) = init->InvalidAttributes;
+	memcpy(info + 0x44, init->GenericMapping, sizeof(init->GenericMapping));
+	*(u32 *)(info + 0x54) = init->ValidAccessMask;
+	info[0x58] = !!(init->ObjectTypeFlags & GB_OBTYPE_SECURITY_REQUIRED);
+	info[0x59] = !!(init->ObjectTypeFlags & GB_OBTYPE_MAINTAIN_HANDLES);
+	info[0x5a] = *((u8 *)rec->body + GB_OBT_INDEX);
+	*(u32 *)(info + 0x5c) = init->PoolType;
+	*(u32 *)(info + 0x60) = init->DefaultPagedPoolCharge;
+	*(u32 *)(info + 0x64) = init->DefaultNonPagedPoolCharge;
+}
+
+/* ObjectTypesInformation: the number of types, then each as in ObjectTypeInformation */
+static NTSTATUS gb_ob_query_types(u8 __user *ubuf, u32 ulen, u32 __user *uret)
+{
+	const unsigned int count = READ_ONCE(gb_ob_type_count);
+	u32 need = sizeof(u64), at = sizeof(u64);
+	NTSTATUS st = STATUS_SUCCESS;
+	u8 *list;
+
+	for (unsigned int i = 0; i < count; i++)
+		need += gb_ob_type_info_size(&gb_ob_types[i]);
+	if (uret && put_user(need, uret))
+		return STATUS_ACCESS_VIOLATION;
+	if (!ubuf || ulen < need)
+		return STATUS_INFO_LENGTH_MISMATCH;
+	list = kvzalloc(need, GFP_KERNEL);
+	if (!list)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	*(u32 *)list = count;
+	for (unsigned int i = 0; i < count; i++) {
+		gb_ob_fill_type_info(&gb_ob_types[i], list + at, ubuf + at);
+		at += gb_ob_type_info_size(&gb_ob_types[i]);
+	}
+	if (copy_to_user(ubuf, list, need))
+		st = STATUS_ACCESS_VIOLATION;
+	kvfree(list);
+	return st;
+}
+
 NTSTATUS gb_svc_NtQueryObject(const u64 *a)
 {
 	u32 info_class = (u32)a[1];
@@ -3807,6 +3960,8 @@ NTSTATUS gb_svc_NtQueryObject(const u64 *a)
 	struct gb_ob_type_rec *rec;
 	NTSTATUS st;
 
+	if (info_class == 3) /* needs no handle */
+		return gb_ob_query_types(ubuf, ulen, uret);
 	if (info_class == 4)
 		return gb_ob_handle_flags(a, false);
 	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], NULL, &object, &granted);
@@ -3891,13 +4046,8 @@ NTSTATUS gb_svc_NtQueryObject(const u64 *a)
 		kfree(kname);
 		break;
 	}
-	case 2: { /* ObjectTypeInformation (PUBLIC_OBJECT_TYPE_INFORMATION, 0x68 + TypeName) */
-		const UNICODE_STRING *tname = gb_ob_type_name(rec->body);
-		const struct gb_object_type_initializer *init =
-			rec->body ? gb_ob_init_of(rec) : NULL;
-		u32 name_bytes = tname ? tname->Length : 0;
-		u32 hdr_len = 0x68;
-		u32 need = ALIGN(hdr_len + name_bytes + sizeof(WCHAR), 8);
+	case 2: { /* ObjectTypeInformation */
+		u32 need = gb_ob_type_info_size(rec);
 		u8 *kbuf;
 
 		if (uret && copy_to_user(uret, &need, sizeof(need))) {
@@ -3913,29 +4063,7 @@ NTSTATUS gb_svc_NtQueryObject(const u64 *a)
 			st = STATUS_INSUFFICIENT_RESOURCES;
 			break;
 		}
-		if (tname && name_bytes > 0) {
-			UNICODE_STRING *out_u = (UNICODE_STRING *)kbuf;
-
-			out_u->Length = (USHORT)name_bytes;
-			out_u->MaximumLength = (USHORT)(name_bytes + sizeof(WCHAR));
-			out_u->Buffer = (WCHAR __force *)(ubuf + hdr_len);
-			memcpy(kbuf + hdr_len, tname->Buffer, name_bytes);
-		}
-		if (rec->body) {
-			*(u32 *)(kbuf + 0x10) = (u32)atomic_read((atomic_t *)((u8 *)rec->body + GB_OBT_OBJECTS));
-			*(u32 *)(kbuf + 0x14) = (u32)atomic_read((atomic_t *)((u8 *)rec->body + GB_OBT_HANDLES));
-			*(u32 *)(kbuf + 0x28) = (u32)atomic_read((atomic_t *)((u8 *)rec->body + GB_OBT_HW_OBJECTS));
-			*(u32 *)(kbuf + 0x2c) = (u32)atomic_read((atomic_t *)((u8 *)rec->body + GB_OBT_HW_HANDLES));
-			kbuf[0x5a] = *((u8 *)rec->body + GB_OBT_INDEX);
-		}
-		if (init) {
-			*(u32 *)(kbuf + 0x40) = init->InvalidAttributes;
-			memcpy(kbuf + 0x44, init->GenericMapping, sizeof(init->GenericMapping));
-			*(u32 *)(kbuf + 0x54) = init->ValidAccessMask;
-			*(u32 *)(kbuf + 0x5c) = init->PoolType;
-			*(u32 *)(kbuf + 0x60) = init->DefaultPagedPoolCharge;
-			*(u32 *)(kbuf + 0x64) = init->DefaultNonPagedPoolCharge;
-		}
+		gb_ob_fill_type_info(rec, kbuf, ubuf);
 		if (copy_to_user(ubuf, kbuf, need))
 			st = STATUS_ACCESS_VIOLATION;
 		kfree(kbuf);

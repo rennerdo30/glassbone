@@ -255,9 +255,9 @@ static u32 gb_ps_map_process_access(u32 desired)
 	if (m & GB_GENERIC_READ)
 		m = (m & ~GB_GENERIC_READ) | 0x00020410U;
 	if (m & GB_GENERIC_WRITE)
-		m = (m & ~GB_GENERIC_WRITE) | 0x00020BEBU;
+		m = (m & ~GB_GENERIC_WRITE) | 0x00020BEAU;
 	if (m & GB_GENERIC_EXECUTE)
-		m = (m & ~GB_GENERIC_EXECUTE) | 0x00120000U;
+		m = (m & ~GB_GENERIC_EXECUTE) | 0x00121001U;
 	return m & GB_PROCESS_ALL_ACCESS;
 }
 
@@ -272,7 +272,7 @@ static u32 gb_ps_map_thread_access(u32 desired)
 	if (m & GB_GENERIC_WRITE)
 		m = (m & ~GB_GENERIC_WRITE) | 0x00020037U;
 	if (m & GB_GENERIC_EXECUTE)
-		m = (m & ~GB_GENERIC_EXECUTE) | 0x00120000U;
+		m = (m & ~GB_GENERIC_EXECUTE) | 0x00121800U;
 	return m & GB_THREAD_ALL_ACCESS;
 }
 
@@ -915,6 +915,15 @@ NTSTATUS gb_ps_check_protection(PEPROCESS opener, PEPROCESS target, ACCESS_MASK 
 
 /* ---- NtOpenProcess / NtOpenThread ---- */
 
+#define GB_PS_NO_SUCH_RIGHTS 0x00E00000U /* standard rights that do not exist */
+
+static NTSTATUS gb_ps_check_open(PEPROCESS target, ACCESS_MASK desired, ACCESS_MASK mapped, bool thread)
+{
+	if (!mapped || desired & GB_PS_NO_SUCH_RIGHTS)
+		return STATUS_ACCESS_DENIED;
+	return gb_ps_check_protection(gb_ps_current_process(), target, mapped, thread);
+}
+
 /* NtOpenProcess(PHANDLE ProcessHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES OA, PCLIENT_ID ClientId) */
 NTSTATUS gb_svc_NtOpenProcess(const u64 *a)
 {
@@ -957,8 +966,7 @@ NTSTATUS gb_svc_NtOpenProcess(const u64 *a)
 	if (!proc)
 		return STATUS_INVALID_CID;
 
-	st = gb_ps_check_protection(gb_ps_current_process(), proc,
-				    gb_ps_map_process_access(desired), false);
+	st = gb_ps_check_open(proc, desired, gb_ps_map_process_access(desired), false);
 	if (NT_SUCCESS(st))
 		st = gb_ob_create_handle(proc, gb_ps_map_process_access(desired), handle_attrs, &h);
 	gb_ps_dereference(proc);
@@ -1008,8 +1016,7 @@ NTSTATUS gb_svc_NtOpenThread(const u64 *a)
 		return STATUS_INVALID_CID;
 	}
 
-	st = gb_ps_check_protection(gb_ps_current_process(), gb_ps_thread_process(thrd),
-				    gb_ps_map_thread_access(desired), true);
+	st = gb_ps_check_open(gb_ps_thread_process(thrd), desired, gb_ps_map_thread_access(desired), true);
 	if (NT_SUCCESS(st))
 		st = gb_ob_create_handle(thrd, gb_ps_map_thread_access(desired), handle_attrs, &h);
 	gb_ps_dereference(thrd);

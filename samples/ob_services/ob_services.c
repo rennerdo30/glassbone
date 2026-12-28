@@ -264,10 +264,12 @@ static void test_native_duplicate(uint64_t dir)
 	check(nt_duplicate(current, 0xffffffff80000004ULL, current, &output, 0, 0, same) ==
 		      STATUS_INVALID_HANDLE &&
 	      nt_duplicate(current, dir, current, &output, 0, 0x200, same) == STATUS_INVALID_PARAMETER &&
-	      nt_duplicate(current, dir, current, &output, 0, 0, 0x10) == STATUS_INVALID_PARAMETER &&
-	      !output, "reject kernel handles, kernel-only attributes and invalid options");
+	      !output, "reject kernel handles and kernel-only attributes");
+	check(!nt_duplicate(current, dir, current, &output, 0, 0, same | 0x10) && close_handle(output),
+	      "unknown options do nothing");
+	output = 0;
 	/* Current session startup moves a read/write handle to an inheritable
-	 * read-only one with Options=9. The extended form grants no extra rights.
+	 * read-only one with Options=9. No duplicate of the new handle has more rights.
 	 */
 	check(!nt_duplicate(current, dir, current, &first, 0, 0, same) &&
 		  !nt_duplicate(current, first, current, &second, 4, OBJ_INHERIT, 9) &&
@@ -275,9 +277,11 @@ static void test_native_duplicate(uint64_t dir)
 		  after[1] == 4 && !flags_for(second, 0, flags) && flags[0] && !flags[1] &&
 		  close_handle(second), "extended move closes its source and preserves the reduced grant");
 	check(!nt_duplicate(current, CURRENT_THREAD, current, &first, 0x40, 0, 0) &&
-		  nt_duplicate(current, first, current, &output, 2, OBJ_INHERIT, 9) == STATUS_ACCESS_DENIED &&
-		  !output && handle_kind(first) == GB_HANDLE_KIND_NONE,
-		  "extended move cannot add suspend rights");
+		  !nt_duplicate(current, first, current, &second, 2, OBJ_INHERIT, 9) &&
+		  handle_kind(first) == GB_HANDLE_KIND_NONE && !basic_info(second, after) && after[1] == 0x1002 &&
+		  nt_duplicate(current, second, current, &output, 0x42, 0, 0) == STATUS_ACCESS_DENIED &&
+		  !output && close_handle(second),
+		  "an extended move may add rights, a duplicate of its result may not");
 	check(!nt_duplicate(current, dir, current, &first, 0x00000001, 0, 8) &&
 	      !basic_info(first, before) && before[1] == 0x00000001 &&
 	      nt_duplicate(current, first, current, &output, 0x00020001, 0, 0) == STATUS_ACCESS_DENIED &&
@@ -334,10 +338,10 @@ static void test_native_duplicate(uint64_t dir)
 	      "on output fault CLOSE_SOURCE still closes and no target handle leaks");
 	check(!nt_duplicate(current, CURRENT_THREAD, current, &thread, 2, 0, 0) &&
 	      !basic_info(thread, before) && before[1] == 0x1002 &&
-	      nt_duplicate(current, thread, target, &output, 0x10, 0, GB_DUPLICATE_CLOSE_SOURCE) ==
+	      nt_duplicate(current, thread, target, &output, 0x200010, 0, GB_DUPLICATE_CLOSE_SOURCE) ==
 		      STATUS_ACCESS_DENIED &&
 	      handle_kind(thread) == GB_HANDLE_KIND_NONE && !output,
-	      "native thread duplicates honor implied grants and close on a denied upgrade");
+	      "native thread duplicates honor implied grants and close when they are refused");
 	check(!ioctl(g_fd, GLASSBONE_IOC_HANDLE, &loader) && !loader.nt_status &&
 	      nt_duplicate(source, loader.handle, target, &output, 0, 0, same) == STATUS_NOT_SUPPORTED &&
 	      nt_duplicate(source, loader.handle, restricted, &output, 0, 0, same) == STATUS_ACCESS_DENIED &&
@@ -374,25 +378,27 @@ static void test_dispatcher_grants(void)
 		  !service("NtCreateIoCompletion", (uintptr_t)&port, 0x20001, 0, 1, 0, 0, 0),
 		  "create query-only event and completion handles");
 	check(duplicate_grant(event, 0x80000000, 0, STATUS_SUCCESS, 0x20001) &&
-		  duplicate_grant(event, 2, 0, STATUS_ACCESS_DENIED, 0) &&
-		  duplicate_grant(event, 0x40000000, 0, STATUS_ACCESS_DENIED, 0) &&
-		  duplicate_grant(event, 0x02000000, 0, STATUS_SUCCESS, 0x20001),
-		  "event duplicates preserve generic read but cannot add modify via explicit or generic rights");
+		  duplicate_grant(event, 2, 0, STATUS_SUCCESS, 2) &&
+		  duplicate_grant(event, 0x40000000, 0, STATUS_SUCCESS, 0x20002) &&
+		  duplicate_grant(event, 0x02000000, 0, STATUS_SUCCESS, 0) &&
+		  duplicate_grant(event, 0x00200001, 0, STATUS_ACCESS_DENIED, 0) &&
+		  duplicate_grant(event, 0x04000000, 0, STATUS_ACCESS_DENIED, 0) &&
+		  duplicate_grant(event, 0x8000, 0, STATUS_SUCCESS, 0),
+		  "nothing protects an event without a name: its duplicates have the rights they ask for");
 	check(duplicate_grant(port, 1, 0, STATUS_SUCCESS, 1) &&
-		  duplicate_grant(port, 0x100000, 0, STATUS_ACCESS_DENIED, 0) &&
-		  duplicate_grant(port, 0x02000002, 0, STATUS_ACCESS_DENIED, 0),
-		  "query-only completion duplicates cannot add synchronize or request modify with MAXIMUM_ALLOWED");
-	check(nt_duplicate(current, port, current, &clone, 2, 0, 0) == STATUS_ACCESS_DENIED &&
-		  !clone && !nt_duplicate(current, port, current, &clone, 0x02000000, 0, 0) &&
-		  !basic_info(clone, info) && info[1] == 0x20001 &&
+		  duplicate_grant(port, 0x100000, 0, STATUS_SUCCESS, 0x100000) &&
+		  duplicate_grant(port, 0x02000002, 0, STATUS_SUCCESS, 2),
+		  "MAXIMUM_ALLOWED adds nothing to the rights of a duplicate");
+	check(!nt_duplicate(current, port, current, &clone, 0x02000001, 0, 0) &&
+		  !basic_info(clone, info) && info[1] == 1 &&
 		  service("NtSetIoCompletion", clone, 1, 2, 0, 0, 0, 0) == STATUS_ACCESS_DENIED,
-		  "native completion duplicate is bound by its source rights and cannot post");
+		  "a completion duplicate with the query right cannot post");
 	if (clone)
 		check(close_handle(clone), "close native completion duplicate");
 	clone = 0;
-	check(nt_duplicate(current, event, current, &clone, 2, 0, GB_DUPLICATE_CLOSE_SOURCE) ==
+	check(nt_duplicate(current, event, current, &clone, 0x200002, 0, GB_DUPLICATE_CLOSE_SOURCE) ==
 			  STATUS_ACCESS_DENIED && !clone && handle_kind(event) == GB_HANDLE_KIND_NONE,
-		  "denied event modification still honors CLOSE_SOURCE");
+		  "a refused event duplicate still honors CLOSE_SOURCE");
 	if (clone)
 		close_handle(clone);
 	check(close_handle(port), "original completion handle survived rejected duplication");
@@ -408,28 +414,28 @@ static void test_duplicate_grants(void)
 	      "open a thread with only query, set and suspend/resume");
 	check(duplicate_grant(thread, 0x1c00, 0, STATUS_SUCCESS, 0x1c00),
 	      "thread duplication permits implied resume, query-limited and set-limited");
-	check(duplicate_grant(thread, 0x10, 0, STATUS_ACCESS_DENIED, 0) &&
-	      duplicate_grant(thread, 0x10000000, 0, STATUS_ACCESS_DENIED, 0),
-	      "thread duplication cannot add SET_CONTEXT or GENERIC_ALL");
+	check(duplicate_grant(thread, 0x10, 0, STATUS_SUCCESS, 0x10) &&
+	      duplicate_grant(thread, 0x10000000, 0, STATUS_SUCCESS, 0x1fffff),
+	      "a thread's security lets its own process add rights");
 	check(duplicate_grant(thread, 0x10, GB_DUPLICATE_SAME_ACCESS, STATUS_SUCCESS, 0x1c62) &&
-	      duplicate_grant(thread, 0x02000000, 0, STATUS_SUCCESS, 0x1c62) &&
-	      duplicate_grant(thread, 0x02000010, 0, STATUS_ACCESS_DENIED, 0),
-	      "SAME_ACCESS ignores desired rights and MAXIMUM_ALLOWED stays within the grant");
+	      duplicate_grant(thread, 0x02000000, 0, STATUS_SUCCESS, 0) &&
+	      duplicate_grant(thread, 0x02000010, 0, STATUS_SUCCESS, 0x10),
+	      "SAME_ACCESS ignores desired rights and MAXIMUM_ALLOWED adds none");
 	check(duplicate_grant(thread, 0, 0, STATUS_SUCCESS, 0),
 	      "zero desired access stays empty");
 	cid[1] = 0;
 	check(!service("NtOpenProcess", (uintptr_t)&process, 0x600, 0, (uintptr_t)cid, 0, 0, 0),
 	      "open a process with query and set information");
 	check(duplicate_grant(process, 0x3000, 0, STATUS_SUCCESS, 0x3000) &&
-	      duplicate_grant(process, 0x20, 0, STATUS_ACCESS_DENIED, 0) &&
-	      duplicate_grant(process, 0x80000000, 0, STATUS_ACCESS_DENIED, 0),
-	      "process duplication includes limited rights and rejects VM_WRITE and excess generic read");
+	      duplicate_grant(process, 0x20, 0, STATUS_SUCCESS, 0x20) &&
+	      duplicate_grant(process, 0x80000000, 0, STATUS_SUCCESS, 0x21410),
+	      "process duplication includes limited rights and adds VM_WRITE and generic read");
 	check(!service("NtOpenProcessToken", UINT64_MAX, 0x20008, (uintptr_t)&token, 0, 0, 0, 0),
 	      "open the current process token with TOKEN_READ");
-	check(duplicate_grant(token, 0x80000000, 0, STATUS_SUCCESS, 0x20008) &&
-	      duplicate_grant(token, 8, 0, STATUS_SUCCESS, 8) &&
-	      duplicate_grant(token, 0x20, 0, STATUS_ACCESS_DENIED, 0),
-	      "token duplication maps generic read and cannot add ADJUST_PRIVILEGES");
+	/* On Windows the process may also add rights to its token. Tokens have no security here yet. */
+	check(duplicate_grant(token, 8, 0, STATUS_SUCCESS, 8) &&
+	      duplicate_grant(token, 0x02000008, 0, STATUS_SUCCESS, 8),
+	      "token duplication keeps rights that the source has");
 	check(close_handle(token) && close_handle(process) && close_handle(thread),
 	      "denied duplicates leave the source handles usable");
 
