@@ -20,6 +20,7 @@
 #include "nt_file.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
+#include "nt_caller.h"
 
 #define FIRST_ERROR        0xC0000000U /* of an NTSTATUS */
 #define LARGEST_BUFFER     SZ_32M

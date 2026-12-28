@@ -5,13 +5,14 @@
 #include <linux/uaccess.h>
 
 #include "nt_ps.h"
+#include "nt_ob.h"
 #include "nt_wow64.h"
 
 #define WOW64_FIELDS 32U /* the most that a form has here */
 
 bool gb_wow64_caller(void)
 {
-	PEPROCESS process = gb_ps_current_process();
+	PEPROCESS process = gb_caller_is_kernel() ? NULL : gb_ps_current_process();
 
 	return process && READ_ONCE(*(u64 *)gb_ps_field(process, gb_ps_layout.eprocess_wow64_process));
 }

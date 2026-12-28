@@ -60,6 +60,9 @@
 #include "nt_driver_load.h"
 #include "nt_net_exports.h"
 #include "nt_nls.h"
+#include "nt_zw.h"
+
+#define STATUS_NO_SECURITY_ON_OBJECT ((NTSTATUS)0xC00000D7L)
 #include "nt_cmnotify.h"
 #include "nt_ke.h"
 #include "nt_pause.h"
@@ -13433,37 +13436,6 @@ void gb_driver_exception_unhandled(NTSTATUS status, const void *caller)
 	gb_win64_try_bugcheck_unwind((u64)(u32)status);
 }
 
-/* Extended Zw* / Nt* Executive Calls */
-static NTSTATUS NTAPI nt_ZwQueryInformationThread(HANDLE thread_h,
-						  ULONG info_class,
-						  PVOID info,
-						  ULONG len,
-						  PULONG ret_len)
-{
-	(void)thread_h;
-	(void)info_class;
-	if (ret_len)
-		*ret_len = len;
-	if (info && len > 0)
-		memset(info, 0, len);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwProtectVirtualMemory(HANDLE proc_h,
-						PVOID *base_addr,
-						PSIZE_T region_sz,
-						ULONG new_prot,
-						PULONG old_prot)
-{
-	(void)proc_h;
-	(void)base_addr;
-	(void)region_sz;
-	(void)new_prot;
-	if (old_prot)
-		*old_prot = 0x04; /* PAGE_READWRITE */
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI nt_ZwReadVirtualMemory(HANDLE proc_h,
 					     PVOID base_addr,
 					     PVOID buffer,
@@ -13576,45 +13548,6 @@ static NTSTATUS NTAPI nt_ZwFreeVirtualMemory(HANDLE proc_h,
 	return st;
 }
 
-static NTSTATUS NTAPI nt_ZwOpenThread(PHANDLE thread_h,
-				      ACCESS_MASK access,
-				      POBJECT_ATTRIBUTES obj_attr,
-				      PCLIENT_ID client_id)
-{
-	PETHREAD th = NULL;
-	NTSTATUS st;
-
-	(void)obj_attr;
-	if (!thread_h || !client_id)
-		return STATUS_INVALID_PARAMETER;
-	*thread_h = NULL;
-	st = nt_PsLookupThreadByThreadId(client_id->UniqueThread, &th);
-	if (!NT_SUCCESS(st))
-		return st;
-	st = nt_ObOpenObjectByPointer(th, 0, NULL, access, NULL, KernelMode, thread_h);
-	nt_ObfDereferenceObject(th);
-	return st;
-}
-
-static NTSTATUS NTAPI nt_ZwTerminateProcess(HANDLE proc_h, NTSTATUS exit_status)
-{
-	(void)proc_h;
-	(void)exit_status;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwSuspendProcess(HANDLE proc_h)
-{
-	(void)proc_h;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwResumeProcess(HANDLE proc_h)
-{
-	(void)proc_h;
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI nt_ZwDuplicateObject(HANDLE src_proc_h, HANDLE src_h,
 					   HANDLE dst_proc_h, PHANDLE dst_h,
 					   ACCESS_MASK access, ULONG handle_attrs,
@@ -13643,63 +13576,6 @@ static NTSTATUS NTAPI nt_ZwDuplicateObject(HANDLE src_proc_h, HANDLE src_h,
 		nt_ObfDereferenceObject(dst_obj);
 	nt_ObfDereferenceObject(src_obj);
 	return st;
-}
-
-static NTSTATUS NTAPI nt_ZwQueryObject(HANDLE handle, ULONG info_class,
-				       PVOID info, ULONG len, PULONG ret_len)
-{
-	if (info_class == 1) { /* ObjectNameInformation */
-		PVOID obj = NULL;
-		NTSTATUS st = gb_ob_reference_by_handle(handle, NULL, &obj, NULL);
-
-		if (!NT_SUCCESS(st))
-			return st;
-		st = nt_ObQueryNameString(obj, info, len, ret_len);
-		gb_ob_dereference(obj);
-		return st;
-	}
-	if (ret_len)
-		*ret_len = 0;
-	if (info && len > 0)
-		memset(info, 0, len);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwSetInformationFile(HANDLE file_h, PIO_STATUS_BLOCK iosb,
-					      PVOID file_info, ULONG len, ULONG info_class)
-{
-	(void)file_h;
-	(void)file_info;
-	(void)len;
-	(void)info_class;
-	if (iosb) {
-		iosb->Status = STATUS_SUCCESS;
-		iosb->Information = 0;
-	}
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwQueryDirectoryFile(HANDLE file_h, HANDLE ev, PVOID apc,
-					      PVOID apc_ctx, PIO_STATUS_BLOCK iosb,
-					      PVOID info, ULONG len, ULONG info_class,
-					      BOOLEAN ret_single, PUNICODE_STRING file_name,
-					      BOOLEAN restart)
-{
-	(void)file_h;
-	(void)ev;
-	(void)apc;
-	(void)apc_ctx;
-	(void)info;
-	(void)len;
-	(void)info_class;
-	(void)ret_single;
-	(void)file_name;
-	(void)restart;
-	if (iosb) {
-		iosb->Status = STATUS_NO_MORE_FILES;
-		iosb->Information = 0;
-	}
-	return STATUS_NO_MORE_FILES;
 }
 
 static NTSTATUS NTAPI nt_ZwDeviceIoControlFile(HANDLE file_h, HANDLE ev, PVOID apc,
@@ -13740,16 +13616,6 @@ static NTSTATUS NTAPI nt_ZwDeviceIoControlFile(HANDLE file_h, HANDLE ev, PVOID a
 		iosb->Information = 0;
 	}
 	return STATUS_NOT_SUPPORTED;
-}
-
-static NTSTATUS NTAPI nt_ZwFlushBuffersFile(HANDLE file_h, PIO_STATUS_BLOCK iosb)
-{
-	(void)file_h;
-	if (iosb) {
-		iosb->Status = STATUS_SUCCESS;
-		iosb->Information = 0;
-	}
-	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI nt_ZwCreateSection(PHANDLE sec_h, ACCESS_MASK access,
@@ -13917,22 +13783,6 @@ static NTSTATUS NTAPI nt_ZwOpenDirectoryObject(PHANDLE dir_h, ACCESS_MASK access
 	return st;
 }
 
-static NTSTATUS NTAPI nt_ZwQueryDirectoryObject(HANDLE dir_h, PVOID buf, ULONG len,
-						BOOLEAN single, BOOLEAN restart,
-						PULONG ctx, PULONG ret_len)
-{
-	(void)dir_h;
-	(void)buf;
-	(void)len;
-	(void)single;
-	(void)restart;
-	if (ctx)
-		*ctx = 0;
-	if (ret_len)
-		*ret_len = 0;
-	return STATUS_NO_MORE_ENTRIES;
-}
-
 static NTSTATUS NTAPI nt_ZwOpenSymbolicLinkObject(PHANDLE link_h, ACCESS_MASK access,
 						  POBJECT_ATTRIBUTES obj_attr)
 {
@@ -13997,32 +13847,6 @@ static NTSTATUS NTAPI nt_ZwQueryInformationToken(HANDLE token_h, ULONG info_clas
 		pr_info("glassbone[se]: ZwQueryInformationToken(h=%px class=%u len=%u) -> 0x%08x\n",
 			token_h, info_class, len, (u32)st);
 	return st;
-}
-
-static NTSTATUS NTAPI nt_ZwQuerySecurityObject(HANDLE handle, ULONG sec_info,
-					       PVOID sd, ULONG len, PULONG needed)
-{
-	static const u8 sys_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };
-	struct gb_sd_rel rel;
-	const ULONG req = (ULONG)(sizeof(rel) + sizeof(sys_sid));
-
-	(void)handle;
-	(void)sec_info;
-	if (needed)
-		*needed = req;
-	if (!sd || len < req) {
-		if (unlikely(gb_trace_session && (current->flags & PF_KTHREAD) && !needed))
-			pr_info_ratelimited("glassbone[se]: kZwQuerySecurityObject(h=%px info=0x%x len=%u) -> BUFFER_TOO_SMALL\n",
-					    handle, sec_info, len);
-		return STATUS_BUFFER_TOO_SMALL;
-	}
-	memset(&rel, 0, sizeof(rel));
-	rel.Revision = SECURITY_DESCRIPTOR_REVISION;
-	rel.Control = SE_SELF_RELATIVE | SE_DACL_PRESENT;
-	rel.Owner = (ULONG)sizeof(rel);
-	memcpy(sd, &rel, sizeof(rel));
-	memcpy((u8 *)sd + sizeof(rel), sys_sid, sizeof(sys_sid));
-	return STATUS_SUCCESS;
 }
 
 static PVOID NTAPI nt_RtlImageDirectoryEntryToData(PVOID base, BOOLEAN mapped_as_image,
@@ -14101,34 +13925,6 @@ static NTSTATUS NTAPI nt_ZwYieldExecution(void)
 {
 	cond_resched();
 	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwQuerySystemEnvironmentValueEx(PUNICODE_STRING var_name,
-							 PVOID vendor_guid,
-							 PVOID value,
-							 PULONG value_len,
-							 PULONG attrs)
-{
-	(void)var_name;
-	(void)vendor_guid;
-	(void)value;
-	if (value_len)
-		*value_len = 0;
-	if (attrs)
-		*attrs = 0;
-	return STATUS_VARIABLE_NOT_FOUND;
-}
-
-static NTSTATUS NTAPI nt_ZwQueryLicenseValue(PUNICODE_STRING name, PULONG type,
-					     PVOID data, ULONG data_sz, PULONG ret_len)
-{
-	(void)name;
-	(void)type;
-	(void)data;
-	(void)data_sz;
-	if (ret_len)
-		*ret_len = 0;
-	return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
 /* Security (Se*) & Configuration Manager (Cm*) APIs */
@@ -15068,20 +14864,33 @@ static NTSTATUS NTAPI flt_FltWriteFile(PVOID inst, PVOID file_obj, PLARGE_INTEGE
 	return st;
 }
 
-static NTSTATUS NTAPI flt_FltSetInformationFile(PVOID inst, PVOID file_obj, PVOID info,
-						ULONG len, ULONG info_class)
+#define FILE_ALL_OF_IT 0x001F01FFU /* FILE_ALL_ACCESS */
+
+static NTSTATUS NTAPI flt_FltSetInformationFile(PVOID inst, PVOID file_obj, PVOID info, ULONG len, ULONG info_class)
 {
 	IO_STATUS_BLOCK iosb = { 0 };
+	HANDLE h;
+	NTSTATUS st = gb_ob_create_handle(file_obj, FILE_ALL_OF_IT, GB_OBJ_KERNEL_HANDLE, &h);
 
 	(void)inst;
-	return nt_ZwSetInformationFile((HANDLE)file_obj, &iosb, info, len, info_class);
+	if (NT_SUCCESS(st)) {
+		st = gb_zw_set_information_file(h, &iosb, info, len, info_class);
+		gb_ob_close_handle(h);
+	}
+	return st;
 }
 
-static NTSTATUS NTAPI flt_FltQuerySecurityObject(PVOID inst, PVOID file_obj, ULONG sec_info,
-						 PVOID sd, ULONG len, PULONG needed)
+static NTSTATUS NTAPI flt_FltQuerySecurityObject(PVOID inst, PVOID file_obj, ULONG sec_info, PVOID sd, ULONG len, PULONG needed)
 {
+	HANDLE h;
+	NTSTATUS st = gb_ob_create_handle(file_obj, FILE_ALL_OF_IT, GB_OBJ_KERNEL_HANDLE, &h);
+
 	(void)inst;
-	return nt_ZwQuerySecurityObject((HANDLE)file_obj, sec_info, sd, len, needed);
+	if (NT_SUCCESS(st)) {
+		st = gb_zw_query_security_object(h, sec_info, sd, len, needed);
+		gb_ob_close_handle(h);
+	}
+	return st;
 }
 
 static PVOID NTAPI flt_FltAllocatePoolAlignedWithTag(PVOID inst, ULONG pool_type,
@@ -18524,66 +18333,7 @@ static NTSTATUS NTAPI nt_ZwQuerySystemTime(PLARGE_INTEGER sys_time)
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI nt_ZwSetInformationProcess(HANDLE proc_h, ULONG info_class,
-						 PVOID info, ULONG len)
-{
-	(void)proc_h;
-	(void)info_class;
-	(void)info;
-	(void)len;
-	return STATUS_SUCCESS;
-}
-
 #define THREAD_IMPERSONATION_TOKEN 5U
-
-static NTSTATUS NTAPI nt_ZwSetInformationThread(HANDLE th_h, ULONG info_class,
-						PVOID info, ULONG len)
-{
-	/* What the graphics drivers set concerns saving power and has no effect here. */
-	if (info_class != THREAD_IMPERSONATION_TOKEN)
-		return STATUS_SUCCESS;
-	if ((s64)(uintptr_t)th_h != -2) /* ZwCurrentThread */
-		return STATUS_INVALID_HANDLE;
-	return len == sizeof(u64) ? gb_se_impersonate_handle(gb_ps_current_thread(), *(const u64 *)info) :
-				    STATUS_INFO_LENGTH_MISMATCH;
-}
-
-static NTSTATUS NTAPI nt_ZwGetContextThread(HANDLE th_h, PVOID ctx)
-{
-	(void)th_h;
-	(void)ctx;
-	return STATUS_NOT_SUPPORTED;
-}
-
-static NTSTATUS NTAPI nt_ZwSetContextThread(HANDLE th_h, PVOID ctx)
-{
-	(void)th_h;
-	(void)ctx;
-	return STATUS_NOT_SUPPORTED;
-}
-
-static NTSTATUS NTAPI nt_ZwSuspendThread(HANDLE th_h, PULONG prev_cnt)
-{
-	(void)th_h;
-	if (prev_cnt)
-		*prev_cnt = 0;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwResumeThread(HANDLE th_h, PULONG prev_cnt)
-{
-	(void)th_h;
-	if (prev_cnt)
-		*prev_cnt = 0;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwTerminateThread(HANDLE th_h, NTSTATUS exit_status)
-{
-	(void)th_h;
-	(void)exit_status;
-	return STATUS_SUCCESS;
-}
 
 static NTSTATUS NTAPI nt_ZwCreateDirectoryObject(PHANDLE dir_h, ACCESS_MASK access,
 						 POBJECT_ATTRIBUTES oa)
@@ -20430,18 +20180,13 @@ static ULONG NTAPI nt_ExIsProcessorFeaturePresent(ULONG feat)
 static NTSTATUS NTAPI nt_ExGetFirmwareEnvironmentVariable(PUNICODE_STRING name, GUID *guid,
 							  PVOID val, PULONG val_len, PULONG attrs)
 {
-	return nt_ZwQuerySystemEnvironmentValueEx(name, guid, val, val_len, attrs);
+	return gb_zw_query_firmware_variable(name, guid, val, val_len, attrs);
 }
 
 static NTSTATUS NTAPI nt_ExSetFirmwareEnvironmentVariable(PUNICODE_STRING name, GUID *guid,
 							  PVOID val, ULONG val_len, ULONG attrs)
 {
-	(void)name;
-	(void)guid;
-	(void)val;
-	(void)val_len;
-	(void)attrs;
-	return STATUS_NOT_SUPPORTED;
+	return gb_zw_set_firmware_variable(name, guid, val, val_len, attrs);
 }
 
 static ULONG NTAPI nt_ExTryAcquireSpinLockExclusiveAtDpcLevel(PVOID lock)
@@ -21084,12 +20829,6 @@ static NTSTATUS NTAPI nt_ZwQueryInformationByName(POBJECT_ATTRIBUTES oa, PIO_STA
 	return st;
 }
 
-static NTSTATUS NTAPI nt_ZwDeleteFile(POBJECT_ATTRIBUTES oa)
-{
-	(void)oa;
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI nt_ZwCreateNamedPipeFile(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
 					       PIO_STATUS_BLOCK iosb, ULONG share, ULONG disp,
 					       ULONG opts, ULONG ptype, ULONG rmode, ULONG cmode,
@@ -21585,68 +21324,6 @@ static NTSTATUS NTAPI nt_ZwCreateThreadEx(PHANDLE th_h, ACCESS_MASK access, POBJ
 	return STATUS_NOT_SUPPORTED;
 }
 
-static NTSTATUS NTAPI nt_ZwQueueApcThread(HANDLE th_h, PVOID apc_r, PVOID a1, PVOID a2, PVOID a3)
-{
-	(void)th_h;
-	(void)apc_r;
-	(void)a1;
-	(void)a2;
-	(void)a3;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwCreateJobObject(PHANDLE job_h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa)
-{
-	(void)access;
-	(void)oa;
-	if (!job_h)
-		return STATUS_INVALID_PARAMETER;
-	*job_h = (HANDLE)(uintptr_t)0x4A4F4200ULL;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwTerminateJobObject(HANDLE job_h, NTSTATUS exit_st)
-{
-	(void)job_h;
-	(void)exit_st;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwQueryInformationJobObject(HANDLE job_h, ULONG cls, PVOID info,
-						     ULONG len, PULONG ret_len)
-{
-	(void)job_h;
-	(void)cls;
-	if (ret_len)
-		*ret_len = len;
-	if (info && len > 0)
-		memset(info, 0, len);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwSetInformationJobObject(HANDLE job_h, ULONG cls, PVOID info, ULONG len)
-{
-	(void)job_h;
-	(void)cls;
-	(void)info;
-	(void)len;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwAssignProcessToJobObject(HANDLE job_h, HANDLE proc_h)
-{
-	(void)job_h;
-	(void)proc_h;
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_ZwIsProcessInJob(HANDLE proc_h, HANDLE job_h)
-{
-	(void)proc_h;
-	(void)job_h;
-	return 0x00000123; /* STATUS_PROCESS_NOT_IN_JOB */
-}
-
 static NTSTATUS NTAPI nt_ZwCreateSymbolicLinkObject(PHANDLE link_h, ACCESS_MASK access,
 						    POBJECT_ATTRIBUTES oa, PUNICODE_STRING target)
 {
@@ -21694,17 +21371,6 @@ static NTSTATUS NTAPI nt_ZwQuerySystemEnvironmentValue(PUNICODE_STRING var_name,
 	if (ret_len)
 		*ret_len = 0;
 	return STATUS_VARIABLE_NOT_FOUND;
-}
-
-static NTSTATUS NTAPI nt_ZwSetSystemEnvironmentValueEx(PUNICODE_STRING var_name, GUID *guid,
-						       PVOID val, ULONG len, ULONG attrs)
-{
-	(void)var_name;
-	(void)guid;
-	(void)val;
-	(void)len;
-	(void)attrs;
-	return STATUS_NOT_SUPPORTED;
 }
 
 static NTSTATUS NTAPI nt_ZwCreateSectionEx(PHANDLE sec_h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,
@@ -21848,29 +21514,15 @@ static void NTAPI nt_SeAuditHardLinkCreation(PUNICODE_STRING file_name, PUNICODE
 static NTSTATUS NTAPI nt_SeQuerySecurityDescriptorInfo(PULONG sec_info, PVOID sd, PULONG len,
 						       PVOID *obj_sd)
 {
-	ULONG needed = 0;
-	NTSTATUS st;
-
 	if (!len)
 		return STATUS_INVALID_PARAMETER;
-	if (obj_sd && *obj_sd) {
-		ULONG cap = *len;
-
-		st = nt_RtlAbsoluteToSelfRelativeSD(*obj_sd, sd, &cap);
-		*len = cap;
-		return st;
-	}
-	st = nt_ZwQuerySecurityObject(NULL, sec_info ? *sec_info : 0U, sd, *len, &needed);
-	*len = needed;
-	return st;
+	return obj_sd && *obj_sd ? nt_RtlAbsoluteToSelfRelativeSD(*obj_sd, sd, len) : STATUS_NO_SECURITY_ON_OBJECT;
 }
 
 static NTSTATUS NTAPI nt_ObSetHandleAttributes(HANDLE h, PVOID info, KPROCESSOR_MODE mode)
 {
-	(void)h;
-	(void)info;
-	(void)mode;
-	return STATUS_SUCCESS;
+	(void)mode; /* whose handle it is shows in the handle */
+	return gb_zw_set_handle_flags(h, info);
 }
 
 static ULONG NTAPI nt_ObFindHandleForObject(PEPROCESS proc, PVOID obj, PVOID obj_type,
@@ -24314,12 +23966,8 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ExRaiseDatatypeMisalignment",        (void *)gb_win64_raise_misalignment },
 	{ "NtQuerySystemInformation",           (void *)nt_ZwQuerySystemInformation },
 	{ "NtQueryInformationProcess",          (void *)nt_ZwQueryInformationProcess },
-	{ "ZwQueryInformationThread",           (void *)nt_ZwQueryInformationThread },
-	{ "NtQueryInformationThread",           (void *)nt_ZwQueryInformationThread },
 	{ "ZwQueryVirtualMemory",               (void *)nt_ZwQueryVirtualMemory },
 	{ "NtQueryVirtualMemory",               (void *)nt_ZwQueryVirtualMemory },
-	{ "ZwProtectVirtualMemory",             (void *)nt_ZwProtectVirtualMemory },
-	{ "NtProtectVirtualMemory",             (void *)nt_ZwProtectVirtualMemory },
 	{ "ZwReadVirtualMemory",                (void *)nt_ZwReadVirtualMemory },
 	{ "NtReadVirtualMemory",                (void *)nt_ZwReadVirtualMemory },
 	{ "ZwWriteVirtualMemory",               (void *)nt_ZwWriteVirtualMemory },
@@ -24329,35 +23977,22 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ZwFreeVirtualMemory",                (void *)nt_ZwFreeVirtualMemory },
 	{ "NtFreeVirtualMemory",                (void *)nt_ZwFreeVirtualMemory },
 	{ "NtOpenProcess",                      (void *)nt_ZwOpenProcess },
-	{ "ZwOpenThread",                       (void *)nt_ZwOpenThread },
-	{ "NtOpenThread",                       (void *)nt_ZwOpenThread },
-	{ "ZwTerminateProcess",                 (void *)nt_ZwTerminateProcess },
-	{ "ZwSuspendProcess",                   (void *)nt_ZwSuspendProcess },
-	{ "ZwResumeProcess",                    (void *)nt_ZwResumeProcess },
 	{ "ZwDuplicateObject",                  (void *)nt_ZwDuplicateObject },
-	{ "ZwQueryObject",                      (void *)nt_ZwQueryObject },
-	{ "ZwSetInformationFile",               (void *)nt_ZwSetInformationFile },
-	{ "ZwQueryDirectoryFile",               (void *)nt_ZwQueryDirectoryFile },
 	{ "ZwDeviceIoControlFile",              (void *)nt_ZwDeviceIoControlFile },
 	{ "ZwFsControlFile",                    (void *)nt_ZwDeviceIoControlFile },
-	{ "ZwFlushBuffersFile",                 (void *)nt_ZwFlushBuffersFile },
 	{ "ZwCreateSection",                    (void *)nt_ZwCreateSection },
 	{ "ZwOpenSection",                      (void *)nt_ZwOpenSection },
 	{ "ZwMapViewOfSection",                 (void *)nt_ZwMapViewOfSection },
 	{ "ZwUnmapViewOfSection",               (void *)nt_ZwUnmapViewOfSection },
 	{ "ZwOpenDirectoryObject",              (void *)nt_ZwOpenDirectoryObject },
-	{ "ZwQueryDirectoryObject",             (void *)nt_ZwQueryDirectoryObject },
 	{ "ZwOpenSymbolicLinkObject",           (void *)nt_ZwOpenSymbolicLinkObject },
 	{ "ZwQuerySymbolicLinkObject",          (void *)nt_ZwQuerySymbolicLinkObject },
 	{ "ZwOpenProcessToken",                 (void *)nt_ZwOpenProcessToken },
 	{ "ZwOpenProcessTokenEx",               (void *)nt_ZwOpenProcessTokenEx },
 	{ "ZwQueryInformationToken",            (void *)nt_ZwQueryInformationToken },
-	{ "ZwQuerySecurityObject",              (void *)nt_ZwQuerySecurityObject },
 	{ "ZwSetSystemInformation",             (void *)nt_ZwSetSystemInformation },
 	{ "ZwDelayExecution",                   (void *)nt_ZwDelayExecution },
 	{ "ZwYieldExecution",                   (void *)nt_ZwYieldExecution },
-	{ "ZwQuerySystemEnvironmentValueEx",    (void *)nt_ZwQuerySystemEnvironmentValueEx },
-	{ "ZwQueryLicenseValue",                (void *)nt_ZwQueryLicenseValue },
 	{ "SeSinglePrivilegeCheck",             (void *)nt_SeSinglePrivilegeCheck },
 	{ "SeLocateProcessImageName",           (void *)nt_SeLocateProcessImageName },
 	{ "SeQueryAuthenticationIdToken",       (void *)nt_SeQueryAuthenticationIdToken },
@@ -24544,8 +24179,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "NtDeviceIoControlFile",              (void *)nt_ZwDeviceIoControlFile },
 	{ "NtFsControlFile",                    (void *)nt_ZwDeviceIoControlFile },
 	{ "NtQueryInformationFile",             (void *)nt_ZwQueryInformationFile },
-	{ "NtSetInformationFile",               (void *)nt_ZwSetInformationFile },
-	{ "NtQueryDirectoryFile",               (void *)nt_ZwQueryDirectoryFile },
 	{ "NtCreateSection",                    (void *)nt_ZwCreateSection },
 	{ "NtOpenSection",                      (void *)nt_ZwOpenSection },
 	{ "NtMapViewOfSection",                 (void *)nt_ZwMapViewOfSection },
@@ -24554,10 +24187,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "NtOpenProcessTokenEx",               (void *)nt_ZwOpenProcessTokenEx },
 	{ "NtQueryInformationToken",            (void *)nt_ZwQueryInformationToken },
 	{ "NtDuplicateObject",                  (void *)nt_ZwDuplicateObject },
-	{ "NtQueryObject",                      (void *)nt_ZwQueryObject },
-	{ "NtTerminateProcess",                 (void *)nt_ZwTerminateProcess },
-	{ "NtSuspendProcess",                   (void *)nt_ZwSuspendProcess },
-	{ "NtResumeProcess",                    (void *)nt_ZwResumeProcess },
 	{ "NtDelayExecution",                   (void *)nt_ZwDelayExecution },
 	{ "NtYieldExecution",                   (void *)nt_ZwYieldExecution },
 	{ "NtWaitForSingleObject",              (void *)nt_ZwWaitForSingleObject },
@@ -24574,15 +24203,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ZwFlushInstructionCache",            (void *)nt_ZwFlushInstructionCache },
 	{ "ZwQueryPerformanceCounter",          (void *)nt_ZwQueryPerformanceCounter },
 	{ "ZwQuerySystemTime",                  (void *)nt_ZwQuerySystemTime },
-	{ "ZwSetInformationProcess",            (void *)nt_ZwSetInformationProcess },
-	{ "NtSetInformationProcess",            (void *)nt_ZwSetInformationProcess },
-	{ "ZwSetInformationThread",             (void *)nt_ZwSetInformationThread },
-	{ "NtSetInformationThread",             (void *)nt_ZwSetInformationThread },
-	{ "ZwGetContextThread",                 (void *)nt_ZwGetContextThread },
-	{ "ZwSetContextThread",                 (void *)nt_ZwSetContextThread },
-	{ "ZwSuspendThread",                    (void *)nt_ZwSuspendThread },
-	{ "ZwResumeThread",                     (void *)nt_ZwResumeThread },
-	{ "ZwTerminateThread",                  (void *)nt_ZwTerminateThread },
 	{ "ZwCreateDirectoryObject",            (void *)nt_ZwCreateDirectoryObject },
 	{ "ZwPowerInformation",                 (void *)nt_ZwPowerInformation },
 	{ "ZwQueryDefaultLocale",               (void *)nt_ZwQueryDefaultLocale },
@@ -24767,7 +24387,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ZwQueryAttributesFile",              (void *)nt_ZwQueryAttributesFile },
 	{ "ZwQueryInformationByName",           (void *)nt_ZwQueryInformationByName },
 	{ "ZwQueryFullAttributesFile",          (void *)nt_ZwQueryFullAttributesFile },
-	{ "ZwDeleteFile",                       (void *)nt_ZwDeleteFile },
 	{ "ZwCreateNamedPipeFile",              (void *)nt_ZwCreateNamedPipeFile },
 	{ "ZwCancelIoFile",                     (void *)nt_ZwCancelIoFile },
 	{ "ZwCancelIoFileEx",                   (void *)nt_ZwCancelIoFileEx },
@@ -24812,14 +24431,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ZwUnlockVirtualMemory",              (void *)nt_ZwLockVirtualMemory },
 	{ "ZwCreateThreadEx",                   (void *)nt_ZwCreateThreadEx },
 	{ "NtCreateThreadEx",                   (void *)nt_ZwCreateThreadEx },
-	{ "ZwQueueApcThread",                   (void *)nt_ZwQueueApcThread },
-	{ "ZwCreateJobObject",                  (void *)nt_ZwCreateJobObject },
-	{ "ZwOpenJobObject",                    (void *)nt_ZwCreateJobObject },
-	{ "ZwTerminateJobObject",               (void *)nt_ZwTerminateJobObject },
-	{ "ZwQueryInformationJobObject",        (void *)nt_ZwQueryInformationJobObject },
-	{ "ZwSetInformationJobObject",          (void *)nt_ZwSetInformationJobObject },
-	{ "ZwAssignProcessToJobObject",         (void *)nt_ZwAssignProcessToJobObject },
-	{ "ZwIsProcessInJob",                   (void *)nt_ZwIsProcessInJob },
 	{ "ZwCreateSymbolicLinkObject",         (void *)nt_ZwCreateSymbolicLinkObject },
 	{ "ZwMakeTemporaryObject",              (void *)nt_ZwMakeTemporaryObject },
 	{ "ZwLoadDriver",                       (void *)nt_ZwLoadDriver },
@@ -24827,15 +24438,11 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "NtLoadDriver",                       (void *)nt_ZwLoadDriver },
 	{ "NtUnloadDriver",                     (void *)nt_ZwUnloadDriver },
 	{ "ZwQuerySystemEnvironmentValue",      (void *)nt_ZwQuerySystemEnvironmentValue },
-	{ "ZwSetSystemEnvironmentValueEx",      (void *)nt_ZwSetSystemEnvironmentValueEx },
 	{ "ZwCreateSectionEx",                  (void *)nt_ZwCreateSectionEx },
-	{ "NtQuerySecurityObject",              (void *)nt_ZwQuerySecurityObject },
 	{ "NtSetSecurityObject",                (void *)gb_se_set_handle_sd_for_driver },
 	{ "NtOpenDirectoryObject",              (void *)nt_ZwOpenDirectoryObject },
-	{ "NtQueryDirectoryObject",             (void *)nt_ZwQueryDirectoryObject },
 	{ "NtOpenSymbolicLinkObject",           (void *)nt_ZwOpenSymbolicLinkObject },
 	{ "NtQuerySymbolicLinkObject",          (void *)nt_ZwQuerySymbolicLinkObject },
-	{ "NtFlushBuffersFile",                 (void *)nt_ZwFlushBuffersFile },
 	{ "NtCancelIoFile",                     (void *)nt_ZwCancelIoFile },
 	{ "NtCancelIoFileEx",                   (void *)nt_ZwCancelIoFileEx },
 	{ "NtAllocateLocallyUniqueId",          (void *)nt_ZwAllocateLocallyUniqueId },
@@ -24893,7 +24500,6 @@ static const struct nt_export_entry ntoskrnl_exports[] = {
 	{ "ZwOpenPartition",                    (void *)nt_ZwOpenPartition },
 	{ "NtOpenPartition",                    (void *)nt_ZwOpenPartition },
 	{ "ExGetSystemFirmwareTable",           (void *)nt_ExGetSystemFirmwareTable },
-	{ "NtQueryLicenseValue",                (void *)nt_ZwQueryLicenseValue },
 	{ "NtSetSystemInformation",             (void *)nt_ZwSetSystemInformation },
 	{ "RtlGetProductInfo",                  (void *)nt_RtlGetProductInfo },
 	{ "RtlCompareUnicodeStrings",           (void *)nt_RtlCompareUnicodeStrings },
@@ -25100,6 +24706,7 @@ static void *lookup_in_table(const struct nt_export_entry *tbl,
 
 /* The ntoskrnl.exe tables of the subsystem files */
 static const struct gb_export_table *const gb_ntoskrnl_extra_tables[] = {
+	&gb_zw_export_table,
 	&gb_ps_export_table,
 	&gb_ob_export_table,
 	&gb_cm_export_table,
@@ -25294,7 +24901,9 @@ int gb_nt_exports_init(void)
 		gb_ke_exit();
 		return rc;
 	}
-	rc = gb_cm_init();
+	rc = gb_zw_init();
+	if (!rc)
+		rc = gb_cm_init();
 	if (rc) {
 		gb_section_exit();
 		gb_file_exit();

@@ -22,6 +22,7 @@
 #include "nt_alpc.h"
 #include "nt_exports.h"
 #include "nt_wnf.h"
+#include "nt_caller.h"
 
 #define GB_POWER_CAPABILITIES              4U
 #define GB_POWER_BATTERY_STATE             5U

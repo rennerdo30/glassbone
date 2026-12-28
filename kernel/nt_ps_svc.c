@@ -45,6 +45,7 @@
 #include "nt_system_info.h"
 #include "nt_exports.h"
 #include "nt_volume.h"
+#include "nt_caller.h"
 
 #define GB_CURRENT_PROCESS_HANDLE ((HANDLE)(uintptr_t)(~(u64)0))
 #define GB_CURRENT_THREAD_HANDLE  ((HANDLE)(uintptr_t)(~(u64)1))
@@ -700,7 +701,7 @@ static void gb_ps_filter_parents(struct gb_ps_snapshot *s)
 /* Windows 11 tells where threads begin only to a caller that may debug everything. */
 static bool gb_ps_may_see_addresses(void)
 {
-	return gb_se_single_privilege_check(GB_SE_DEBUG_PRIVILEGE, UserMode);
+	return gb_se_single_privilege_check(GB_SE_DEBUG_PRIVILEGE, gb_caller_mode());
 }
 
 static NTSTATUS gb_ps_collect_processes(struct gb_ps_snapshot *s)
@@ -902,14 +903,14 @@ static NTSTATUS gb_ps_resolve_process_handle(HANDLE h, PEPROCESS *out_proc,
 			*out_access = GB_PROCESS_ALL_ACCESS;
 		return STATUS_SUCCESS;
 	}
-	if (gb_ob_is_kernel_handle(h))
+	if (gb_ob_is_out_of_reach(h))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(h, gb_ps_process_type, &obj, &granted);
 	if (!NT_SUCCESS(st))
 		return st;
 	*out_proc = obj;
 	if (out_access)
-		*out_access = granted;
+		*out_access = gb_caller_is_kernel() ? GB_PROCESS_ALL_ACCESS : granted;
 	*need_deref = true;
 	return STATUS_SUCCESS;
 }
@@ -951,14 +952,14 @@ static NTSTATUS gb_ps_resolve_thread_handle(HANDLE h, PETHREAD *out_thread,
 			*out_access = GB_THREAD_ALL_ACCESS;
 		return STATUS_SUCCESS;
 	}
-	if (gb_ob_is_kernel_handle(h))
+	if (gb_ob_is_out_of_reach(h))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(h, gb_ps_thread_type, &obj, &granted);
 	if (!NT_SUCCESS(st))
 		return st;
 	*out_thread = obj;
 	if (out_access)
-		*out_access = granted;
+		*out_access = gb_caller_is_kernel() ? GB_THREAD_ALL_ACCESS : granted;
 	*need_deref = true;
 	return STATUS_SUCCESS;
 }
@@ -2477,10 +2478,10 @@ static NTSTATUS gb_ps_set_exception_port(PEPROCESS proc, ACCESS_MASK granted,
 		return STATUS_ACCESS_VIOLATION;
 	if (req.flags & ~GB_EXCEPTION_PORT_STATE_MASK)
 		return STATUS_INVALID_PARAMETER;
-	if (!gb_se_single_privilege_check(7, UserMode))
+	if (!gb_se_single_privilege_check(7, gb_caller_mode()))
 		return STATUS_PRIVILEGE_NOT_HELD;
 	h = (HANDLE)(uintptr_t)req.port;
-	if (!h || gb_ob_is_kernel_handle(h))
+	if (!h || gb_ob_is_out_of_reach(h))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(h, gb_alpc_port_type, &port, NULL);
 	if (!NT_SUCCESS(st))
@@ -2552,7 +2553,7 @@ static NTSTATUS gb_ps_set_priority_user(PEPROCESS proc, ACCESS_MASK granted,
 	}
 	if ((change.valid & GB_PS_PRIORITY_CLASS_VALID) &&
 	    change.priority_class == GB_PS_PRIORITY_REALTIME &&
-	    !gb_se_single_privilege_check(GB_SE_INCREASE_BASE_PRIORITY, UserMode))
+	    !gb_se_single_privilege_check(GB_SE_INCREASE_BASE_PRIORITY, gb_caller_mode()))
 		return STATUS_PRIVILEGE_NOT_HELD;
 	if (gb_ps_signaled(proc))
 		return STATUS_PROCESS_IS_TERMINATING;
@@ -2958,7 +2959,7 @@ static NTSTATUS gb_ps_set_io_priority(PEPROCESS proc, struct gb_ps_proc_attrs *a
 	if (iop > GB_IO_PRIORITY_HIGH)
 		return STATUS_INVALID_PARAMETER;
 	if (iop == GB_IO_PRIORITY_HIGH &&
-	    !gb_se_single_privilege_check(GB_SE_INCREASE_BASE_PRIORITY, UserMode))
+	    !gb_se_single_privilege_check(GB_SE_INCREASE_BASE_PRIORITY, gb_caller_mode()))
 		return STATUS_PRIVILEGE_NOT_HELD;
 	if (!attrs || gb_ps_signaled(proc))
 		return STATUS_PROCESS_IS_TERMINATING;
@@ -3080,7 +3081,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 	case GB_PROC_INFO_SUBSYSTEM_PROCESS:
 		if (!(granted & 0x200U))
 			st = STATUS_ACCESS_DENIED;
-		else if (!gb_se_single_privilege_check(7, UserMode))
+		else if (!gb_se_single_privilege_check(7, gb_caller_mode()))
 			st = STATUS_PRIVILEGE_NOT_HELD;
 		else if (!attrs)
 			st = STATUS_PROCESS_IS_TERMINATING;
@@ -3106,7 +3107,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			st = STATUS_ACCESS_VIOLATION;
 		} else {
 			st = gb_ps_set_base_priority(proc, prio,
-				gb_se_single_privilege_check(GB_SE_INCREASE_BASE_PRIORITY, UserMode));
+				gb_se_single_privilege_check(GB_SE_INCREASE_BASE_PRIORITY, gb_caller_mode()));
 		}
 		break;
 	}
@@ -3179,7 +3180,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			st = STATUS_INFO_LENGTH_MISMATCH;
 		} else if (!(granted & GB_PROCESS_SET_INFORMATION)) {
 			st = STATUS_ACCESS_DENIED;
-		} else if (!gb_se_single_privilege_check(GB_SE_DEBUG_PRIVILEGE, UserMode)) {
+		} else if (!gb_se_single_privilege_check(GB_SE_DEBUG_PRIVILEGE, gb_caller_mode())) {
 			st = STATUS_PRIVILEGE_NOT_HELD;
 		} else if (!buf_ptr ||
 			   copy_from_user(&brk, (const void __user *)(uintptr_t)buf_ptr,
@@ -3291,7 +3292,7 @@ NTSTATUS gb_svc_NtSetInformationProcess(const u64 *a)
 			break;
 		}
 		if (info_class == GB_PROC_INFO_ALLOWED_CPU_SETS &&
-		    !gb_se_single_privilege_check(GB_SE_INCREASE_BASE_PRIORITY, UserMode)) {
+		    !gb_se_single_privilege_check(GB_SE_INCREASE_BASE_PRIORITY, gb_caller_mode())) {
 			st = STATUS_ACCESS_DENIED;
 			break;
 		}
@@ -4128,7 +4129,7 @@ NTSTATUS gb_svc_NtRegisterThreadTerminatePort(const u64 *a)
 	PVOID port = NULL;
 	NTSTATUS st;
 
-	if (!port_h || gb_ob_is_kernel_handle(port_h))
+	if (!port_h || gb_ob_is_out_of_reach(port_h))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(port_h, gb_alpc_port_type, &port, NULL);
 	if (!NT_SUCCESS(st))
@@ -4261,7 +4262,7 @@ static NTSTATUS gb_ps_change_state(const u64 *a, bool is_process)
 
 	if (flags != 0)
 		return STATUS_INVALID_PARAMETER;
-	if (gb_ob_is_kernel_handle(sc_h))
+	if (gb_ob_is_out_of_reach(sc_h))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(sc_h,
 				       is_process ? gb_ps_process_state_change_type :

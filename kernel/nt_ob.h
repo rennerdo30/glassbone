@@ -105,10 +105,26 @@ bool     gb_ob_find_handle_for_object(PEPROCESS process, PVOID object, POBJECT_T
 				      PHANDLE out_handle);
 bool     gb_ob_is_kernel_handle(HANDLE handle);
 
-/* An Nt service must never select the system handle table for a caller. */
+/* A driver called the service, not a program (nt_zw.c). Then its handles can be the kernel's, and nobody checks its rights. */
+bool     gb_caller_is_kernel(void);
+
+static inline KPROCESSOR_MODE gb_caller_mode(void)
+{
+	return gb_caller_is_kernel() ? KernelMode : UserMode;
+}
+
+/* The caller cannot have this handle. */
+static inline bool gb_ob_is_out_of_reach(HANDLE h)
+{
+	return gb_ob_is_kernel_handle(h) && !gb_caller_is_kernel();
+}
+
+/* An Nt service must never select the system handle table for a program. */
 static inline NTSTATUS gb_ob_reference_user_granted(HANDLE h, POBJECT_TYPE type,
 							ACCESS_MASK required, PVOID *object)
 {
+	if (gb_caller_is_kernel())
+		return gb_ob_reference_by_handle(h, type, object, NULL);
 	if (gb_ob_is_kernel_handle(h)) {
 		*object = NULL;
 		return STATUS_INVALID_HANDLE;

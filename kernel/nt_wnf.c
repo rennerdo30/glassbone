@@ -33,6 +33,7 @@
 #include "nt_ps.h"
 #include "nt_se.h"
 #include "nt_services.h"
+#include "nt_caller.h"
 
 #define GB_WNF_STATE_KEY          0x41C64E6DA3BC0074ULL
 #define GB_WNF_VERSION            1ULL
@@ -367,7 +368,7 @@ static NTSTATUS gb_wnf_user_scope(u64 name, u64 selector, struct gb_wnf_scope_ta
 	case GB_WNF_SCOPE_PROCESS:
 		if (selector == U64_MAX) /* NtCurrentProcess */
 			return STATUS_SUCCESS;
-		if (gb_ob_is_kernel_handle(handle)) {
+		if (gb_ob_is_out_of_reach(handle)) {
 			gb_wnf_scope_release(t);
 			return STATUS_INVALID_HANDLE;
 		}
@@ -1181,7 +1182,7 @@ NTSTATUS gb_svc_NtCreateWnfStateName(const u64 *a)
 	     (scope != GB_WNF_SCOPE_SYSTEM && scope != GB_WNF_SCOPE_MACHINE))))
 		return STATUS_INVALID_PARAMETER;
 	if (lifetime != GB_WNF_LIFETIME_TEMPORARY &&
-	    !gb_se_single_privilege_check(GB_SE_CREATE_PERMANENT_PRIVILEGE, UserMode))
+	    !gb_se_single_privilege_check(GB_SE_CREATE_PERMANENT_PRIVILEGE, gb_caller_mode()))
 		return STATUS_PRIVILEGE_NOT_HELD;
 	if (a[4] && copy_from_user(type_id, u64_to_user_ptr(a[4]), sizeof(type_id)))
 		return STATUS_ACCESS_VIOLATION;
@@ -2192,7 +2193,7 @@ NTSTATUS gb_svc_NtSetWnfProcessNotificationEvent(const u64 *a)
 	NTSTATUS st;
 
 	if (ev_h) {
-		if (gb_ob_is_kernel_handle(ev_h))
+		if (gb_ob_is_out_of_reach(ev_h))
 			return STATUS_INVALID_HANDLE;
 		st = gb_ob_reference_by_handle(ev_h, gb_ke_event_type, &ev_obj, &grant);
 		if (!NT_SUCCESS(st))

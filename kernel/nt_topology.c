@@ -792,7 +792,7 @@ NTSTATUS gb_topology_query_ex(u32 info_class, bool kernel, const void *input, u3
 			if (!proc)
 				return STATUS_INVALID_HANDLE;
 		} else {
-			if (!kernel && gb_ob_is_kernel_handle(handle))
+			if (!kernel && gb_ob_is_out_of_reach(handle))
 				return STATUS_INVALID_HANDLE;
 			st = gb_ob_reference_by_handle(handle, gb_ps_process_type, &obj, &rights);
 			if (!NT_SUCCESS(st))

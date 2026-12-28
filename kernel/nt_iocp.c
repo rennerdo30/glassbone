@@ -35,6 +35,7 @@
 #include "nt_thread.h"
 #include "nt_win32k_exports.h"
 #include "nt_wmi.h"
+#include "nt_caller.h"
 
 #define GB_IOCP_ALL_ACCESS        0x001F0003U
 #define GB_WAIT_PKT_SET_STATE     0x0001U

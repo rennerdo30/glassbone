@@ -30,6 +30,7 @@
 #include "nt_cm.h"
 #include "nt_ob.h"
 #include "nt_services.h"
+#include "nt_caller.h"
 
 #define GB_LIC_HEADER       0x14
 #define GB_LIC_VALUE_HDR    0x10

@@ -1070,7 +1070,7 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 		 * Requires SeTcbPrivilege; returns STATUS_NOT_FOUND when no WPBT table exists.
 		 */
 		if (dst->is_user &&
-		    !gb_se_single_privilege_check(7 /* SeTcbPrivilege */, UserMode)) {
+		    !gb_se_single_privilege_check(7 /* SeTcbPrivilege */, gb_caller_mode())) {
 			NTSTATUS st = gb_sysinfo_write_ret(dst, 0U);
 
 			return NT_SUCCESS(st) ? STATUS_PRIVILEGE_NOT_HELD : st;
@@ -1363,7 +1363,7 @@ NTSTATUS gb_sysinfo_query_cpu_set_ex(const u64 *a)
 	if (proc_h != NULL && proc_h != (HANDLE)(uintptr_t)-1LL) {
 		PVOID proc_obj = NULL;
 
-		if (gb_ob_is_kernel_handle(proc_h))
+		if (gb_ob_is_out_of_reach(proc_h))
 			return STATUS_INVALID_HANDLE;
 		st = gb_ob_reference_granted(proc_h, gb_ps_process_type, 0x1000U, &proc_obj);
 		if (!NT_SUCCESS(st))
@@ -1441,7 +1441,7 @@ NTSTATUS gb_sysinfo_set_user(const u64 *a)
 	case GB_SYSINFO_CRASH_DUMP_STATE: {
 		u32 val = 0;
 
-		if (!gb_se_single_privilege_check(7 /* SeTcbPrivilege */, UserMode))
+		if (!gb_se_single_privilege_check(7 /* SeTcbPrivilege */, gb_caller_mode()))
 			return STATUS_PRIVILEGE_NOT_HELD;
 		if (len < sizeof(val))
 			return STATUS_INFO_LENGTH_MISMATCH;
@@ -1457,7 +1457,7 @@ NTSTATUS gb_sysinfo_set_user(const u64 *a)
 
 		if (len != sizeof(val))
 			return STATUS_INFO_LENGTH_MISMATCH;
-		if (!gb_se_single_privilege_check(7 /* SeTcbPrivilege */, UserMode))
+		if (!gb_se_single_privilege_check(7 /* SeTcbPrivilege */, gb_caller_mode()))
 			return STATUS_PRIVILEGE_NOT_HELD;
 		if (!buf_ptr ||
 		    copy_from_user(&val, (const void __user *)(uintptr_t)buf_ptr,

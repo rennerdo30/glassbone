@@ -24,6 +24,7 @@
 #include "nt_ob.h"
 #include "nt_se.h"
 #include "pe_loader.h"
+#include "nt_caller.h"
 
 #define STATUS_ALREADY_LOADED      ((NTSTATUS)0xC000010EL) /* STATUS_IMAGE_ALREADY_LOADED */
 #define STATUS_NO_FUNCTION         ((NTSTATUS)0xC0000263L) /* STATUS_DRIVER_ENTRYPOINT_NOT_FOUND */
@@ -263,7 +264,7 @@ static NTSTATUS take_name(u64 user, UNICODE_STRING *name)
 	UNICODE_STRING us;
 
 	name->Buffer = NULL;
-	if (!gb_se_single_privilege_check(PRIVILEGE_LOAD_DRIVER, UserMode))
+	if (!gb_se_single_privilege_check(PRIVILEGE_LOAD_DRIVER, gb_caller_mode()))
 		return STATUS_PRIVILEGE_NOT_HELD;
 	if (copy_from_user(&us, u64_to_user_ptr(user), sizeof(us)))
 		return STATUS_ACCESS_VIOLATION;

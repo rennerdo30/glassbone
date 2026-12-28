@@ -245,15 +245,6 @@ static NTSTATUS NTAPI w32_ZwAlertThread(HANDLE thread_h)
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI w32_ZwAllocateReserveObject(PHANDLE out_h, POBJECT_ATTRIBUTES oa,
-						  ULONG type)
-{
-	if (!out_h)
-		return STATUS_INVALID_PARAMETER;
-	*out_h = (HANDLE)(uintptr_t)0x80005100ULL;
-	return STATUS_SUCCESS;
-}
-
 static NTSTATUS NTAPI w32_ZwAllocateVirtualMemoryEx(HANDLE proc_h, PVOID *base_addr,
 						    PSIZE_T region_size, ULONG alloc_type,
 						    ULONG protect, PVOID ext_params,
@@ -271,41 +262,6 @@ static NTSTATUS NTAPI w32_ZwSetInformationVirtualMemory(HANDLE proc_h, ULONG inf
 							ULONG info_len)
 {
 	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI w32_ZwFlushBuffersFileEx(HANDLE file_h, ULONG flags, PVOID params,
-					       ULONG params_sz, PIO_STATUS_BLOCK iosb)
-{
-	return gb_file_flush_kernel(file_h, iosb);
-}
-
-static NTSTATUS NTAPI w32_ZwGetNextProcess(HANDLE proc_h, ACCESS_MASK access,
-					   ULONG handle_attrs, ULONG flags,
-					   PHANDLE new_proc_h)
-{
-	PVOID prev_obj = NULL;
-	PEPROCESS next;
-	NTSTATUS st;
-
-	(void)flags;
-	if (!new_proc_h)
-		return STATUS_INVALID_PARAMETER;
-	*new_proc_h = NULL;
-	if (proc_h) {
-		st = gb_ob_reference_by_handle(proc_h, gb_ps_process_type, &prev_obj, NULL);
-		if (!NT_SUCCESS(st))
-			return st;
-	}
-	next = gb_ps_next_process((PEPROCESS)prev_obj);
-	if (prev_obj)
-		gb_ob_dereference(prev_obj);
-	if (!next)
-		return STATUS_NO_MORE_ENTRIES;
-	st = gb_ob_create_handle(next, access ? access : 0x001FFFFFU,
-				 (handle_attrs & GB_OBJ_INHERIT) | GB_OBJ_KERNEL_HANDLE,
-				 new_proc_h);
-	gb_ps_dereference(next);
-	return st;
 }
 
 static NTSTATUS NTAPI w32_ZwImpersonateAnonymousToken(HANDLE thread_h)
@@ -327,54 +283,6 @@ static NTSTATUS NTAPI w32_ZwImpersonateAnonymousToken(HANDLE thread_h)
 	st = gb_se_impersonate_anonymous_kernel(thr, GB_SEC_IMPERSONATION);
 	if (ref_thr)
 		gb_ob_dereference(ref_thr);
-	return st;
-}
-
-static NTSTATUS NTAPI w32_ZwNotifyChangeKey(HANDLE key_h, HANDLE event_h, PVOID apc_rtn,
-					    PVOID apc_ctx, PIO_STATUS_BLOCK iosb,
-					    ULONG filter, BOOLEAN watch_tree, PVOID buf,
-					    ULONG buf_sz, BOOLEAN async)
-{
-	if (iosb) {
-		iosb->Status = STATUS_PENDING;
-		iosb->Information = 0;
-	}
-	return async ? STATUS_PENDING : STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI w32_ZwOpenThreadTokenEx(HANDLE thread_h, ACCESS_MASK access,
-					      BOOLEAN open_as_self, ULONG handle_attrs,
-					      PHANDLE token_h)
-{
-	PVOID ref_thr = NULL;
-	PETHREAD thr;
-	PVOID tok;
-	BOOLEAN coo = 0, eff = 0;
-	u32 lvl = 0;
-	NTSTATUS st;
-
-	(void)open_as_self;
-	if (!token_h)
-		return STATUS_INVALID_PARAMETER;
-	*token_h = NULL;
-	if (thread_h == (HANDLE)(LONG_PTR)-2) {
-		thr = gb_ps_current_thread();
-		if (!thr)
-			return STATUS_NO_TOKEN;
-	} else {
-		st = gb_ob_reference_by_handle(thread_h, gb_ps_thread_type, &ref_thr, NULL);
-		if (!NT_SUCCESS(st))
-			return st;
-		thr = (PETHREAD)ref_thr;
-	}
-	tok = gb_se_reference_impersonation_token(thr, &coo, &eff, &lvl);
-	if (ref_thr)
-		gb_ob_dereference(ref_thr);
-	if (!tok)
-		return STATUS_NO_TOKEN;
-	st = gb_ob_create_handle(tok, access ? access : GB_TOKEN_ALL_ACCESS,
-				 handle_attrs | GB_OBJ_KERNEL_HANDLE, token_h);
-	gb_se_dereference_token(tok);
 	return st;
 }
 
@@ -3025,14 +2933,9 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "#2",                                  (void *)w32_ZwCreateUserProcess },
 	{ "NtShutdownSystem",                    (void *)w32_NtShutdownSystem },
 	{ "ZwAlertThread",                       (void *)w32_ZwAlertThread },
-	{ "ZwAllocateReserveObject",             (void *)w32_ZwAllocateReserveObject },
 	{ "ZwAllocateVirtualMemoryEx",           (void *)w32_ZwAllocateVirtualMemoryEx },
 	{ "ZwSetInformationVirtualMemory",       (void *)w32_ZwSetInformationVirtualMemory },
-	{ "ZwFlushBuffersFileEx",                (void *)w32_ZwFlushBuffersFileEx },
-	{ "ZwGetNextProcess",                    (void *)w32_ZwGetNextProcess },
 	{ "ZwImpersonateAnonymousToken",         (void *)w32_ZwImpersonateAnonymousToken },
-	{ "ZwNotifyChangeKey",                   (void *)w32_ZwNotifyChangeKey },
-	{ "ZwOpenThreadTokenEx",                 (void *)w32_ZwOpenThreadTokenEx },
 	{ "ZwQueryDefaultUILanguage",            (void *)w32_ZwQueryDefaultUILanguage },
 	{ "ZwSetDefaultUILanguage",              (void *)w32_ZwSetDefaultUILanguage },
 	{ "ZwSetDefaultLocale",                  (void *)w32_ZwSetDefaultLocale },

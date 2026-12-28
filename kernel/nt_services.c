@@ -13,6 +13,7 @@
 #include "nt_cm.h"
 #include "nt_file.h"
 #include "nt_pause.h"
+#include "nt_ps.h"
 #include "nt_system_info.h"
 #include "../include/glassbone_uapi.h"
 
@@ -309,19 +310,38 @@ static const struct gb_service gb_services[] = {
 	{ "NtTerminateThread",           .terminate = gb_svc_NtTerminateThread },
 };
 
-int gb_service_lookup_ioctl(struct gb_service_lookup *req)
+int gb_service_index(const char *name)
 {
 	size_t i;
 
+	for (i = 0; i < ARRAY_SIZE(gb_services); i++)
+		if (!strcmp(gb_services[i].name, name))
+			return (int)i;
+	return -1;
+}
+
+int gb_service_lookup_ioctl(struct gb_service_lookup *req)
+{
 	req->name[GB_SERVICE_NAME_MAX - 1] = '\0';
-	req->service = -1;
-	for (i = 0; i < ARRAY_SIZE(gb_services); i++) {
-		if (!strcmp(gb_services[i].name, req->name)) {
-			req->service = (s32)i;
-			break;
-		}
-	}
+	req->service = gb_service_index(req->name);
 	return 0;
+}
+
+NTSTATUS gb_service_run(int index, const u64 *args)
+{
+	const struct gb_service *svc = &gb_services[index];
+	u64 own[GB_SERVICE_ARGS];
+	NTSTATUS st;
+
+	if (!svc->terminate)
+		return svc->fn(args);
+	/* A program leaves by itself when it is told to. Who a driver ends, is ended. */
+	memcpy(own, args, sizeof(own));
+	own[GB_TERMINATE_ACTION_INDEX] = GB_TERMINATE_RETURN;
+	own[GB_TERMINATE_STATUS_INDEX] = 0;
+	st = svc->terminate(own);
+	return own[GB_TERMINATE_ACTION_INDEX] == GB_TERMINATE_RETURN ?
+		       st : gb_ps_terminate_process(gb_ps_current_process(), (NTSTATUS)(u32)args[1]);
 }
 
 int gb_service_call_ioctl(struct gb_service_call *req)

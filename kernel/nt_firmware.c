@@ -17,6 +17,7 @@
 #include "nt_exports.h"
 #include "nt_se.h"
 #include "nt_services.h"
+#include "nt_caller.h"
 
 #define STATUS_NO_VARIABLE       ((NTSTATUS)0xC0000100L) /* STATUS_VARIABLE_NOT_FOUND */
 #define PRIVILEGE_TCB            7U
@@ -91,7 +92,7 @@ NTSTATUS gb_svc_NtQuerySystemEnvironmentValueEx(const u64 *a)
 	void *value;
 	NTSTATUS st;
 
-	if (!gb_se_single_privilege_check(PRIVILEGE_FIRMWARE, UserMode))
+	if (!gb_se_single_privilege_check(PRIVILEGE_FIRMWARE, gb_caller_mode()))
 		return STATUS_PRIVILEGE_NOT_HELD;
 	if (!a[3] || get_user(room, (u32 __user *)u64_to_user_ptr(a[3])) || !a[1] ||
 	    copy_from_user(&vendor, u64_to_user_ptr(a[1]), sizeof(vendor)))
@@ -117,13 +118,13 @@ NTSTATUS gb_svc_NtSetSystemEnvironmentValueEx(const u64 *a)
 {
 	if (!a[0] || !a[1])
 		return STATUS_ACCESS_VIOLATION;
-	return gb_se_single_privilege_check(PRIVILEGE_FIRMWARE, UserMode) ? STATUS_ACCESS_DENIED : STATUS_PRIVILEGE_NOT_HELD;
+	return gb_se_single_privilege_check(PRIVILEGE_FIRMWARE, gb_caller_mode()) ? STATUS_ACCESS_DENIED : STATUS_PRIVILEGE_NOT_HELD;
 }
 
 /* NtEnumerateSystemEnvironmentValuesEx(ULONG Kind, PVOID Buffer, PULONG Size) */
 NTSTATUS gb_svc_NtEnumerateSystemEnvironmentValuesEx(const u64 *a)
 {
-	return gb_se_single_privilege_check(PRIVILEGE_FIRMWARE, UserMode) ? STATUS_NOT_IMPLEMENTED : STATUS_PRIVILEGE_NOT_HELD;
+	return gb_se_single_privilege_check(PRIVILEGE_FIRMWARE, gb_caller_mode()) ? STATUS_NOT_IMPLEMENTED : STATUS_PRIVILEGE_NOT_HELD;
 }
 
 /* NtDrawText, NtDisplayString(PUNICODE_STRING Text): the boot screen is the log of Linux. */
@@ -132,7 +133,7 @@ NTSTATUS gb_svc_NtDisplayString(const u64 *a)
 	WCHAR *text = NULL;
 	NTSTATUS st;
 
-	if (!gb_se_single_privilege_check(PRIVILEGE_TCB, UserMode))
+	if (!gb_se_single_privilege_check(PRIVILEGE_TCB, gb_caller_mode()))
 		return STATUS_PRIVILEGE_NOT_HELD;
 	st = take_text(a[0], MOST_SCREEN_TEXT_BYTES, &text);
 	if (NT_SUCCESS(st)) {

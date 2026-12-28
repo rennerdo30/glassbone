@@ -204,6 +204,23 @@ of the device's interfaces and its registry key come from it.
   `samples/monitor_names` tests the names inside a session.
 - Not done: programs cannot open such a device by its path yet (error 2).
 
+### Services for drivers
+
+- A driver calls a service as `ZwXxx`. That is the same function that serves the programs (`nt_zw.c`, one list of names), called with the
+  previous mode set to KernelMode. `nt_caller.h` takes the place of Linux' functions for user memory in the files with services: an
+  address of a program goes to those, an address of the kernel is good only when the kernel calls. Handles of the kernel are good
+  then, and nobody checks rights and privileges. A driver that calls `NtXxx` leaves the mode as it is, so the program is checked
+  whose system call led there. Some services still have a function of their own for drivers: opening files and devices, sections,
+  virtual memory, waiting, and ports.
+- There is one handle table for each process and one for the kernel, for drivers as well. What a program passes to a driver has to be
+  its own handle, with the rights that the driver asks for.
+- `ZwCreateFile` looks for a file first and then for a device of a driver, and its status is final.
+- A kernel thread has an empty root since Linux 7. Whoever looks up a path where Windows code can lead asks for the real one
+  (`nt_root.h`).
+- With the module's parameter `trace_session` the log has every service that refused a driver (`glassbone[zw]`) and every file that a
+  driver could not open.
+- Not done: APCs, thread and handle callbacks, and filter drivers are accepted and never called.
+
 ### K5: the configuration manager
 
 - Hives are loaded the way the kernel loads them at boot: SYSTEM, SOFTWARE, SAM, SECURITY

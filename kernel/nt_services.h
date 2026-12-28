@@ -18,6 +18,12 @@ int gb_service_lookup_ioctl(struct gb_service_lookup *req);
 int gb_service_call_ioctl(struct gb_service_call *req);
 int gb_user_apc_ioctl(struct gb_user_apc *req);
 
+#define GB_SERVICE_ARGS 11U
+/* -1: there is none of this name */
+int gb_service_index(const char *name);
+/* For a caller in the kernel, see nt_zw.c. @args: GB_SERVICE_ARGS of them */
+NTSTATUS gb_service_run(int index, const u64 *args);
+
 /* Object manager (nt_ob.c) */
 NTSTATUS gb_svc_NtCreateDirectoryObject(const u64 *a);
 NTSTATUS gb_svc_NtCreateDirectoryObjectEx(const u64 *a);

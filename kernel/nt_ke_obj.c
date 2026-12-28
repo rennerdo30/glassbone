@@ -33,6 +33,7 @@
 #include "nt_tm.h"
 #include "nt_win32k_exports.h"
 #include "nt_wmi.h"
+#include "nt_caller.h"
 
 #define GB_KE_ALERT_PARAMETER_BYTES 16 /* one parameter of NtAlertMultipleThreadByThreadId */
 
@@ -751,7 +752,7 @@ static bool ke_check_ir_timer_access(u32 id)
 	u32 rid = 0;
 	bool allowed = false;
 
-	if (gb_se_single_privilege_check(7, UserMode)) /* SeTcbPrivilege */
+	if (gb_se_single_privilege_check(7, gb_caller_mode())) /* SeTcbPrivilege */
 		return true;
 
 	gb_se_capture_subject_context(&subj);

@@ -27,6 +27,7 @@
 #include "nt_ob.h"
 #include "nt_services.h"
 #include "nt_tm.h"
+#include "nt_caller.h"
 
 #define GB_TM_SYNCHRONIZE       0x00100000U
 #define GB_TM_DO_NOT_PROMOTE    0x1U
@@ -97,7 +98,7 @@ NTSTATUS gb_tm_reference(HANDLE handle, ACCESS_MASK right, struct gb_tx **tx)
 	PVOID object;
 	NTSTATUS st;
 
-	if (gb_ob_is_kernel_handle(handle))
+	if (gb_ob_is_out_of_reach(handle))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(handle, NULL, &object, &granted);
 	if (st)

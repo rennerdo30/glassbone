@@ -21,6 +21,7 @@
 #include <linux/spinlock.h>
 
 #include "nt_lock.h"
+#include "nt_caller.h"
 
 #define GB_LOCK_HASH_BITS 6
 

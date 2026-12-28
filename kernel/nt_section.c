@@ -78,6 +78,7 @@ struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 #include "nt_wow64.h"
 #include "pe_loader.h"
 #include "../include/glassbone_uapi.h"
+#include "nt_caller.h"
 
 /* ---- NT Section ABI constants ---- */
 
@@ -546,7 +547,7 @@ static NTSTATUS gb_sec_capture_user_oa(u64 oa_ptr, WCHAR **out_buf, UNICODE_STRI
 	/* User mode cannot create kernel handles */
 	*out_attrs = oa.Attributes & ~GB_OBJ_KERNEL_HANDLE;
 	if (oa.RootDirectory) {
-		if (gb_ob_is_kernel_handle(oa.RootDirectory))
+		if (gb_ob_is_out_of_reach(oa.RootDirectory))
 			return STATUS_INVALID_HANDLE;
 		*out_root = oa.RootDirectory;
 	}
@@ -866,7 +867,7 @@ NTSTATUS gb_section_ref_port_file(HANDLE h, bool kernel, struct file **out, u64 
 
 	*out = NULL;
 	*size = 0;
-	if (!h || (!kernel && gb_ob_is_kernel_handle(h)))
+	if (!h || (!kernel && gb_ob_is_out_of_reach(h)))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_granted(h, gb_mm_section_object_type,
 					 kernel ? 0 : GB_SECTION_MAP_READ | GB_SECTION_MAP_WRITE, &obj);
@@ -1095,7 +1096,7 @@ static NTSTATUS gb_sec_create_user_image(u64 out_ptr, ACCESS_MASK desired, u64 o
 
 	if (!file_h)
 		return GB_STATUS_INVALID_FILE_SEC;
-	if (gb_ob_is_kernel_handle(file_h))
+	if (gb_ob_is_out_of_reach(file_h))
 		return STATUS_INVALID_HANDLE;
 	if (oa_ptr) {
 		st = gb_sec_capture_user_oa(oa_ptr, &name_buf, &name, &root, &oa_attrs, &has_name);
@@ -3157,7 +3158,7 @@ static NTSTATUS gb_sec_resolve_process_target(HANDLE h, ACCESS_MASK access,
 
 	if (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(uintptr_t)0xFFFFFFFFULL)
 		return gb_sec_process_target(gb_ps_current_process(), true, mm, task, tgid);
-	if (!h || gb_ob_is_kernel_handle(h))
+	if (!h || gb_ob_is_out_of_reach(h))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(h, gb_ps_process_type, &obj, &grant);
 	if (!NT_SUCCESS(st))
@@ -3199,7 +3200,7 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 
 	if (!base_ptr || !view_sz_ptr)
 		return STATUS_INVALID_PARAMETER;
-	if (gb_ob_is_kernel_handle(sec_h))
+	if (gb_ob_is_out_of_reach(sec_h))
 		return STATUS_INVALID_HANDLE;
 	if (!gb_sec_prot_valid(win_prot))
 		return GB_STATUS_INVALID_PAGE_PROT;
@@ -3320,7 +3321,7 @@ static NTSTATUS gb_sec_map_view_common(HANDLE sec_h, HANDLE proc_h, u64 base_ptr
 
 		if (target_mm == current->mm) {
 			target_proc = gb_ps_current_process();
-		} else if (!gb_ob_is_kernel_handle(proc_h) &&
+		} else if (!gb_ob_is_out_of_reach(proc_h) &&
 			   NT_SUCCESS(gb_ob_reference_by_handle(proc_h, gb_ps_process_type,
 								&tmp_proc, NULL))) {
 			target_proc = tmp_proc;
@@ -3492,7 +3493,7 @@ NTSTATUS gb_svc_NtQuerySection(const u64 *a)
 	PVOID obj;
 	NTSTATUS st;
 
-	if (gb_ob_is_kernel_handle(sec_h))
+	if (gb_ob_is_out_of_reach(sec_h))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(sec_h, gb_mm_section_object_type, &obj, &granted);
 	if (!NT_SUCCESS(st))
@@ -3548,7 +3549,7 @@ NTSTATUS gb_svc_NtExtendSection(const u64 *a)
 	int rc = 0;
 	NTSTATUS st;
 
-	if (gb_ob_is_kernel_handle(sec_h))
+	if (gb_ob_is_out_of_reach(sec_h))
 		return STATUS_INVALID_HANDLE;
 	if (!sz_ptr)
 		return STATUS_INVALID_PARAMETER;
@@ -3937,7 +3938,7 @@ static NTSTATUS gb_sec_get_target(HANDLE handle, ACCESS_MASK required, PVOID *pr
 		    !gb_ps_reference(proc))
 			return STATUS_ACCESS_DENIED;
 	} else {
-		if (!handle || gb_ob_is_kernel_handle(handle))
+		if (!handle || gb_ob_is_out_of_reach(handle))
 			return STATUS_INVALID_HANDLE;
 		st = gb_ob_reference_by_handle(handle, gb_ps_process_type, &proc, &grant);
 		if (!NT_SUCCESS(st))

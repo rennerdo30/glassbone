@@ -20,6 +20,7 @@
 #include "nt_ps.h"
 #include "nt_ob.h"
 #include "nt_section.h"
+#include "nt_caller.h"
 
 #define GB_SCHED_ASSIGN 1U
 #define GB_SLOT_SIZE 64U
@@ -293,7 +294,7 @@ NTSTATUS gb_scheduler_set(PETHREAD thread, u64 info, u32 size)
 		gb_scheduler_thread_exit(thread);
 		return STATUS_SUCCESS;
 	}
-	if (!request.handle || gb_ob_is_kernel_handle(request.handle))
+	if (!request.handle || gb_ob_is_out_of_reach(request.handle))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_granted(request.handle, gb_sched_type, GB_SCHED_ASSIGN, &obj);
 	if (!NT_SUCCESS(st))

@@ -21,6 +21,7 @@
 #include "nt_ob.h"
 #include "nt_se.h"
 #include "nt_wnf.h"
+#include "nt_caller.h"
 
 /* JOBOBJECTINFOCLASS */
 #define JOB_BASIC_LIMIT        2U
@@ -419,7 +420,7 @@ static NTSTATUS job_set_limits(struct gb_ps_job *job, const u8 *in, u32 len)
 	if (scheduling_class > SCHEDULING_CLASS_LAST)
 		return STATUS_INVALID_PARAMETER;
 	if (scheduling_class > SCHEDULING_CLASS_USUAL &&
-	    !gb_se_single_privilege_check(GB_SE_INCREASE_BASE_PRIORITY, UserMode))
+	    !gb_se_single_privilege_check(GB_SE_INCREASE_BASE_PRIORITY, gb_caller_mode()))
 		return STATUS_PRIVILEGE_NOT_HELD;
 	memcpy(basic + LIMIT_SCHEDULING_CLASS, &scheduling_class, sizeof(scheduling_class));
 	if (!(flags & LIMIT_HAS_ACTIVE_PROCESSES))

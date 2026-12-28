@@ -45,6 +45,7 @@
 #include "nt_exports.h"
 #include "nt_win32k_exports.h"
 #include "driver_host.h"
+#include "nt_caller.h"
 
 #define GB_OB_HEADER_SIZE        0x30
 #define GB_OB_HEADER_POINTERS    0x00
@@ -846,7 +847,7 @@ static NTSTATUS gb_ob_link_name(struct gb_ob_object *o, struct gb_ob_object *dir
 		(gb_ob_rec(o)->body == gb_mm_section_object_type ||
 		 gb_ob_rec(o)->body == gb_ob_symlink_type)) {
 		session = gb_ps_process_session_id(gb_ps_current_process());
-		restrict_session = session && !gb_se_single_privilege_check(30, UserMode);
+		restrict_session = session && !gb_se_single_privilege_check(30, gb_caller_mode());
 	}
 
 	o->name_buf = kmalloc_array(chars + 1, sizeof(WCHAR), GFP_KERNEL);
@@ -3867,7 +3868,7 @@ static NTSTATUS gb_ob_set_directory_session(HANDLE handle, bool bind)
 
 	if (gb_ob_is_kernel_handle(handle))
 		return STATUS_INVALID_HANDLE;
-	if (!gb_se_single_privilege_check(7, UserMode)) /* SeTcbPrivilege */
+	if (!gb_se_single_privilege_check(7, gb_caller_mode())) /* SeTcbPrivilege */
 		return STATUS_PRIVILEGE_NOT_HELD;
 	st = gb_ob_reference_by_handle(handle, gb_ob_directory_type, &body, NULL);
 	if (st)

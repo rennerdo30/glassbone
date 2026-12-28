@@ -92,6 +92,7 @@ static inline struct file *gb_shmem_file_setup(const char *name, loff_t size)
 #include "nt_exports.h"
 #include "nt_power.h"
 #include "nt_win32k_exports.h"
+#include "nt_caller.h"
 
 static bool gb_alpc_exiting;
 
@@ -6671,7 +6672,7 @@ NTSTATUS gb_svc_NtSetDefaultHardErrorPort(const u64 *a)
 	PVOID port_obj = NULL;
 	NTSTATUS st;
 
-	if (!gb_se_single_privilege_check(7, UserMode)) /* SeTcbPrivilege */
+	if (!gb_se_single_privilege_check(7, gb_caller_mode())) /* SeTcbPrivilege */
 		return STATUS_PRIVILEGE_NOT_HELD;
 	if (!port_h || gb_ob_is_kernel_handle(port_h))
 		return STATUS_INVALID_HANDLE;
@@ -6777,7 +6778,7 @@ NTSTATUS gb_svc_NtRaiseHardError(const u64 *a)
 	if (!response || !access_ok(response, sizeof(*response)))
 		return STATUS_ACCESS_VIOLATION;
 	if (req.options == 6) { /* OptionShutdownSystem */
-		if (!gb_se_single_privilege_check(19, UserMode)) /* SeShutdownPrivilege */
+		if (!gb_se_single_privilege_check(19, gb_caller_mode())) /* SeShutdownPrivilege */
 			return STATUS_PRIVILEGE_NOT_HELD;
 		return STATUS_NOT_SUPPORTED;
 	}

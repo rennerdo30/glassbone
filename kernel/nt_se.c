@@ -33,6 +33,7 @@
 #include "nt_ps.h"
 #include "nt_services.h"
 #include "nt_exports.h"
+#include "nt_caller.h"
 
 /* Pseudo token handles introduced in Windows 8+ */
 #define GB_CURRENT_PROCESS_HANDLE         ((HANDLE)(uintptr_t)-1LL)
@@ -3567,7 +3568,7 @@ static NTSTATUS gb_se_reference_user_token(HANDLE h, ACCESS_MASK required,
 	PVOID obj = NULL;
 	NTSTATUS st;
 
-	if (!h || gb_ob_is_kernel_handle(h) || h == GB_CURRENT_PROCESS_TOKEN_HANDLE ||
+	if (!h || gb_ob_is_out_of_reach(h) || h == GB_CURRENT_PROCESS_TOKEN_HANDLE ||
 	    h == GB_CURRENT_THREAD_TOKEN_HANDLE || h == GB_CURRENT_EFFECTIVE_TOKEN_HANDLE)
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(h, gb_se_token_type, &obj, &granted);
@@ -3651,7 +3652,7 @@ static bool gb_se_caller_has_priv(u64 luid)
 		up_read(&caller->lock);
 		gb_se_dereference_token(caller);
 	}
-	return has || gb_se_single_privilege_check(luid, UserMode);
+	return has || gb_se_single_privilege_check(luid, gb_caller_mode());
 }
 
 /* Match Windows NT PspAllocateProcess / SeIsChildTokenByPointer semantics:
@@ -3688,7 +3689,7 @@ static bool gb_se_child_assignable(struct gb_se_token *src, struct gb_se_token *
 	}
 	up_read(&caller->lock);
 	gb_ob_dereference(caller);
-	return allowed || gb_se_single_privilege_check(GB_SE_ASSIGN_PRIMARY_PRIVILEGE, UserMode);
+	return allowed || gb_se_single_privilege_check(GB_SE_ASSIGN_PRIMARY_PRIVILEGE, gb_caller_mode());
 }
 
 NTSTATUS gb_se_prepare_child_token(PEPROCESS parent, HANDLE token_handle,
@@ -4452,7 +4453,7 @@ NTSTATUS gb_svc_NtFilterToken(const u64 *a)
 
 	if (!out_ptr)
 		return STATUS_ACCESS_VIOLATION;
-	if ((flags & GB_FILTER_SANDBOX_INERT) && !gb_se_single_privilege_check(7, UserMode)) /* SeTcbPrivilege */
+	if ((flags & GB_FILTER_SANDBOX_INERT) && !gb_se_single_privilege_check(7, gb_caller_mode())) /* SeTcbPrivilege */
 		flags &= ~GB_FILTER_SANDBOX_INERT; /* ignored without a word */
 
 	st = gb_se_ref_token_handle(existing_h, &src, NULL);
@@ -4657,7 +4658,7 @@ NTSTATUS gb_svc_NtCreateLowBoxToken(const u64 *a)
 			}
 			if (!raw_h)
 				continue;
-			if (gb_ob_is_kernel_handle((HANDLE)(uintptr_t)raw_h)) {
+			if (gb_ob_is_out_of_reach((HANDLE)(uintptr_t)raw_h)) {
 				st = STATUS_INVALID_HANDLE;
 				goto out_free;
 			}
@@ -7921,7 +7922,7 @@ NTSTATUS gb_svc_NtQuerySecurityObject(const u64 *a)
 		st = gb_ob_reference_by_handle(h, NULL, &obj, &granted);
 		if (!NT_SUCCESS(st))
 			return st;
-		if ((granted & needed) != needed && !gb_ob_is_kernel_handle(h)) {
+		if ((granted & needed) != needed && !gb_caller_is_kernel()) {
 			gb_ob_dereference(obj);
 			return STATUS_ACCESS_DENIED;
 		}
@@ -8378,7 +8379,7 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 		st = gb_ob_reference_by_handle(h, NULL, &obj, &granted);
 		if (!NT_SUCCESS(st))
 			return st;
-		if ((granted & needed) != needed && !gb_ob_is_kernel_handle(h)) {
+		if ((granted & needed) != needed && !gb_caller_is_kernel()) {
 			gb_ob_dereference(obj);
 			return STATUS_ACCESS_DENIED;
 		}

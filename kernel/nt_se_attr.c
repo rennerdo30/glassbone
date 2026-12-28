@@ -15,6 +15,7 @@
 #include <linux/uaccess.h>
 
 #include "nt_se_attr.h"
+#include "nt_caller.h"
 
 #define GB_ATTR_VERSION       1U
 #define GB_ATTR_MAX           256U     /* attributes of a token */

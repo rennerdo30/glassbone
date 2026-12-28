@@ -26,6 +26,7 @@
 #include "nt_ob.h"
 #include "nt_ps.h"
 #include "nt_se.h"
+#include "nt_caller.h"
 
 #define STATUS_WRONG_REVISION     ((NTSTATUS)0xC0000059L) /* STATUS_REVISION_MISMATCH */
 #define STATUS_PORT_SET           ((NTSTATUS)0xC0000048L) /* STATUS_PORT_ALREADY_SET */
@@ -117,7 +118,7 @@ static NTSTATUS take(const struct gb_info_call *c, void *data, u32 size)
 
 static NTSTATUS need_privilege(u32 privilege)
 {
-	return gb_se_single_privilege_check(privilege, UserMode) ? STATUS_SUCCESS : STATUS_PRIVILEGE_NOT_HELD;
+	return gb_se_single_privilege_check(privilege, gb_caller_mode()) ? STATUS_SUCCESS : STATUS_PRIVILEGE_NOT_HELD;
 }
 
 /* Sizes other than this are refused, then the call needs what an ordinary program does not have. */

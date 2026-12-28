@@ -24,6 +24,7 @@
 #include <linux/uaccess.h>
 #include "nt_ps.h"
 #include "nt_se.h"
+#include "nt_caller.h"
 
 #define GB_PROCESS_CREATE_BREAKAWAY 0x01U
 #define GB_PROCESS_CREATE_SESSION 0x80U
@@ -152,7 +153,7 @@ struct file *gb_child_prepare(struct gb_handle_op *op)
 		op->nt_status = STATUS_INVALID_PARAMETER;
 		return NULL;
 	}
-	if (create && !gb_se_single_privilege_check(10, UserMode)) {
+	if (create && !gb_se_single_privilege_check(10, gb_caller_mode())) {
 		op->nt_status = STATUS_PRIVILEGE_NOT_HELD;
 		return NULL;
 	}

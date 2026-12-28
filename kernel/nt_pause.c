@@ -24,6 +24,7 @@
 #include "nt_ob.h"
 #include "nt_pause.h"
 #include "nt_ps.h"
+#include "nt_caller.h"
 
 #define MOST_PAUSES           127
 #define STATUS_TOO_MANY       ((NTSTATUS)0xC000004AU) /* STATUS_SUSPEND_COUNT_EXCEEDED */
@@ -276,7 +277,7 @@ static NTSTATUS change_process(const u64 *a, bool pause)
 
 	if (h == CURRENT_PROCESS)
 		return gb_pause_process(gb_ps_current_process(), pause);
-	if (gb_ob_is_kernel_handle(h))
+	if (gb_ob_is_out_of_reach(h))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(h, gb_ps_process_type, &process, &granted);
 	if (!NT_SUCCESS(st))
@@ -605,7 +606,7 @@ static NTSTATUS context_service(const u64 *a, bool write)
 
 	if (h == CURRENT_THREAD) /* the loader has its registers at hand */
 		return STATUS_NOT_SUPPORTED;
-	if (gb_ob_is_kernel_handle(h))
+	if (gb_ob_is_out_of_reach(h))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(h, gb_ps_thread_type, &thread, &granted);
 	if (!NT_SUCCESS(st))

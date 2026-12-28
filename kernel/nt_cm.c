@@ -51,6 +51,7 @@
 #include "nt_wow64.h"
 #include "driver_host.h"
 #include "../include/glassbone_uapi.h"
+#include "nt_caller.h"
 
 #define GB_CM_MAX_PATH   GB_CMO_PATH_CHARS
 #define GB_CM_MOUNT_PATH 512 /* the longest path of a hive's root */
@@ -621,7 +622,7 @@ NTSTATUS gb_svc_NtInitializeRegistry(const u64 *a)
 	size_t i;
 	NTSTATUS st = STATUS_SUCCESS;
 
-	if (!gb_se_single_privilege_check(7, UserMode)) /* SeTcbPrivilege */
+	if (!gb_se_single_privilege_check(7, gb_caller_mode())) /* SeTcbPrivilege */
 		return STATUS_PRIVILEGE_NOT_HELD;
 	/* The services run: this set of settings (its number is behind the 2) is a good one. Windows keeps no copy of it. */
 	if (condition > 2 && condition <= 2 + GB_MOST_CONTROL_SET)
@@ -3253,7 +3254,7 @@ static NTSTATUS gb_cm_save_key(HANDLE key_h, HANDLE file_h, u32 format)
 	struct file *file = NULL;
 	NTSTATUS st;
 
-	if (!gb_se_single_privilege_check(GB_CM_BACKUP_PRIVILEGE, UserMode))
+	if (!gb_se_single_privilege_check(GB_CM_BACKUP_PRIVILEGE, gb_caller_mode()))
 		return STATUS_PRIVILEGE_NOT_HELD;
 	if (format != GB_REG_STANDARD_FORMAT && format != GB_REG_LATEST_FORMAT &&
 	    format != GB_REG_NO_COMPRESSION)
@@ -3787,7 +3788,7 @@ static NTSTATUS gb_cm_notify_common(const struct gb_cm_notify_args *a)
 	bool waits;
 	NTSTATUS st;
 
-	if (gb_ob_is_kernel_handle(a->key) || (event && gb_ob_is_kernel_handle(event)))
+	if (gb_ob_is_out_of_reach(a->key) || (event && gb_ob_is_out_of_reach(event)))
 		return STATUS_INVALID_HANDLE;
 	if (!a->iosb)
 		return STATUS_INVALID_PARAMETER;

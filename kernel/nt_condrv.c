@@ -36,6 +36,7 @@
 #include "nt_ps.h"
 #include "nt_se.h"
 #include "nt_wow64.h"
+#include "nt_caller.h"
 
 #define CON_CTL(function, method) (0x500000U | (function) << 2 | (method))
 #define CON_READ_IO             CON_CTL(1, 2)
@@ -578,7 +579,7 @@ static NTSTATUS con_set_event(struct con_server *s, u64 in, u32 in_size)
 		return CON_WRONG_SIZE;
 	if (copy_from_user(&h, u64_to_user_ptr(in), sizeof(h)))
 		return STATUS_ACCESS_VIOLATION;
-	if (gb_ob_is_kernel_handle((HANDLE)(uintptr_t)h))
+	if (gb_ob_is_out_of_reach((HANDLE)(uintptr_t)h))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)h, gb_ke_event_type, &event, NULL);
 	if (!NT_SUCCESS(st))

@@ -76,6 +76,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #include "nt_root.h"
 #include "nt_services.h"
 #include "nt_wow64.h"
+#include "nt_caller.h"
 
 /* ---- NT File ABI constants ---- */
 
@@ -3041,7 +3042,7 @@ struct gb_condrv_handle *gb_file_ref_condrv(HANDLE h, PVOID *out_obj)
 	PVOID obj = NULL;
 	struct gb_file *f;
 
-	if (!out_obj || !h || gb_ob_is_kernel_handle(h))
+	if (!out_obj || !h || gb_ob_is_out_of_reach(h))
 		return NULL;
 	*out_obj = NULL;
 	if (!NT_SUCCESS(gb_ob_reference_by_handle(h, gb_io_file_object_type, &obj, NULL)))
@@ -3624,7 +3625,7 @@ static bool gb_link_is_allowed(void)
 	u32 needed = 0;
 	bool on;
 
-	if (gb_se_single_privilege_check(GB_SE_CREATE_SYMBOLIC_LINK, UserMode))
+	if (gb_se_single_privilege_check(GB_SE_CREATE_SYMBOLIC_LINK, gb_caller_mode()))
 		return true;
 	if (!NT_SUCCESS(gb_cm_open_key(NULL, key, ARRAY_SIZE(key) - 1, GB_OBJ_KERNEL_HANDLE | GB_OBJ_CASE_INSENSITIVE, &h)))
 		return false;
@@ -5662,7 +5663,7 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, ACCESS_MASK granted, u32
 		if (info_class == 30 && f->afd && (f->sync_io || f->iocp_obj || !iocp_h))
 			return STATUS_INVALID_PARAMETER;
 		if (iocp_h) {
-			if (f->afd && gb_ob_is_kernel_handle((HANDLE)(uintptr_t)iocp_h))
+			if (f->afd && gb_ob_is_out_of_reach((HANDLE)(uintptr_t)iocp_h))
 				return STATUS_INVALID_HANDLE;
 			st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)iocp_h,
 						       gb_io_completion_type, &iocp_obj, &grant);
@@ -7609,7 +7610,7 @@ NTSTATUS gb_file_afd_get(HANDLE h, PVOID *ref, struct gb_afd **ep)
 	ACCESS_MASK grant;
 	NTSTATUS st;
 
-	if (gb_ob_is_kernel_handle(h))
+	if (gb_ob_is_out_of_reach(h))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(h, gb_io_file_object_type, ref, &grant);
 	if (!NT_SUCCESS(st))
@@ -7639,7 +7640,7 @@ static NTSTATUS gb_cancel_file_io(const u64 *a, bool extended)
 	PVOID obj;
 	NTSTATUS st;
 
-	if (gb_ob_is_kernel_handle(h))
+	if (gb_ob_is_out_of_reach(h))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(h, gb_io_file_object_type, &obj, NULL);
 	if (!NT_SUCCESS(st))
@@ -7702,7 +7703,7 @@ static NTSTATUS gb_file_device_ioctl(struct gb_file *f, ACCESS_MASK grant, const
 	NTSTATUS st;
 
 	if (ev_h) {
-		if (gb_ob_is_kernel_handle(ev_h))
+		if (gb_ob_is_out_of_reach(ev_h))
 			return STATUS_INVALID_HANDLE;
 		st = gb_ob_reference_by_handle(ev_h, gb_ke_event_type, &event, &event_grant);
 		if (!NT_SUCCESS(st))
@@ -9326,7 +9327,7 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 
 	if (parked)
 		return gb_io_request_waited(parked);
-	if (gb_ob_is_kernel_handle(file_h))
+	if (gb_ob_is_out_of_reach(file_h))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, &grant);
 	if (!NT_SUCCESS(st))
@@ -9942,7 +9943,7 @@ static NTSTATUS gb_file_lock_target(u64 handle, u32 key, struct gb_file **out,
 	struct gb_file *f;
 	NTSTATUS st;
 
-	if (gb_ob_is_kernel_handle(h))
+	if (gb_ob_is_out_of_reach(h))
 		return STATUS_INVALID_HANDLE;
 	st = gb_ob_reference_by_handle(h, gb_io_file_object_type, &obj, &grant);
 	if (!NT_SUCCESS(st))
@@ -10693,7 +10694,7 @@ static NTSTATUS gb_condrv_file_flush(HANDLE file_h, u64 iosb, bool *mine)
 	*mine = true;
 	if (r)
 		return gb_io_request_waited(r);
-	if (gb_ob_is_kernel_handle(file_h) ||
+	if (gb_ob_is_out_of_reach(file_h) ||
 	    !NT_SUCCESS(gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, NULL))) {
 		*mine = false;
 		return STATUS_INVALID_HANDLE;
