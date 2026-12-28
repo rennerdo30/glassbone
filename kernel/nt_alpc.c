@@ -121,7 +121,7 @@ static inline bool gb_alpc_kthread_stopping(void)
 #define GB_LPC_PROCESS_MOVED         13U /* data: the id of a process that has a new exception port */
 #define GB_LPC_TYPE_MASK             0x00FFU
 #define GB_LPC_CONTINUATION_REQUIRED 0x2000U
-#define GB_LPC_WOW64_MESSAGE         0x1000U /* tells a 32-bit receiver that it is one */
+#define GB_LPC_WOW64_MESSAGE         0x1000U /* the message has the 32-bit layout */
 #define GB_LPC_NO_IMPERSONATE        0x4000U
 #define GB_LPC_KERNELMODE_MESSAGE    0x8000U
 
@@ -1522,6 +1522,17 @@ static int gb_alpc_header_in(bool from_kernel, u32 hdr_len, struct gb_port_messa
 	return 0;
 }
 
+/* A received message that comes back to a service without a layout flag: its type tells the layout. */
+static int gb_alpc_received_header_in(bool from_kernel, struct gb_port_message_u *pm, u64 ptr)
+{
+	u16 type;
+
+	if (gb_alpc_copy_in(from_kernel, &type, ptr + offsetof(struct gb_port_message_u, type), sizeof(type)))
+		return 1;
+	return gb_alpc_header_in(from_kernel, type & GB_LPC_WOW64_MESSAGE ? GB_PORT_MESSAGE32_LEN :
+				 GB_PORT_MESSAGE_LEN, pm, ptr);
+}
+
 static int gb_alpc_header_out(bool from_kernel, u32 hdr_len, u64 ptr,
 			      const struct gb_port_message_u *pm)
 {
@@ -2305,7 +2316,8 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, bool wow, u32 hdr_len,
 	memset(&pm, 0, sizeof(pm));
 	pm.data_length = (u16)m->data_len;
 	pm.total_length = (u16)total;
-	pm.type = m->msg_type | (reply_cont ? GB_LPC_CONTINUATION_REQUIRED : 0U) | (wow ? GB_LPC_WOW64_MESSAGE : 0U);
+	pm.type = m->msg_type | (reply_cont ? GB_LPC_CONTINUATION_REQUIRED : 0U) |
+		  (hdr_len == GB_PORT_MESSAGE32_LEN ? GB_LPC_WOW64_MESSAGE : 0U);
 	pm.unique_process = m->sender_pid;
 	pm.unique_thread = m->sender_tid;
 	pm.message_id = m->msg_id;
@@ -3342,7 +3354,8 @@ static NTSTATUS gb_alpc_connect_common(bool from_kernel, const char *key, const 
 		memset(&pm, 0, sizeof(pm));
 		pm.data_length = (u16)copy_n;
 		pm.total_length = (u16)(hdr_len + copy_n);
-		pm.type = GB_LPC_REPLY;
+		pm.type = GB_LPC_CONNECTION_REPLY |
+			  (hdr_len == GB_PORT_MESSAGE32_LEN ? GB_LPC_WOW64_MESSAGE : 0U);
 		pm.unique_process = conn->server_pid;
 		pm.unique_thread = conn->server_tid;
 		if (gb_alpc_header_out(from_kernel, hdr_len, conn_msg_ptr, &pm) ||
@@ -4028,7 +4041,7 @@ NTSTATUS gb_alpc_NtAlpcAcceptConnectPort(bool from_kernel, const u64 *a)
 				gb_pdc_trace_watch("kreject");
 			}
 		}
-		st = out_ptr ? gb_alpc_write_handle_user(from_kernel, out_ptr, NULL) : STATUS_SUCCESS;
+		st = STATUS_SUCCESS; /* and the place for the handle stays as it is */
 		spin_lock_irqsave(&conn->lock, flags);
 		conn->refuse_reason = 1U; /* server_reject */
 		conn->refuse_pid = task_tgid_vnr(current);
@@ -4073,7 +4086,15 @@ NTSTATUS gb_alpc_NtAlpcAcceptConnectPort(bool from_kernel, const u64 *a)
 	st = gb_ob_create_handle(srv_obj, GB_ALPC_PORT_ALL_ACCESS, handle_attrs, &h);
 	if (!NT_SUCCESS(st))
 		goto refuse;
-	st = gb_alpc_write_handle_user(from_kernel, out_ptr, h);
+	if ((u32)a[2] & GB_ALPC_MSGFLG_WOW64_CALL) {
+		const u32 narrow = (u32)(uintptr_t)h;
+
+		/* wow64.dll passes on where the program wants its handle: only that much is there */
+		st = gb_alpc_copy_out(from_kernel, out_ptr, &narrow, sizeof(narrow)) ? STATUS_ACCESS_VIOLATION :
+										       STATUS_SUCCESS;
+	} else {
+		st = gb_alpc_write_handle_user(from_kernel, out_ptr, h);
+	}
 	if (!NT_SUCCESS(st))
 		goto refuse;
 	if (!port_context) /* a port without a context has its handle */
@@ -5727,7 +5748,7 @@ static NTSTATUS gb_alpc_reference_sender(HANDLE handle, const struct gb_port_mes
 		return st;
 	port = obj;
 	mutex_lock(&gb_alpc_lock);
-	st = kind == GB_SENDER_TOKEN ? STATUS_NO_TOKEN : STATUS_INVALID_CID;
+	st = kind == GB_SENDER_TOKEN && !pm->message_id ? STATUS_INVALID_PARAMETER : GB_STATUS_INVALID_MESSAGE;
 	if (gb_alpc_exiting || !port->inbox || READ_ONCE(port->inbox->closed) ||
 	    (port->conn && READ_ONCE(port->conn->disconnected))) {
 		st = GB_STATUS_PORT_DISCONNECTED;
@@ -5749,8 +5770,12 @@ static NTSTATUS gb_alpc_reference_sender(HANDLE handle, const struct gb_port_mes
 			}
 		}
 	}
-	if (!sender || !sender->delivered || sender->pid != pm->unique_process ||
-	    sender->tid != pm->unique_thread || sender->callback != pm->callback_id)
+	if (!sender || !sender->delivered || sender->callback != pm->callback_id)
+		goto done;
+	st = kind == GB_SENDER_PROCESS ? STATUS_INVALID_CID :
+	     kind == GB_SENDER_TOKEN ? STATUS_NO_TOKEN : STATUS_ACCESS_DENIED;
+	/* The token is that of the message, whatever else its header says */
+	if (kind != GB_SENDER_TOKEN && (sender->pid != pm->unique_process || sender->tid != pm->unique_thread))
 		goto done;
 	if (kind == GB_SENDER_TOKEN) {
 		if (sender->token) {
@@ -5801,7 +5826,7 @@ NTSTATUS gb_alpc_NtAlpcQueryInformationMessage(bool from_kernel, const u64 *a)
 	NTSTATUS st;
 
 	memset(&pm, 0, sizeof(pm));
-	if (msg_ptr && gb_alpc_copy_in(from_kernel, &pm, msg_ptr, sizeof(pm)))
+	if (msg_ptr && gb_alpc_received_header_in(from_kernel, &pm, msg_ptr))
 		return STATUS_ACCESS_VIOLATION;
 	if (info_class == GB_ALPC_MSG_INFO_HANDLE) {
 		HANDLE port_h = (HANDLE)(uintptr_t)a[0];
@@ -6383,7 +6408,7 @@ static NTSTATUS gb_alpc_open_sender(bool from_kernel, const u64 *a,
 		return STATUS_INVALID_PARAMETER;
 	if (!from_kernel && gb_ob_is_kernel_handle(port))
 		return STATUS_INVALID_HANDLE;
-	if (gb_alpc_copy_in(from_kernel, &pm, a[2], sizeof(pm)))
+	if (gb_alpc_header_in(from_kernel, gb_alpc_header_len((u32)a[3]), &pm, a[2]))
 		return STATUS_ACCESS_VIOLATION;
 	if (a[5]) {
 		OBJECT_ATTRIBUTES oa;
@@ -6530,7 +6555,7 @@ NTSTATUS gb_alpc_NtAlpcImpersonateClientOfPort(bool from_kernel, const u64 *a)
 		return STATUS_INVALID_HANDLE;
 	if (!a[1])
 		return STATUS_NO_TOKEN;
-	if (gb_alpc_copy_in(from_kernel, &pm, a[1], sizeof(pm)))
+	if (gb_alpc_received_header_in(from_kernel, &pm, a[1]))
 		return STATUS_ACCESS_VIOLATION;
 	st = gb_alpc_reference_sender(port, &pm, GB_SENDER_TOKEN, &tok, &level, &diag);
 	if (!NT_SUCCESS(st)) {

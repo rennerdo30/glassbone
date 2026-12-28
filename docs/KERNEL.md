@@ -617,8 +617,13 @@ the moment of the question. The layouts and the refusals are measured on Windows
     copies its own only if somebody wrote it.
   - `\Device\Nsi` names the size of the 64-bit structure as used, even to a 32-bit program, and does not find the
     wait that such a program wants to cancel.
+  - Event tracing (`NtTraceControl`): the structures are the same, but the program has two `ntdll.dll`. Each one has
+    its own event and its own queue for notifications (`gb_etw_cur_queue`).
   - Messages of ports (`samples/alpc_attributes`): the receiver's buffer only gets the attributes that a message
-    has. The 32-bit `rpcrt4.dll` asks for more of them than its buffer has room for.
+    has. The 32-bit `rpcrt4.dll` asks for more of them than its buffer has room for. Whoever accepts a connection
+    gets only 4 bytes of the handle: `wow64.dll` passes the program's own pointer on, and behind it `rpcrt4.dll`
+    keeps the address object of the connection. A message with the 32-bit layout has 0x1000 in its type. Services
+    without a layout flag (`NtAlpcImpersonateClientOfPort`, `NtAlpcQueryInformationMessage`) go by that.
   - Memory that the kernel maps into such a program has to be at a low address (`gb_wow64_map_flag`).
   - `samples/wow64_requests` has all of this with the answers of Windows 11 to a 32-bit program.
 - Processes, threads, tokens and jobs always have an integrity label (`gb_se_usual_label`,

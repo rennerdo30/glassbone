@@ -42,6 +42,7 @@
 #define STATUS_INVALID_SID          ((int32_t)0xC0000078)
 #define STATUS_REPLY_MISMATCH       ((int32_t)0xC000021F)
 #define STATUS_NO_TOKEN             ((int32_t)0xC000007C)
+#define STATUS_INVALID_CID          ((int32_t)0xC000000B)
 #define STATUS_BAD_IMPERSONATION_LEVEL ((int32_t)0xc00000a5)
 #define STATUS_CANT_OPEN_ANONYMOUS  ((int32_t)0xC00000A6)
 #define STATUS_SERVER_SID_MISMATCH  ((int32_t)0xC00002A0)
@@ -281,6 +282,24 @@ static void reject_sender(uint64_t port, const struct port_msg *m)
 	      "unmatched header cannot impersonate a sender");
 	CHECK(svc_call11(svc_lookup("NtOpenThreadToken"), tok) == STATUS_NO_TOKEN && !thread_token,
 	      "a failed impersonation leaves the caller unchanged");
+}
+
+/* The number of a message is right, but not its process or thread. Windows 11 then opens neither of them. The
+ * token is that of the message all the same. */
+static void reject_foreign_sender(uint64_t port, const struct port_msg *m)
+{
+	uint64_t handle = 0, none = 0;
+	uint64_t open_args[11] = { PTR(&handle), port, PTR(m), 0, 0x0400 };
+	uint64_t imp[11] = { port, PTR(m), 0 };
+	uint64_t revert[11] = { (uint64_t)-2, 5, PTR(&none), sizeof(none) };
+
+	CHECK(svc_call11(svc_lookup("NtAlpcOpenSenderProcess"), open_args) == STATUS_INVALID_CID && !handle,
+	      "the process of the header is not the sender's");
+	open_args[4] = 0x40;
+	CHECK(svc_call11(svc_lookup("NtAlpcOpenSenderThread"), open_args) == STATUS_ACCESS_DENIED && !handle,
+	      "the thread of the header is not the sender's");
+	CHECK(svc_call11(svc_lookup("NtAlpcImpersonateClientOfPort"), imp) == STATUS_SUCCESS, "the token belongs to the message");
+	CHECK(svc_call11(svc_lookup("NtSetInformationThread"), revert) == STATUS_SUCCESS, "and back");
 }
 
 static void make_ustr(struct ustr *u, uint16_t *wbuf, const char *s)
@@ -1482,7 +1501,7 @@ int main(void)
 		reject_sender(unrelated, rm);
 		struct port_msg changed = *rm;
 		changed.pid = (uint64_t)getpid() << 2;
-		reject_sender(listen_h, &changed);
+		reject_foreign_sender(listen_h, &changed);
 		uint64_t bad_accept[11] = { 0, unrelated, 0, 0, 0, 0, PTR(rm), 0, 0 };
 		CHECK(svc_call11(s_accept, bad_accept) == STATUS_REPLY_MISMATCH,
 		      "an unrelated listener cannot consume a pending connection");
@@ -1539,7 +1558,7 @@ int main(void)
 		reject_sender(unrelated, rm);
 		struct port_msg changed = *rm;
 		changed.tid = (uint64_t)getpid() << 2;
-		reject_sender(listen_h, &changed);
+		reject_foreign_sender(listen_h, &changed);
 		changed = *rm;
 		changed.cb_id ^= 1;
 		reject_sender(listen_h, &changed);

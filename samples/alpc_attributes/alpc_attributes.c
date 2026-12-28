@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* cc -O2 -Wall -Wextra -Werror -pthread -Iinclude samples/alpc_attributes/alpc_attributes.c -o alpc_attributes
  * What the receiver of a message finds in its attribute buffer: only what the message has. Everything else
- * stays as it was, because a program may ask for more than it has room for. Measured on Windows 11 with a
- * 64-bit and a 32-bit program.
+ * stays as it was, because a program may ask for more than it has room for. And how the services know which
+ * layout a message has, and how much of a handle they write. Measured on Windows 11 with a 64-bit and a 32-bit
+ * program.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -21,18 +22,23 @@
 #define CALL(name, ...) service(name, (struct gb_service_call){ .args = { __VA_ARGS__ } })
 
 #define SUCCESS         0U
+#define REFUSED         0xc0000041U
+#define WRONG_MESSAGE   0xc0000702U
+#define INVALID_PARAMETER 0xc000000dU
 #define SECONDS(n)      (-10000000LL * (n))
 #define CASE_INSENSITIVE 0x40U
 
 #define RELEASE_MESSAGE 0x00010000U /* a datagram, or the last word about a question */
 #define SYNC_REQUEST    0x00020000U
-#define NARROW_CALL     0xc0000000U /* as wow64.dll calls: the message is translated, the attributes are not */
+#define NARROW_CALL     0x80000000U /* as wow64.dll calls: message and attributes have the 32-bit layout */
+#define WIDE_MESSAGE    0x40000000U /* but not the message */
 
 #define CONTINUATION    0x2000U
-#define NARROW_MESSAGE  0x1000U /* for a 32-bit receiver */
+#define NARROW_MESSAGE  0x1000U /* it has the 32-bit layout */
 #define REQUEST         1U
 #define REPLY           2U
 #define DATAGRAM        3U
+#define CONNECTION_REPLY 11U
 #define CONNECTION      10U
 
 #define EVERY_ATTRIBUTE 0xfe000000U
@@ -45,7 +51,7 @@
 struct layout {
 	uint32_t flags, context, sequence, message, callback, handle, token, direct, end; /* in words */
 };
-static const struct layout wide = { 0, 16, 20, 21, 22, 24, 30, 36, 40 }, narrow = { NARROW_CALL, 9, 11, 12, 13, 14, 18, 24, 27 };
+static const struct layout wide = { 0, 16, 20, 21, 22, 24, 30, 36, 40 }, narrow = { NARROW_CALL | WIDE_MESSAGE, 9, 11, 12, 13, 14, 18, 24, 27 };
 
 struct message {
 	uint16_t data, total, type, info;
@@ -64,6 +70,8 @@ struct answer {
 static int dev, passed, failed;
 static uint64_t server, client;
 static struct answer reply;
+static uint32_t connected[2], asked;
+static struct message connect_reply;
 
 static void check(int ok, const char *what, const char *who)
 {
@@ -120,7 +128,7 @@ static void look(const struct answer *a, uint32_t type, uint32_t valid, uint64_t
 	const int is_narrow = l == &narrow;
 
 	check(a->status == SUCCESS, "received", who);
-	check(a->m.type == (type | (is_narrow ? NARROW_MESSAGE : 0)), "the type", who);
+	check(a->m.type == type, "the type", who);
 	check(a->attributes[0] == EVERY_ATTRIBUTE && a->attributes[1] == valid, "which attributes it has", who);
 	check(untouched(a, 2, l->context), "no security, no view", who);
 	check(a->attributes[l->context] == (uint32_t)context && a->attributes[l->sequence] == sequence, "context and sequence", who);
@@ -195,6 +203,114 @@ static void test_connection(const struct layout *l, uint64_t context)
 	close_handle(server);
 }
 
+struct narrow_message {
+	uint16_t data, total, type, info;
+	uint32_t process, thread, id, callback, text[8];
+};
+
+static void *connect_twice_and_ask(void *name)
+{
+	struct message m;
+	uint64_t size;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		connect_reply = message();
+		size = sizeof(connect_reply);
+		connected[i] = CALL("NtAlpcConnectPort", PTR(&client), PTR(name), 0, 0, SYNC_REQUEST, 0, PTR(&connect_reply), PTR(&size));
+	}
+	m = message();
+	size = sizeof(m);
+	asked = CALL("NtAlpcSendWaitReceivePort", client, SYNC_REQUEST, PTR(&m), 0, PTR(&m), PTR(&size));
+	return NULL;
+}
+
+/* Opens the process that sent @m; the services write the whole handle here, and nothing if they do not know @m */
+static uint32_t open_sender(uint64_t port, const void *m, uint32_t flags, const char *who)
+{
+	struct { uint32_t size, pad; uint64_t root, name; uint32_t attributes, pad2; uint64_t security, quality; } oa = {
+		.size = sizeof(oa) };
+	uint32_t place[2] = { UNTOUCHED, UNTOUCHED }, status;
+
+	status = CALL("NtAlpcOpenSenderProcess", PTR(place), port, PTR(m), flags, 0x1000, PTR(&oa));
+	check(status == SUCCESS ? place[0] != UNTOUCHED && !place[1] : place[0] == UNTOUCHED && place[1] == UNTOUCHED, "its handle", who);
+	if (status == SUCCESS)
+		close_handle(place[0]);
+	return status;
+}
+
+static uint32_t impersonate(uint64_t port, const void *m)
+{
+	const uint32_t status = CALL("NtAlpcImpersonateClientOfPort", port, PTR(m), 0);
+	uint64_t none = 0;
+
+	CALL("NtSetInformationThread", -2, 5, PTR(&none), sizeof(none));
+	return status;
+}
+
+/* @layout: the flags of the caller. A handle for a 32-bit program has only 4 bytes of room. */
+static void test_layout(uint32_t layout, const char *who)
+{
+	static uint16_t chars[64];
+	const int is_narrow = (layout & (NARROW_CALL | WIDE_MESSAGE)) == NARROW_CALL;
+	struct { uint16_t length, room; uint32_t pad; uint64_t text; } name = { .text = PTR(chars) };
+	struct { uint32_t size, pad; uint64_t root, name; uint32_t attributes, pad2; uint64_t security, quality; } oa = {
+		.size = sizeof(oa), .name = PTR(&name), .attributes = CASE_INSENSITIVE };
+	union { struct message wide; struct narrow_message narrow; } m;
+	int64_t patience = SECONDS(5);
+	uint64_t talking, size;
+	char text[64];
+	pthread_t thread;
+	int i;
+
+	snprintf(text, sizeof(text), "\\RPC Control\\alpc_layouts-%d", getpid());
+	for (i = 0; text[i]; i++)
+		chars[i] = (unsigned char)text[i];
+	name.length = name.room = (uint16_t)(i * 2);
+	check(CALL("NtAlpcCreatePort", PTR(&server), PTR(&oa), 0) == SUCCESS, "create", who);
+	if (pthread_create(&thread, NULL, connect_twice_and_ask, &name))
+		return;
+	for (i = 0; i < 2; i++) {
+		uint32_t place[3] = { UNTOUCHED, UNTOUCHED, UNTOUCHED };
+
+		size = sizeof(m);
+		check(CALL("NtAlpcSendWaitReceivePort", server, layout, 0, 0, PTR(&m), PTR(&size), 0, PTR(&patience)) == SUCCESS,
+		      "connection request", who);
+		check(m.wide.type == (CONNECTION | CONTINUATION | (is_narrow ? NARROW_MESSAGE : 0)), "its type", who);
+		check(CALL("NtAlpcAcceptConnectPort", PTR(place), server, layout, 0, 0, 0x1234, PTR(&m), 0, i) == SUCCESS,
+		      i ? "accept" : "refuse", who);
+		if (i)
+			check(place[0] != UNTOUCHED && place[1] == (layout & NARROW_CALL ? UNTOUCHED : 0), "the size of the handle", who);
+		else
+			check(place[0] == UNTOUCHED && place[1] == UNTOUCHED, "no handle", who);
+		check(place[2] == UNTOUCHED, "nothing behind the handle", who);
+		talking = place[0];
+	}
+	size = sizeof(m);
+	check(CALL("NtAlpcSendWaitReceivePort", server, layout, 0, 0, PTR(&m), PTR(&size), 0, PTR(&patience)) == SUCCESS, "question", who);
+	check(m.wide.type == (REQUEST | CONTINUATION | (is_narrow ? NARROW_MESSAGE : 0)), "the question's type", who);
+	check(open_sender(talking, &m, 0, who) == (is_narrow ? WRONG_MESSAGE : SUCCESS), "sender, no flags", who);
+	check(open_sender(talking, &m, WIDE_MESSAGE, who) == (is_narrow ? WRONG_MESSAGE : SUCCESS), "sender of a 64-bit message", who);
+	check(open_sender(talking, &m, NARROW_CALL, who) == (is_narrow ? SUCCESS : WRONG_MESSAGE), "sender of a 32-bit message", who);
+	check(open_sender(talking, &m, NARROW_CALL | WIDE_MESSAGE, who) == (is_narrow ? WRONG_MESSAGE : SUCCESS),
+	      "sender of a 64-bit message to a 32-bit program", who);
+	check(impersonate(talking, &m) == SUCCESS, "impersonate", who);
+	m.wide.type ^= NARROW_MESSAGE;
+	check(impersonate(talking, &m) == (is_narrow ? INVALID_PARAMETER : WRONG_MESSAGE), "impersonate by the other layout", who);
+	m.wide.type ^= NARROW_MESSAGE;
+	m.wide.total = m.wide.data = 0;
+	check(impersonate(talking, &m) == SUCCESS, "the lengths do not matter", who);
+	m.wide.data = 4;
+	m.wide.total = is_narrow ? 28 : 44;
+	check(CALL("NtAlpcSendWaitReceivePort", talking, RELEASE_MESSAGE | layout, PTR(&m)) == SUCCESS, "answer", who);
+	pthread_join(thread, NULL);
+	check(connected[0] == REFUSED && connected[1] == SUCCESS && asked == SUCCESS, "the client", who);
+	check(connect_reply.type == CONNECTION_REPLY, "the answer to a connection request", who);
+	close_handle(client);
+	close_handle(talking);
+	close_handle(server);
+}
+
 /* The memory that a 32-bit program shares over a port has to be where it can reach it. */
 static void test_low_view(void)
 {
@@ -231,6 +347,10 @@ int main(void)
 	test_connection(&narrow, 0);
 	test_connection(&wide, 0x12345678);
 	test_connection(&narrow, 0x12345678);
+	test_layout(0, "64-bit program");
+	test_layout(WIDE_MESSAGE, "64-bit program, 64-bit message");
+	test_layout(NARROW_CALL | WIDE_MESSAGE, "32-bit program, 64-bit message");
+	test_layout(NARROW_CALL, "32-bit program, 32-bit message");
 	child = fork();
 	if (!child) {
 		failed = 0;
