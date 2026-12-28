@@ -37,6 +37,16 @@ impl ImageLayout {
         .ok()
     }
 
+    /// The image file itself, to read. A program that starts another one may only have the right to execute it.
+    pub fn file_of_handle(file: u64) -> Result<File, i32> {
+        Self::request(glassbone_uapi::GbImageLayout {
+            file_handle: file,
+            flags: glassbone_uapi::GB_IMAGE_LAYOUT_FILE,
+            ..Default::default()
+        })
+        .map(|image| File::from(image.fd))
+    }
+
     /// The layout behind an image section and the NT path of its file. `None` for all other sections; an error if
     /// the handle does not allow a view with this protection.
     pub fn of_section(section: u64, protect: u32) -> Result<Option<(Self, String)>, i32> {

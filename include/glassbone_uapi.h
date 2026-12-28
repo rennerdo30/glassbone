@@ -524,6 +524,7 @@ struct gb_input_event {
  */
 #define GB_IMAGE_LAYOUT_PREFERRED 0x1U /* keep the address the file asks for */
 #define GB_IMAGE_LAYOUT_SECTION   0x2U /* file_handle is an image section */
+#define GB_IMAGE_LAYOUT_FILE      0x4U /* fd is the image file as it is, to read; base and size are 0 */
 
 struct gb_image_layout {
 	__u64 file_handle; /* in: NT handle of the image file, 0 to use file_fd */

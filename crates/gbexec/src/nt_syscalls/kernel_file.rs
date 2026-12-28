@@ -14,7 +14,7 @@ use super::{
 };
 use crate::runtime::{TRACE_SYSCALLS, kernel_service, kernel_service_call};
 use core::sync::atomic::Ordering;
-use std::io::Write;
+use std::io::{Read, Write};
 
 const FILE_STANDARD_INFORMATION: u32 = 5;
 const STATUS_KERNEL_APC: i32 = 0x0000_0100;
@@ -60,8 +60,7 @@ pub fn name(file_h: u64) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// Reads the full file contents and NT path from a kernel `File` handle using
-/// standard NT services (`NtQueryInformationFile` + `NtReadFile`), used by
+/// Reads the full file contents and NT path of a kernel `File` handle, used by
 /// `NtCreateSection(SEC_IMAGE)` for images that programs do not share.
 pub fn read_entire_file_and_name(file_h: u64) -> Result<(Vec<u8>, String), i32> {
     if !is_available() || !kernel_sync::is_kernel_handle(file_h) {
@@ -99,27 +98,11 @@ pub fn read_entire_file_and_name(file_h: u64) -> Result<(Vec<u8>, String), i32> 
     // 2. Its NT path
     let win_path = name(file_h);
 
-    // 3. Read entire file starting at offset 0 in chunks (without disturbing small reads)
+    // 3. All of it
     let mut raw = vec![0u8; total];
-    let mut pos = 0usize;
-    while pos < total {
-        let mut off = pos as i64;
-        let chunk = (total - pos).min(8 * 1024 * 1024);
-        let mut rargs = [0u64; 11];
-        rargs[0] = file_h;
-        rargs[4] = (&mut iosb as *mut IoStatusBlock) as u64;
-        rargs[5] = unsafe { raw.as_mut_ptr().add(pos) } as u64;
-        rargs[6] = chunk as u64;
-        rargs[7] = (&mut off as *mut i64) as u64;
-        let st = call_kernel("NtReadFile", &rargs).ok_or(STATUS_NOT_IMPLEMENTED)?;
-        if st != STATUS_SUCCESS {
-            return Err(st);
-        }
-        if iosb.information == 0 || iosb.information > chunk {
-            return Err(super::STATUS_END_OF_FILE);
-        }
-        pos += iosb.information;
-    }
+    crate::image_layout::ImageLayout::file_of_handle(file_h)?
+        .read_exact(&mut raw)
+        .map_err(|_| super::STATUS_END_OF_FILE)?;
     Ok((raw, win_path))
 }
 

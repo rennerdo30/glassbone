@@ -555,6 +555,18 @@ static NTSTATUS gb_image_open_source(const struct gb_image_layout *req, struct f
 	return st;
 }
 
+/* The file itself. Who may only execute it cannot read it through its handle, but the loader has to. */
+static NTSTATUS gb_image_reopen(const struct file *source, struct gb_image *image)
+{
+	struct file *file = dentry_open(&source->f_path, O_RDONLY | O_LARGEFILE, current_cred());
+
+	if (IS_ERR(file))
+		return STATUS_ACCESS_DENIED;
+	image->file = file;
+	image->info.file_size = (u32)min_t(loff_t, i_size_read(file_inode(file)), U32_MAX);
+	return STATUS_SUCCESS;
+}
+
 long gb_image_layout_ioctl(unsigned long arg)
 {
 	struct gb_image_layout __user *user = (void __user *)arg;
@@ -566,7 +578,7 @@ long gb_image_layout_ioctl(unsigned long arg)
 
 	if (copy_from_user(&req, user, sizeof(req)))
 		return -EFAULT;
-	if (req.flags & ~(GB_IMAGE_LAYOUT_PREFERRED | GB_IMAGE_LAYOUT_SECTION))
+	if (req.flags & ~(GB_IMAGE_LAYOUT_PREFERRED | GB_IMAGE_LAYOUT_SECTION | GB_IMAGE_LAYOUT_FILE))
 		return -EINVAL;
 	req.fd = -1;
 	if (req.flags & GB_IMAGE_LAYOUT_SECTION) {
@@ -583,7 +595,9 @@ long gb_image_layout_ioctl(unsigned long arg)
 		req.status = gb_image_open_source(&req, &source);
 	}
 	if (source) {
-		req.status = gb_image_shared(source, !(req.flags & GB_IMAGE_LAYOUT_PREFERRED), &image);
+		req.status = req.flags & GB_IMAGE_LAYOUT_FILE ?
+				     gb_image_reopen(source, &image) :
+				     gb_image_shared(source, !(req.flags & GB_IMAGE_LAYOUT_PREFERRED), &image);
 		fput(source);
 	}
 	if (NT_SUCCESS(req.status)) {

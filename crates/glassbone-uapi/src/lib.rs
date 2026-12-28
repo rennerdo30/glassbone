@@ -445,6 +445,7 @@ pub struct GbRegisterStart {
 /// Keep the address the file asks for.
 pub const GB_IMAGE_LAYOUT_PREFERRED: u32 = 1;
 pub const GB_IMAGE_LAYOUT_SECTION: u32 = 2;
+pub const GB_IMAGE_LAYOUT_FILE: u32 = 4;
 
 /// The shared memory layout of a program image, see `struct gb_image_layout`.
 #[repr(C)]
