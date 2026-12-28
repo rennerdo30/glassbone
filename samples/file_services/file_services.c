@@ -3640,7 +3640,7 @@ int main(void)
 
 		if (mh) {
 			uint8_t qin[24];
-			_Alignas(8) uint8_t qout[512];
+			_Alignas(8) uint8_t qout[1024];
 			uint32_t need_sz = 0;
 
 			/* 11a. IOCTL_MOUNTMGR_QUERY_POINTS short buffer -> BUFFER_OVERFLOW + Size */
@@ -3659,21 +3659,26 @@ int main(void)
 			need_sz = *(uint32_t *)(qout + 0x00);
 			check(st == 0x80000005U /* STATUS_BUFFER_OVERFLOW */ &&
 			      need_sz > 32U && need_sz <= sizeof(qout) &&
-			      *(uint32_t *)(qout + 0x04) == 2U,
+			      *(uint32_t *)(qout + 0x04) == 4U,
 			      "MOUNTMGR_QUERY_POINTS short buffer returns BUFFER_OVERFLOW with required Size");
 
-			/* 11b. Full IOCTL_MOUNTMGR_QUERY_POINTS returns C: and Volume GUID */
+			/* 11b. Full IOCTL_MOUNTMGR_QUERY_POINTS returns C: and Z:, each with its Volume GUID */
 			memset(qout, 0, sizeof(qout));
 			memset(&io, 0, sizeof(io));
 			args[9] = need_sz;
 			st = svc_call(s_ioctl, args);
 			check(st == STATUS_SUCCESS && io.info == need_sz &&
-			      *(uint32_t *)(qout + 0x04) == 2U &&
+			      *(uint32_t *)(qout + 0x04) == 4U &&
 			      utf16_eq_ascii((const uint16_t *)(qout + *(uint32_t *)(qout + 0x08)),
 					     *(uint16_t *)(qout + 0x0C), "\\DosDevices\\C:") &&
 			      utf16_eq_ascii((const uint16_t *)(qout + *(uint32_t *)(qout + 0x18)),
 					     *(uint16_t *)(qout + 0x1C), "\\Device\\HarddiskVolume1"),
 			      "MOUNTMGR_QUERY_POINTS maps \\DosDevices\\C: to \\Device\\HarddiskVolume1");
+			check(utf16_eq_ascii((const uint16_t *)(qout + *(uint32_t *)(qout + 0x38)),
+					     *(uint16_t *)(qout + 0x3C), "\\DosDevices\\Z:") &&
+			      utf16_eq_ascii((const uint16_t *)(qout + *(uint32_t *)(qout + 0x48)),
+					     *(uint16_t *)(qout + 0x4C), "\\Device\\HarddiskVolume2"),
+			      "and \\DosDevices\\Z: to \\Device\\HarddiskVolume2");
 
 			/* 11c. IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH (single-NUL C:\) */
 			{

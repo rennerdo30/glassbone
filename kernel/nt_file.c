@@ -61,6 +61,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 				  u64 out_ptr, u32 out_len, HANDLE ev_h, u64 apc_ctx,
 				  u64 iosb_ptr);
 #include "nt_ob.h"
+#include "nt_mountmgr.h"
 #include "nt_volume.h"
 #include "nt_se.h"
 #include "nt_ke.h"
@@ -200,9 +201,6 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_FSCTL_READ_FILE_USN_DATA           0x000900EBU
 #define GB_FSCTL_WRITE_USN_CLOSE_RECORD       0x000900EFU
 #define GB_MOUNTDEV_NAME_MIN                  4U /* sizeof(MOUNTDEV_NAME) */
-#define GB_IOCTL_MOUNTMGR_QUERY_POINTS        0x006D0008U
-#define GB_IOCTL_MOUNTMGR_QUERY_DOS_VOL_PATH  0x006D0030U
-#define GB_IOCTL_MOUNTMGR_QUERY_DOS_VOL_PATHS 0x006D0034U
 
 /* 100ns ticks between 1601-01-01 and 1970-01-01 */
 #define GB_EPOCH_DIFF_100NS           116444736000000000ULL
@@ -840,9 +838,10 @@ static bool gb_file_is_virtual_device_path(const char *nt_path)
 	if (!strncasecmp(p, "\\??\\", 4)) {
 		const char *rest = p + 4;
 
+		const char *behind;
+
 		if (!(isalpha((unsigned char)rest[0]) && rest[1] == ':') &&
-		    !(!strncasecmp(rest, "Volume{4742564f-0000-4000-8000-000000000001}", 44) &&
-		      (rest[44] == '\\' || rest[44] == '/')))
+		    !(gb_volume_of_path(p, &behind) && *behind))
 			return true;
 	}
 	return false;
@@ -1257,8 +1256,10 @@ static bool gb_file_parse_storage_device_path(HANDLE root_h, const char *nt_path
 					      struct gb_storage_dev_info *info)
 {
 	const char *p = gb_file_strip_globalroot(nt_path);
+	const struct gb_volume *volume;
 	bool has_dos_prefix = false;
 	u32 disk = 0, part = 1;
+	const char *rest;
 
 	if (root_h != NULL || !p || !p[0])
 		return false;
@@ -1287,11 +1288,11 @@ static bool gb_file_parse_storage_device_path(HANDLE root_h, const char *nt_path
 	}
 
 	/* Exact volume GUID alias: \??\Volume{4742564f-0000-4000-8000-000000000001} */
-	if (has_dos_prefix &&
-	    !strcasecmp(p, "Volume{4742564f-0000-4000-8000-000000000001}")) {
+	volume = has_dos_prefix && *p == 'V' ? gb_volume_of_path(gb_file_strip_globalroot(nt_path), &rest) : NULL;
+	if (volume && !*rest) {
 		if (info) {
 			info->disk_num = 0;
-			info->part_num = 1U;
+			info->part_num = volume->number;
 			info->is_raw_disk = false;
 		}
 		return true;
@@ -1357,8 +1358,9 @@ static bool gb_file_parse_storage_device_path(HANDLE root_h, const char *nt_path
 		if (!(p[0] == 'Z' || p[0] == 'z' || gb_file_drive_is_hd1(p[0])))
 			return false;
 		if (info) {
+			volume = gb_volume_of_path(p, &rest);
 			info->disk_num = 0;
-			info->part_num = 1;
+			info->part_num = volume ? volume->number : 1;
 			info->is_raw_disk = false;
 		}
 		return true;
@@ -1990,6 +1992,8 @@ static bool gb_file_nt_to_linux(HANDLE root_h, const char *nt_path,
 			      "/home/tom/.local/state/glassbone/drive_c";
 	char win_root_buf[GLASSBONE_MAX_WIN_PATH];
 	const char *win_root = gb_file_windows_root(win_root_buf, sizeof(win_root_buf));
+	const struct gb_volume *volume;
+	const char *rest;
 	size_t i = 0;
 
 	out[0] = '\0';
@@ -2074,6 +2078,7 @@ static bool gb_file_nt_to_linux(HANDLE root_h, const char *nt_path,
 	if (gb_file_is_virtual_device_path(p))
 		return false;
 
+	volume = gb_volume_of_path(p, &rest);
 	if (!strncasecmp(p, "\\??\\", 4) || !strncasecmp(p, "\\\\?\\", 4))
 		p += 4;
 	else if (!strncasecmp(p, "\\DosDevices\\", 12))
@@ -2085,20 +2090,12 @@ static bool gb_file_nt_to_linux(HANDLE root_h, const char *nt_path,
 	    (p[11] == '\0' || p[11] == '\\' || p[11] == '/')) {
 		gb_file_map_win_subpath(win_root, drive_c, p + 11, may_create, want_write,
 					out, out_sz);
-	} else if (!strncasecmp(p, "Volume{4742564f-0000-4000-8000-000000000001}", 44) &&
-		   (p[44] == '\0' || p[44] == '\\' || p[44] == '/')) {
-		gb_file_map_volume1(win_root, drive_c, p + 44, may_create, want_write, out, out_sz);
-	} else if (!strncasecmp(p, "\\Device\\HarddiskVolume", 22)) {
-		const char *slash = strchr(p + 22, '\\');
-		const char *rest = slash ? slash + 1 : "";
-
-		gb_file_map_volume1(win_root, drive_c, rest, may_create, want_write, out, out_sz);
-	} else if ((p[0] == 'Z' || p[0] == 'z') && p[1] == ':') {
-		const char *rest = p + 2;
-
+	} else if (volume && volume->letter == 'Z') {
 		while (*rest == '\\' || *rest == '/')
 			rest++;
 		snprintf(out, out_sz, "/%s", rest);
+	} else if (volume) {
+		gb_file_map_volume1(win_root, drive_c, rest, may_create, want_write, out, out_sz);
 	} else if (isalpha((unsigned char)p[0]) && p[1] == ':' && gb_file_drive_is_hd1(p[0])) {
 		gb_file_map_volume1(win_root, drive_c, p + 2, may_create, want_write, out, out_sz);
 	} else {
@@ -3589,9 +3586,10 @@ static void gb_file_name_of_disk(const struct gb_file *f, char *part, size_t cap
 /* The drive of an NT path: "\\??\\Z:\\..." is on the Linux file system, all else on C:. */
 static char gb_file_drive_letter(const char *nt_path)
 {
-	const char *colon = strnchr(nt_path, sizeof("\\DosDevices\\C:"), ':');
+	const char *rest;
+	const struct gb_volume *volume = gb_volume_of_path(nt_path, &rest);
 
-	return colon && colon > nt_path && toupper(colon[-1]) == 'Z' ? 'Z' : 'C';
+	return volume ? volume->letter : 'C';
 }
 
 /* FILE_OBJECT.FileName, and what FileNameInformation returns: the name on its volume. */
@@ -8497,259 +8495,6 @@ static void gb_file_fill_partition_info_ex(struct gb_file *f,
 		pinfo->name[i] = (u16)(unsigned char)part_name[i];
 }
 
-static bool gb_mountmgr_read_utf16_ascii(const u8 *src, u32 byte_len, char *out, size_t cap)
-{
-	size_t nchars = byte_len / sizeof(WCHAR), i, pos = 0;
-
-	if (!out || cap == 0 || (byte_len % sizeof(WCHAR)) != 0)
-		return false;
-	for (i = 0; i < nchars && pos + 1 < cap; i++) {
-		u16 wc = *(const u16 *)(src + i * sizeof(WCHAR));
-
-		if (wc == 0)
-			break;
-		out[pos++] = (wc < 0x80U) ? (char)wc : '?';
-	}
-	out[pos] = '\0';
-	return true;
-}
-
-static NTSTATUS gb_file_mountmgr_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len,
-				       u64 out_ptr, u32 out_len, u64 *out_info)
-{
-	/* Deterministic Volume GUID matching Disk 0 Partition 1 PartitionId */
-	static const char vol1_dev[] = "\\Device\\HarddiskVolume1";
-	static const char vol1_dos[] = "\\DosDevices\\C:";
-	static const char vol1_guid[] = "\\??\\Volume{4742564f-0000-4000-8000-000000000001}";
-	static const u8 vol1_uid[16] = {
-		0x47, 0x42, 0x56, 0x4f, 0x00, 0x00, 0x00, 0x40,
-		0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
-	};
-
-	switch (ioctl_code) {
-	case GB_IOCTL_MOUNTMGR_QUERY_POINTS: {
-		bool want_dos = true, want_guid = true;
-		bool has_filter = false;
-		u32 count = 0, total_size, hdr_sz, off;
-		u32 dev_bytes = (u32)((sizeof(vol1_dev) - 1) * sizeof(WCHAR));
-		u32 dos_bytes = (u32)((sizeof(vol1_dos) - 1) * sizeof(WCHAR));
-		u32 guid_bytes = (u32)((sizeof(vol1_guid) - 1) * sizeof(WCHAR));
-		u32 uid_off, dev_off;
-		u8 *kout;
-		size_t i;
-
-		if (in_ptr && in_len >= 24U) {
-			u32 sym_off, uid_in_off, dev_in_off;
-			u16 sym_len, uid_in_len, dev_in_len;
-			u8 *kin;
-			u32 clamp_in = min_t(u32, in_len, 4096U);
-
-			kin = kmalloc(clamp_in, GFP_KERNEL);
-			if (!kin)
-				return STATUS_INSUFFICIENT_RESOURCES;
-			if (copy_from_user(kin, u64_to_user_ptr(in_ptr), clamp_in)) {
-				kfree(kin);
-				return STATUS_ACCESS_VIOLATION;
-			}
-			sym_off = *(const u32 *)(kin + 0x00);
-			sym_len = *(const u16 *)(kin + 0x04);
-			uid_in_off = *(const u32 *)(kin + 0x08);
-			uid_in_len = *(const u16 *)(kin + 0x0C);
-			dev_in_off = *(const u32 *)(kin + 0x10);
-			dev_in_len = *(const u16 *)(kin + 0x14);
-
-			if (sym_len > 0) {
-				char sym_a[128];
-
-				has_filter = true;
-				if ((u64)sym_off + sym_len > clamp_in ||
-				    !gb_mountmgr_read_utf16_ascii(kin + sym_off, sym_len,
-								  sym_a, sizeof(sym_a))) {
-					kfree(kin);
-					return STATUS_INVALID_PARAMETER;
-				}
-				want_dos = (strcasecmp(sym_a, vol1_dos) == 0 ||
-					    strcasecmp(sym_a, "\\??\\C:") == 0 ||
-					    strcasecmp(sym_a, "\\Global??\\C:") == 0);
-				want_guid = (strcasecmp(sym_a, vol1_guid) == 0 ||
-					     strcasecmp(sym_a, "\\DosDevices\\Volume{4742564f-0000-4000-8000-000000000001}") == 0);
-			}
-			if (uid_in_len > 0) {
-				has_filter = true;
-				if ((u64)uid_in_off + uid_in_len > clamp_in) {
-					kfree(kin);
-					return STATUS_INVALID_PARAMETER;
-				}
-				if (uid_in_len != sizeof(vol1_uid) ||
-				    memcmp(kin + uid_in_off, vol1_uid, sizeof(vol1_uid)) != 0) {
-					want_dos = false;
-					want_guid = false;
-				}
-			}
-			if (dev_in_len > 0) {
-				char dev_a[128];
-
-				has_filter = true;
-				if ((u64)dev_in_off + dev_in_len > clamp_in ||
-				    !gb_mountmgr_read_utf16_ascii(kin + dev_in_off, dev_in_len,
-								  dev_a, sizeof(dev_a))) {
-					kfree(kin);
-					return STATUS_INVALID_PARAMETER;
-				}
-				if (strcasecmp(dev_a, vol1_dev) != 0) {
-					want_dos = false;
-					want_guid = false;
-				}
-			}
-			kfree(kin);
-		}
-
-		if (want_dos)
-			count++;
-		if (want_guid)
-			count++;
-		if (count == 0 && has_filter)
-			return STATUS_OBJECT_NAME_NOT_FOUND;
-
-		hdr_sz = 8U + count * 24U;
-		total_size = hdr_sz + (u32)sizeof(vol1_uid) + dev_bytes +
-			     (want_dos ? dos_bytes : 0U) +
-			     (want_guid ? guid_bytes : 0U);
-
-		if (!out_ptr || out_len < 8U)
-			return STATUS_BUFFER_TOO_SMALL;
-		if (out_len < total_size) {
-			u32 hdr[2] = { total_size, count };
-
-			if (copy_to_user(u64_to_user_ptr(out_ptr), hdr, sizeof(hdr)))
-				return STATUS_ACCESS_VIOLATION;
-			*out_info = sizeof(hdr);
-			return GB_STATUS_BUFFER_OVERFLOW;
-		}
-
-		kout = kzalloc(total_size, GFP_KERNEL);
-		if (!kout)
-			return STATUS_INSUFFICIENT_RESOURCES;
-		*(u32 *)(kout + 0x00) = total_size;
-		*(u32 *)(kout + 0x04) = count;
-
-		off = hdr_sz;
-		uid_off = off;
-		memcpy(kout + off, vol1_uid, sizeof(vol1_uid));
-		off += (u32)sizeof(vol1_uid);
-
-		dev_off = off;
-		for (i = 0; i < sizeof(vol1_dev) - 1; i++)
-			*(u16 *)(kout + off + i * 2) = (u16)(unsigned char)vol1_dev[i];
-		off += dev_bytes;
-
-		{
-			u32 idx = 0;
-
-			if (want_dos) {
-				u8 *mp = kout + 8U + idx * 24U;
-
-				*(u32 *)(mp + 0x00) = off;
-				*(u16 *)(mp + 0x04) = (u16)dos_bytes;
-				*(u32 *)(mp + 0x08) = uid_off;
-				*(u16 *)(mp + 0x0C) = (u16)sizeof(vol1_uid);
-				*(u32 *)(mp + 0x10) = dev_off;
-				*(u16 *)(mp + 0x14) = (u16)dev_bytes;
-				for (i = 0; i < sizeof(vol1_dos) - 1; i++)
-					*(u16 *)(kout + off + i * 2) =
-						(u16)(unsigned char)vol1_dos[i];
-				off += dos_bytes;
-				idx++;
-			}
-			if (want_guid) {
-				u8 *mp = kout + 8U + idx * 24U;
-
-				*(u32 *)(mp + 0x00) = off;
-				*(u16 *)(mp + 0x04) = (u16)guid_bytes;
-				*(u32 *)(mp + 0x08) = uid_off;
-				*(u16 *)(mp + 0x0C) = (u16)sizeof(vol1_uid);
-				*(u32 *)(mp + 0x10) = dev_off;
-				*(u16 *)(mp + 0x14) = (u16)dev_bytes;
-				for (i = 0; i < sizeof(vol1_guid) - 1; i++)
-					*(u16 *)(kout + off + i * 2) =
-						(u16)(unsigned char)vol1_guid[i];
-				off += guid_bytes;
-			}
-		}
-
-		if (copy_to_user(u64_to_user_ptr(out_ptr), kout, total_size)) {
-			kfree(kout);
-			return STATUS_ACCESS_VIOLATION;
-		}
-		kfree(kout);
-		*out_info = total_size;
-		return STATUS_SUCCESS;
-	}
-	case GB_IOCTL_MOUNTMGR_QUERY_DOS_VOL_PATH:
-	case GB_IOCTL_MOUNTMGR_QUERY_DOS_VOL_PATHS: {
-		/* The drive is "C:", without a backslash; GetFinalPathNameByHandle adds the rest. */
-		static const struct {
-			u32 bytes;
-			WCHAR paths[4];
-		} reply = { sizeof(reply.paths), { 'C', ':' } };
-		u16 name_len = 0;
-		u8 *kin;
-		char name_a[160];
-		size_t slen;
-
-		if (!in_ptr || in_len < 2U)
-			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(&name_len, u64_to_user_ptr(in_ptr), sizeof(name_len)))
-			return STATUS_ACCESS_VIOLATION;
-		if (name_len == 0 || (u32)name_len + 2U > in_len || name_len > 1024U)
-			return STATUS_INVALID_PARAMETER;
-
-		kin = kmalloc(name_len, GFP_KERNEL);
-		if (!kin)
-			return STATUS_INSUFFICIENT_RESOURCES;
-		if (copy_from_user(kin, u64_to_user_ptr(in_ptr + 2U), name_len)) {
-			kfree(kin);
-			return STATUS_ACCESS_VIOLATION;
-		}
-		if (!gb_mountmgr_read_utf16_ascii(kin, name_len, name_a, sizeof(name_a))) {
-			kfree(kin);
-			return STATUS_INVALID_PARAMETER;
-		}
-		kfree(kin);
-
-		slen = strlen(name_a);
-		while (slen > 1 && name_a[slen - 1] == '\\')
-			name_a[--slen] = '\0';
-
-		if (strcasecmp(name_a, vol1_dev) != 0 &&
-		    strcasecmp(name_a, vol1_guid) != 0 &&
-		    strcasecmp(name_a, vol1_dos) != 0 &&
-		    strcasecmp(name_a, "\\??\\C:") != 0 &&
-		    strcasecmp(name_a, "\\Global??\\C:") != 0)
-			return STATUS_OBJECT_NAME_NOT_FOUND;
-
-		if (!out_ptr || out_len < 4U)
-			return STATUS_BUFFER_TOO_SMALL;
-		if (out_len < sizeof(reply)) {
-			if (copy_to_user(u64_to_user_ptr(out_ptr), &reply.bytes, sizeof(reply.bytes)))
-				return STATUS_ACCESS_VIOLATION;
-			*out_info = sizeof(reply.bytes);
-			return GB_STATUS_BUFFER_OVERFLOW;
-		}
-
-		if (copy_to_user(u64_to_user_ptr(out_ptr), &reply, sizeof(reply)))
-			return STATUS_ACCESS_VIOLATION;
-		*out_info = sizeof(reply);
-		return STATUS_SUCCESS;
-	}
-	default:
-		if (unlikely(gb_trace_session))
-			pr_info_ratelimited("glassbone[file]: unhandled mountmgr ioctl=0x%08x in=%u out=%u\n",
-					    ioctl_code, in_len, out_len);
-		return GB_STATUS_INVALID_DEV_REQ;
-	}
-}
-
 static NTSTATUS gb_file_volume_ioctl(struct gb_file *f, u32 ioctl_code,
 				     u64 in_ptr, u32 in_len,
 				     u64 out_ptr, u32 out_len, u64 *out_info)
@@ -9208,7 +8953,7 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 	} else if (f->dev_kind == GB_FILE_DEV_CMAPI) {
 		st = gb_file_cmapi_ioctl(ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
 	} else if (f->dev_kind == GB_FILE_DEV_MOUNTMGR) {
-		st = gb_file_mountmgr_ioctl(ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
+		st = gb_mountmgr_ioctl(ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
 	} else if (f->dev_kind == GB_FILE_DEV_NSI) {
 		st = gb_nsi_cancels(ioctl_code) ? gb_file_nsi_cancel(f, in_ptr, in_len) :
 		     gb_nsi_ioctl(f, ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
@@ -10739,12 +10484,8 @@ static void gb_file_opened_name(const struct gb_file *f, char *out, size_t cap)
 		strscpy(out, p, cap);
 	} else if (f->is_volume && !f->vol_is_raw_disk) {
 		snprintf(out, cap, "\\Device\\HarddiskVolume%u", f->vol_part_num ? f->vol_part_num : 1U);
-	} else if (strncasecmp(p, "\\??\\C:", 6) == 0) {
-		snprintf(out, cap, "\\Device\\HarddiskVolume1%s", p + 6);
-	} else if (strncasecmp(p, "\\Global??\\C:", 12) == 0) {
-		snprintf(out, cap, "\\Device\\HarddiskVolume1%s", p + 12);
-	} else if (strncasecmp(p, "\\DosDevices\\C:", 14) == 0) {
-		snprintf(out, cap, "\\Device\\HarddiskVolume1%s", p + 14);
+	} else if (gb_volume_device_path(p, out, cap)) {
+		return;
 	} else if (strncasecmp(p, "\\SystemRoot", 11) == 0) {
 		snprintf(out, cap, "\\Device\\HarddiskVolume1\\Windows%s", p + 11);
 	} else if (f->linux_path && f->linux_path[0]) {

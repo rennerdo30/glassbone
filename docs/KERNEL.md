@@ -632,6 +632,9 @@ the moment of the question. The layouts and the refusals are measured on Windows
   is refused.
 - A handle that does not wait has to say where it reads and writes, except for a pipe. One that may only append does
   that whatever it says (`samples/file_positions`).
+- There are two volumes (`nt_volume.c`): C: is `\Device\HarddiskVolume1`, and Z:, the Linux file system, is
+  `\Device\HarddiskVolume2`. Programs translate between letter, device and GUID through the mount manager
+  (`nt_mountmgr.c`), for example the service that asks for administrator rights.
 - Another name (`nt_rename.c`, `gb_file_rename_buf`, `samples/file_rename`) is a rename in Linux, so the file stays the
   same one, and all who have it open get the new name.
   - A folder keeps its name while anything in it is open, whatever that handle shares.

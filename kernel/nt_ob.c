@@ -3024,9 +3024,12 @@ int gb_ob_init(void)
 	    gb_ob_make_link(L"\\SystemRoot", L"\\Device\\HarddiskVolume1\\Windows") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\C:", L"\\Device\\HarddiskVolume1") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\X:", L"\\Device\\HarddiskVolume1") ||
+	    gb_ob_make_link(L"\\GLOBAL??\\Z:", L"\\Device\\HarddiskVolume2") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\MountPointManager", L"\\Device\\MountPointManager") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\Volume{4742564f-0000-4000-8000-000000000001}",
 			    L"\\Device\\HarddiskVolume1") ||
+	    gb_ob_make_link(L"\\GLOBAL??\\Volume{4742564f-0000-4000-8000-000000000002}",
+			    L"\\Device\\HarddiskVolume2") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\Nsi", L"\\Device\\Nsi") ||
 	    gb_ob_make_link(L"\\BaseNamedObjects\\Global", L"\\BaseNamedObjects") ||
 	    gb_ob_make_link(L"\\BaseNamedObjects\\Local", L"\\BaseNamedObjects") ||

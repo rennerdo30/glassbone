@@ -4,7 +4,10 @@
  * letter and tell a network drive from a disk by the device's type. Files themselves are served by
  * nt_file.c; nothing is ever sent to these devices.
  */
+#include <linux/ctype.h>
+#include <linux/kernel.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include "driver_host.h"
 #include "nt_exports.h"
 #include "nt_volume.h"
@@ -13,10 +16,17 @@
 #define DEVICE_TYPE_DISK      0x07U /* FILE_DEVICE_DISK */
 #define DEVICE_INITIALIZING   0x80U
 
+const struct gb_volume gb_volumes[GB_VOLUMES] = {
+	{ 'C', 1, "4742564f-0000-4000-8000-000000000001",
+	  { 0x47, 0x42, 0x56, 0x4f, 0, 0, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1 } },
+	{ 'Z', 2, "4742564f-0000-4000-8000-000000000002",
+	  { 0x47, 0x42, 0x56, 0x4f, 0, 0, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 2 } },
+};
+
 static struct {
 	const char letter;
 	PDEVICE_OBJECT device;
-} volumes[] = { { 'C' }, { 'Z' } /* the Linux file system */ };
+} volumes[] = { { 'C' }, { 'Z' } };
 
 static PDRIVER_OBJECT volume_driver;
 
@@ -26,6 +36,75 @@ static NTSTATUS NTAPI volume_refuse(PDEVICE_OBJECT device, PIRP irp)
 	irp->IoStatus.Information = 0;
 	gb_nt_complete_irp(irp);
 	return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static bool ends_name(char c)
+{
+	return !c || c == '\\' || c == '/';
+}
+
+const struct gb_volume *gb_volume_of_path(const char *path, const char **rest)
+{
+	static const char * const dos[] = { "\\??\\", "\\\\?\\", "\\Global??\\", "\\DosDevices\\" };
+	static const char volume[] = "Volume{";
+	const size_t device_len = sizeof(GB_VOLUME_PREFIX) - 1, volume_len = sizeof(volume) - 1;
+	const char *p = path;
+	int i;
+
+	if (!strncasecmp(p, GB_VOLUME_PREFIX, device_len)) {
+		u32 number = 0;
+
+		for (p += device_len; isdigit(*p) && number < U16_MAX; p++)
+			number = number * 10 + *p - '0';
+		for (i = 0; i < GB_VOLUMES; i++) {
+			if (gb_volumes[i].number == number && ends_name(*p)) {
+				*rest = p;
+				return &gb_volumes[i];
+			}
+		}
+		return NULL;
+	}
+	for (i = 0; i < ARRAY_SIZE(dos); i++) {
+		if (!strncasecmp(p, dos[i], strlen(dos[i]))) {
+			p += strlen(dos[i]);
+			break;
+		}
+	}
+	for (i = 0; i < GB_VOLUMES; i++) {
+		const size_t guid_len = strlen(gb_volumes[i].guid);
+
+		if (toupper(p[0]) == gb_volumes[i].letter && p[1] == ':' && ends_name(p[2])) {
+			*rest = p + 2;
+			return &gb_volumes[i];
+		}
+		if (p != path && !strncasecmp(p, volume, volume_len) &&
+		    !strncasecmp(p + volume_len, gb_volumes[i].guid, guid_len) && p[volume_len + guid_len] == '}' &&
+		    ends_name(p[volume_len + guid_len + 1])) {
+			*rest = p + volume_len + guid_len + 1;
+			return &gb_volumes[i];
+		}
+	}
+	return NULL;
+}
+
+bool gb_volume_device_path(const char *path, char *out, size_t cap)
+{
+	const char *rest;
+	const struct gb_volume *volume = gb_volume_of_path(path, &rest);
+
+	if (volume)
+		snprintf(out, cap, GB_VOLUME_PREFIX "%u%s", volume->number, rest);
+	return volume;
+}
+
+bool gb_volume_dos_path(const char *path, char *out, size_t cap)
+{
+	const char *rest;
+	const struct gb_volume *volume = gb_volume_of_path(path, &rest);
+
+	if (volume)
+		snprintf(out, cap, "%c:%s", volume->letter, rest);
+	return volume;
 }
 
 PDEVICE_OBJECT gb_volume_device(char letter)

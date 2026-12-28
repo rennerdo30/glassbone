@@ -43,6 +43,7 @@
 #include "nt_thread.h"
 #include "nt_system_info.h"
 #include "nt_exports.h"
+#include "nt_volume.h"
 
 #define GB_CURRENT_PROCESS_HANDLE ((HANDLE)(uintptr_t)(~(u64)0))
 #define GB_CURRENT_THREAD_HANDLE  ((HANDLE)(uintptr_t)(~(u64)1))
@@ -1204,23 +1205,19 @@ NTSTATUS gb_svc_NtTerminateThread(u64 *a)
 
 #define GB_PS_PATH_CHARS 1024
 
-/* The program file as UTF-16, as a path of the volume or of drive C:. The caller frees it. */
+/* The program file as UTF-16, as a path of the volume or of its drive. The caller frees it. */
 static WCHAR *gb_ps_image_path(PEPROCESS proc, bool win32_fmt, u32 *chars)
 {
-	static const char dev_prefix[] = "\\Device\\HarddiskVolume1\\";
 	char *raw = kmalloc(GB_PS_PATH_CHARS, GFP_KERNEL), *formatted = kmalloc(GB_PS_PATH_CHARS, GFP_KERNEL);
 	WCHAR *wide = kcalloc(GB_PS_PATH_CHARS + 1, sizeof(WCHAR), GFP_KERNEL);
-	size_t raw_len, i;
+	size_t i;
 	int n = 0;
 
 	if (!raw || !formatted || !wide)
 		goto out;
-	raw_len = gb_ps_copy_process_image_path(proc, raw, GB_PS_PATH_CHARS);
-	if (win32_fmt && !strncasecmp(raw, dev_prefix, sizeof(dev_prefix) - 1))
-		snprintf(formatted, GB_PS_PATH_CHARS, "C:\\%s", raw + (sizeof(dev_prefix) - 1));
-	else if (!win32_fmt && raw_len >= 3 && isalpha(raw[0]) && raw[1] == ':' && (raw[2] == '\\' || raw[2] == '/'))
-		snprintf(formatted, GB_PS_PATH_CHARS, "%s%s", dev_prefix, raw + 3);
-	else
+	(void)gb_ps_copy_process_image_path(proc, raw, GB_PS_PATH_CHARS);
+	if (!(win32_fmt ? gb_volume_dos_path(raw, formatted, GB_PS_PATH_CHARS) :
+			  gb_volume_device_path(raw, formatted, GB_PS_PATH_CHARS)))
 		strscpy(formatted, raw, GB_PS_PATH_CHARS);
 	for (i = 0; formatted[i]; i++)
 		if (formatted[i] == '/')

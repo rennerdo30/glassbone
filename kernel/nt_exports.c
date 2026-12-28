@@ -5484,12 +5484,14 @@ static int NTAPI nt_wcsicmp(const WCHAR *s1, const WCHAR *s2)
 static void gb_nt_path_to_linux(const char *nt_path, char *out, size_t out_sz)
 {
 	const char *p = nt_path;
-	const char *prefix = "";
+	const char *prefix = "", *rest;
+	const struct gb_volume *volume;
 	size_t i = 0;
 
 	if (!nt_path || !out || out_sz == 0)
 		return;
 	out[0] = '\0';
+	volume = gb_volume_of_path(p, &rest);
 
 	if (strncasecmp(p, "\\??\\", 4) == 0 || strncasecmp(p, "\\\\?\\", 4) == 0)
 		p += 4;
@@ -5498,7 +5500,11 @@ static void gb_nt_path_to_linux(const char *nt_path, char *out, size_t out_sz)
 	else if (strncasecmp(p, "\\Global??\\", 10) == 0)
 		p += 10;
 
-	if (strncasecmp(p, "\\SystemRoot\\", 12) == 0) {
+	if (volume && volume->letter == 'Z') {
+		p = rest;
+		if (!*p)
+			prefix = "/";
+	} else if (strncasecmp(p, "\\SystemRoot\\", 12) == 0) {
 		const char *cm_root = gb_cm_get_system_root();
 
 		p += 12;
@@ -5567,10 +5573,6 @@ static void gb_nt_path_to_linux(const char *nt_path, char *out, size_t out_sz)
 				 gb_drive_c_dir ? gb_drive_c_dir : "/home/tom/.local/state/glassbone/drive_c");
 			i = strlen(out);
 		}
-	} else if ((p[0] == 'Z' || p[0] == 'z') && p[1] == ':') {
-		p += 2;
-		if (*p != '\\' && *p != '/')
-			prefix = "/";
 	}
 
 	if (prefix[0] && i + 1 < out_sz)
@@ -6185,8 +6187,7 @@ static NTSTATUS gb_vm_process_basic(PEPROCESS proc, PVOID dst, ULONG capacity, P
 static NTSTATUS gb_vm_process_filename(PEPROCESS proc, bool win32, PVOID dst, ULONG capacity,
 					PULONG ret_len)
 {
-	static const char device[] = "\\Device\\HarddiskVolume1\\";
-	char path[GLASSBONE_MAX_WIN_PATH + sizeof(device)];
+	char raw[GLASSBONE_MAX_WIN_PATH], path[GLASSBONE_MAX_WIN_PATH + sizeof(GB_VOLUME_PREFIX "1")];
 	struct {
 		UNICODE_STRING name;
 		WCHAR text[ARRAY_SIZE(path)];
@@ -6197,18 +6198,13 @@ static NTSTATUS gb_vm_process_filename(PEPROCESS proc, bool win32, PVOID dst, UL
 	/* The cached name fallback can be a Linux comm. A basename alone
 	 * cannot establish a path or identify a mapped Windows executable.
 	 */
-	if (!gb_ps_copy_process_image_path(proc, path, GLASSBONE_MAX_WIN_PATH))
+	if (!gb_ps_copy_process_image_path(proc, raw, sizeof(raw)))
 		return STATUS_FILE_INVALID;
-	strreplace(path, '/', '\\');
-	if (path[0] != '\\' && !(path[0] && path[1] == ':' && path[2] == '\\'))
+	strreplace(raw, '/', '\\');
+	if (raw[0] != '\\' && !(raw[0] && raw[1] == ':' && raw[2] == '\\'))
 		return STATUS_FILE_INVALID;
-	if (win32 && !strncasecmp(path, device, sizeof(device) - 1)) {
-		memmove(path + 3, path + sizeof(device) - 1, strlen(path + sizeof(device) - 1) + 1);
-		memcpy(path, "C:\\", 3);
-	} else if (!win32 && !strncasecmp(path, "C:\\", 3)) {
-		memmove(path + sizeof(device) - 1, path + 3, strlen(path + 3) + 1);
-		memcpy(path, device, sizeof(device) - 1);
-	}
+	if (!(win32 ? gb_volume_dos_path(raw, path, sizeof(path)) : gb_volume_device_path(raw, path, sizeof(path))))
+		strscpy(path, raw, sizeof(path));
 	out = kzalloc(sizeof(*out), GFP_KERNEL);
 	if (!out)
 		return STATUS_INSUFFICIENT_RESOURCES;
@@ -13953,8 +13949,9 @@ static const void *NTAPI nt_IoGetFileObjectGenericMapping(void)
 
 static NTSTATUS NTAPI nt_IoQueryFileDosDeviceName(PVOID file_obj, PUNICODE_STRING *out_name)
 {
-	static const char volume[] = "\\Device\\HarddiskVolume1";
 	static const char dos[] = "\\??\\";
+	const struct gb_volume *volume;
+	char drive[] = "C:";
 	PUNICODE_STRING ustr;
 	const char *path;
 	size_t cap;
@@ -13971,15 +13968,16 @@ static NTSTATUS NTAPI nt_IoQueryFileDosDeviceName(PVOID file_obj, PUNICODE_STRIN
 		return STATUS_OBJECT_NAME_NOT_FOUND;
 	}
 	path = name;
-	if (!strncasecmp(path, volume, sizeof(volume) - 1))
-		path += sizeof(volume) - 1;
+	volume = gb_volume_of_path(name, &path);
+	if (volume)
+		drive[0] = volume->letter;
 	else if (!strncmp(path, dos, sizeof(dos) - 1))
 		path += sizeof(dos) - 1;
-	cap = strlen(path) + sizeof("C:");
+	cap = strlen(path) + sizeof(drive);
 	ustr = gb_pool_alloc_common(sizeof(*ustr) + cap * sizeof(WCHAR), 0x6E446F49U, true);
 	if (ustr) {
 		ustr->Buffer = (WCHAR *)(ustr + 1);
-		n = path == name || *path != '\\' ? 0 : gb_ascii_to_utf16("C:", ustr->Buffer, cap);
+		n = path == name || *path != '\\' ? 0 : gb_ascii_to_utf16(drive, ustr->Buffer, cap);
 		n += gb_name_to_wide(path, strlen(path), ustr->Buffer + n, cap - n);
 		ustr->Length = (USHORT)(n * sizeof(WCHAR));
 		ustr->MaximumLength = (USHORT)(cap * sizeof(WCHAR));
@@ -14266,11 +14264,10 @@ static void NTAPI nt_PsDereferencePrimaryToken(PVOID token)
 
 static NTSTATUS NTAPI nt_PsQueryFullProcessImageName(PEPROCESS proc, PUNICODE_STRING *out_name)
 {
-	static const char dev_pfx[] = "\\Device\\HarddiskVolume1\\";
 	PUNICODE_STRING ustr;
 	WCHAR *buf;
-	char *path_a;
-	size_t path_cap = GLASSBONE_MAX_WIN_PATH + sizeof(dev_pfx);
+	char *path_a, *raw;
+	const size_t path_cap = GLASSBONE_MAX_WIN_PATH + sizeof(GB_VOLUME_PREFIX "1");
 	int n;
 
 	if (!out_name)
@@ -14279,16 +14276,14 @@ static NTSTATUS NTAPI nt_PsQueryFullProcessImageName(PEPROCESS proc, PUNICODE_ST
 		proc = gb_ps_current_process();
 	if (!proc)
 		return STATUS_INVALID_PARAMETER;
-	path_a = kzalloc(path_cap, GFP_KERNEL);
+	path_a = kzalloc(path_cap + GLASSBONE_MAX_WIN_PATH, GFP_KERNEL);
 	if (!path_a)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	if (gb_ps_copy_process_image_path(proc, path_a, GLASSBONE_MAX_WIN_PATH)) {
-		strreplace(path_a, '/', '\\');
-		if (!strncasecmp(path_a, "C:\\", 3)) {
-			memmove(path_a + sizeof(dev_pfx) - 1, path_a + 3,
-				strlen(path_a + 3) + 1);
-			memcpy(path_a, dev_pfx, sizeof(dev_pfx) - 1);
-		}
+	raw = path_a + path_cap;
+	if (gb_ps_copy_process_image_path(proc, raw, GLASSBONE_MAX_WIN_PATH)) {
+		strreplace(raw, '/', '\\');
+		if (!gb_volume_device_path(raw, path_a, path_cap))
+			strscpy(path_a, raw, path_cap);
 	} else {
 		snprintf(path_a, path_cap, "\\Device\\HarddiskVolume1\\Windows\\System32\\%s",
 			 nt_PsGetProcessImageFileName(proc));

@@ -1477,8 +1477,18 @@ pub fn dbgprint_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("GLASSBONE_DBGPRINT").is_some())
 }
 
-/// The one volume device gbexec exposes; C: and Z: (the Linux root) both live on it.
+/// The volume devices: drive C:, and Z:, which is the Linux root (kernel/nt_volume.c).
 const VOLUME_DEVICE: &str = "\\Device\\HarddiskVolume1";
+const LINUX_DEVICE: &str = "\\Device\\HarddiskVolume2";
+
+/// The device of a drive.
+fn drive_device(letter: u8) -> &'static str {
+    if letter.eq_ignore_ascii_case(&b'z') {
+        LINUX_DEVICE
+    } else {
+        VOLUME_DEVICE
+    }
+}
 
 /// Symbolic links of the object manager namespace and their targets. Names that are
 /// not links fail like they do on Windows: device objects with a type mismatch, the
@@ -1500,7 +1510,7 @@ fn symlink_target(name: &str) -> Result<String, i32> {
         .find_map(|p| lower.strip_prefix(p))
         && DRIVE_LINKS.contains(&dev)
     {
-        return Ok(VOLUME_DEVICE.into());
+        return Ok(drive_device(dev.as_bytes()[0]).into());
     }
     if lower.starts_with("\\device\\") {
         return Err(STATUS_OBJECT_TYPE_MISMATCH);
@@ -1777,6 +1787,11 @@ pub fn nt_path_to_linux(root_handle: u64, raw: &str) -> PathBuf {
             Some(idx) => after_pfx[idx + 1..].trim_start_matches(['\\', '/']),
             None => "",
         };
+        if strip_prefix_ignore_ascii_case(s, LINUX_DEVICE)
+            .is_some_and(|after| after.is_empty() || after.starts_with(['\\', '/']))
+        {
+            return resolve_ci_path(Path::new("/"), rest);
+        }
         if let Some(after_win) = strip_prefix_ignore_ascii_case(rest, "Windows")
             && (after_win.is_empty() || matches!(after_win.as_bytes()[0], b'\\' | b'/'))
             && let Some(ref wr) = win_root
@@ -4923,7 +4938,7 @@ pub fn nt_image_path_for_host(host: &str) -> String {
     let win_root = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone());
     let win32 = host_path_to_win32(host, win_root.as_deref(), &drive_c_dir());
     if win32.len() >= 2 && win32.as_bytes()[1] == b':' {
-        format!("{VOLUME_DEVICE}{}", &win32[2..])
+        format!("{}{}", drive_device(win32.as_bytes()[0]), &win32[2..])
     } else {
         format!("{VOLUME_DEVICE}\\{}", win32.trim_start_matches('\\'))
     }
@@ -10021,7 +10036,7 @@ mod nt_core_tests {
             symlink_target("\\DosDevices\\C:"),
             Ok(VOLUME_DEVICE.to_string())
         );
-        assert_eq!(symlink_target("\\??\\Z:"), Ok(VOLUME_DEVICE.to_string()));
+        assert_eq!(symlink_target("\\??\\Z:"), Ok(LINUX_DEVICE.to_string()));
         assert_eq!(
             symlink_target("\\KnownDlls\\KnownDllPath"),
             Ok("C:\\Windows\\System32".to_string())
