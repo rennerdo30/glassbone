@@ -28,6 +28,7 @@ glassbone-y += nt_volume_info.o
 glassbone-y += nt_mountmgr.o
 glassbone-y += nt_links.o
 glassbone-y += nt_devnode.o
+glassbone-y += nt_file_ea.o
 glassbone-y += nt_package.o
 glassbone-y += nt_se_attr.o
 glassbone-y += nt_cmnotify.o

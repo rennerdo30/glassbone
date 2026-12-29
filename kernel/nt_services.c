@@ -14,6 +14,7 @@
 #include "nt_services.h"
 #include "nt_cm.h"
 #include "nt_file.h"
+#include "nt_file_ea.h"
 #include "nt_ke.h"
 #include "nt_pause.h"
 #include "nt_ps.h"
@@ -271,6 +272,8 @@ static const struct gb_service gb_services[] = {
 	{ "NtQueryAttributesFile",      gb_svc_NtQueryAttributesFile },
 	{ "NtQueryFullAttributesFile",  gb_svc_NtQueryFullAttributesFile },
 	{ "NtDeleteFile",               gb_svc_NtDeleteFile },
+	{ "NtQueryEaFile",              gb_svc_NtQueryEaFile },
+	{ "NtSetEaFile",                gb_svc_NtSetEaFile },
 	{ "NtDeviceIoControlFile",      gb_svc_NtDeviceIoControlFile, .file_io = true },
 	{ "NtFsControlFile",            gb_svc_NtFsControlFile, .file_io = true },
 	{ "NtLockFile",                 gb_svc_NtLockFile, .file_io = true },

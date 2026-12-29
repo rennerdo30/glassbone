@@ -43,6 +43,7 @@
 #include "nt_devfile.h"
 #include "nt_file.h"
 #include "nt_file_attrs.h"
+#include "nt_file_ea.h"
 #include "nt_image.h"
 #include "nt_links.h"
 #include "nt_folder_watch.h"
@@ -133,12 +134,12 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_STATUS_REPARSE_CONFLICT    ((NTSTATUS)0xC00002B2L)
 #define GB_STATUS_DIRECTORY_NOT_EMPTY ((NTSTATUS)0xC0000101L)
 #define GB_STATUS_WRITE_PROTECTED     ((NTSTATUS)0xC00000A2L)
+#define GB_STATUS_INVALID_EA_NAME     ((NTSTATUS)0x80000013L)
 #define GB_STATUS_NO_SUCH_RESERVE     ((NTSTATUS)0xC00004AEL)
 #define GB_STATUS_NOT_SAME_DEVICE     ((NTSTATUS)0xC00000D4L)
 #define GB_STATUS_USER_MAPPED_FILE    ((NTSTATUS)0xC0000243L)
 #define GB_STATUS_TOO_MANY_FILES      ((NTSTATUS)0xC000011FL)
 #define GB_STATUS_DEVICE_ERROR        ((NTSTATUS)0xC0000185L)
-#define GB_STATUS_EA_LIST_INCONSISTENT ((NTSTATUS)0x80000014L)
 
 #define GB_FILE_DEV_NONE              0U
 #define GB_FILE_DEV_CMAPI             1U
@@ -299,6 +300,7 @@ struct gb_file {
 	size_t dir_count;
 	size_t dir_cursor;
 	bool dir_scanned;
+	u32 ea_position;
 };
 
 static DEFINE_SPINLOCK(gb_file_port_lock); /* a file's completion port and its key */
@@ -2733,7 +2735,7 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 		return STATUS_SUCCESS;
 	}
 	case 7: { /* FileEaInformation (4B) */
-		u32 ea = 0;
+		const u32 ea = f->filp ? gb_ea_bytes(&f->filp->f_path) : 0;
 
 		if (len < 4)
 			return STATUS_INFO_LENGTH_MISMATCH;
@@ -3849,44 +3851,38 @@ struct gb_extended_create {
 	u32 ea_length, pad;
 };
 
-#define GB_EA_HEAD_BYTES 8U /* FILE_FULL_EA_INFORMATION up to its name */
-#define GB_EA_MOST_BYTES SZ_64K
+#define GB_FILE_NO_EA_KNOWLEDGE 0x00000200U
 
-/* The list of extended attributes has to be one, whether or not they are of use: name, zero, value, all in one line. */
-static NTSTATUS gb_file_check_ea(u64 user, u32 length)
+/* The call that has made this file fails after all. */
+static void gb_file_take_back(HANDLE h)
 {
-	NTSTATUS st = GB_STATUS_EA_LIST_INCONSISTENT;
-	u32 at = 0, next, bytes;
-	u16 value;
-	u8 *list;
+	PVOID object;
 
-	if (!user || !length)
-		return STATUS_SUCCESS;
-	if (user % sizeof(u32))
-		return STATUS_DATATYPE_MISALIGNMENT;
-	if (length > GB_EA_MOST_BYTES)
-		return GB_STATUS_EA_LIST_INCONSISTENT;
-	list = vmemdup_user(u64_to_user_ptr(user), length);
-	if (IS_ERR(list))
-		return PTR_ERR(list) == -ENOMEM ? STATUS_NO_MEMORY : STATUS_ACCESS_VIOLATION;
-	do {
-		const u8 *entry = list + at;
-		const u32 left = length - at;
+	if (!NT_SUCCESS(gb_ob_reference_by_handle(h, gb_io_file_object_type, &object, NULL)))
+		return;
+	((struct gb_file *)object)->delete_on_close = true;
+	gb_ob_dereference(object);
+}
 
-		if (left < GB_EA_HEAD_BYTES)
-			break;
-		memcpy(&next, entry, sizeof(next));
-		memcpy(&value, entry + 6, sizeof(value));
-		bytes = GB_EA_HEAD_BYTES + entry[5] + 1 + value;
-		if (bytes > left || entry[GB_EA_HEAD_BYTES + entry[5]])
-			break;
-		if (!next)
-			st = STATUS_SUCCESS;
-		else if (next != round_up(bytes, sizeof(u32)) || next > left)
-			break;
-		at += next;
-	} while (next);
-	kvfree(list);
+/* The attributes that came with a call, for the file that it has made, emptied or only opened */
+static NTSTATUS gb_file_opened_with_ea(HANDLE h, const struct gb_ea_list *ea, u32 options, u64 info)
+{
+	struct gb_file *f;
+	PVOID object;
+	NTSTATUS st = gb_ob_reference_by_handle(h, gb_io_file_object_type, &object, NULL);
+
+	if (!NT_SUCCESS(st))
+		return st;
+	f = object;
+	if (f->filp && gb_file_on_volume(f)) {
+		if (info == GB_FILE_OPENED) {
+			if (options & GB_FILE_NO_EA_KNOWLEDGE && gb_ea_has_needed(&f->filp->f_path))
+				st = STATUS_ACCESS_DENIED;
+		} else {
+			st = ea->bad_names ? GB_STATUS_INVALID_EA_NAME : gb_ea_replace(&f->filp->f_path, ea);
+		}
+	}
+	gb_ob_dereference(object);
 	return st;
 }
 
@@ -3929,6 +3925,7 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 	size_t raw_len = 0;
 	u64 ea = is_create ? a[9] : 0;
 	u32 ea_length = is_create ? (u32)a[10] : 0;
+	struct gb_ea_list list;
 
 	if (ea && create_opts & GB_FILE_EXTENDED_CREATE && ea_length >= sizeof(struct gb_extended_create)) {
 		struct gb_extended_create extended;
@@ -3942,20 +3939,30 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 	if (!out_h_ptr || !gb_file_arguments_valid(desired, is_create ? (u32)a[5] : 0, (u32)a[is_create ? 6 : 4], create_disp,
 						    create_opts))
 		return STATUS_INVALID_PARAMETER;
-	st = gb_file_check_ea(ea, ea_length);
-	if (!NT_SUCCESS(st))
-		return st;
 	/* The name would be a number: files are not found by that. */
 	if (create_opts & GB_FILE_OPEN_BY_FILE_ID)
 		return STATUS_NOT_SUPPORTED;
-	st = gb_file_read_oa_user_raw(oa_ptr, &root_h, &nt_name, &oa_attrs, &raw_bytes, &raw_len);
-	if (!NT_SUCCESS(st))
+	st = gb_ea_from_user(ea, ea_length, &list);
+	if (NT_SUCCESS(st) && list.bad_names && create_disp != GB_FILE_OPEN && create_disp != GB_FILE_OPEN_IF) {
+		gb_ea_free(&list);
+		st = GB_STATUS_INVALID_EA_NAME;
+	}
+	if (!NT_SUCCESS(st)) {
+		if (st == GB_STATUS_EA_LIST_INCONSISTENT || st == GB_STATUS_INVALID_EA_NAME)
+			gb_file_write_iosb_user(iosb_ptr, st, 0);
 		return st;
+	}
+	st = gb_file_read_oa_user_raw(oa_ptr, &root_h, &nt_name, &oa_attrs, &raw_bytes, &raw_len);
+	if (!NT_SUCCESS(st)) {
+		gb_ea_free(&list);
+		return st;
+	}
 
 	st = gb_pipe_file_open(root_h, nt_name, oa_attrs, oa_ptr, desired, create_opts, &h);
 	if (st != STATUS_NOT_IMPLEMENTED) {
 		kfree(raw_bytes);
 		kfree(nt_name);
+		gb_ea_free(&list);
 		if (!NT_SUCCESS(st))
 			return st; /* the status block stays as it is */
 		device = true;
@@ -3974,6 +3981,15 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 			     gb_devquery_is_path(nt_name) ||
 			     gb_swdevice_is_path(nt_name));
 	kfree(nt_name);
+	if (NT_SUCCESS(st) && !device) {
+		st = gb_file_opened_with_ea(h, &list, create_opts, info);
+		if (!NT_SUCCESS(st)) {
+			if (info == GB_FILE_CREATED)
+				gb_file_take_back(h);
+			gb_ob_close_handle(h);
+		}
+	}
+	gb_ea_free(&list);
 	if (!NT_SUCCESS(st)) {
 		/* The status block stays as it is, but for whoever is to handle a tag. */
 		if (st == GB_STATUS_REPARSE_NOT_HANDLED)
@@ -3983,6 +3999,7 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 	if (is_create && info == GB_FILE_CREATED) {
 		st = gb_file_set_creator_sd(h, oa_ptr);
 		if (!NT_SUCCESS(st)) {
+			gb_file_take_back(h);
 			gb_ob_close_handle(h);
 			gb_file_write_iosb_user(iosb_ptr, st, 0);
 			return st;
@@ -7579,6 +7596,17 @@ bool gb_file_query_object_name(PVOID object, char *out, size_t cap)
 		return false;
 	strscpy(out, name, cap);
 	return true;
+}
+
+/* Where NtQueryEaFile goes on, for each File object */
+u32 gb_file_ea_position(PVOID object)
+{
+	return READ_ONCE(((struct gb_file *)object)->ea_position);
+}
+
+void gb_file_set_ea_position(PVOID object, u32 position)
+{
+	WRITE_ONCE(((struct gb_file *)object)->ea_position, position);
 }
 
 /* ---- Module init / exit ---- */

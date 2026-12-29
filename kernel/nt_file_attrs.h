@@ -53,6 +53,12 @@ struct gb_reparse_header *gb_reparse_read(const struct path *p, u32 *out_len);
 /* An error of Linux. @len 0: it is no reparse point any more. */
 int gb_reparse_write(const struct path *p, const struct gb_reparse_header *data, u32 len);
 
+/* The list of extended attributes (nt_file_ea.c), for the caller to free with kvfree. NULL: it has none. @bytes 0: takes it away */
+#define GB_FILE_EA_MOST 0x10000U
+u8  *gb_file_ea_read(const struct path *p, u32 *bytes);
+u32  gb_file_ea_size(const struct path *p);
+int  gb_file_ea_write(const struct path *p, const u8 *list, u32 bytes);
+
 /*
  * Nearly all files have the usual attributes and are no reparse points. So the folder knows whether any file in it is different, and
  * most files are never asked. Whatever makes a file different marks its folder first.

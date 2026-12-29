@@ -876,6 +876,8 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
   folder; the request and what it leads to have to agree with that, and a file or folder that is made through a link is
   of its kind. Linux programs see an empty file or folder. Links of the Linux file system are followed by Linux and are
   none to Windows programs.
+  Extended attributes (`NtSetEaFile`, `nt_file_ea.c`) are a list in `user.glassbone.ea`, in the form in which programs see
+  it. Most file systems of Linux keep less than the 64 KB of NTFS. `samples/file_attributes` has all rules, measured.
 - **Drives and names (`nt_lookup.c`).** Drive C: is the folder around the Windows folder that the kernel was started on,
   drive Z: is all of Linux as the program sees it. `gbctl boot` puts C: together with overlayfs of Linux, at
   `/run/glassbone/c`: the installation, which nothing ever changes, on top of it what programs change (`--changes`, by
@@ -1143,11 +1145,18 @@ links the buffers it holds inside of their headers, so a page in use must never 
   answers from kernel providers (expiration date and similar) are not cached values and are
   not found here. The second route, `SystemPolicyInformation`, is an opaque message to the
   policy store of `clipsp.sys`; that driver does not run here, so nothing is found there
-  either and callers use their defaults. Explorer has a thread that ends then and is started again
+  either and callers use their defaults. That has consequences, and they stay: the deployment service asks there
+  whether a package from the Store is intact before each start, takes the answer for a no, and marks the package
+  (`RemediationReason` 6), so apps from the Store do not start. Packages of Windows itself, Settings for example, and
+  those that somebody signed himself are not asked about and run. "About Windows" has no logo, and `Win32_OperatingSystem`
+  no name. Explorer has a thread that ends then and is started again
   at once, 1500 times a second. Such a thread, and no other one, waits a second for the answer.
 - `NtSerializeBoot` (`driver_host.c`) returns at once: ntoskrnl waits until Plug and Play has
   enumerated the system devices, and the driver host has no enumeration in flight once user
   mode runs. Its SeTcbPrivilege check waits for K4.
+- A trust label in a descriptor says how much a process has to be protected to change an object. Windows' deployment
+  service gives one to the folder of a package after it has checked its signature. Only a process with at least that
+  trust can set it (`samples/trust_labels`). Not done: opening a file does not look at it, as at the other rights.
 - Firmware variables (`nt_firmware.c`) are those of the machine, for programs with SeSystemEnvironmentPrivilege. They can
   be read but not changed: they belong to the Linux system. Text for the boot screen goes to the kernel log.
 - `NtGetCachedSigningLevel` and `NtSetCachedSigningLevel` answer as for a volume that keeps no levels (ReFS on Windows

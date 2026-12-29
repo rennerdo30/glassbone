@@ -55,6 +55,9 @@ NTSTATUS gb_file_store_security(PVOID object, const u8 *sd, u32 len);
 
 /* Copies a File object's NT path into `out`; returns false if not a File object or unnamed. */
 bool gb_file_query_object_name(PVOID object, char *out, size_t cap);
+/* Where NtQueryEaFile goes on (nt_file_ea.c) */
+u32 gb_file_ea_position(PVOID object);
+void gb_file_set_ea_position(PVOID object, u32 position);
 /* The status block of a program, also of a 32-bit one */
 bool gb_file_write_iosb_user(u64 iosb_ptr, NTSTATUS status, u64 info);
 /* GB_HANDLE_OP_HOST_FILE */

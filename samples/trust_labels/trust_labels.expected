@@ -1,0 +1,30 @@
+a file: 00000000
+  part 80: 00000000 20 bytes, control 8000 
+  part 10: 00000000 20 bytes, control 8000 
+  part 20: 00000000 20 bytes, control 8000 
+  part 90: 00000000 20 bytes, control 8000 
+the trust of Windows as part 80: c0000022
+no trust as part 80: c0000022
+an empty list as part 80: c0000022
+a low label as part 80: c0000022
+the trust of Windows as part 10: 00000000
+  part 80: 00000000 20 bytes, control 8010 
+  part 10: 00000000 20 bytes, control 8010 
+  part 20: 00000000 20 bytes, control 8010 
+  part 90: 00000000 20 bytes, control 8010 
+a low label as part 10: 00000000
+  part 80: 00000000 28 bytes, control 8010 0200080000000000
+  part 10: 00000000 48 bytes, control 8010 02001c00010000001100140001000000010100000000001000100000
+  part 20: 00000000 28 bytes, control 8010 0200080000000000
+  part 90: 00000000 48 bytes, control 8010 02001c00010000001100140001000000010100000000001000100000
+an empty list as part 10: 00000000
+  part 80: 00000000 20 bytes, control 8010 
+  part 10: 00000000 20 bytes, control 8010 
+  part 20: 00000000 20 bytes, control 8010 
+  part 90: 00000000 20 bytes, control 8010 
+a file that is made with the trust of Windows: c0000022
+a file that is made with a low label: 00000000
+  part 80: 00000000 28 bytes, control 8810 0200080000000000
+  part 10: 00000000 48 bytes, control 8810 02001c00010000001100140001000000010100000000001000100000
+  part 20: 00000000 28 bytes, control 8810 0200080000000000
+  part 90: 00000000 48 bytes, control 8810 02001c00010000001100140001000000010100000000001000100000

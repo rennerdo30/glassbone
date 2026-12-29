@@ -84,6 +84,9 @@
 #define GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE 11U
 #define GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE  12U
 #define GB_SYSTEM_MANDATORY_LABEL_ACE_TYPE         0x11U
+#define GB_SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE      0x12U
+#define GB_SYSTEM_SCOPED_POLICY_ID_ACE_TYPE        0x13U
+#define GB_SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE     0x14U
 #define GB_ACE_FLAG_CI                             0x02U
 #define GB_OBJECT_INHERIT_ACE                      0x01U
 #define GB_CONTAINER_INHERIT_ACE                   0x02U
@@ -91,6 +94,7 @@
 #define GB_INHERIT_ONLY_ACE                        0x08U
 #define GB_INHERITED_ACE                           0x10U
 #define GB_SE_ACE_SID                              8U /* where the SID of a simple entry is */
+#define GB_SE_TRUST_SID_BYTES                      16U
 #define GB_ACE_FLAG_OICIIO                         0x0BU
 #define GB_SYSTEM_MANDATORY_LABEL_NO_WRITE_UP      0x00000001U
 
@@ -113,6 +117,11 @@
 #define GB_DACL_SECURITY_INFORMATION             0x00000004U
 #define GB_SACL_SECURITY_INFORMATION             0x00000008U
 #define GB_LABEL_SECURITY_INFORMATION            0x00000010U
+#define GB_ATTRIBUTE_SECURITY_INFORMATION        0x00000020U
+#define GB_SCOPE_SECURITY_INFORMATION            0x00000040U
+#define GB_TRUST_LABEL_SECURITY_INFORMATION      0x00000080U
+/* The parts of a descriptor that are entries of its system access list */
+#define GB_SACL_PARTS                            0x000000F8U
 #define GB_LABEL_NO_WRITE_UP                     1U
 #define GB_LABEL_NO_READ_UP                      2U
 #define GB_SYSTEM_LEVEL                          0x4000U
@@ -7643,8 +7652,70 @@ static bool gb_se_parse_rel_sd(const u8 *sd, u32 sd_len, struct gb_se_rel_sd_vie
 	return true;
 }
 
+/* Which SECURITY_INFORMATION an entry of a system access list belongs to */
+static u32 gb_se_sacl_part(u8 ace_type)
+{
+	switch (ace_type) {
+	case GB_SYSTEM_MANDATORY_LABEL_ACE_TYPE:
+		return GB_LABEL_SECURITY_INFORMATION;
+	case GB_SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE:
+		return GB_ATTRIBUTE_SECURITY_INFORMATION;
+	case GB_SYSTEM_SCOPED_POLICY_ID_ACE_TYPE:
+		return GB_SCOPE_SECURITY_INFORMATION;
+	case GB_SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE:
+		return GB_TRUST_LABEL_SECURITY_INFORMATION;
+	default:
+		return GB_SACL_SECURITY_INFORMATION;
+	}
+}
+
+static bool gb_se_trust_dominates(const struct gb_se_sid *own, const struct gb_se_sid *other)
+{
+	/* S-1-19-<type>-<level> */
+	const u32 *mine = (const u32 *)(own->bytes + 8), *theirs = (const u32 *)(other->bytes + 8);
+
+	return own->len == GB_SE_TRUST_SID_BYTES && other->len == GB_SE_TRUST_SID_BYTES && mine[0] >= theirs[0] && mine[1] >= theirs[1];
+}
+
+/*
+ * A trust label says how much a process has to be protected to change an object. Windows' deployment service gives one to the folder of
+ * each package whose signature it has checked, and an app without it does not start. So only a process that has at least this trust
+ * itself can give it. @label_only: it is all that is to be set; then a process without any trust cannot do it, not even take it away.
+ */
+static bool gb_se_may_give_trust(const u8 *sacl, u32 len, bool label_only)
+{
+	const ACL *acl = (const ACL *)sacl;
+	struct gb_se_sid own = { }, wanted;
+	struct gb_se_token *tok;
+	u32 at = sizeof(ACL), i;
+
+	if (gb_caller_is_kernel())
+		return true;
+	tok = gb_se_reference_primary_token(gb_ps_current_process());
+	if (tok) {
+		down_read(&tok->lock);
+		own = tok->trust_level_sid;
+		up_read(&tok->lock);
+		gb_se_dereference_token(tok);
+	}
+	if (label_only && !own.len)
+		return false;
+	for (i = 0; sacl && len >= sizeof(ACL) && i < acl->AceCount && at + GB_SE_ACE_SID <= len; i++) {
+		const ACE_HEADER *ace = (const ACE_HEADER *)(sacl + at);
+
+		if (ace->AceSize < GB_SE_ACE_SID || ace->AceSize > len - at)
+			return false;
+		if (ace->AceType == GB_SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE &&
+		    (!gb_se_sid_from_buf(sacl + at + GB_SE_ACE_SID, ace->AceSize - GB_SE_ACE_SID, &wanted) ||
+		     !gb_se_trust_dominates(&own, &wanted)))
+			return false;
+		at += ace->AceSize;
+	}
+	return true;
+}
+
 static NTSTATUS gb_se_filter_sacl(const u8 *src, u32 src_len,
-				  bool want_audit, bool want_label,
+				  u32 parts,
 				  u8 **out_acl, u32 *out_len, bool *out_present)
 {
 	const ACL *acl;
@@ -7660,7 +7731,7 @@ static NTSTATUS gb_se_filter_sacl(const u8 *src, u32 src_len,
 	acl = (const ACL *)src;
 	if (acl->AclSize < sizeof(ACL) || acl->AclSize > src_len)
 		return STATUS_SUCCESS;
-	if (want_audit && want_label) {
+	if (parts == GB_SACL_PARTS) {
 		buf = kmemdup(src, acl->AclSize, GFP_KERNEL);
 		if (!buf)
 			return STATUS_NO_MEMORY;
@@ -7673,15 +7744,14 @@ static NTSTATUS gb_se_filter_sacl(const u8 *src, u32 src_len,
 	off = sizeof(ACL);
 	for (i = 0; i < acl->AceCount; i++) {
 		const ACE_HEADER *ah;
-		bool is_label, keep;
+		bool keep;
 
 		if (off + sizeof(*ah) > acl->AclSize)
 			break;
 		ah = (const ACE_HEADER *)(src + off);
 		if (ah->AceSize < sizeof(*ah) || ah->AceSize > acl->AclSize - off)
 			break;
-		is_label = (ah->AceType == GB_SYSTEM_MANDATORY_LABEL_ACE_TYPE);
-		keep = is_label ? want_label : want_audit;
+		keep = parts & gb_se_sacl_part(ah->AceType);
 		if (keep) {
 			aces_sz += ah->AceSize;
 			count++;
@@ -7689,7 +7759,7 @@ static NTSTATUS gb_se_filter_sacl(const u8 *src, u32 src_len,
 		off += ah->AceSize;
 	}
 	if (count == 0) {
-		if (want_audit && acl->AceCount == 0) {
+		if (parts & GB_SACL_SECURITY_INFORMATION && acl->AceCount == 0) {
 			buf = kmemdup(src, sizeof(ACL), GFP_KERNEL);
 			if (!buf)
 				return STATUS_NO_MEMORY;
@@ -7715,15 +7785,14 @@ static NTSTATUS gb_se_filter_sacl(const u8 *src, u32 src_len,
 	off = sizeof(ACL);
 	for (i = 0; i < acl->AceCount; i++) {
 		const ACE_HEADER *ah;
-		bool is_label, keep;
+		bool keep;
 
 		if (off + sizeof(*ah) > acl->AclSize)
 			break;
 		ah = (const ACE_HEADER *)(src + off);
 		if (ah->AceSize < sizeof(*ah) || ah->AceSize > acl->AclSize - off)
 			break;
-		is_label = (ah->AceType == GB_SYSTEM_MANDATORY_LABEL_ACE_TYPE);
-		keep = is_label ? want_label : want_audit;
+		keep = parts & gb_se_sacl_part(ah->AceType);
 		if (keep) {
 			memcpy(dst, ah, ah->AceSize);
 			dst += ah->AceSize;
@@ -7738,7 +7807,7 @@ static NTSTATUS gb_se_filter_sacl(const u8 *src, u32 src_len,
 
 static NTSTATUS gb_se_merge_sacl(const u8 *old_sacl, u32 old_len,
 				 const u8 *new_sacl, u32 new_len,
-				 bool set_audit, bool set_label,
+				 u32 parts,
 				 u8 **out_acl, u32 *out_len, bool *out_present)
 {
 	u8 *keep_old = NULL, *take_new = NULL, *merged = NULL;
@@ -7753,11 +7822,11 @@ static NTSTATUS gb_se_merge_sacl(const u8 *old_sacl, u32 old_len,
 	*out_len = 0;
 	*out_present = false;
 
-	st = gb_se_filter_sacl(old_sacl, old_len, !set_audit, !set_label,
+	st = gb_se_filter_sacl(old_sacl, old_len, GB_SACL_PARTS & ~parts,
 			       &keep_old, &keep_len, &keep_present);
 	if (!NT_SUCCESS(st))
 		return st;
-	st = gb_se_filter_sacl(new_sacl, new_len, set_audit, set_label,
+	st = gb_se_filter_sacl(new_sacl, new_len, parts,
 			       &take_new, &take_len, &take_present);
 	if (!NT_SUCCESS(st)) {
 		kfree(keep_old);
@@ -7829,8 +7898,7 @@ static NTSTATUS gb_se_parse_user_sd_set(u64 sd_ptr, u32 sec_info,
 	bool want_owner = (sec_info & GB_OWNER_SECURITY_INFORMATION) != 0;
 	bool want_group = (sec_info & GB_GROUP_SECURITY_INFORMATION) != 0;
 	bool want_dacl = (sec_info & GB_DACL_SECURITY_INFORMATION) != 0;
-	bool want_sacl = (sec_info & (GB_SACL_SECURITY_INFORMATION |
-				      GB_LABEL_SECURITY_INFORMATION)) != 0;
+	bool want_sacl = (sec_info & GB_SACL_PARTS) != 0;
 	NTSTATUS st;
 
 	*ctrl_out = 0;
@@ -7967,7 +8035,7 @@ static NTSTATUS gb_se_add_label(const struct gb_se_label *label, u8 **sacl, u32 
 	NTSTATUS st;
 
 	memcpy(one.sid, gb_sid_label_medium, sizeof(one.sid));
-	st = gb_se_merge_sacl(*sacl, *len, (const u8 *)&one, sizeof(one), false, true, &merged, &merged_len, &present);
+	st = gb_se_merge_sacl(*sacl, *len, (const u8 *)&one, sizeof(one), GB_LABEL_SECURITY_INFORMATION, &merged, &merged_len, &present);
 	if (NT_SUCCESS(st)) {
 		kfree(*sacl);
 		*sacl = merged;
@@ -7995,8 +8063,12 @@ static ACCESS_MASK gb_se_rights_for(u32 sec_info, bool change)
 
 	if (sec_info & plain)
 		rights |= change ? GB_WRITE_OWNER : GB_READ_CONTROL;
-	if (sec_info & GB_DACL_SECURITY_INFORMATION)
+	if (sec_info & (GB_DACL_SECURITY_INFORMATION | GB_ATTRIBUTE_SECURITY_INFORMATION | GB_TRUST_LABEL_SECURITY_INFORMATION))
 		rights |= change ? GB_WRITE_DAC : GB_READ_CONTROL;
+	if (change && sec_info & GB_SCOPE_SECURITY_INFORMATION)
+		rights |= GB_ACCESS_SYSTEM_SECURITY;
+	else if (sec_info & GB_SCOPE_SECURITY_INFORMATION)
+		rights |= GB_READ_CONTROL;
 	if (sec_info & GB_SACL_SECURITY_INFORMATION)
 		rights |= GB_ACCESS_SYSTEM_SECURITY;
 	return rights;
@@ -8013,7 +8085,6 @@ NTSTATUS gb_svc_NtQuerySecurityObject(const u64 *a)
 	bool want_owner = (sec_info & GB_OWNER_SECURITY_INFORMATION) != 0;
 	bool want_group = (sec_info & GB_GROUP_SECURITY_INFORMATION) != 0;
 	bool want_dacl = (sec_info & GB_DACL_SECURITY_INFORMATION) != 0;
-	bool want_sacl = (sec_info & GB_SACL_SECURITY_INFORMATION) != 0;
 	bool want_label = (sec_info & GB_LABEL_SECURITY_INFORMATION) != 0;
 	PVOID obj = NULL;
 	bool deref = false;
@@ -8099,18 +8170,32 @@ NTSTATUS gb_svc_NtQuerySecurityObject(const u64 *a)
 			total += v.dacl_len;
 		}
 	}
-	if ((want_sacl || want_label) && (v.ctrl & GB_SE_SACL_PRESENT)) {
+	if ((sec_info & GB_SACL_PARTS) && (v.ctrl & GB_SE_SACL_PRESENT)) {
 		if (v.sacl && v.sacl_len >= sizeof(ACL)) {
-			st = gb_se_filter_sacl(v.sacl, v.sacl_len, want_sacl, want_label,
+			st = gb_se_filter_sacl(v.sacl, v.sacl_len, sec_info & GB_SACL_PARTS,
 					       &filt_sacl, &filt_sacl_len, &filt_sacl_present);
 			if (!NT_SUCCESS(st))
 				goto out_free;
+			/* There is a list, only nothing of what was asked for. */
+			if (!filt_sacl_present && !labelled) {
+				ACL *none = kzalloc(sizeof(*none), GFP_KERNEL);
+
+				if (!none) {
+					st = STATUS_NO_MEMORY;
+					goto out_free;
+				}
+				none->AclRevision = ACL_REVISION;
+				none->AclSize = sizeof(*none);
+				filt_sacl = (u8 *)none;
+				filt_sacl_len = sizeof(*none);
+				filt_sacl_present = true;
+			}
 			if (filt_sacl_present)
 				out_ctrl |= GB_SE_SACL_PRESENT |
 					    (v.ctrl & (GB_SE_SACL_DEFAULTED |
 						       GB_SE_SACL_AUTO_INHERITED |
 						       GB_SE_SACL_PROTECTED));
-		} else if (want_sacl) {
+		} else {
 			out_ctrl |= GB_SE_SACL_PRESENT |
 				    (v.ctrl & (GB_SE_SACL_DEFAULTED |
 					       GB_SE_SACL_AUTO_INHERITED |
@@ -8368,7 +8453,7 @@ static u8 *gb_se_changed_sd(const void *old, u32 info, const void *change, const
 		now.dacl_len = next.dacl_len;
 		now.control = (now.control & ~GB_DACL_CONTROL) | (next.control & GB_DACL_CONTROL);
 	}
-	if (info & (GB_SACL_SECURITY_INFORMATION | GB_LABEL_SECURITY_INFORMATION)) {
+	if (info & GB_SACL_PARTS) {
 		now.sacl = next.sacl;
 		now.sacl_len = next.sacl_len;
 		now.control = (now.control & ~GB_SACL_CONTROL) | (next.control & GB_SACL_CONTROL);
@@ -8509,8 +8594,7 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 	bool set_owner = (sec_info & GB_OWNER_SECURITY_INFORMATION) != 0;
 	bool set_group = (sec_info & GB_GROUP_SECURITY_INFORMATION) != 0;
 	bool set_dacl = (sec_info & GB_DACL_SECURITY_INFORMATION) != 0;
-	bool set_sacl = (sec_info & GB_SACL_SECURITY_INFORMATION) != 0;
-	bool set_label = (sec_info & GB_LABEL_SECURITY_INFORMATION) != 0;
+	const u32 set_parts = sec_info & GB_SACL_PARTS;
 	PVOID obj = NULL;
 	bool deref = false;
 	u16 new_ctrl = 0, out_ctrl = SE_SELF_RELATIVE;
@@ -8566,7 +8650,11 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 	if (!NT_SUCCESS(st))
 		goto out_deref;
 
-	if (!(set_owner || set_group || set_dacl || set_sacl || set_label)) {
+	if (set_parts & GB_TRUST_LABEL_SECURITY_INFORMATION && !gb_se_may_give_trust(new_sacl, new_sacl_len, true)) {
+		st = STATUS_ACCESS_DENIED;
+		goto out_free;
+	}
+	if (!(set_owner || set_group || set_dacl || set_parts)) {
 		st = STATUS_SUCCESS;
 		goto out_free;
 	}
@@ -8639,8 +8727,8 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 		}
 	}
 
-	/* SACL / Mandatory Label */
-	if (!set_sacl && !set_label) {
+	/* SACL and labels */
+	if (!set_parts) {
 		out_ctrl |= old_v.ctrl & (GB_SE_SACL_PRESENT | GB_SE_SACL_DEFAULTED |
 					  GB_SE_SACL_AUTO_INHERITED | GB_SE_SACL_PROTECTED);
 		if ((old_v.ctrl & GB_SE_SACL_PRESENT) && old_v.sacl &&
@@ -8648,7 +8736,7 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 			fin_sacl = old_v.sacl;
 			fin_sacl_len = old_v.sacl_len;
 		}
-	} else if (set_sacl && set_label) {
+	} else if (set_parts == GB_SACL_PARTS) {
 		out_ctrl |= new_ctrl & (GB_SE_SACL_PRESENT | GB_SE_SACL_DEFAULTED |
 					GB_SE_SACL_AUTO_INHERITED | GB_SE_SACL_PROTECTED);
 		if (sec_info & GB_PROTECTED_SACL_SECURITY_INFORMATION)
@@ -8663,7 +8751,7 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 		st = gb_se_merge_sacl(old_v.sacl, old_v.sacl_len,
 				      new_sacl_present ? new_sacl : NULL,
 				      new_sacl_present ? new_sacl_len : 0,
-				      set_sacl, set_label,
+				      set_parts,
 				      &merged_sacl, &merged_sacl_len, &merged_sacl_present);
 		if (!NT_SUCCESS(st))
 			goto out_free;
@@ -8673,8 +8761,8 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 				     (GB_SE_SACL_AUTO_INHERITED | GB_SE_SACL_PROTECTED));
 			fin_sacl = merged_sacl;
 			fin_sacl_len = merged_sacl_len;
-		} else if (set_sacl && new_sacl_present && !new_sacl) {
-			out_ctrl |= GB_SE_SACL_PRESENT;
+		} else if (new_sacl_present) {
+			out_ctrl |= GB_SE_SACL_PRESENT; /* a list, but without entries: it is not kept */
 		}
 		if (sec_info & GB_PROTECTED_SACL_SECURITY_INFORMATION)
 			out_ctrl |= GB_SE_SACL_PROTECTED;
@@ -8726,6 +8814,10 @@ NTSTATUS gb_se_set_creator_sd(PVOID object, u64 oa_ptr)
 				     &has_dacl, &dacl, &dacl_len, &has_sacl, &sacl, &sacl_len);
 	if (!NT_SUCCESS(st))
 		return st;
+	if (!gb_se_may_give_trust(sacl, sacl_len, false)) {
+		st = STATUS_ACCESS_DENIED;
+		goto out;
+	}
 
 	if (!has_owner || !has_group || !has_dacl) {
 		st = gb_se_ref_token_handle(GB_CURRENT_EFFECTIVE_TOKEN_HANDLE, &tok, NULL);
@@ -8805,6 +8897,8 @@ static NTSTATUS gb_se_capture_creator_token(struct gb_se_token *tok, u64 sd_ptr,
 					     &c->has_group, &c->has_dacl, &c->dacl, &c->dacl_len,
 					     &c->has_sacl, &c->sacl, &c->sacl_len);
 		c->has_sd = true;
+		if (NT_SUCCESS(st) && !gb_se_may_give_trust(c->sacl, c->sacl_len, false))
+			st = STATUS_ACCESS_DENIED;
 	}
 	if (NT_SUCCESS(st)) {
 		down_read(&tok->lock);

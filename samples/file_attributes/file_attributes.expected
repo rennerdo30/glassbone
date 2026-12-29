@@ -1,0 +1,80 @@
+open a new file: 00000000 2
+size of a new file: 00000000 0
+get of a new file: c0000052 30583
+get names of a new file: 00000000 24 [12 0 ONE 0:] [0 0 TWO 0:]
+set the first: 00000000 0
+size with one: 00000000 20
+get all: 00000000 17 [0 0 FIRST 3:616263]
+get no more: 80000012 0
+set three, one of them again: 00000000 0
+size with three: 00000000 72
+get all: 00000000 71 [28 0 SECOND 10:30313233] [20 80 THIRD.X 1:7a] [0 0 FIRST 9:6e657720]
+get one by one: 00000000 25 [0 0 SECOND 10:30313233]
+get one by one: 00000000 17 [0 80 THIRD.X 1:7a]
+get one by one: 00000000 23 [0 0 FIRST 9:6e657720]
+get one by one: 80000012 0
+get by number: c0000051 30583
+get by number: 00000000 71 [28 0 SECOND 10:30313233] [20 80 THIRD.X 1:7a] [0 0 FIRST 9:6e657720]
+get by number: 00000000 43 [20 80 THIRD.X 1:7a] [0 0 FIRST 9:6e657720]
+get by number: 00000000 23 [0 0 FIRST 9:6e657720]
+get by number: 80000012 0
+get by number: c0000051 30583
+get one by number: 00000000 25 [0 0 SECOND 10:30313233]
+get those after it: 00000000 43 [20 80 THIRD.X 1:7a] [0 0 FIRST 9:6e657720]
+get with little room: c0000023 30583
+get with little room: c0000023 30583
+get with little room: c0000023 30583
+get with little room: 80000005 25 [0 0 SECOND 10:30313233]
+get with little room: 80000005 45 [28 0 SECOND 10:30313233] [0 80 THIRD.X 1:7a]
+get the rest: 00000000 23 [0 0 FIRST 9:6e657720]
+get by name: 00000000 67 [28 0 SECOND 10:30313233] [16 0 MISSING 0:] [0 0 FIRST 9:6e657720]
+get one by name: 00000000 23 [0 0 FIRST 9:6e657720]
+get by name in little room: 80000005 0
+get by a bad name: 80000013 12
+get by no name: 80000013 0
+set name number 0: 80000013 0
+set name number 1: 80000013 0
+set name number 2: 00000000 0
+set name number 3: 00000000 0
+set name number 4: 80000013 0
+set name number 5: 80000013 0
+set name number 6: 00000000 0
+set name number 7: 00000000 0
+set name number 8: 00000000 0
+set with an unknown flag: 80000013 0
+set a good and a bad name: 80000013 10
+set a list with a bad step: 80000014 0
+set a list that is cut off: 80000014 0
+set no list: 80000014 0
+set a name twice: 00000000 0
+get after the mistakes: 00000000 148 [28 0 SECOND 10:30313233] [20 80 THIRD.X 1:7a] [24 0 FIRST 9:6e657720] [16 0 A B 1:78] [16 0 A.B 1:78] [12 0 <e4>X 1:78] [16 0 A'B 1:78] [0 0 TWICE 2:3232]
+set nothing for one: 00000000 0
+set nothing for one that is not there: 00000000 0
+get after that: 00000000 120 [20 80 THIRD.X 1:7a] [24 0 FIRST 9:6e657720] [16 0 A B 1:78] [16 0 A.B 1:78] [12 0 <e4>X 1:78] [16 0 A'B 1:78] [0 0 TWICE 2:3232]
+open for data: 00000000 1
+set without the right: c0000022 7777
+get without the right: c0000022 30583
+size without the right: 00000000 120
+open without knowledge: c0000022 7777
+open with a list: 00000000 1
+get of it: 00000000 17 [0 80 THIRD.X 1:7a]
+open to overwrite, with a list: 00000000 3
+get of it: 00000000 19 [0 0 OPENED 4:77697468]
+open without knowledge: 00000000 1
+open to overwrite: 00000000 3
+get of it: c0000052 30583
+open to supersede, with a list: 00000000 0
+get of it: 00000000 19 [0 0 OPENED 4:77697468]
+set a big one: 00000000 0
+size with a big one: 00000000 3032
+set more than there can be: c0000050 7777
+size after that: 00000000 3032
+open a new folder with a list: 00000000 2
+get of the folder: 00000000 16 [0 0 MADE 3:6e6577]
+open what is there, with a bad name: 00000000 1
+open a new file with a bad name: 80000013 0
+open whether it is there: c0000034 7777
+open a new file with a list cut off: 80000014 0
+open whether it is there: c0000034 7777
+open a new file with a list: 00000000 2
+get of it: 00000000 16 [0 0 GOOD 3:6e6577]

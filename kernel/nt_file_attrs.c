@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * What Windows keeps with a file and Linux does not know: DOS attributes, a time of creation that can be set, and the data of
- * reparse points. It is in extended attributes next to the file, so it moves with the file and is gone with it.
+ * What Windows keeps with a file and Linux does not know: DOS attributes, a time of creation that can be set, the data of reparse
+ * points and the extended attributes of programs. It is in extended attributes next to the file, so it moves with the file and is gone with it.
  */
 #include <linux/cred.h>
 #include <linux/dcache.h>
@@ -24,6 +24,7 @@
 
 #define DOS_XATTR     "user.glassbone.attrs"
 #define REPARSE_XATTR "user.glassbone.reparse"  /* laid out as REPARSE_DATA_BUFFER */
+#define EA_XATTR      "user.glassbone.ea"       /* laid out as FILE_FULL_EA_INFORMATION */
 #define MARK_XATTR    "user.glassbone.unusual"  /* of a folder; gbctl sets it when it imports an image of Windows */
 #define ID_XATTR      "user.glassbone.id"       /* the number of a file or folder, where overlayfs would change it */
 
@@ -259,6 +260,31 @@ struct gb_reparse_header *gb_reparse_read(const struct path *p, u32 *out_len)
 int gb_reparse_write(const struct path *p, const struct gb_reparse_header *data, u32 len)
 {
 	return keep(p, REPARSE_XATTR, data, len);
+}
+
+u32 gb_file_ea_size(const struct path *p)
+{
+	const ssize_t len = may_be_unusual(p) ? vfs_getxattr(mnt_idmap(p->mnt), p->dentry, EA_XATTR, NULL, 0) : 0;
+
+	return len > 0 && len <= (ssize_t)GB_FILE_EA_MOST ? (u32)len : 0;
+}
+
+u8 *gb_file_ea_read(const struct path *p, u32 *bytes)
+{
+	const u32 len = gb_file_ea_size(p);
+	u8 *list = len ? kvmalloc(len, GFP_KERNEL) : NULL;
+
+	if (list && vfs_getxattr(mnt_idmap(p->mnt), p->dentry, EA_XATTR, list, len) != (ssize_t)len) {
+		kvfree(list);
+		list = NULL;
+	}
+	*bytes = list ? len : 0;
+	return list;
+}
+
+int gb_file_ea_write(const struct path *p, const u8 *list, u32 bytes)
+{
+	return keep(p, EA_XATTR, list, bytes);
 }
 
 static u32 with_reparse_point(u32 attrs, u32 tag)
