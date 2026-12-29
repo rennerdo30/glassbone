@@ -56,7 +56,7 @@ static void devices(void)
 {
 	static const uint16_t *const names[] = {
 		u"\\Device\\Null", u"\\Device\\NamedPipe", u"\\Device\\Mailslot", u"\\Device\\Afd", u"\\Device\\Nsi",
-		u"\\Device\\ConDrv", u"\\Device\\MountPointManager", u"\\Device\\DeviceApi", u"\\Device\\HarddiskVolume1",
+		u"\\Device\\MountPointManager", u"\\Device\\DeviceApi", u"\\Device\\HarddiskVolume1",
 		u"\\Device\\no such device", u"\\GLOBAL??\\C:",
 	};
 	size_t i, k;

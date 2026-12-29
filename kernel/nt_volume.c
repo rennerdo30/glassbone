@@ -13,6 +13,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include "driver_host.h"
+#include "nt_condrv.h"
 #include "nt_exports.h"
 #include "nt_volume.h"
 
@@ -24,7 +25,6 @@
 #define DEVICE_TYPE_NETWORK   0x12U
 #define DEVICE_TYPE_NULL      0x15U
 #define DEVICE_TYPE_UNKNOWN   0x22U
-#define DEVICE_TYPE_CONSOLE   0x50U
 #define DEVICE_INITIALIZING   0x80U
 
 const struct gb_volume gb_volumes[GB_VOLUMES] = {
@@ -48,7 +48,7 @@ static struct {
 	{ 0, DEVICE_TYPE_MAILSLOT, L"\\Device\\Mailslot" },
 	{ 0, DEVICE_TYPE_PIPE, L"\\Device\\Afd" },
 	{ 0, DEVICE_TYPE_NETWORK, L"\\Device\\Nsi" },
-	{ 0, DEVICE_TYPE_CONSOLE, L"\\Device\\ConDrv" },
+	{ 0, GB_CONDRV_DEVICE_TYPE, GB_CONDRV_DEVICE },
 	{ 0, DEVICE_TYPE_UNKNOWN, L"\\Device\\MountPointManager" },
 	{ 0, DEVICE_TYPE_UNKNOWN, L"\\Device\\DeviceApi" },
 };

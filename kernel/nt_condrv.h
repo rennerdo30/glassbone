@@ -10,6 +10,7 @@
 #include "nt_abi.h"
 
 /* FILE_FS_DEVICE_INFORMATION. conhost.exe looks at it before it takes a handle for that of a console. */
+#define GB_CONDRV_DEVICE       L"\\Device\\ConDrv"
 #define GB_CONDRV_DEVICE_TYPE  0x50U    /* FILE_DEVICE_CONSOLE */
 #define GB_CONDRV_DEVICE_FLAGS 0x20000U /* FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL */
 
