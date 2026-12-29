@@ -479,14 +479,48 @@ struct gb_boot {
  * display presentation (B8G8R8X8 / WL_SHM_FORMAT_XRGB8888).
  */
 struct gb_fb_info {
-	__u32 width;       /* out: pixels wide (1280) */
-	__u32 height;      /* out: pixels high (720) */
+	__u32 width;       /* out: pixels wide; another one as soon as Windows has switched */
+	__u32 height;      /* out: pixels high */
 	__u32 stride;      /* out: bytes per scanline (width * 4) */
 	__u32 format;      /* out: NT SystemPixelFormat (4 = B8G8R8X8) */
 	__u64 size;        /* out: total mapped framebuffer bytes */
 	__u64 phys_addr;   /* out: virtual GOP physical address */
 	__u32 active;      /* out: 1 once backing framebuffer is allocated */
 	__u32 reserved;
+};
+
+/*
+ * The size of the window or the screen that shows Windows' desktop. Windows is told that a monitor of this size is connected, and
+ * switches to it. The size in struct gb_fb_info changes a moment later.
+ */
+#define GB_SCREEN_MIN_WIDTH   800U
+#define GB_SCREEN_MIN_HEIGHT  600U
+#define GB_SCREEN_MAX_WIDTH   3840U
+#define GB_SCREEN_MAX_HEIGHT  2400U
+
+struct gb_screen_size {
+	__u32 width;  /* in: is brought between the limits */
+	__u32 height;
+};
+
+/*
+ * The mouse pointer that Windows wants to have. Who shows the desktop draws it.
+ */
+#define GB_POINTER_MONOCHROME 1U /* two planes with a bit for each pixel: what stays of the screen, and what is turned */
+#define GB_POINTER_COLOR      2U /* B8G8R8A8 */
+#define GB_POINTER_MASKED     4U /* the same, with a mask as alpha: 0 replaces the screen, 0xff turns it */
+#define GB_POINTER_BYTES      (64U * 64U * 4U)
+
+struct gb_pointer {
+	__u32 sequence; /* in: of the shape that is known; out: another number when there is another shape */
+	__u32 visible;  /* out */
+	__u32 kind;     /* out: 0 as long as there is none */
+	__u32 width;    /* out */
+	__u32 height;   /* out */
+	__u32 pitch;    /* out: bytes of a line */
+	__u32 hot_x;    /* out: the point that points */
+	__u32 hot_y;    /* out */
+	__u64 pixels;   /* in: room for GB_POINTER_BYTES, written when there is another shape */
 };
 
 /*
@@ -578,5 +612,7 @@ struct gb_image_layout {
 #define GLASSBONE_IOC_USER_APC            _IOWR(GLASSBONE_IOC_MAGIC, 22, struct gb_user_apc)
 #define GLASSBONE_IOC_IMAGE_LAYOUT        _IOWR(GLASSBONE_IOC_MAGIC, 23, struct gb_image_layout)
 #define GLASSBONE_IOC_SYSTEM_DATA         _IOWR(GLASSBONE_IOC_MAGIC, 24, struct gb_system_data)
+#define GLASSBONE_IOC_SET_SCREEN_SIZE     _IOW(GLASSBONE_IOC_MAGIC,  25, struct gb_screen_size)
+#define GLASSBONE_IOC_GET_POINTER         _IOWR(GLASSBONE_IOC_MAGIC, 26, struct gb_pointer)
 
 #endif /* _GLASSBONE_UAPI_H */

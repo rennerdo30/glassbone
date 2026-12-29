@@ -2,6 +2,7 @@
 //! framebuffer inspector for Glassbone's kernel GOP framebuffer (`/dev/glassbone`).
 
 use crate::module::{self, Windows};
+use crate::pointer::{Pointer, Shape};
 use crate::presenter::{Events, Frames, View};
 use glassbone_uapi::{
     GB_INPUT_KIND_KEYBOARD, GB_INPUT_KIND_MOUSE, GB_KEY_BREAK, GB_KEY_E0, GB_KEY_MAKE,
@@ -9,8 +10,8 @@ use glassbone_uapi::{
     GB_MOUSE_HWHEEL, GB_MOUSE_LEFT_BUTTON_DOWN, GB_MOUSE_LEFT_BUTTON_UP,
     GB_MOUSE_MIDDLE_BUTTON_DOWN, GB_MOUSE_MIDDLE_BUTTON_UP, GB_MOUSE_MOVE_ABSOLUTE,
     GB_MOUSE_RIGHT_BUTTON_DOWN, GB_MOUSE_RIGHT_BUTTON_UP, GB_MOUSE_VIRTUAL_DESKTOP, GB_MOUSE_WHEEL,
-    GLASSBONE_DEVICE_PATH, GLASSBONE_IOC_GET_FB_INFO, GLASSBONE_IOC_INJECT_INPUT, GbFbInfo,
-    GbInputEvent,
+    GLASSBONE_DEVICE_PATH, GLASSBONE_IOC_GET_FB_INFO, GLASSBONE_IOC_INJECT_INPUT,
+    GLASSBONE_IOC_SET_SCREEN_SIZE, GbFbInfo, GbInputEvent, GbScreenSize,
 };
 use std::env;
 use std::ffi::{c_char, c_int, c_void};
@@ -34,6 +35,12 @@ const CMSG_HDR_LEN: usize = 16;
 
 const WL_DISPLAY_ID: u32 = 1;
 const WL_SHM_FORMAT_XRGB8888: u32 = 1;
+const WL_SHM_FORMAT_ARGB8888: u32 = 0;
+const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+/* What the kernel takes at least, see `include/glassbone_uapi.h` */
+const GB_SCREEN_MIN_WIDTH: u32 = 800;
+const GB_SCREEN_MIN_HEIGHT: u32 = 600;
 
 #[repr(C)]
 struct PollFd {
@@ -166,6 +173,30 @@ impl MappedFb {
             ptr: ptr as *const u8,
             len,
         })
+    }
+
+    /// Whether both show a screen of the same size
+    pub(crate) fn is_as_large_as(&self, other: &Self) -> bool {
+        (self.info.width, self.info.height) == (other.info.width, other.info.height)
+    }
+
+    /// Tells Windows how large the window is. It switches its screen a moment later.
+    fn ask_for_size(&self, (width, height): (u32, u32)) -> Result<(), String> {
+        let mut size = GbScreenSize { width, height };
+        let rc = unsafe {
+            ioctl(
+                self.file.as_raw_fd(),
+                GLASSBONE_IOC_SET_SCREEN_SIZE,
+                &mut size,
+            )
+        };
+        if rc < 0 {
+            return Err(format!(
+                "GLASSBONE_IOC_SET_SCREEN_SIZE failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn inject_input(
@@ -487,6 +518,16 @@ struct WlClient {
     closed: bool,
     fb_width: u32,
     fb_height: u32,
+    /// Where the screen begins in the window
+    origin: (i32, i32),
+    /// What the window manager wants the window to be, if that is something new
+    wanted: Option<(u32, u32)>,
+    /// The mouse came into the window with this number, and the window has not said yet what pointer it wants.
+    entered: Option<u32>,
+    enter_serial: u32,
+    pointer_surface_id: u32,
+    /// The picture of the pointer, and the one before, which may still be shown
+    pointer_slots: [Option<ShmSlot>; 2],
     pointer_x: i32,
     pointer_y: i32,
     pending_axis_y: i32,
@@ -535,6 +576,12 @@ impl WlClient {
             closed: false,
             fb_width: 1280,
             fb_height: 720,
+            origin: (0, 0),
+            wanted: None,
+            entered: None,
+            enter_serial: 0,
+            pointer_surface_id: 0,
+            pointer_slots: [None, None],
             pointer_x: 0,
             pointer_y: 0,
             pending_axis_y: 0,
@@ -702,6 +749,18 @@ impl WlClient {
             return Ok(());
         }
 
+        if sender == self.xdg_toplevel_id && opcode == 0 {
+            // xdg_toplevel::configure(width, height, states); 0 leaves the size to us
+            if let (Some(width), Some(height)) =
+                (Self::read_u32(payload, 0), Self::read_u32(payload, 4))
+                && width > 0
+                && height > 0
+            {
+                self.wanted = Some((width, height));
+            }
+            return Ok(());
+        }
+
         if sender == self.xdg_toplevel_id && opcode == 1 {
             // xdg_toplevel::close
             self.closed = true;
@@ -729,6 +788,7 @@ impl WlClient {
             match opcode {
                 0 if payload.len() >= 16 => {
                     // wl_pointer::enter(serial, surface, x_fixed, y_fixed)
+                    self.entered = Self::read_u32(payload, 0);
                     self.pointer_x = Self::read_u32(payload, 8).unwrap_or(0) as i32 >> 8;
                     self.pointer_y = Self::read_u32(payload, 12).unwrap_or(0) as i32 >> 8;
                     self.push_mouse_move();
@@ -878,8 +938,8 @@ impl WlClient {
         Self::push_str(&mut ap, "dev.renner.glassbone.display");
         self.send_msg(self.xdg_toplevel_id, 3, &ap, None)?;
 
-        // Minimum size = framebuffer geometry
-        self.send_msg(self.xdg_toplevel_id, 8, &[w, h], None)?;
+        let smallest = [GB_SCREEN_MIN_WIDTH, GB_SCREEN_MIN_HEIGHT];
+        self.send_msg(self.xdg_toplevel_id, 8, &smallest, None)?;
 
         if self.deco_mgr_id != 0 {
             let deco_id = self.alloc_id();
@@ -905,20 +965,62 @@ impl WlClient {
         slot: &mut ShmSlot,
         width: u32,
         height: u32,
-        stride: u32,
+        format: u32,
     ) -> Result<(), String> {
+        let stride = width * 4;
         let pool_id = self.alloc_id();
         self.send_msg(self.shm_id, 0, &[pool_id, slot.len as u32], Some(slot.fd))?;
         let buf_id = self.alloc_id();
         self.send_msg(
             pool_id,
             0,
-            &[buf_id, 0, width, height, stride, WL_SHM_FORMAT_XRGB8888],
+            &[buf_id, 0, width, height, stride, format],
             None,
         )?;
         slot.pool_id = pool_id;
         slot.buffer_id = buf_id;
         Ok(())
+    }
+
+    /// Gives the window this pointer. `None`: there is none to see
+    fn show_pointer(&mut self, shape: Option<&Shape>) -> Result<(), String> {
+        if self.pointer_id == 0 || self.enter_serial == 0 {
+            return Ok(());
+        }
+        let Some(shape) = shape else {
+            // wl_pointer::set_cursor(serial, no surface, 0, 0)
+            return self.send_msg(self.pointer_id, 0, &[self.enter_serial, 0, 0, 0], None);
+        };
+        if self.pointer_surface_id == 0 {
+            self.pointer_surface_id = self.alloc_id();
+            self.send_msg(self.compositor_id, 0, &[self.pointer_surface_id], None)?;
+        }
+        let mut slot = ShmSlot::new(shape.pixels.len())?;
+        slot.as_mut_slice().copy_from_slice(&shape.pixels);
+        self.create_shm_buffer(&mut slot, shape.width, shape.height, WL_SHM_FORMAT_ARGB8888)?;
+        let surface = self.pointer_surface_id;
+        // wl_surface::attach, damage, commit
+        self.send_msg(surface, 1, &[slot.buffer_id, 0, 0], None)?;
+        self.send_msg(surface, 2, &[0, 0, shape.width, shape.height], None)?;
+        self.send_msg(surface, 6, &[], None)?;
+        let (x, y) = shape.hot;
+        self.send_msg(
+            self.pointer_id,
+            0,
+            &[self.enter_serial, surface, x, y],
+            None,
+        )?;
+        self.pointer_slots.swap(0, 1);
+        if let Some(old) = self.pointer_slots[1].replace(slot) {
+            self.destroy_shm_buffer(&old)?;
+        }
+        Ok(())
+    }
+
+    /// The compositor keeps what it still shows.
+    fn destroy_shm_buffer(&self, slot: &ShmSlot) -> Result<(), String> {
+        self.send_msg(slot.buffer_id, 0, &[], None)?;
+        self.send_msg(slot.pool_id, 1, &[], None)
     }
 
     fn present(&mut self, buf_id: u32, width: u32, height: u32) -> Result<(), String> {
@@ -943,9 +1045,10 @@ impl WlClient {
     fn pointer_abs(&self) -> (i32, i32) {
         let max_x = (self.fb_width.saturating_sub(1)).max(1) as i64;
         let max_y = (self.fb_height.saturating_sub(1)).max(1) as i64;
-        let x = (self.pointer_x.clamp(0, max_x as i32) as i64 * 65535 / max_x) as i32;
-        let y = (self.pointer_y.clamp(0, max_y as i32) as i64 * 65535 / max_y) as i32;
-        (x, y)
+        let (left, top) = self.origin;
+        let x = i64::from(self.pointer_x - left).clamp(0, max_x) * 65535 / max_x;
+        let y = i64::from(self.pointer_y - top).clamp(0, max_y) * 65535 / max_y;
+        (x as i32, y as i32)
     }
 
     fn push_mouse_move(&mut self) {
@@ -1035,6 +1138,33 @@ fn count_nonzero(pixels: &[u8], info: &GbFbInfo) -> usize {
                 .count()
         })
         .sum()
+}
+
+/// How the screen lies in the window: in the middle, and where it is larger, its first part. For one direction: where it begins in
+/// the window, and how much of it can be seen
+fn placed(window: u32, screen: u32) -> (usize, usize) {
+    (
+        (window.saturating_sub(screen) / 2) as usize,
+        window.min(screen) as usize,
+    )
+}
+
+/// The screen in a window of another size, with black around it
+fn copy_placed(dst: &mut [u8], window: (u32, u32), src: &[u8], info: &GbFbInfo) {
+    let (left, wide) = placed(window.0, info.width);
+    let (top, high) = placed(window.1, info.height);
+    let line = window.0 as usize * 4;
+    for (y, row) in dst.chunks_exact_mut(line).enumerate() {
+        row.as_chunks_mut::<4>().0.fill(BLACK);
+        if y < top || y >= top + high {
+            continue;
+        }
+        let from = (y - top) * info.stride as usize;
+        copy_bgrx_opaque(
+            &mut row[left * 4..(left + wide) * 4],
+            &src[from..from + wide * 4],
+        );
+    }
 }
 
 fn copy_bgrx_opaque(dst: &mut [u8], src: &[u8]) {
@@ -1147,7 +1277,7 @@ pub fn cmd_display(args: &[String]) -> Result<(), String> {
         } else if require_windows {
             Err("no live Glassbone window publisher (missing or stale window state)".into())
         } else {
-            run_desktop(&fb, &title, fps, once, &mut events)
+            run_desktop(fb, &title, fps, once, &mut events)
         };
     events.record("disconnected", format_args!(r#""ok":{}"#, result.is_ok()))?;
     result
@@ -1161,25 +1291,49 @@ const TIME_TO_RESTART: Duration = Duration::from_secs(120);
 /// The screen for a person: it stays when Windows restarts, and goes with Windows.
 pub fn show(desktop_mode: bool, stop_on_eof: bool, fps: u32, title: &str) -> Result<(), String> {
     loop {
-        // The window keeps the kernel module from being unloaded only while it is open.
-        let result = {
-            let fb = MappedFb::open()?;
-            let mut events = Events::new(None, "desktop");
-            events.stop_on_eof = stop_on_eof;
-            let windows = (!desktop_mode)
-                .then(|| crate::seamless::WmShm::open_live(false))
-                .flatten();
-            match windows {
-                Some(wm) => crate::seamless::run_seamless(&fb, wm, fps, false, &mut events),
-                None => run_desktop(&fb, title, fps, false, &mut events),
+        let fb = MappedFb::open()?;
+        // As long as this is open the kernel module stays, and says how Windows has ended.
+        let device = fb
+            .file
+            .try_clone()
+            .map_err(|e| format!("{GLASSBONE_DEVICE_PATH}: {e}"))?;
+        let mut events = Events::new(None, "desktop");
+        events.stop_on_eof = stop_on_eof;
+        let windows = (!desktop_mode)
+            .then(|| crate::seamless::WmShm::open_live(false))
+            .flatten();
+        let result = match windows {
+            Some(wm) => {
+                let result = crate::seamless::run_seamless(&fb, wm, fps, false, &mut events);
+                // With another size of the screen it begins anew.
+                if result.is_err() && MappedFb::open().is_ok_and(|now| !now.is_as_large_as(&fb)) {
+                    continue;
+                }
+                result
             }
-            .map_err(|e| (e, module::windows()))
+            None => run_desktop(fb, title, fps, false, &mut events),
         };
-        match result {
-            Ok(()) | Err((_, Ok(Some(Windows::Ended)))) => return Ok(()),
-            Err((_, Ok(Some(Windows::Restarts)))) => wait_for_windows()?,
-            Err((e, _)) => return Err(e),
+        let state = state_at_end(&device);
+        drop(device);
+        match (result, state) {
+            (Ok(()), _) | (Err(_), Ok(Some(Windows::Ended))) => return Ok(()),
+            (Err(_), Ok(Some(Windows::Restarts))) => wait_for_windows()?,
+            (Err(e), _) => return Err(e),
         }
+    }
+}
+
+/// What Windows does after the window could show nothing any more. While it ends, the kernel still has things to write.
+fn state_at_end(device: &File) -> Result<Option<Windows>, String> {
+    const TIME_TO_WRITE: Duration = Duration::from_secs(20);
+    let until = Instant::now() + TIME_TO_WRITE;
+    loop {
+        let state = module::windows()?;
+        let is_ending = MappedFb::query(device).is_ok_and(|info| info.active == 0);
+        if state != Some(Windows::Running) || !is_ending || Instant::now() >= until {
+            return Ok(state);
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -1195,29 +1349,44 @@ pub fn wait_for_windows() -> Result<(), String> {
     Ok(())
 }
 
+/// The buffers of a window of this size
+fn new_slots(wl: &mut WlClient, (width, height): (u32, u32)) -> Result<[ShmSlot; 2], String> {
+    let len = width as usize * 4 * height as usize;
+    let mut slots = [ShmSlot::new(len)?, ShmSlot::new(len)?];
+    for slot in &mut slots {
+        wl.create_shm_buffer(slot, width, height, WL_SHM_FORMAT_XRGB8888)?;
+    }
+    Ok(slots)
+}
+
+fn view_of(fb: &MappedFb) -> View {
+    View {
+        width: fb.info.width,
+        height: fb.info.height,
+        visible_pixels: u64::from(fb.info.width) * u64::from(fb.info.height),
+        ..Default::default()
+    }
+}
+
 fn run_desktop(
-    fb: &MappedFb,
+    mut fb: MappedFb,
     title: &str,
     fps: u32,
     once: bool,
     events: &mut Events<'_>,
 ) -> Result<(), String> {
+    /// While somebody drags the edge of the window, Windows does not switch for every step.
+    const SETTLED: Duration = Duration::from_millis(250);
     let mut wl = WlClient::connect()?;
-    wl.init_window(title, fb.info.width, fb.info.height)?;
-
-    let mut slots = [ShmSlot::new(fb.len)?, ShmSlot::new(fb.len)?];
-    for slot in &mut slots {
-        wl.create_shm_buffer(slot, fb.info.width, fb.info.height, fb.info.stride)?;
-    }
+    let mut window = (fb.info.width, fb.info.height);
+    wl.init_window(title, window.0, window.1)?;
+    let mut slots = new_slots(&mut wl, window)?;
+    let mut resized: Option<Instant> = None;
+    let mut pointer = Pointer::default();
 
     let frame_ms = (1000 / fps).max(1) as c_int;
     let mut frames = Frames::default();
-    let mut view = View {
-        width: fb.info.width,
-        height: fb.info.height,
-        visible_pixels: u64::from(fb.info.width) * u64::from(fb.info.height),
-        ..Default::default()
-    };
+    let mut view = view_of(&fb);
     fb.check_live()?;
     events.record("connected", format_args!(r#""publisher_pid":0"#))?;
     if events.enabled() {
@@ -1225,7 +1394,42 @@ fn run_desktop(
     }
     frames.observe(events, view)?;
     while !wl.closed {
-        if events.check(fb, 0, once)? {
+        // Windows has switched to another size.
+        let now = MappedFb::query(&fb.file)?;
+        if now.active == 0 {
+            return Err("Windows has ended".into());
+        }
+        if (now.width, now.height) != (fb.info.width, fb.info.height) {
+            fb = MappedFb::open()?;
+            (wl.fb_width, wl.fb_height) = (fb.info.width, fb.info.height);
+            view = view_of(&fb);
+        }
+        if let Some(size) = wl.wanted.take()
+            && size != window
+        {
+            for slot in &slots {
+                wl.destroy_shm_buffer(slot)?;
+            }
+            window = size;
+            slots = new_slots(&mut wl, window)?;
+            resized = Some(Instant::now());
+        }
+        if resized.is_some_and(|at| at.elapsed() >= SETTLED) {
+            resized = None;
+            fb.ask_for_size(window)?;
+        }
+        wl.origin = (
+            placed(window.0, fb.info.width).0 as i32,
+            placed(window.1, fb.info.height).0 as i32,
+        );
+        let entered = wl.entered.take();
+        if let Some(serial) = entered {
+            wl.enter_serial = serial;
+        }
+        if (pointer.look(&fb.file)? || entered.is_some()) && pointer.is_known() {
+            wl.show_pointer(pointer.shown())?;
+        }
+        if events.check(&fb, 0, once)? {
             break;
         }
         if !wl.frame_pending && frames.complete(events)? && once {
@@ -1253,13 +1457,17 @@ fn run_desktop(
             let buf_id = slot.buffer_id;
             slot.busy = true;
             let pixels = slot.as_mut_slice();
-            copy_bgrx_opaque(pixels, fb.bytes());
+            if window == (fb.info.width, fb.info.height) {
+                copy_bgrx_opaque(pixels, fb.bytes());
+            } else {
+                copy_placed(pixels, window, fb.bytes(), &fb.info);
+            }
             if events.enabled() {
-                view.nonzero_pixels = count_nonzero(pixels, &fb.info) as u64;
+                view.nonzero_pixels = fb.count_nonzero_pixels() as u64;
             }
             frames.observe(events, view)?;
-            wl.present(buf_id, fb.info.width, fb.info.height)?;
-            frames.submit(events, pixels, fb.info.stride as usize);
+            wl.present(buf_id, window.0, window.1)?;
+            frames.submit(events, pixels, window.0 as usize * 4);
         }
         wl.poll_and_dispatch(frame_ms)?;
     }
@@ -1267,14 +1475,37 @@ fn run_desktop(
         return Err("Wayland window closed before its first frame callback".into());
     }
     for slot in &slots {
-        if slot.buffer_id != 0 {
-            wl.send_msg(slot.buffer_id, 0, &[], None)?;
-        }
-        if slot.pool_id != 0 {
-            wl.send_msg(slot.pool_id, 1, &[], None)?;
-        }
+        wl.destroy_shm_buffer(slot)?;
     }
     wl.roundtrip()
+}
+
+#[cfg(test)]
+mod placing_tests {
+    use super::*;
+
+    #[test]
+    fn a_screen_lies_in_the_middle_of_its_window() {
+        assert_eq!(placed(1000, 800), (100, 800));
+        assert_eq!(placed(800, 800), (0, 800));
+        assert_eq!(placed(600, 800), (0, 600));
+        let info = GbFbInfo {
+            width: 1,
+            height: 1,
+            stride: 4,
+            ..Default::default()
+        };
+        let mut window = [0u8; 3 * 3 * 4];
+        copy_placed(&mut window, (3, 3), &[1, 2, 3, 0], &info);
+        let pixels = window.as_chunks::<4>().0;
+        assert_eq!(pixels[4], [1, 2, 3, 255]);
+        assert!(
+            pixels
+                .iter()
+                .enumerate()
+                .all(|(i, p)| i == 4 || *p == BLACK)
+        );
+    }
 }
 
 #[cfg(test)]

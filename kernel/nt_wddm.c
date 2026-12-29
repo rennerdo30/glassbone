@@ -98,7 +98,7 @@ struct gb_wddm_escape_read {
 /* WDK d3dkmdt.h Display / VidPn enums */
 #define GB_D3DKMDT_VOT_DP_EXTERNAL          10U
 #define GB_D3DKMDT_MOA_NONE                 1U
-#define GB_HPD_AWARENESS_ALWAYS_CONNECTED   1U
+#define GB_HPD_AWARENESS_INTERRUPTIBLE      4U /* the driver says when something is plugged in */
 #define GB_D3DKMDT_RMT_GRAPHICS             1U
 #define GB_D3DKMDT_CB_SRGB                  2U
 #define GB_D3DKMDT_PVAM_DIRECT              1U
@@ -155,6 +155,7 @@ static const u8 gb_guid_bus_pci[16] = {
 
 /* x64 DXGKRNL_INTERFACE, common fields through Windows 8. */
 #define DXGKRNL_IFACE_OFF_DEVICE_HANDLE    0x08U
+#define DXGKRNL_IFACE_OFF_CHILD_STATUS     0x20U
 #define DXGKRNL_IFACE_OFF_QUEUE_DPC        0x30U
 #define DXGKRNL_IFACE_OFF_SYNCHRONIZE      0x48U
 #define DXGKRNL_IFACE_OFF_GET_HANDLE_DATA  0x68U
@@ -310,26 +311,107 @@ struct gb_wddm_display_mode {
 	u32 preferred;
 };
 
-static const struct gb_wddm_display_mode gb_wddm_modes[] = {
-	{ 1280U,  720U, 1650U,  750U, 60U, GB_D3DKMDT_MP_PREFERRED    },
-	{ 1920U, 1080U, 2200U, 1125U, 60U, GB_D3DKMDT_MP_NOTPREFERRED },
-	{ 1024U,  768U, 1344U,  806U, 60U, GB_D3DKMDT_MP_NOTPREFERRED },
-	{  800U,  600U, 1056U,  628U, 60U, GB_D3DKMDT_MP_NOTPREFERRED },
+/* The monitor is as large as the window that shows it. The others are for who wants another size. */
+static const struct {
+	u16 width, height;
+} gb_wddm_sizes[] = {
+	{ 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1280, 800 }, { 1280, 1024 }, { 1366, 768 }, { 1440, 900 }, { 1600, 900 },
+	{ 1680, 1050 }, { 1920, 1080 }, { 1920, 1200 }, { 2560, 1440 }, { 2560, 1600 }, { 3440, 1440 }, { 3840, 2160 },
 };
 
-/* Spec-compliant 128-byte VESA EDID 1.3:
- * Manufacturer "GBN", Product 0x1050, DTD1=1280x720@60Hz (preferred),
- * DTD2=1920x1080@60Hz, Range Limits 50-75Hz, Name "Glassbone", checksum sum==0 mod 256. */
-static const u8 gb_wddm_edid_128[128] = {
-	0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x1c, 0x4e, 0x50, 0x10, 0x01, 0x00, 0x00, 0x00,
-	0x01, 0x24, 0x01, 0x03, 0x80, 0x35, 0x1e, 0x78, 0x0a, 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26,
-	0x0f, 0x50, 0x54, 0x21, 0x08, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-	0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x1d, 0x00, 0x72, 0x51, 0xd0, 0x1e, 0x20, 0x6e, 0x28,
-	0x55, 0x00, 0x12, 0x2c, 0x21, 0x00, 0x00, 0x1e, 0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40,
-	0x58, 0x2c, 0x45, 0x00, 0x12, 0x2c, 0x21, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x32,
-	0x4b, 0x1e, 0x55, 0x11, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfc,
-	0x00, 0x47, 0x6c, 0x61, 0x73, 0x73, 0x62, 0x6f, 0x6e, 0x65, 0x0a, 0x20, 0x20, 0x20, 0x00, 0xfd,
-};
+#define GB_WDDM_HZ 60U
+
+static atomic64_t gb_wddm_monitor = ATOMIC64_INIT((u64)GB_BOOT_FB_WIDTH << 32 | GB_BOOT_FB_HEIGHT);
+
+/* The timing of VESA CVT with reduced blanking: 160 pixels, and lines for 460 microseconds */
+static void gb_wddm_time_mode(struct gb_wddm_display_mode *m, u32 width, u32 height, bool preferred)
+{
+	const u32 blank_us = 460U, second_us = 1000000U;
+
+	m->width = width;
+	m->height = height;
+	m->htotal = width + 160U;
+	m->vtotal = height + DIV_ROUND_UP(height * blank_us * GB_WDDM_HZ, second_us - blank_us * GB_WDDM_HZ);
+	m->vsync_hz = GB_WDDM_HZ;
+	m->preferred = preferred ? GB_D3DKMDT_MP_PREFERRED : GB_D3DKMDT_MP_NOTPREFERRED;
+}
+
+/* Mode number @at: first that of the monitor, then the others. False after the last one */
+static bool gb_wddm_mode_at(size_t at, struct gb_wddm_display_mode *m)
+{
+	const u64 monitor = atomic64_read(&gb_wddm_monitor);
+	const u32 width = monitor >> 32, height = (u32)monitor;
+	size_t i;
+
+	if (!at) {
+		gb_wddm_time_mode(m, width, height, true);
+		return true;
+	}
+	for (i = 0; i < ARRAY_SIZE(gb_wddm_sizes); i++) {
+		if ((gb_wddm_sizes[i].width == width && gb_wddm_sizes[i].height == height) || --at)
+			continue;
+		gb_wddm_time_mode(m, gb_wddm_sizes[i].width, gb_wddm_sizes[i].height, false);
+		return true;
+	}
+	return false;
+}
+
+#define GB_EDID_BYTES 128U
+
+/*
+ * What the monitor says of itself (VESA EDID 1.3): maker "GBN", its size as serial number, so that each size is another monitor for
+ * Windows and gets settings of its own, and one timing. The size in millimeters is that of a screen with 96 dots per inch.
+ */
+static void gb_wddm_make_edid(u8 edid[GB_EDID_BYTES])
+{
+	static const u8 head[54] = {
+		0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x1c, 0x4e, 0x50, 0x10, 0x00, 0x00, 0x00, 0x00, 0x01, 0x24, 0x01, 0x03,
+		0x80, 0x00, 0x00, 0x78, 0x0a, 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54, 0x21, 0x08, 0x00, 0x01, 0x01,
+		0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+	};
+	/* 50 to 75 Hz, 30 to 160 kHz, 660 MHz; then the name, and an empty one */
+	static const u8 tail[54] = {
+		0x00, 0x00, 0x00, 0xfd, 0x00, 0x32, 0x4b, 0x1e, 0xa0, 0x42, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00,
+		0x00, 0xfc, 0x00, 'G', 'l', 'a', 's', 's', 'b', 'o', 'n', 'e', 0x0a, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10,
+	};
+	struct gb_wddm_display_mode m;
+	u32 clock, hblank, vblank, mm_wide, mm_high, i;
+	u8 *t = edid + sizeof(head), sum = 0;
+
+	gb_wddm_mode_at(0, &m);
+	memset(edid, 0, GB_EDID_BYTES);
+	memcpy(edid, head, sizeof(head));
+	memcpy(edid + 72, tail, sizeof(tail));
+	edid[12] = m.height;
+	edid[13] = m.height >> 8;
+	edid[14] = m.width;
+	edid[15] = m.width >> 8;
+	mm_wide = m.width * 254U / 960U;
+	mm_high = m.height * 254U / 960U;
+	edid[21] = mm_wide / 10U;
+	edid[22] = mm_high / 10U;
+	clock = (u32)((u64)m.htotal * m.vtotal * m.vsync_hz / 10000U);
+	hblank = m.htotal - m.width;
+	vblank = m.vtotal - m.height;
+	t[0] = clock;
+	t[1] = clock >> 8;
+	t[2] = m.width;
+	t[3] = hblank;
+	t[4] = (m.width >> 8) << 4 | hblank >> 8;
+	t[5] = m.height;
+	t[6] = vblank;
+	t[7] = (m.height >> 8) << 4 | vblank >> 8;
+	t[8] = 48; /* pixels before the pulse, and its length; then the same in lines */
+	t[9] = 32;
+	t[10] = 3 << 4 | 5;
+	t[12] = mm_wide;
+	t[13] = mm_high;
+	t[14] = (mm_wide >> 8) << 4 | mm_high >> 8;
+	t[17] = 0x1a; /* digital, with a positive horizontal pulse */
+	for (i = 0; i < GB_EDID_BYTES - 1; i++)
+		sum += edid[i];
+	edid[GB_EDID_BYTES - 1] = -sum;
+}
 
 /* Common prefix of the interrupt union, zero-padded to cover Win11 WDDM 3.2
  * DXGKARGCB_NOTIFY_INTERRUPT_DATA so trailing DXGKCB_NOTIFY_INTERRUPT_DATA_FLAGS
@@ -376,6 +458,7 @@ struct gb_wddm_adapter {
 	PDEVICE_OBJECT          pdo;
 	PVOID                   dxgk_device_handle;
 	PVOID                   pfn_notify_interrupt;
+	PVOID                   pfn_child_status;
 	PVOID                   pfn_queue_dpc;
 	PVOID                   pfn_notify_dpc;
 	PVOID                   pfn_synchronize;
@@ -959,6 +1042,7 @@ static void gb_wddm_seed_driver_key(PDEVICE_OBJECT pdo)
 
 static NTSTATUS NTAPI gb_ddi_add_device(PDEVICE_OBJECT pdo, PVOID *miniport_ctx)
 {
+	struct gb_wddm_display_mode first;
 	struct gb_wddm_adapter *adp;
 
 	if (!miniport_ctx)
@@ -983,10 +1067,11 @@ static NTSTATUS NTAPI gb_ddi_add_device(PDEVICE_OBJECT pdo, PVOID *miniport_ctx)
 	INIT_WORK(&adp->vsync_work, gb_wddm_vsync_work_fn);
 	adp->pdo = pdo;
 	adp->next_alloc_id = 1;
-	adp->cur_width = gb_wddm_modes[0].width;
-	adp->cur_height = gb_wddm_modes[0].height;
-	adp->cur_htotal = gb_wddm_modes[0].htotal;
-	adp->cur_vtotal = gb_wddm_modes[0].vtotal;
+	gb_wddm_mode_at(0, &first);
+	adp->cur_width = first.width;
+	adp->cur_height = first.height;
+	adp->cur_htotal = first.htotal;
+	adp->cur_vtotal = first.vtotal;
 	adp->cur_format = 21U; /* D3DDDIFMT_A8R8G8B8 */
 	adp->primary_addr = GB_WDDM_SEG1_BASE_ADDR;
 	adp->source_visible = true;
@@ -1013,6 +1098,7 @@ static NTSTATUS NTAPI gb_ddi_start_device(PVOID miniport_ctx, PVOID dxgk_start_i
 
 	adp->dxgk_device_handle = *(PVOID *)(iface + DXGKRNL_IFACE_OFF_DEVICE_HANDLE);
 	adp->pfn_notify_interrupt = *(PVOID *)(iface + DXGKRNL_IFACE_OFF_NOTIFY_INTERRUPT);
+	adp->pfn_child_status = *(PVOID *)(iface + DXGKRNL_IFACE_OFF_CHILD_STATUS);
 	adp->pfn_queue_dpc = *(PVOID *)(iface + DXGKRNL_IFACE_OFF_QUEUE_DPC);
 	adp->pfn_notify_dpc = *(PVOID *)(iface + DXGKRNL_IFACE_OFF_NOTIFY_DPC);
 	adp->pfn_synchronize = *(PVOID *)(iface + DXGKRNL_IFACE_OFF_SYNCHRONIZE);
@@ -2937,7 +3023,7 @@ static NTSTATUS NTAPI gb_ddi_query_child_relations(PVOID miniport_ctx, PVOID chi
 	descs[0].iface_technology = GB_D3DKMDT_VOT_DP_EXTERNAL;
 	descs[0].orientation_awareness = GB_D3DKMDT_MOA_NONE;
 	descs[0].supports_sdtv = 0;
-	descs[0].hpd_awareness = GB_HPD_AWARENESS_ALWAYS_CONNECTED;
+	descs[0].hpd_awareness = GB_HPD_AWARENESS_INTERRUPTIBLE;
 	descs[0].acpi_uid = GB_WDDM_VIDPN_TARGET_ID;
 	descs[0].child_uid = GB_WDDM_VIDPN_TARGET_ID;
 	/* descs[1] remains zero-terminated (TypeUninitialized = 0). */
@@ -2974,7 +3060,7 @@ static NTSTATUS NTAPI gb_ddi_query_child_status(PVOID miniport_ctx, PVOID child_
 static NTSTATUS NTAPI gb_ddi_query_device_descriptor(PVOID miniport_ctx, ULONG child_uid,
 						     PVOID desc_ptr)
 {
-	u8 *d = desc_ptr;
+	u8 *d = desc_ptr, edid[GB_EDID_BYTES];
 	u32 offset, length, copy_len;
 	u8 *buf;
 
@@ -2986,11 +3072,12 @@ static NTSTATUS NTAPI gb_ddi_query_device_descriptor(PVOID miniport_ctx, ULONG c
 	buf = *(u8 **)(d + 0x08);
 	if (!buf || !length)
 		return STATUS_INVALID_PARAMETER;
-	if (offset >= sizeof(gb_wddm_edid_128))
+	if (offset >= sizeof(edid))
 		return GB_STATUS_MONITOR_NO_MORE_DESC;
 
-	copy_len = min_t(u32, length, (u32)(sizeof(gb_wddm_edid_128) - offset));
-	memcpy(buf, gb_wddm_edid_128 + offset, copy_len);
+	gb_wddm_make_edid(edid);
+	copy_len = min_t(u32, length, (u32)(sizeof(edid) - offset));
+	memcpy(buf, edid + offset, copy_len);
 	*(u32 *)(d + 0x04) = copy_len;
 	pr_info_ratelimited("glassbone: gbwddm: QueryDeviceDescriptor(uid=0x%x off=%u len=%u) -> %u bytes EDID\n",
 			    child_uid, offset, length, copy_len);
@@ -3239,6 +3326,7 @@ static NTSTATUS NTAPI gb_ddi_recommend_functional_vidpn(PVOID miniport_ctx, PVOI
 	const struct gb_dxgk_vidpn_topo_iface *topo_iface = NULL;
 	const struct gb_dxgk_vidpn_modeset_iface *src_iface = NULL, *tgt_iface = NULL;
 	u32 src_mode_id = 0, tgt_mode_id = 0;
+	struct gb_wddm_display_mode mode;
 	NTSTATUS st;
 
 	if (!adp || !arg || !adp->pfn_query_vidpn)
@@ -3266,7 +3354,8 @@ static NTSTATUS NTAPI gb_ddi_recommend_functional_vidpn(PVOID miniport_ctx, PVOI
 	if (!NT_SUCCESS(st))
 		return GB_STATUS_NO_REC_FUNC_VIDPN;
 
-	/* Create, populate, pin, and assign Source 0 mode set (1280x720 A8R8G8B8). */
+	/* Create, populate, pin, and assign Source 0 mode set (the monitor's, A8R8G8B8). */
+	gb_wddm_mode_at(0, &mode);
 	st = (NTSTATUS)gb_win64_call4_raw(vidpn_iface->pfn_create_new_source_mode_set,
 					  (u64)(uintptr_t)h_vidpn, GB_WDDM_VIDPN_SOURCE_ID,
 					  (u64)(uintptr_t)&h_src_set, (u64)(uintptr_t)&src_iface);
@@ -3274,8 +3363,7 @@ static NTSTATUS NTAPI gb_ddi_recommend_functional_vidpn(PVOID miniport_ctx, PVOI
 		return GB_STATUS_NO_REC_FUNC_VIDPN;
 
 	st = gb_wddm_add_source_mode(h_src_set, src_iface,
-				     gb_wddm_modes[0].width, gb_wddm_modes[0].height,
-				     21U /* A8R8G8B8 */, &src_mode_id);
+				     mode.width, mode.height, 21U /* A8R8G8B8 */, &src_mode_id);
 	if (NT_SUCCESS(st))
 		st = (NTSTATUS)gb_win64_call4_raw(src_iface->pfn_pin_mode,
 						  (u64)(uintptr_t)h_src_set, src_mode_id, 0, 0);
@@ -3289,7 +3377,7 @@ static NTSTATUS NTAPI gb_ddi_recommend_functional_vidpn(PVOID miniport_ctx, PVOI
 		return GB_STATUS_NO_REC_FUNC_VIDPN;
 	}
 
-	/* Create, populate, pin, and assign Target 0x100 mode set (1280x720@60Hz). */
+	/* Create, populate, pin, and assign Target 0x100 mode set. */
 	st = (NTSTATUS)gb_win64_call4_raw(vidpn_iface->pfn_create_new_target_mode_set,
 					  (u64)(uintptr_t)h_vidpn, GB_WDDM_VIDPN_TARGET_ID,
 					  (u64)(uintptr_t)&h_tgt_set, (u64)(uintptr_t)&tgt_iface);
@@ -3297,10 +3385,8 @@ static NTSTATUS NTAPI gb_ddi_recommend_functional_vidpn(PVOID miniport_ctx, PVOI
 		return GB_STATUS_NO_REC_FUNC_VIDPN;
 
 	st = gb_wddm_add_target_mode(h_tgt_set, tgt_iface,
-				     gb_wddm_modes[0].width, gb_wddm_modes[0].height,
-				     gb_wddm_modes[0].htotal, gb_wddm_modes[0].vtotal,
-				     gb_wddm_modes[0].vsync_hz, GB_D3DKMDT_MP_PREFERRED,
-				     &tgt_mode_id);
+				     mode.width, mode.height, mode.htotal, mode.vtotal, mode.vsync_hz,
+				     GB_D3DKMDT_MP_PREFERRED, &tgt_mode_id);
 	if (NT_SUCCESS(st))
 		st = (NTSTATUS)gb_win64_call4_raw(tgt_iface->pfn_pin_mode,
 						  (u64)(uintptr_t)h_tgt_set, tgt_mode_id, 0, 0);
@@ -3315,8 +3401,7 @@ static NTSTATUS NTAPI gb_ddi_recommend_functional_vidpn(PVOID miniport_ctx, PVOI
 	}
 
 	pr_info("glassbone: gbwddm: RecommendFunctionalVidPn -> 0->0x%x %ux%u@%uHz\n",
-		GB_WDDM_VIDPN_TARGET_ID, gb_wddm_modes[0].width, gb_wddm_modes[0].height,
-		gb_wddm_modes[0].vsync_hz);
+		GB_WDDM_VIDPN_TARGET_ID, mode.width, mode.height, mode.vsync_hz);
 	return STATUS_SUCCESS;
 }
 
@@ -3368,6 +3453,7 @@ static NTSTATUS NTAPI gb_ddi_enum_vidpn_cofunc_modality(PVOID miniport_ctx, PVOI
 		u32 tgt_id = path->vidpn_target_id;
 		u32 pin_src_w = 0, pin_src_h = 0, pin_tgt_w = 0, pin_tgt_h = 0;
 		struct gb_d3dkmdt_vidpn_present_path local_path;
+		struct gb_wddm_display_mode mode;
 		bool path_mod = false;
 		size_t mi;
 
@@ -3413,9 +3499,9 @@ static NTSTATUS NTAPI gb_ddi_enum_vidpn_cofunc_modality(PVOID miniport_ctx, PVOI
 				if (NT_SUCCESS(st) && h_src_set && src_iface) {
 					bool seen_tgt = false;
 
-					for (mi = 0; mi < ARRAY_SIZE(gb_wddm_modes); mi++) {
-						u32 w = gb_wddm_modes[mi].width;
-						u32 h = gb_wddm_modes[mi].height;
+					for (mi = 0; gb_wddm_mode_at(mi, &mode); mi++) {
+						u32 w = mode.width;
+						u32 h = mode.height;
 
 						if (w == pin_tgt_w && h == pin_tgt_h)
 							seen_tgt = true;
@@ -3458,8 +3544,8 @@ static NTSTATUS NTAPI gb_ddi_enum_vidpn_cofunc_modality(PVOID miniport_ctx, PVOI
 			if (NT_SUCCESS(st) && h_tgt_set && tgt_iface) {
 				bool seen_src = false;
 
-				for (mi = 0; mi < ARRAY_SIZE(gb_wddm_modes); mi++) {
-					const struct gb_wddm_display_mode *dm = &gb_wddm_modes[mi];
+				for (mi = 0; gb_wddm_mode_at(mi, &mode); mi++) {
+					const struct gb_wddm_display_mode *dm = &mode;
 
 					if (dm->width == pin_src_w && dm->height == pin_src_h)
 						seen_src = true;
@@ -3550,6 +3636,7 @@ static NTSTATUS NTAPI gb_ddi_recommend_monitor_modes(PVOID miniport_ctx, PVOID a
 	u32 target_id;
 	PVOID h_set;
 	const struct gb_dxgk_mon_modeset_iface *iface;
+	struct gb_wddm_display_mode mode;
 	size_t i;
 
 	(void)miniport_ctx;
@@ -3561,8 +3648,8 @@ static NTSTATUS NTAPI gb_ddi_recommend_monitor_modes(PVOID miniport_ctx, PVOID a
 	if (target_id != GB_WDDM_VIDPN_TARGET_ID || !h_set || !iface)
 		return STATUS_INVALID_PARAMETER;
 
-	for (i = 0; i < ARRAY_SIZE(gb_wddm_modes); i++) {
-		const struct gb_wddm_display_mode *dm = &gb_wddm_modes[i];
+	for (i = 0; gb_wddm_mode_at(i, &mode); i++) {
+		const struct gb_wddm_display_mode *dm = &mode;
 		struct gb_d3dkmdt_monitor_source_mode *m = NULL;
 		NTSTATUS st;
 
@@ -3685,6 +3772,7 @@ static NTSTATUS NTAPI gb_ddi_commit_vidpn(PVOID miniport_ctx, PVOID arg_ptr)
 		}
 	}
 
+	gb_screen_resize(READ_ONCE(adp->cur_width), READ_ONCE(adp->cur_height));
 	gb_wddm_scanout_present(adp, NULL);
 	pr_info("glassbone: gbwddm: CommitVidPn(src=%u primary=%px) -> %ux%u fmt=%u\n",
 		src_id, h_primary, READ_ONCE(adp->cur_width),
@@ -4094,8 +4182,8 @@ static int gb_wddm_start_gpu(void)
 	*(PVOID *)(init_data + 0xD8) = gb_ddi_preempt_command;
 	*(PVOID *)(init_data + 0xE0) = gb_ddi_build_paging_buffer;  /* BuildPagingBuffer */
 	*(PVOID *)(init_data + 0xE8) = gb_ddi_return_success;       /* SetPalette */
-	*(PVOID *)(init_data + 0xF0) = gb_ddi_return_success;       /* SetPointerPosition */
-	*(PVOID *)(init_data + 0xF8) = gb_ddi_return_success;       /* SetPointerShape */
+	*(PVOID *)(init_data + 0xF0) = gb_ddi_set_pointer_position;
+	*(PVOID *)(init_data + 0xF8) = gb_ddi_set_pointer_shape;
 	*(PVOID *)(init_data + 0x100) = gb_ddi_return_success;      /* ResetFromTimeout */
 	*(PVOID *)(init_data + 0x108) = gb_ddi_return_success;      /* RestartFromTimeout */
 	*(PVOID *)(init_data + 0x110) = gb_ddi_escape;              /* Escape */
@@ -4229,6 +4317,40 @@ int gb_wddm_register_gpu(void)
 
 	gb_on_system_worker(gb_wddm_start_gpu_run, &rc);
 	return rc;
+}
+
+/* DXGK_CHILD_STATUS of a connector, with room for what newer versions put behind it */
+struct gb_wddm_child_status {
+	u32 type, child;
+	u8 connected, more[23];
+};
+
+#define GB_WDDM_STATUS_CONNECTION 1U
+
+/* The old monitor is gone, the new one is there. Windows reads its description then, and asks for the modes. */
+static void gb_wddm_plug(void *arg)
+{
+	struct gb_wddm_adapter *adp = arg;
+	struct gb_wddm_child_status status = { .type = GB_WDDM_STATUS_CONNECTION, .child = GB_WDDM_VIDPN_TARGET_ID };
+	NTSTATUS out, in;
+
+	out = (NTSTATUS)gb_win64_call4_raw(adp->pfn_child_status, (u64)(uintptr_t)adp->dxgk_device_handle, (u64)(uintptr_t)&status, 0, 0);
+	status.connected = 1;
+	in = (NTSTATUS)gb_win64_call4_raw(adp->pfn_child_status, (u64)(uintptr_t)adp->dxgk_device_handle, (u64)(uintptr_t)&status, 0, 0);
+	pr_info("glassbone: gbwddm: the monitor is another one: %08x, %08x\n", (u32)out, (u32)in);
+}
+
+void gb_wddm_connect_monitor(u32 width, u32 height)
+{
+	const u64 size = (u64)(clamp(width, GB_SCREEN_MIN_WIDTH, GB_SCREEN_MAX_WIDTH) & ~1U) << 32 |
+			 clamp(height, GB_SCREEN_MIN_HEIGHT, GB_SCREEN_MAX_HEIGHT);
+
+	if (atomic64_xchg(&gb_wddm_monitor, size) == size)
+		return;
+	mutex_lock(&gb_wddm_mutex);
+	if (gb_wddm_cur_adapter && READ_ONCE(gb_wddm_cur_adapter->started) && gb_wddm_cur_adapter->pfn_child_status)
+		gb_on_system_worker(gb_wddm_plug, gb_wddm_cur_adapter);
+	mutex_unlock(&gb_wddm_mutex);
 }
 
 void gb_wddm_quiesce(void)

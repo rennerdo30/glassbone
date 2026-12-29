@@ -9,6 +9,7 @@ mod hives;
 mod import;
 mod module;
 mod network;
+mod pointer;
 mod presenter;
 mod registry;
 mod seamless;

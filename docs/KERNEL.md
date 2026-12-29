@@ -344,6 +344,20 @@ of the device's interfaces and its registry key come from it.
   `samples/monitor_names` tests the names inside a session.
 - Not done: programs cannot open such a device by its path yet (error 2).
 
+### The screen and the mouse pointer
+
+The graphics driver (`nt_wddm.c`) has one connector with one monitor, and the monitor is as large as the window in which Linux shows the
+desktop. When that window gets another size, `gbctl display` says so (`GLASSBONE_IOC_SET_SCREEN_SIZE`). The driver reports that the
+monitor was pulled out and another one plugged in; Windows reads its description and switches to its size. The size is in the
+serial number of the monitor, so Windows keeps settings for each size, as for monitors that are used in turns. Other modes, chosen in the
+Settings, work as well; the window shows them in its middle.
+
+The picture (`nt_boot_screen.c`) is memory of the kernel that `gbctl` maps. It has the size of the current mode
+(`GLASSBONE_IOC_GET_FB_INFO`) and is another piece of memory after a switch. The mouse pointer is not in it: Windows gives its shape to
+the driver (`nt_pointer.c`), and `gbctl` makes it the pointer of its window (`GLASSBONE_IOC_GET_POINTER`), so it moves without delay.
+Pixels that invert the screen are black with a white edge there. Not done: a program that moves the pointer by itself, and more than 96
+dots per inch.
+
 ### Functions for drivers
 
 `ntoskrnl.exe` and `hal.dll` are one set of about 1,700 functions. They are in files by topic, each with a table of its own at the end:

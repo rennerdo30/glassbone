@@ -154,10 +154,16 @@ NTSTATUS gb_pnp_open_user_class_key(bool is_iface_class, const char *guid_str,
 				    bool create, PHANDLE out_h);
 
 /* Zero-copy kernel GOP boot framebuffer UAPI helpers */
+/* The screen until Windows knows of a monitor */
+#define GB_BOOT_FB_WIDTH  1280U
+#define GB_BOOT_FB_HEIGHT 720U
+
 void gb_nt_boot_fb_info(struct gb_fb_info *out);
 int  gb_nt_boot_fb_mmap(struct vm_area_struct *vma);
 void gb_nt_boot_fb_init(void);
 void gb_nt_boot_fb_present(const void *src, u32 width, u32 height, u32 pitch);
+/* Windows has another screen mode now */
+void gb_screen_resize(u32 width, u32 height);
 
 
 /* Shared ZwAllocateVirtualMemory implementation (user VMA when proc_h == -1 && current->mm). */

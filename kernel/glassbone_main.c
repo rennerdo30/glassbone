@@ -618,6 +618,18 @@ static long gb_ioctl_get_fb_info(unsigned long arg)
 	return 0;
 }
 
+static long gb_ioctl_set_screen_size(unsigned long arg)
+{
+	struct gb_screen_size size;
+
+	if (copy_from_user(&size, (void __user *)arg, sizeof(size)))
+		return -EFAULT;
+	if (!size.width || !size.height)
+		return -EINVAL;
+	gb_wddm_connect_monitor(size.width, size.height);
+	return 0;
+}
+
 static int gb_dev_mmap(struct file *filp, struct vm_area_struct *vma)
 {
 	(void)filp;
@@ -688,6 +700,10 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_w32_callback_return(arg);
 	case GLASSBONE_IOC_GET_FB_INFO:
 		return gb_ioctl_get_fb_info(arg);
+	case GLASSBONE_IOC_GET_POINTER:
+		return gb_ioctl_get_pointer(arg);
+	case GLASSBONE_IOC_SET_SCREEN_SIZE:
+		return gb_ioctl_set_screen_size(arg);
 	case GLASSBONE_IOC_INJECT_INPUT:
 		return gb_ioctl_inject_input(arg);
 	case GLASSBONE_IOC_REGISTER_WDDM_GPU:

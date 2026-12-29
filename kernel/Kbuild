@@ -55,6 +55,7 @@ glassbone-y += nt_power.o
 glassbone-y += nt_power_request.o
 glassbone-y += nt_uuid.o
 glassbone-y += nt_shutdown.o
+glassbone-y += nt_pointer.o
 glassbone-y += nt_time_slip.o
 glassbone-y += nt_bootcfg.o
 ccflags-y := -I$(src)/../include -Wall -Wextra -Wno-unused-parameter

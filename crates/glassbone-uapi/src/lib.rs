@@ -334,6 +334,44 @@ pub struct GbFbInfo {
     pub reserved: u32,
 }
 
+/// The size of the window that shows Windows' desktop
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GbScreenSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+pub const GLASSBONE_IOC_SET_SCREEN_SIZE: u64 =
+    ioc(IOC_WRITE, b'G', 25, core::mem::size_of::<GbScreenSize>());
+
+pub const GB_POINTER_MONOCHROME: u32 = 1;
+pub const GB_POINTER_COLOR: u32 = 2;
+pub const GB_POINTER_MASKED: u32 = 4;
+pub const GB_POINTER_BYTES: usize = 64 * 64 * 4;
+
+/// The mouse pointer that Windows wants to have
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GbPointer {
+    pub sequence: u32,
+    pub visible: u32,
+    pub kind: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+    pub pixels: u64,
+}
+
+pub const GLASSBONE_IOC_GET_POINTER: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    26,
+    core::mem::size_of::<GbPointer>(),
+);
+
 pub const GLASSBONE_IOC_W32_SYSCALL: u64 = ioc(
     IOC_READ | IOC_WRITE,
     b'G',
@@ -891,6 +929,8 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbImageLayout>(), 56);
         assert_eq!(GLASSBONE_IOC_IMAGE_LAYOUT, 0xc0384717);
         assert_eq!(GLASSBONE_IOC_SYSTEM_DATA, 0xc0104718);
+        assert_eq!(GLASSBONE_IOC_SET_SCREEN_SIZE, 0x40084719);
+        assert_eq!(GLASSBONE_IOC_GET_POINTER, 0xc028471a);
         assert_eq!(core::mem::size_of::<GbWorkerStart>(), 48);
         assert_eq!(GLASSBONE_IOC_WORKER_START, 0xc0304714);
         assert_eq!(core::mem::size_of::<GbRegisterStart>(), 1072);

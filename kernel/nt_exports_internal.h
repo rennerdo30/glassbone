@@ -183,9 +183,7 @@ struct gb_notify_snap {
 /* Virtual UEFI GOP boot framebuffer backing SystemBootGraphicsInformation (0x7E) */
 #define GB_BOOT_FB_PHYS   0xE0000000ULL
 
-#define GB_BOOT_FB_WIDTH  1280U
 
-#define GB_BOOT_FB_HEIGHT 720U
 
 #define GB_BOOT_FB_SIZE   ((size_t)GB_BOOT_FB_WIDTH * GB_BOOT_FB_HEIGHT * 4U)
 
