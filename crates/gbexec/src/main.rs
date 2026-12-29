@@ -3760,18 +3760,6 @@ fn main() -> ExitCode {
         st.sysroot = Some(PathBuf::from(env_root));
     }
 
-    // binfmt_misc starts without a CLI argument. Honor the installer's prefix.
-    if let Ok(mut st) = LOADER.lock()
-        && st.sysroot.is_none()
-        && let Ok(bin) = env::current_exe()
-        && let Some(prefix) = bin.parent().and_then(|dir| dir.parent())
-    {
-        let system = prefix.join("share/glassbone/sysroot/Windows/System32");
-        if system.is_dir() {
-            st.sysroot = Some(system);
-        }
-    }
-
     let Some(exe) = exe_path else {
         eprintln!(
             "usage: {} [--sysroot <Windows/System32>] [--trace] [--detached] <app.exe> [args...]",
@@ -3852,6 +3840,12 @@ fn main() -> ExitCode {
         }
     };
     GB_FD.store(file.into_raw_fd(), Ordering::Release);
+    // There is only one Windows at a time, and the kernel knows where it is.
+    if let Ok(mut st) = LOADER.lock()
+        && st.sysroot.is_none()
+    {
+        st.sysroot = runtime::kernel_boot_root().map(|root| PathBuf::from(root).join("System32"));
+    }
     match nt_syscalls::creation::adopt() {
         Ok(Some(sid)) => {
             let _ = CHILD_SESSION.set(sid);

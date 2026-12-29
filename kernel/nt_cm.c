@@ -43,6 +43,7 @@
 #include "nt_tm.h"
 #include "nt_file.h"
 #include "nt_ke.h"
+#include "nt_lookup.h"
 #include "nt_nls.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
@@ -818,6 +819,14 @@ int gb_cm_boot(struct gb_boot *req)
 		kfree(journal);
 		req->nt_status = gb_cm_mount_count ? STATUS_OBJECT_NAME_COLLISION :
 						     STATUS_OBJECT_NAME_NOT_FOUND;
+		return 0;
+	}
+	rc = gb_drives_open(req->system_root);
+	if (rc) {
+		up_write(&gb_cm_lock);
+		kfree(journal);
+		req->nt_status = STATUS_OBJECT_PATH_NOT_FOUND;
+		pr_warn_ratelimited("glassbone: no Windows folder at %s (%d)\n", req->system_root, rc);
 		return 0;
 	}
 	/* Names in the hives are compared with it. */
@@ -1732,6 +1741,7 @@ static const u8 *gb_cm_key_class(const struct gb_cm_key *k, u16 *len)
 static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, u32 cap,
 				 u32 *needed)
 {
+	static const WCHAR machine[] = L"\\REGISTRY\\MACHINE";
 	struct gb_hive_key info = { 0 };
 	const WCHAR *leaf;
 	const u8 *class_bytes;
@@ -1837,13 +1847,9 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 		/* Non-layered keys return STATUS_INVALID_PARAMETER on Windows 10/11. */
 		return STATUS_INVALID_PARAMETER;
 	case GB_KEY_TRUST:
-		/*
-		 * KEY_TRUST_INFORMATION: bit 0 (TrustedKey) is set for keys in
-		 * trusted system hives (HKLM\SYSTEM, SOFTWARE, SAM, SECURITY).
-		 * ntdll!RtlpVerifyKeyIsTrustable fails fast if TrustedKey == 0.
-		 */
+		/* TrustedKey: those of the machine, not those of a user or a program (ntdll loads code only from the former) */
 		hdr = size = sizeof(u32);
-		gb_put32(buf, cap, 0, 1);
+		gb_put32(buf, cap, 0, gb_prefix_ci(k->path, k->chars, machine, ARRAY_SIZE(machine) - 1));
 		break;
 	default:
 		return STATUS_INVALID_INFO_CLASS;
@@ -4084,14 +4090,10 @@ NTSTATUS gb_svc_NtNotifyChangeMultipleKeys(const u64 *a)
 static NTSTATUS gb_cm_open_hive_file(const char *linux_path, const WCHAR *target, size_t chars,
 				     bool is_app, bool *read_only, struct file **out)
 {
-	/* Hives of the Windows image are loaded, but their changes go elsewhere. */
-	const bool image = !is_app && gb_file_in_image(linux_path);
 	struct file *f;
 	NTSTATUS st = STATUS_SUCCESS;
 
-	f = filp_open(linux_path, (*read_only || image ? O_RDONLY : O_RDWR) | O_LARGEFILE, 0);
-	if (image && !IS_ERR(f) && i_size_read(file_inode(f)))
-		*read_only = true;
+	f = filp_open(linux_path, (*read_only ? O_RDONLY : O_RDWR) | O_LARGEFILE, 0);
 	if (!*read_only && (f == ERR_PTR(-EACCES) || f == ERR_PTR(-EROFS))) {
 		*read_only = true;
 		f = filp_open(linux_path, O_RDONLY | O_LARGEFILE, 0);
@@ -4235,12 +4237,10 @@ static NTSTATUS gb_cm_load_key_common(u64 target_oa_ptr, u64 file_oa_ptr, u32 fl
 	st = gb_cm_user_oa(file_oa_ptr, &file_oa, file_raw, &f_chars);
 	if (!NT_SUCCESS(st))
 		goto out;
-	if (gb_name_from_wide(file_raw, f_chars, nt_file_utf8, GB_CM_LINUX_PATH) < 0 ||
-	    !gb_file_resolve_nt_path(file_oa.RootDirectory, nt_file_utf8,
-				     linux_path, GB_CM_LINUX_PATH)) {
-		st = STATUS_OBJECT_NAME_INVALID;
+	st = gb_name_from_wide(file_raw, f_chars, nt_file_utf8, GB_CM_LINUX_PATH) < 0 ? STATUS_OBJECT_NAME_INVALID :
+	     gb_file_linux_path(file_oa.RootDirectory, nt_file_utf8, linux_path, GB_CM_LINUX_PATH);
+	if (!NT_SUCCESS(st))
 		goto out;
-	}
 
 	down_write(&gb_cm_lock);
 	st = gb_cm_mount_file(linux_path, target_full, &full_chars, flags, &held);

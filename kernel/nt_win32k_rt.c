@@ -1461,6 +1461,13 @@ static bool gb_w32_thread_circles(PETHREAD thread)
 	return circles;
 }
 
+static bool gb_w32_session_is_gone(PETHREAD thread)
+{
+	const u32 sid = gb_ps_process_session_id(gb_ps_thread_process(thread));
+
+	return sid < BITS_PER_LONG && test_bit(sid, &gb_w32_ended_sessions);
+}
+
 /* Step 1: until every call of the thread has returned or is parked. @never_returns: nobody has to wait to find that out */
 static void gb_w32_settle_thread(PETHREAD thread, bool never_returns)
 {
@@ -1468,7 +1475,9 @@ static void gb_w32_settle_thread(PETHREAD thread, bool never_returns)
 
 	while (gb_w32_thread_has_calls(thread, true) && !gb_ke_is_unloading() &&
 	       waited < GB_W32_EXIT_LIMIT_MS) {
-		const bool abort = never_returns || waited >= GB_W32_EXIT_PATIENCE_MS || gb_w32_thread_circles(thread);
+		/* A call that waits for a font from fontdrvhost.exe does not get it when the session was killed. */
+		const u32 patience = gb_w32_session_is_gone(thread) ? GB_W32_GONE_SESSION_MS : GB_W32_EXIT_PATIENCE_MS;
+		const bool abort = never_returns || waited >= patience || gb_w32_thread_circles(thread);
 
 		if (waited == GB_W32_EXIT_PATIENCE_MS)
 			pr_warn("glassbone: a window call of the ended thread %u does not return\n",
@@ -1507,14 +1516,6 @@ static void gb_w32_release_parked(PETHREAD thread)
 	}
 }
 
-/* Step 3: a callout of win32k in the name of a thread that is gone */
-static bool gb_w32_session_is_gone(PETHREAD thread)
-{
-	const u32 sid = gb_ps_process_session_id(gb_ps_thread_process(thread));
-
-	return sid < BITS_PER_LONG && test_bit(sid, &gb_w32_ended_sessions);
-}
-
 /*
  * Waits for a cleanup as long as it takes. But to clean a thread up win32k can want something from another program,
  * for example a font from fontdrvhost.exe, which winlogon.exe starts again if it is not there. When the whole session
@@ -1537,6 +1538,7 @@ static void gb_w32_await_cleanup(struct gb_w32_frame *frame, PETHREAD thread)
 	}
 }
 
+/* Step 3: a callout of win32k in the name of a thread that is gone */
 static void gb_w32_exit_callout(PETHREAD thread, struct mm_struct *mm, u32 callout, PVOID object,
 				u32 flags)
 {

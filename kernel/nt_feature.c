@@ -427,15 +427,6 @@ static NTSTATUS NTAPI nt_RtlQueryFeatureConfiguration(ULONG feature_id,
 		st = STATUS_NOT_FOUND;
 	}
 
-	if (unlikely(gb_trace_session)) {
-		static atomic_t feat_logs = ATOMIC_INIT(0);
-
-		if (!strcmp(current->comm, "gbctl") || atomic_inc_return(&feat_logs) <= 40)
-			pr_info("glassbone[feat]: RtlQueryFeatureConfiguration comm=%s pid=%d id=%u(0x%x) type=%u -> st=%08x flags=%08x pay=%08x\n",
-				current->comm, task_pid_vnr(current),
-				(u32)feature_id, (u32)feature_id, (u32)config_type,
-				(u32)st, found ? flags : 0U, found ? payload : 0U);
-	}
 	return st;
 }
 

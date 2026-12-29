@@ -16,8 +16,6 @@ struct mm_struct;
 /* Opt-in Ring-0 NT call tracing (/sys/module/glassbone/parameters/trace_nt) */
 extern bool gb_trace_nt;
 extern bool gb_trace_session;
-extern char *gb_sysroot_dir;
-extern char *gb_drive_c_dir;
 
 /* Subsystem init / teardown & per-driver cleanup */
 int  gb_nt_exports_init(void);

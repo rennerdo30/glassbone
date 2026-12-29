@@ -822,12 +822,7 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
   in `gb_ps_teardown_handles`.
 - **K7b — File objects and I/O (`nt_file.c`):** Registers the real Object Manager `File` type
   (`IoFileObjectType`) whose body starts with the layout-exact x64 `_FILE_OBJECT` (`0xD8`
-  bytes) backed by Linux VFS `struct file *`, resolving `\SystemRoot\`, `C:\Windows\`, and
-  `\Device\HarddiskVolume1\Windows\` against the booted installation (`gb_cm_get_system_root`)
-  with writable overlay directories (`Temp`, `System32\Microsoft\Protect`). Names are
-  case-insensitive: when Linux does not know a name as it is written, it is looked up in an index of
-  the folder's names (`nt_dirindex.c`), which is made once and holds as long as the folder does not
-  change. Reading `System32` again for each name was a large part of a start. Exposes `NtCreateFile`, `NtOpenFile`, `NtReadFile`,
+  bytes) backed by Linux VFS `struct file *`. Where its files are is told below. Exposes `NtCreateFile`, `NtOpenFile`, `NtReadFile`,
   `NtWriteFile`, `NtCopyFileChunk`, `NtQueryInformationFile`, `NtSetInformationFile` (including `vfs_truncate`
   and K6b `FileCompletionInformation` IOCP posting), `NtFlushBuffersFile[Ex]`,
   `NtQueryDirectoryFile[Ex]`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`, and
@@ -838,20 +833,26 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
   makes the file and reports it, but Linux alone decides where pages go. A file or folder
   keeps its security descriptor in the extended attribute `user.glassbone.sd`, from its
   creation or from `NtSetSecurityObject`. Descriptors are not inherited from the folder above
-  yet, opening a file does not check them, and files of the read-only image cannot store one.
+  yet, and opening a file does not check them.
+  Only a file that waits (`FILE_SYNCHRONOUS_IO_*`) has a position and makes one transfer after the other; those of the
+  others go on side by side. What is written to the end of a file is added in one step, also when several programs do it.
   Opens of the same file respect each other's share mode, and a file that is deleted while others
   have it open stays until the last of them closes it (at once with POSIX semantics). What a mapped
   view forbids is not checked yet.
   DOS attributes and the time of creation are in `user.glassbone.attrs`, the other times in the file
-  itself. A file without this has the archive attribute, a folder none. `gbctl import-iso` stores
-  the attributes of the read-only image the same way, about 2,000 files that have others, and marks
-  their folders, so that the kernel need not ask for every file. A copy in the writable layer keeps
-  them. An image that is there already gets them with `gbctl import-attributes`. Linux cannot set the
-  time of the last change, so that one of `FileBasicInformation` is ignored.
+  itself. A file without this has the archive attribute, a folder none. Nearly all files are like that, so a folder
+  with a file that is not has a mark (`user.glassbone.unusual`, `nt_file_attrs.c`), and only its files are asked. Whatever
+  makes a file different marks its folder first: attributes, reparse data, a move into another folder, a second name.
+  `gbctl import-iso` stores the attributes of about 2,000 files of the image that have others the same way. An image that
+  is there already gets them with `gbctl import-attributes`. Linux cannot set the time of the last change, so that one of
+  `FileBasicInformation` is ignored.
   An open file has two names, as in Windows: `FileNameInformation` is its place on the volume, and
   the object's name has the volume's device in front of it. Both show the case of the disk.
-  `GetFinalPathNameByHandle` needs them to fit together. Files below `Z:` have no volume device yet.
+  `GetFinalPathNameByHandle` needs them to fit together.
   The top folder of a volume is called `\`; the volume itself has no name on it and refuses the question.
+  The number of a file is that of Linux. A folder on overlayfs has none that lasts, and a file with several names would get
+  another one with its first change, so the number of a folder comes from its name, and as soon as a program makes, moves
+  or changes one of these, it is kept with it (`user.glassbone.id`, `gb_file_number`).
   Names are UTF-8 on the disk (`nt_nls.c`). Half a surrogate pair, which Windows allows, is written like
   any other character, and bytes of a Linux file that are no UTF-8 are shown as U+DC80 to U+DCFF, so
   that every name comes back as it was; the few that would not are refused. Upper and lower case come
@@ -862,11 +863,27 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
   Reparse points (`FSCTL_SET_REPARSE_POINT` and the others) are in `user.glassbone.reparse`: tag
   and data for whoever handles the tag, for example app execution aliases, which `CreateProcess`
   resolves when opening one is answered with `STATUS_IO_REPARSE_TAG_NOT_HANDLED`. Junctions and
-  symbolic links are followed (`gb_file_next_link`, `nt_links.c`, `samples/file_links`). Only an empty
-  folder can be a link, so a path through one never exists on Linux: the kernel looks for links only
-  when it does not find a file, and starts again with the path that the link leads to. Linux programs
-  see an empty file or folder. Links of the Linux file system are followed by Linux and are none to
-  Windows programs.
+  symbolic links are followed (`nt_lookup.c`, `nt_links.c`, `samples/file_links`). A link is one to a file or one to a
+  folder; the request and what it leads to have to agree with that, and a file or folder that is made through a link is
+  of its kind. Linux programs see an empty file or folder. Links of the Linux file system are followed by Linux and are
+  none to Windows programs.
+- **Drives and names (`nt_lookup.c`).** Drive C: is the folder around the Windows folder that the kernel was started on,
+  drive Z: is all of Linux as the program sees it. `gbctl boot` puts C: together with overlayfs of Linux, at
+  `/run/glassbone/c`: the installation, which nothing ever changes, on top of it what programs change (`--changes`, by
+  default `/var/lib/glassbone/changes`), and between them the files of Glassbone's display driver, which Windows loads
+  like any other (`crates/glassbone-display`; their folder is made anew at each start, so the changes must not be tied to
+  it: `index=off`). The kernel only sees the result. It once looked for each file in two places and copied on its own; the
+  copies, the marks for deleted files and the listing of both folders were mistakes that Linux does not make.
+  A name is followed folder by folder, never as a path of Linux from the top. First the letters, `\SystemRoot` and other links
+  of the object namespace are replaced, then each name is looked up in its folder. Names are case-insensitive: an index of
+  the folder's names (`nt_dirindex.c`) knows how a name is spelled, and that there is none, which is what programs ask for
+  most of the time. It is made once and holds as long as the folder does not change.
+  `samples/image_files` changes, deletes and moves files of the installation. Things of overlayfs that matter here:
+  - Memory that maps a file belongs to the file underneath, `vma->vm_file` is not the one that was opened
+    (`gb_sec_is_mapped`).
+  - A change of a file with several names gives it a copy; the other names keep the old content. Windows' own servicing
+    does not write into such files, it replaces them.
+  - A program that mapped a file of the installation to read it does not see what others write to it afterwards.
 - **Named pipes (`nt_pipe.c`)** are File objects of the kernel, so a program can hand them to a child or
   another process, and they work between programs of any session. What every call answers was measured
   on Windows 11 and is in `samples/pipe_services`; `samples/pipe_waits` has the waits when threads and

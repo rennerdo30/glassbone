@@ -104,6 +104,7 @@ struct pipe_queue {
 	struct list_head data, readers;
 	u32 quota;
 	u32 unread; /* with what waiting writers have */
+	wait_queue_head_t emptied; /* NtFlushBuffersFile waits: the last data is gone, or the connection */
 };
 
 struct pipe_instance {
@@ -178,6 +179,8 @@ static void pipe_drop_data(struct pipe_queue *q, struct gb_pipe_data *d)
 {
 	q->unread -= d->size - d->at;
 	list_del(&d->node);
+	if (list_empty(&q->data) && wq_has_sleeper(&q->emptied))
+		wake_up_all(&q->emptied);
 	if (d->writer)
 		d->writer->data = NULL;
 	kvfree(d->bytes);
@@ -517,6 +520,7 @@ static struct pipe_instance *pipe_new_instance(struct gb_pipe *p, const struct g
 	for (n = 0; n < 2; n++) {
 		INIT_LIST_HEAD(&i->queue[n].data);
 		INIT_LIST_HEAD(&i->queue[n].readers);
+		init_waitqueue_head(&i->queue[n].emptied);
 	}
 	i->queue[FROM_CLIENT].quota = shape->in_quota;
 	i->queue[FROM_SERVER].quota = shape->out_quota;
@@ -722,6 +726,7 @@ void gb_pipe_close(struct gb_pipe_end *end)
 		i->state = PIPE_CLOSING;
 	else if (end->is_server)
 		i->state = PIPE_DISCONNECTED;
+	wake_up_all(&pipe_out(end)->emptied);
 out:
 	mutex_unlock(&i->lock);
 	mutex_unlock(&gb_pipe_lock);
@@ -1106,17 +1111,14 @@ NTSTATUS gb_pipe_peek(struct gb_pipe_end *end, u8 *out, u32 room, u32 *written)
 	return st;
 }
 
-static bool pipe_is_read(struct gb_pipe_end *end)
+/* Without the lock: whoever changes this wakes those who wait for it. */
+static bool pipe_is_read(const struct gb_pipe_end *end)
 {
-	bool empty;
-
-	mutex_lock(&end->inst->lock);
-	empty = !pipe_is_attached(end) || end->inst->state != PIPE_CONNECTED || list_empty(&pipe_out(end)->data);
-	mutex_unlock(&end->inst->lock);
-	return empty;
+	return (!end->is_server && READ_ONCE(end->inst->client) != end) || READ_ONCE(end->inst->state) != PIPE_CONNECTED ||
+	       list_empty_careful(&pipe_out(end)->data);
 }
 
-/* Until the other end has read everything. Rare enough to look now and then. */
+/* Until the other end has read everything */
 NTSTATUS gb_pipe_flush(struct gb_pipe_end *end)
 {
 	NTSTATUS st;
@@ -1126,11 +1128,8 @@ NTSTATUS gb_pipe_flush(struct gb_pipe_end *end)
 	mutex_unlock(&end->inst->lock);
 	if (!NT_SUCCESS(st))
 		return st;
-	while (!pipe_is_read(end)) {
-		if (schedule_timeout_interruptible(1) || signal_pending(current))
-			return STATUS_KERNEL_APC; /* the thread comes back */
-	}
-	return STATUS_SUCCESS;
+	/* An interrupted thread comes back. */
+	return wait_event_interruptible(pipe_out(end)->emptied, pipe_is_read(end)) ? STATUS_KERNEL_APC : STATUS_SUCCESS;
 }
 
 NTSTATUS gb_pipe_impersonate(struct gb_pipe_end *end)

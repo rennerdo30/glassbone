@@ -86,6 +86,7 @@
 #include "nt_iocp.h"
 #include "nt_alpc.h"
 #include "nt_file.h"
+#include "nt_lookup.h"
 #include "nt_format.h"
 #include "nt_section.h"
 #include "nt_image.h"

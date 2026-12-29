@@ -423,13 +423,59 @@ static void renaming(void)
 	attributes("\\real\\moved.txt");
 }
 
+/* A file is made where a link is, which leads to nothing yet; and names with a backslash at the end. */
+static void making(void)
+{
+	make_link("\\mf", TAG_SYMLINK, "\\real\\made", 0, 0);
+	try_at(0, "\\mf", READS, CREATE_ONLY, THE_LINK);
+	try_at(0, "\\mf", READS, CREATE_ONLY, AS_FOLDER);
+	try_at(0, "\\mf", READS, CREATE_ONLY, 0);
+	attributes("\\real\\made");
+	try_at(0, "\\mf", READS, CREATE_ONLY, 0);
+	make_link("\\md", TAG_SYMLINK, "\\real\\madedir", 1, 0);
+	try_at(0, "\\md", READS, CREATE_ONLY, AS_FILE);
+	try_at(0, "\\md", READS, CREATE_ONLY, 0);
+	attributes("\\real\\madedir");
+	delete_it("\\real\\madedir");
+	try_at(0, "\\md", READS, OPEN_OR_MAKE, 0);
+	attributes("\\real\\madedir");
+	delete_it("\\real\\madedir");
+	try_at(0, "\\md", READS, CREATE_ONLY, AS_FOLDER);
+	try_at(0, "\\md", READS, CREATE_ONLY, AS_FOLDER);
+	make_link("\\far", TAG_SYMLINK, "\\nofolder\\x", 0, 0);
+	try_at(0, "\\far", READS, CREATE_ONLY, 0);
+	try_at(0, "\\far", READS, CREATE_ONLY, AS_FOLDER);
+
+	try_at(0, "\\real\\back\\", READS, CREATE_ONLY, 0);
+	try_at(0, "\\real\\back\\", READS, CREATE_ONLY, AS_FILE);
+	try_at(0, "\\real\\back\\", READS, OPEN_OR_MAKE, 0);
+	try_open("\\real\\back\\", 0);
+	try_at(0, "\\real\\back\\", READS, CREATE_ONLY, AS_FOLDER);
+	try_open("\\real\\back\\", AS_FILE);
+	try_open("\\real\\a.txt\\", 0);
+	try_open("\\real\\a.txt\\", AS_FILE);
+	try_at(0, "\\real\\a.txt\\", READS, CREATE_ONLY, 0);
+	attributes("\\real\\back\\");
+	attributes("\\real\\a.txt\\");
+	attributes("\\md\\");
+	try_at(0, "\\real\\a.txt", READS, CREATE_ONLY, AS_FOLDER);
+	try_at(0, "\\real\\a.txt\\", READS, CREATE_ONLY, AS_FOLDER);
+	try_at(0, "\\real\\back", READS, CREATE_ONLY, AS_FILE);
+	try_at(0, "\\real\\back", READS, CREATE_ONLY, 0);
+	try_at(0, "\\real\\back\\", READS, CREATE_ONLY, 0);
+	try_at(0, "\\df", READS, CREATE_ONLY, 0);
+	try_at(0, "\\df", READS, CREATE_ONLY, AS_FOLDER);
+	try_at(0, "\\fd", READS, CREATE_ONLY, 0);
+	try_at(0, "\\fd", READS, CREATE_ONLY, AS_FILE);
+}
+
 static void clean_up(void)
 {
 	static const char *const all[] = {
-		"\\real\\sub\\b.txt", "\\real\\sub", "\\real\\more", "\\real\\a.txt", "\\real\\new.txt", "\\real\\up.txt",
+		"\\real\\made", "\\real\\madedir", "\\real\\back", "\\real\\sub\\b.txt", "\\real\\sub", "\\real\\more", "\\real\\a.txt", "\\real\\new.txt", "\\real\\up.txt",
 		"\\real\\nothing.txt", "\\real\\moved.txt", "\\real\\none.txt", "\\real", "\\other\\c.txt", "\\other", "\\nowhere", "\\j", "\\lost",
 		"\\tofile", "\\loop", "\\jj", "\\slash", "\\bare", "\\nopath", "\\s.txt", "\\r.txt", "\\dots.txt", "\\d", "\\fd", "\\df",
-		"\\n.txt", "\\over.txt", "\\root", "\\la", "\\lb", "\\move.txt", "",
+		"\\n.txt", "\\over.txt", "\\root", "\\la", "\\lb", "\\move.txt", "\\mf", "\\md", "\\far", "",
 	};
 	size_t i;
 	uint64_t h;
@@ -458,6 +504,7 @@ int main(int argc, char **argv)
 	junctions();
 	symbolic_links();
 	renaming();
+	making();
 	clean_up();
 	return end_test("file_links");
 }

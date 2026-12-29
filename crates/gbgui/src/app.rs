@@ -450,10 +450,6 @@ impl App {
     fn gbexec_argv(&self, exe: &Path, args: &[String]) -> Option<Vec<String>> {
         let gbexec = self.paths.gbexec.as_ref()?;
         let mut v = vec![gbexec.to_string_lossy().into_owned()];
-        if let Some(s32) = self.paths.system32() {
-            v.push("--sysroot".into());
-            v.push(s32.to_string_lossy().into_owned());
-        }
         if self.trace {
             v.push("--trace".into());
         }

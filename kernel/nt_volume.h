@@ -60,6 +60,8 @@ struct gb_volume_answer {
 	};
 };
 
+/* What tells it from others */
+u32 gb_volume_serial(char letter);
 /* About the volume with a drive letter; @where is on it (nt_volume_info.c). */
 struct path;
 NTSTATUS gb_volume_information(char letter, const struct path *where, u32 kind, struct gb_volume_answer *answer);

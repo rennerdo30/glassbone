@@ -1062,7 +1062,7 @@ static NTSTATUS NTAPI nt_IoQueryFileInformation(PVOID file_object,
 		break;
 	}
 	case 6: { /* FileInternalInformation (8B) */
-		u64 ino = inode ? (u64)inode->i_ino : (u64)(uintptr_t)file_object;
+		u64 ino = inode ? gb_file_number(gb_volume_of_file(&filp->f_path), &filp->f_path) : (u64)(uintptr_t)file_object;
 
 		if (length < sizeof(ino)) {
 			st = STATUS_INFO_LENGTH_MISMATCH;

@@ -80,14 +80,6 @@ static NTSTATUS NTAPI nt_RtlSetDaclSecurityDescriptor(PSECURITY_DESCRIPTOR sd,
 		sd->Control &= ~(SE_DACL_PRESENT | SE_DACL_DEFAULTED);
 		sd->Dacl = NULL;
 	}
-	if (unlikely(gb_trace_session && !strcmp(current->comm, "gbctl"))) {
-		static atomic_t sd_logs = ATOMIC_INIT(0);
-
-		if (atomic_inc_return(&sd_logs) <= 20)
-			pr_info("glassbone[se]: RtlSetDaclSecurityDescriptor sd=%px present=%u dacl=%px aces=%u\n",
-				sd, (u32)dacl_present, dacl,
-				dacl ? (u32)dacl->AceCount : 0U);
-	}
 	return STATUS_SUCCESS;
 }
 
@@ -245,18 +237,6 @@ static NTSTATUS NTAPI nt_RtlAddAccessAllowedAce(PACL acl, ULONG ace_rev,
 
 	(void)ace_rev;
 	st = gb_rtl_add_std_ace(acl, ACCESS_ALLOWED_ACE_TYPE, 0, access_mask, sid);
-	if (unlikely(gb_trace_session && !strcmp(current->comm, "gbctl"))) {
-		static atomic_t ace_logs = ATOMIC_INIT(0);
-
-		if (atomic_inc_return(&ace_logs) <= 30) {
-			const u8 *s = (const u8 *)sid;
-			u32 sub0 = (s && s[1] >= 1) ? *(const u32 *)(s + 8) : 0U;
-
-			pr_info("glassbone[se]: RtlAddAccessAllowedAce acl=%px mask=0x%x sid_auth=%u sid_cnt=%u sub0=%u -> 0x%08x\n",
-				acl, (u32)access_mask, s ? (u32)s[7] : 0U,
-				s ? (u32)s[1] : 0U, sub0, (u32)st);
-		}
-	}
 	return st;
 }
 

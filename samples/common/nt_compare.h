@@ -89,7 +89,7 @@ static inline void test_folder(uint16_t *path, size_t room, const char *name)
 static FILE *g_expected;
 static unsigned int g_same, g_different;
 
-static void say(const char *format, ...)
+static inline void say(const char *format, ...)
 {
 	char line[800], wanted[800];
 	va_list ap;
@@ -113,7 +113,7 @@ static void say(const char *format, ...)
 }
 
 /* With the name of the expected file as argument the lines are compared, without it they are printed. */
-static int begin_test(int argc, char **argv)
+static inline int begin_test(int argc, char **argv)
 {
 	if (!start())
 		return 0;
@@ -124,7 +124,7 @@ static int begin_test(int argc, char **argv)
 	return 1;
 }
 
-static int end_test(const char *name)
+static inline int end_test(const char *name)
 {
 	if (!g_expected)
 		return 0;

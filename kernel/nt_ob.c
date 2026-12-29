@@ -34,6 +34,8 @@
 #include "nt_system_info.h"
 #include "nt_info_classes.h"
 #include "nt_ob.h"
+#include "nt_nls.h"
+#include "nt_volume.h"
 #include "../include/glassbone_uapi.h"
 #include "nt_services.h"
 #include "nt_iocp.h"
@@ -965,6 +967,40 @@ void gb_ob_unpublish_object(PVOID obj)
 	o = gb_ob_of(obj);
 	if (gb_ob_unlink_name(o))
 		gb_ob_dereference(obj);
+}
+
+void gb_ob_delete_left(POBJECT_TYPE type)
+{
+	const struct gb_ob_type_rec *rec;
+	struct gb_ob_object *o, *left;
+	unsigned int count = 0;
+	unsigned long flags;
+	int bucket;
+
+	if (!type)
+		return;
+	rec = &gb_ob_types[*((u8 *)type + GB_OBT_INDEX)];
+	flush_workqueue(gb_ob_wq);
+	for (;;) {
+		left = NULL;
+		spin_lock_irqsave(&gb_ob_lock, flags);
+		hash_for_each(gb_ob_by_body, bucket, o, by_body) {
+			if (gb_ob_rec(o) == rec) {
+				left = o;
+				hash_del_rcu(&o->by_body); /* those that still point to it find nothing any more */
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&gb_ob_lock, flags);
+		if (!left)
+			break;
+		(void)gb_ob_unlink_name(left);
+		rec->native.delete_proc(left->body);
+		call_rcu(&left->rcu, gb_ob_free_rcu);
+		count++;
+	}
+	if (count)
+		pr_info("glassbone: %u objects were left for the end of the module (%ps)\n", count, rec->native.delete_proc);
 }
 
 void gb_ob_unpublish_device(PDEVICE_OBJECT device)
@@ -2303,36 +2339,83 @@ fail:
 
 /* ---- By name ---- */
 
-/* One name after the other, because an object on the way may be one that knows by itself what the rest of the path means. */
-NTSTATUS gb_ob_path_status(const WCHAR *path, size_t chars)
+/* The name that a symbolic link stands for, in front of what follows it. @end: of the link's own name */
+static WCHAR *gb_ob_behind_link(struct gb_ob_object *link, const WCHAR *path, size_t end, size_t *chars)
 {
-	size_t end = 1;
+	const struct gb_ob_symlink *sl = (const struct gb_ob_symlink *)link->body;
+	const size_t head = sl->target.Length / sizeof(WCHAR), tail = *chars - end;
+	WCHAR *next = kvmalloc_array(head + tail + 1, sizeof(WCHAR), GFP_KERNEL);
+
+	if (!next)
+		return NULL;
+	memcpy(next, sl->target.Buffer, head * sizeof(WCHAR));
+	memcpy(next + head, path + end, tail * sizeof(WCHAR));
+	*chars = head + tail;
+	return next;
+}
+
+/* One name after the other, because an object on the way may be one that knows by itself what the rest of the path means. */
+NTSTATUS gb_ob_device_name(const char *name, char *out, size_t cap)
+{
+	size_t bytes = strlen(name), chars, end;
+	unsigned int links = 0;
+	const char *rest;
+	WCHAR *path, *next;
 	NTSTATUS st;
 
-	if (!chars || path[0] != '\\')
+	if (name[0] != '\\')
 		return STATUS_OBJECT_PATH_SYNTAX_BAD;
-	if (chars == 1)
+	if (bytes == 1)
 		return STATUS_OBJECT_TYPE_MISMATCH;
-	for (;;) {
+	path = kvmalloc_array(bytes, sizeof(*path), GFP_KERNEL);
+	if (!path)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	chars = gb_name_to_wide(name, bytes, path, bytes);
+	for (end = 1;;) {
 		const size_t start = end;
 		struct gb_ob_object *o;
 		POBJECT_TYPE type;
 
 		while (end < chars && path[end] != '\\')
 			end++;
-		if (end == start)
-			return STATUS_OBJECT_NAME_INVALID;
-		st = gb_ob_lookup(path, end, GB_OBJ_CASE_INSENSITIVE, &o, NULL, NULL, NULL);
-		if (st)
-			return st == STATUS_OBJECT_NAME_NOT_FOUND && end < chars ? STATUS_OBJECT_PATH_NOT_FOUND : st;
+		if (end == start) {
+			st = STATUS_OBJECT_NAME_INVALID;
+			break;
+		}
+		st = gb_ob_lookup(path, end, GB_OBJ_CASE_INSENSITIVE | GB_OBJ_OPENLINK, &o, NULL, NULL, NULL);
+		if (st) {
+			if (st == STATUS_OBJECT_NAME_NOT_FOUND && end < chars)
+				st = STATUS_OBJECT_PATH_NOT_FOUND;
+			break;
+		}
 		type = gb_ob_rec(o)->body;
+		if (type == gb_ob_symlink_type) {
+			next = ++links > GB_OB_MAX_REPARSE ? NULL : gb_ob_behind_link(o, path, end, &chars);
+			gb_ob_dereference(o->body);
+			if (!next) {
+				st = links > GB_OB_MAX_REPARSE ? STATUS_OBJECT_NAME_INVALID : STATUS_INSUFFICIENT_RESOURCES;
+				break;
+			}
+			kvfree(path);
+			path = next;
+			end = 1;
+			if (gb_name_from_wide(path, chars, out, cap) >= 0 && gb_volume_of_path(out, &rest))
+				break;
+			continue;
+		}
 		gb_ob_dereference(o->body);
-		if (type == gb_ob_device_type)
-			return STATUS_SUCCESS;
-		if (type != gb_ob_directory_type || end >= chars)
-			return STATUS_OBJECT_TYPE_MISMATCH;
+		if (type == gb_ob_device_type) {
+			st = gb_name_from_wide(path, chars, out, cap) < 0 ? STATUS_OBJECT_NAME_INVALID : STATUS_SUCCESS;
+			break;
+		}
+		if (type != gb_ob_directory_type || end >= chars) {
+			st = STATUS_OBJECT_TYPE_MISMATCH;
+			break;
+		}
 		end++;
 	}
+	kvfree(path);
+	return st;
 }
 
 NTSTATUS gb_ob_reference_by_name(const UNICODE_STRING *path, ULONG attributes,
@@ -3052,6 +3135,7 @@ int gb_ob_init(void)
 	    gb_ob_make_link(L"\\GLOBAL??\\Volume{4742564f-0000-4000-8000-000000000002}",
 			    L"\\Device\\HarddiskVolume2") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\Nsi", L"\\Device\\Nsi") ||
+	    gb_ob_make_link(L"\\GLOBAL??\\GLOBALROOT", L"") ||
 	    gb_ob_make_link(L"\\BaseNamedObjects\\Global", L"\\BaseNamedObjects") ||
 	    gb_ob_make_link(L"\\BaseNamedObjects\\Local", L"\\BaseNamedObjects") ||
 	    gb_ob_make_link(L"\\BaseNamedObjects\\Session", L"\\Sessions\\BNOLINKS") ||

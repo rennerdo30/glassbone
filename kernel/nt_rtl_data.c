@@ -235,28 +235,6 @@ static NTSTATUS NTAPI nt_RtlQueryRegistryValues(ULONG relative_to,
 		return STATUS_INVALID_PARAMETER;
 
 	st = gb_rtl_reg_open_or_create(relative_to, path, false, &root_h, &close_root);
-	if (unlikely(gb_trace_nt || gb_trace_session)) {
-		bool do_log = gb_trace_nt || !strcmp(current->comm, "gbctl");
-
-		if (!do_log && strncmp(current->comm, "gb_w32", 6) == 0) {
-			static atomic_t gb_rtl_w32_qreg_cnt = ATOMIC_INIT(0);
-
-			if (atomic_inc_return(&gb_rtl_w32_qreg_cnt) <= 40)
-				do_log = true;
-		}
-		if (do_log) {
-			char p_a[160] = "<handle>";
-
-			if (!(relative_to & 0x40000000U) && path) {
-				size_t pn = gb_wstr_len(path, 150);
-				UNICODE_STRING u = { (USHORT)(pn * 2), (USHORT)(pn * 2), (WCHAR *)path };
-
-				gb_utf16_to_ascii(&u, p_a, sizeof(p_a));
-			}
-			pr_info("glassbone[reg]: RtlQueryRegistryValues(comm=%s rel=0x%x, '%s') open->0x%08x\n",
-				current->comm, relative_to, p_a, (u32)st);
-		}
-	}
 	if (!NT_SUCCESS(st)) {
 		if (relative_to & 0x80000000U) /* RTL_REGISTRY_OPTIONAL */
 			return STATUS_SUCCESS;
@@ -413,20 +391,6 @@ static NTSTATUS NTAPI nt_RtlQueryRegistryValues(ULONG relative_to,
 					vdata = vbuf + 12;
 					have_val = true;
 				}
-			}
-			if (unlikely(gb_trace_nt || gb_trace_session)) {
-				char vn_a[96];
-				UNICODE_STRING vu = { (USHORT)(vn * 2), (USHORT)(vn * 2),
-						      (WCHAR *)ent->Name };
-
-				gb_utf16_to_ascii(&vu, vn_a, sizeof(vn_a));
-				if (gb_trace_nt || !strcmp(current->comm, "gbctl") ||
-				    strncasecmp(vn_a, "UserModeDriverName", 18) == 0 ||
-				    strcasecmp(vn_a, "InstalledDisplayDrivers") == 0)
-					pr_info("glassbone[reg]:   RtlQueryReg val '%s' comm=%s flags=0x%x def=0x%x qst=0x%08x type=%u len=%u cb=%u\n",
-						vn_a, current->comm, ent->Flags, ent->DefaultType,
-						(u32)qst, have_val ? vtype : 0U,
-						have_val ? vlen : 0U, !!ent->QueryRoutine);
 			}
 		}
 

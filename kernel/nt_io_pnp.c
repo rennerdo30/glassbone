@@ -2386,20 +2386,6 @@ static NTSTATUS NTAPI nt_IoRegisterPlugPlayNotification(ULONG ev_cat, ULONG ev_f
 
 	*entry = ne;
 
-	if (unlikely(gb_trace_nt || (gb_trace_session && !strcmp(current->comm, "gbctl")))) {
-		if (ev_cat == GB_PNP_EVENT_CAT_DEV_IFACE && ev_data) {
-			const GUID *g = (const GUID *)ev_data;
-
-			pr_info("glassbone[pnp]: IoRegisterPlugPlayNotification(cat=%u flags=0x%x guid=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x cb=%px) -> %px\n",
-				ev_cat, ev_flags, g->Data1, g->Data2, g->Data3,
-				g->Data4[0], g->Data4[1], g->Data4[2], g->Data4[3],
-				g->Data4[4], g->Data4[5], g->Data4[6], g->Data4[7],
-				cb_fn, ne);
-		} else {
-			pr_info("glassbone[pnp]: IoRegisterPlugPlayNotification(cat=%u flags=0x%x data=%px cb=%px) -> %px\n",
-				ev_cat, ev_flags, ev_data, cb_fn, ne);
-		}
-	}
 
 	if (ev_cat == GB_PNP_EVENT_CAT_DEV_IFACE && ev_data &&
 	    (ev_flags & GB_PNPNOTIFY_INCLUDE_EXISTING)) {

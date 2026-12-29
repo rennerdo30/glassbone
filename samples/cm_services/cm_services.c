@@ -727,6 +727,18 @@ int main(int argc, char **argv)
 		check(st == (int32_t)0xC000000D,
 		      "NtQueryKey(KeyLayerInformation) returns STATUS_INVALID_PARAMETER");
 
+		/* KeyTrustInformation (8): the keys of the machine are, those of a user are not */
+		{
+			uint32_t of_machine = 7, of_user = 7;
+			uint64_t user = 0;
+
+			service("NtQueryKey", cv, 8, (uint64_t)(uintptr_t)&of_machine, 4, (uint64_t)(uintptr_t)&ret, 0);
+			open_key("\\Registry\\User\\.DEFAULT", 0, &user);
+			service("NtQueryKey", user, 8, (uint64_t)(uintptr_t)&of_user, 4, (uint64_t)(uintptr_t)&ret, 0);
+			check(of_machine == 1 && of_user == 0, "which keys are trusted");
+			close_handle(user);
+		}
+
 		/* NtEnumerateKey rejects non-enum classes (>= 3) with STATUS_INVALID_PARAMETER */
 		st = service("NtEnumerateKey", machine, 0, 3, (uint64_t)(uintptr_t)kbuf,
 			     sizeof(kbuf), (uint64_t)(uintptr_t)&ret);

@@ -146,3 +146,43 @@ attributes of \s.txt: c0000034 0, c0000034 0 size 0
 attributes of \real\a.txt: 00000000 20, 00000000 20 size 6
 rename: 00000000
 attributes of \real\moved.txt: 00000000 20, 00000000 20 size 5
+file link \mf -> \real\made: 00000000
+\mf, 2 200000: c0000035, info 5555
+\mf, 2 1: c0000035, info 5555
+\mf, 2 0: 00000000, info 2, is \real\made: attributes 20 tag 0 folder 0 size 0 []
+attributes of \real\made: 00000000 20, 00000000 20 size 0
+\mf, 2 0: c0000035, info 5555
+folder link \md -> \real\madedir: 00000000
+\md, 2 40: c00000ba, info 5555
+\md, 2 0: 00000000, info 2, is \real\madedir: attributes 10 tag 0 folder 1 size 0 []
+attributes of \real\madedir: 00000000 10, 00000000 10 size 0
+delete \real\madedir: 00000000
+\md, 3 0: 00000000, info 2, is \real\madedir: attributes 10 tag 0 folder 1 size 0 []
+attributes of \real\madedir: 00000000 10, 00000000 10 size 0
+delete \real\madedir: 00000000
+\md, 2 1: 00000000, info 2, is \real\madedir: attributes 10 tag 0 folder 1 size 0 []
+\md, 2 1: c0000035, info 5555
+file link \far -> \nofolder\x: 00000000
+\far, 2 0: c000003a, info 5555
+\far, 2 1: c0000035, info 5555
+\real\back\, 2 0: c0000103, info 5555
+\real\back\, 2 40: c0000103, info 5555
+\real\back\, 3 0: c0000103, info 5555
+\real\back\, 1 0: c0000034, info 5555
+\real\back\, 2 1: 00000000, info 2, is \real\back: attributes 10 tag 0 folder 1 size 0 []
+\real\back\, 1 40: c00000ba, info 5555
+\real\a.txt\, 1 0: c0000103, info 5555
+\real\a.txt\, 1 40: c0000103, info 5555
+\real\a.txt\, 2 0: c0000103, info 5555
+attributes of \real\back\: 00000000 10, 00000000 10 size 0
+attributes of \real\a.txt\: c0000103 0, c0000103 0 size 0
+attributes of \md\: 00000000 410, 00000000 410 size 0
+\real\a.txt, 2 1: c0000035, info 5555
+\real\a.txt\, 2 1: c0000035, info 5555
+\real\back, 2 40: c00000ba, info 5555
+\real\back, 2 0: c0000035, info 5555
+\real\back\, 2 0: c0000035, info 5555
+\df, 2 0: c0000035, info 5555
+\df, 2 1: c0000035, info 5555
+\fd, 2 0: c00000ba, info 5555
+\fd, 2 40: c00000ba, info 5555

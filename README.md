@@ -76,16 +76,17 @@ From a clone, run `./install.sh [options]` instead; it builds that checkout.
 
 **Requirements:** x86_64 CPU, Linux 5.11 or newer (developed on 6.x/7.x), a Wayland session for GUI programs. **Secure Boot** blocks unsigned modules: enroll a MOK key for DKMS signing or turn Secure Boot off. On **immutable systems** (SteamOS, Fedora Atomic) where `/lib/modules` is read-only, the installer keeps the module under the prefix and loads it with a `glassbone-module.service` unit instead.
 
-**Uninstall:** `glassbone-uninstall` removes the module, tools, launcher, `binfmt_misc` entry and config. Your imported Windows DLLs are kept unless you add `--purge`.
+**Uninstall:** `glassbone-uninstall` removes the module, tools, launcher, `binfmt_misc` entry and config. Your imported Windows and what programs changed on drive C: are kept unless you add `--purge`.
 
 ## Quick start
 
 ```sh
-# With a full installation, mount the matching registry before starting applications
+# With a full installation, start the kernel on it first: this puts drive C: together (/run/glassbone/c) and loads the registry.
+# The installation stays as it is; what programs change is kept in /var/lib/glassbone/changes, or in the folder of --changes
 sudo gbctl boot /usr/local/share/glassbone/sysroot/Windows
 # Run Windows programs straight from the shell (binfmt_misc) or explicitly
 ./hello.exe
-gbexec --sysroot /usr/local/share/glassbone/sysroot/Windows/System32 app.exe
+gbexec app.exe
 
 # Load an unmodified Windows driver into Ring 0 and talk to it
 sudo gbctl load /opt/glassbone/samples/hello_drv/hello_drv.sys
@@ -196,6 +197,7 @@ Or install your working copy with `./install.sh`. The Rust workspace has **zero 
 | [`include/`](include) | Shared C UAPI header for the `/dev/glassbone` ioctls |
 | [`crates/glassbone-uapi`](crates/glassbone-uapi) | `#![no_std]` Rust UAPI structs, ioctl codes and NT 10.0 syscall numbers |
 | [`crates/glassbone-pe`](crates/glassbone-pe) | `#![no_std]` PE32/PE32+ loader: sections, relocations, imports, exports |
+| [`crates/glassbone-display`](crates/glassbone-display) | The files of Glassbone's display driver that Windows loads |
 | [`crates/gbexec`](crates/gbexec) | PE loader, syscall dispatch and Glassbone WDDM drivers |
 | [`crates/gbctl`](crates/gbctl) | CLI: load/unload/list drivers, send ioctls, import Windows ISOs, manage `binfmt_misc` |
 | [`crates/gbscmd`](crates/gbscmd) | Privileged Service Control Manager daemon that loads Ring-0 drivers for Windows programs |

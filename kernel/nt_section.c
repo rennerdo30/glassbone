@@ -1544,6 +1544,18 @@ struct gb_sec_swap {
 	bool checked;
 };
 
+/* On overlayfs the memory belongs to a file underneath, which knows the one that was opened. */
+static bool gb_sec_is_mapped(const struct vm_area_struct *vma, const struct file *file)
+{
+	if (vma->vm_file == file || !vma->vm_file || !file)
+		return vma->vm_file == file;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+	return path_equal(file_user_path(vma->vm_file), &file->f_path);
+#else
+	return path_equal(&vma->vm_file->f_path, &file->f_path);
+#endif
+}
+
 static bool gb_sec_matches_vma(const struct gb_sec_view *v)
 {
 	struct vm_area_struct *vma = find_vma(v->mm, v->base);
@@ -1551,7 +1563,7 @@ static bool gb_sec_matches_vma(const struct gb_sec_view *v)
 
 	if (!vma || !expected || vma->vm_start != v->base ||
 	    vma->vm_end - vma->vm_start != v->size ||
-	    vma->vm_file != expected || vma->vm_pgoff != (v->offset >> PAGE_SHIFT))
+	    !gb_sec_is_mapped(vma, expected) || vma->vm_pgoff != (v->offset >> PAGE_SHIFT))
 		return false;
 	return !v->placeholder ||
 		!(vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC | VM_SHARED));
@@ -1889,7 +1901,7 @@ void gb_section_unmap_shared_file(struct mm_struct *mm, struct file *file, u64 o
 	while (pos < end) {
 		struct vm_area_struct *vma = find_vma(mm, pos);
 
-		if (!vma || pos < vma->vm_start || vma->vm_file != file ||
+		if (!vma || pos < vma->vm_start || !gb_sec_is_mapped(vma, file) ||
 			!(vma->vm_flags & VM_SHARED) ||
 			vma->vm_pgoff + ((pos - vma->vm_start) >> PAGE_SHIFT) !=
 			((offset + pos - base) >> PAGE_SHIFT))
@@ -1958,7 +1970,7 @@ static NTSTATUS gb_sec_image_view(struct gb_section *sec, u64 base, u64 zero_bit
 	mmap_write_lock(current->mm);
 	vma = find_vma(current->mm, mapped);
 	if (!vma || vma->vm_start != mapped || vma->vm_end != mapped + size ||
-	    vma->vm_file != sec->file || vma->vm_pgoff) {
+	    !gb_sec_is_mapped(vma, sec->file) || vma->vm_pgoff) {
 		mmap_write_unlock(current->mm);
 		kfree(v);
 		return GB_STATUS_CONFLICTING_ADDR;
@@ -3914,7 +3926,7 @@ static bool gb_sec_query_span(struct mm_struct *mm, struct gb_sec_vm_query *q,
 		struct vm_area_struct *vma = find_vma(mm, pos);
 		u64 next;
 
-		if (!vma || vma->vm_start > pos || vma->vm_file != file)
+		if (!vma || vma->vm_start > pos || !gb_sec_is_mapped(vma, file))
 			return false;
 		if (file && vma->vm_pgoff + ((pos - vma->vm_start) >> PAGE_SHIFT) !=
 		    ((offset + pos - q->info.base) >> PAGE_SHIFT))
@@ -4517,6 +4529,7 @@ void gb_section_exit(void)
 		gb_sec_sys_view_put(sv);
 	}
 	gb_sec_close_images();
+	gb_ob_delete_left(gb_mm_section_object_type);
 	gb_image_exit();
 
 	gb_mm_section_object_type = NULL;

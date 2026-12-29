@@ -13,8 +13,8 @@ missing kernel feature belongs in the executive or driver that provides it.
   for Win32, CRT, COM, graphics APIs, cryptography, sockets or audio libraries.
   The kernel receives ALPC connection requests. No local CSR or SCM responder
   answers for a missing process.
-* Two Glassbone display drivers implement Windows driver entry points. The loader
-  generates their PE images in sealed memory files. Binding checks the exact
+* Two Glassbone display drivers implement Windows driver entry points. `gbctl boot`
+  puts their PE images into the driver folders of drive C:. Binding checks the exact
   driver name, original bytes and destination range. Windows DLLs do not get
   these callbacks. The D3D11 presentation count advances on a successful Windows
   callback. Visible pixels and correct input require separate verification.
@@ -35,8 +35,8 @@ semantics. Some unimplemented system calls still have overly broad success
 paths. Unsupported operations need accurate status codes and focused tests.
 
 For full system testing use a disposable guest with a read-only copy of a
-legitimately obtained Windows installation. Boot the matching registry hives
-with the module's system_root parameter or gbctl boot. Start the real session
+legitimately obtained Windows installation. Start the kernel on it with
+gbctl boot, which leaves the installation as it is. Start the real session
 manager and check its children, real service status, hard errors and kernel
 diagnostics. Treat direct process launches as diagnostics. A zero exit code
 can follow a fatal NT hard error.

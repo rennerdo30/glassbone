@@ -78,6 +78,11 @@ NTSTATUS gb_ob_create_object(POBJECT_TYPE type, const UNICODE_STRING *name, ULON
 bool gb_ob_count_ps(POBJECT_TYPE type, int by);
 void     gb_ob_reference(PVOID object);
 void     gb_ob_dereference(PVOID object);
+/*
+ * At the end of the module, when all drivers are gone: some of them never gave back what they had. The objects of a native type go,
+ * with what they hold in Linux.
+ */
+void     gb_ob_delete_left(POBJECT_TYPE type);
 /* Arm once on a private, unshared object. The callback still owns a live reference. */
 void     gb_ob_on_last_release(PVOID object, void (*last_release)(PVOID));
 
@@ -160,8 +165,11 @@ void gb_ob_cancel_inheritance(struct gb_ob_inheritance *table);
 /* Namespace */
 NTSTATUS gb_ob_reference_by_name(const UNICODE_STRING *path, ULONG attributes,
 				 POBJECT_TYPE type, PVOID *object);
-/* What opening a file has to say about a path that is no file: STATUS_SUCCESS when it leads to a device or behind one */
-NTSTATUS gb_ob_path_status(const WCHAR *path, size_t chars);
+/*
+ * The name behind all symbolic links: of a device, with what follows it for the device. For other names the status says what is
+ * wrong when somebody opens a file with it.
+ */
+NTSTATUS gb_ob_device_name(const char *name, char *out, size_t cap);
 NTSTATUS gb_ob_query_name(PVOID object, UNICODE_STRING *name_out, WCHAR *buf, size_t buf_chars);
 NTSTATUS gb_ob_create_directory_kernel(PHANDLE dir_h, ACCESS_MASK access,
 				       POBJECT_ATTRIBUTES oa);

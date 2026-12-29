@@ -61,12 +61,11 @@ NTSTATUS gb_file_name_information(PVOID object, void *buf, u32 len, u32 *written
 NTSTATUS gb_file_volume_information(PVOID object, u32 kind, void *buf, u32 len, u32 *written);
 u64 gb_ts_to_filetime(struct timespec64 ts);
 
-/* The file belongs to the Windows image, which nobody changes. */
-bool gb_file_in_image(const char *linux_path);
+/* Removes a file by its path in Linux. */
 void gb_file_unlink(const char *linux_path);
 
-/* Resolves an NT path (with optional root handle) to a Linux filesystem path. */
-bool gb_file_resolve_nt_path(HANDLE root_h, const char *nt_path, char *out, size_t out_sz);
+/* The path in Linux for the name of a file, which need not be there yet; its folder is. */
+NTSTATUS gb_file_linux_path(HANDLE root_h, const char *nt_path, char *out, size_t cap);
 
 #define GB_FILE_SHARE_ALL 7U /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */
 
@@ -85,10 +84,6 @@ NTSTATUS gb_file_set_info_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb,
 				 const void *info, ULONG len, ULONG info_class);
 NTSTATUS gb_file_flush_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb);
 NTSTATUS gb_file_query_attributes_kernel(POBJECT_ATTRIBUTES oa, PVOID info, bool full);
-
-/* Populates a 0x4000-byte mapped PE32+ image for \SystemRoot\System32\drivers\gbwddm.sys
- * (with .rsrc RT_VERSION 32.0.1.0) so DriverObject->DriverStart / DriverSection are valid. */
-int gb_file_build_wddm_sys_mapped(u8 *out, size_t cap);
 
 /* NT system services */
 NTSTATUS gb_svc_NtCreateFile(const u64 *a);

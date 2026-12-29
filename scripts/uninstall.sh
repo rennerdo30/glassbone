@@ -2,8 +2,9 @@
 # Glassbone uninstaller. Installed as `glassbone-uninstall` by install.sh.
 #
 #   glassbone-uninstall            remove the module, tools, launcher and config
-#   glassbone-uninstall --purge    also delete the imported Windows sysroot and
-#                                  the source clone made by the installer
+#   glassbone-uninstall --purge    also delete the imported Windows, everything that
+#                                  programs kept on drive C:, and the source clone
+#                                  made by the installer
 set -euo pipefail
 
 readonly GB_CONF_FILE="/etc/glassbone/install.conf"
@@ -20,7 +21,9 @@ readonly GB_SYSTEM_FILES=(
     /etc/environment.d/90-glassbone.conf
     /etc/systemd/system/gbscmd.service
     /etc/systemd/system/glassbone-module.service
+    /etc/systemd/system/glassbone-boot.service
 )
+readonly GB_CHANGES_DIR="/var/lib/glassbone"
 
 info() { printf '    %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -43,7 +46,7 @@ main() {
     case "${1:-}" in
         --purge) purge=1 ;;
         "") ;;
-        -h|--help) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown option: $1 (use --purge or --help)" ;;
     esac
 
@@ -62,7 +65,7 @@ main() {
     echo "==> Removing Glassbone${version:+ $version}"
 
     local unit
-    for unit in gbscmd.service glassbone-module.service; do
+    for unit in gbscmd.service glassbone-boot.service glassbone-module.service; do
         if have systemctl && [ -f "/etc/systemd/system/$unit" ]; then
             as_root systemctl disable --now "$unit" >/dev/null 2>&1 || true
             info "disabled $unit"
@@ -80,6 +83,9 @@ main() {
         else
             warn "glassbone.ko is in use; it goes away after a reboot"
         fi
+    fi
+    if [ -x "$prefix/bin/gbctl" ]; then
+        as_root "$prefix/bin/gbctl" unmount || warn "drive C: stays until a reboot"
     fi
 
     if have dkms; then
@@ -125,12 +131,19 @@ main() {
     local sysroot="$prefix/share/glassbone"
     if [ "$purge" -eq 1 ]; then
         [ -d "$sysroot" ] && as_root rm -rf "$sysroot" && info "deleted Windows sysroot $sysroot"
+        if grep -q ' /run/glassbone/c ' /proc/self/mounts; then
+            warn "drive C: is still there; delete $GB_CHANGES_DIR after a reboot"
+        elif [ -d "$GB_CHANGES_DIR" ]; then
+            as_root rm -rf "$GB_CHANGES_DIR"
+            info "deleted what programs kept on drive C: ($GB_CHANGES_DIR)"
+        fi
         if [ "$cloned" = "1" ] && [ -n "$src" ] && [ -d "$src/.git" ]; then
             as_root rm -rf "$src"
             info "deleted source clone $src"
         fi
     else
         [ -d "$sysroot" ] && info "kept your imported Windows DLLs in $sysroot (use --purge to delete)"
+        [ -d "$GB_CHANGES_DIR" ] && info "kept what programs changed on drive C: in $GB_CHANGES_DIR (use --purge to delete)"
         [ "$cloned" = "1" ] && [ -d "$src" ] && info "kept the source in $src (use --purge to delete)"
     fi
 

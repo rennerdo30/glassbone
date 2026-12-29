@@ -1,5 +1,6 @@
 //! Glassbone user-mode display drivers. Windows handles D3DKMT through win32k.
 use core::ptr;
+use glassbone_display::{DisplayFile, image};
 use std::sync::{Mutex, atomic::Ordering};
 
 const E_NOTIMPL: u32 = 0x8000_4001;
@@ -73,385 +74,6 @@ fn with_wddm<R>(f: impl FnOnce(&mut WddmState) -> R) -> R {
         umd_close_adapter_va: 0,
     });
     f(st)
-}
-
-fn build_vs_version_info() -> Vec<u8> {
-    fn push_u16(b: &mut Vec<u8>, v: u16) {
-        b.extend_from_slice(&v.to_le_bytes());
-    }
-    fn push_u32(b: &mut Vec<u8>, v: u32) {
-        b.extend_from_slice(&v.to_le_bytes());
-    }
-    fn align4(b: &mut Vec<u8>) {
-        while !b.len().is_multiple_of(4) {
-            b.push(0);
-        }
-    }
-    fn make_node(
-        key: &str,
-        wtype: u16,
-        val: &[u8],
-        val_len_field: u16,
-        children: &[Vec<u8>],
-    ) -> Vec<u8> {
-        let mut b = Vec::new();
-        push_u16(&mut b, 0); // wLength placeholder
-        push_u16(&mut b, val_len_field);
-        push_u16(&mut b, wtype);
-        for ch in key.encode_utf16().chain(core::iter::once(0)) {
-            push_u16(&mut b, ch);
-        }
-        align4(&mut b);
-        b.extend_from_slice(val);
-        for c in children {
-            align4(&mut b);
-            b.extend_from_slice(c);
-        }
-        let len = b.len() as u16;
-        b[0..2].copy_from_slice(&len.to_le_bytes());
-        b
-    }
-    fn make_str(key: &str, val: &str) -> Vec<u8> {
-        let mut v = Vec::new();
-        let mut units = 0u16;
-        for ch in val.encode_utf16().chain(core::iter::once(0)) {
-            push_u16(&mut v, ch);
-            units += 1;
-        }
-        make_node(key, 1, &v, units, &[])
-    }
-
-    let mut fi = Vec::with_capacity(52);
-    push_u32(&mut fi, 0xFEEF_04BD); // dwSignature
-    push_u32(&mut fi, 0x0001_0000); // dwStrucVersion
-    push_u32(&mut fi, 0x001E_0000); // dwFileVersionMS (30.0)
-    push_u32(&mut fi, 0x0001_0000); // dwFileVersionLS (1.0)
-    push_u32(&mut fi, 0x001E_0000); // dwProductVersionMS
-    push_u32(&mut fi, 0x0001_0000); // dwProductVersionLS
-    push_u32(&mut fi, 0x3F); // dwFileFlagsMask
-    push_u32(&mut fi, 0); // dwFileFlags
-    push_u32(&mut fi, 0x0004_0004); // VOS_NT_WINDOWS32
-    push_u32(&mut fi, 3); // VFT_DRV
-    push_u32(&mut fi, 4); // VFT2_DRV_DISPLAY
-    push_u32(&mut fi, 0); // dwFileDateMS
-    push_u32(&mut fi, 0); // dwFileDateLS
-
-    let prod = make_str("ProductName", "Glassbone WDDM Driver");
-    let desc = make_str("FileDescription", "Glassbone WDDM Display Driver");
-    let str_tbl = make_node("040904b0", 1, &[], 0, &[prod, desc]);
-    let sfi = make_node("StringFileInfo", 1, &[], 0, &[str_tbl]);
-
-    let trans_val = [0x09u8, 0x04, 0xB0, 0x04]; // lang=0x0409, codepage=0x04B0
-    let trans = make_node("Translation", 0, &trans_val, 4, &[]);
-    let vfi = make_node("VarFileInfo", 1, &[], 0, &[trans]);
-
-    make_node("VS_VERSION_INFO", 0, &fi, fi.len() as u16, &[sfi, vfi])
-}
-
-pub fn build_glassbone_umd_pe32() -> Vec<u8> {
-    // 0x0000..0x0400: DOS + PE32 headers + 3 sections (.text @ 0x1000, .rdata @ 0x2000, .rsrc @ 0x3000)
-    // 0x0400..0x0600: .text (raw 0x200, virtual 0x1000) -> 4 exported stubs + DllMain
-    // 0x0600..0x0800: .rdata (raw 0x200, virtual 0x2000) -> Export Directory + BaseReloc
-    // 0x0800..0x0C00: .rsrc (raw 0x400, virtual 0x3000) -> RT_VERSION (VS_VERSION_INFO)
-    let mut img = vec![0u8; 0xC00];
-    let w16 = |buf: &mut [u8], off: usize, v: u16| {
-        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
-    };
-    let w32 = |buf: &mut [u8], off: usize, v: u32| {
-        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-    };
-
-    let vs_blob = build_vs_version_info();
-    let rsrc_size = (0x60 + vs_blob.len()) as u32;
-
-    // DOS header
-    img[0] = b'M';
-    img[1] = b'Z';
-    w32(&mut img, 0x3C, 0x80); // e_lfanew = 0x80
-
-    // PE signature + COFF header @ 0x80
-    img[0x80..0x84].copy_from_slice(b"PE\0\0");
-    w16(&mut img, 0x84, 0x014C); // IMAGE_FILE_MACHINE_I386
-    w16(&mut img, 0x86, 3); // NumberOfSections
-    w32(&mut img, 0x88, 0x6700_0000); // TimeDateStamp
-    w16(&mut img, 0x94, 0xE0); // SizeOfOptionalHeader (PE32 = 224)
-    w16(&mut img, 0x96, 0x2102); // EXECUTABLE_IMAGE | 32BIT_MACHINE | DLL
-
-    // Optional Header (PE32) @ 0x98
-    let opt = 0x98;
-    w16(&mut img, opt, 0x010B); // PE32 magic
-    img[opt + 2] = 14; // MajorLinkerVersion
-    w32(&mut img, opt + 4, 0x1000); // SizeOfCode
-    w32(&mut img, opt + 8, 0x2000); // SizeOfInitializedData
-    w32(&mut img, opt + 16, 0x1080); // AddressOfEntryPoint (DllMain)
-    w32(&mut img, opt + 20, 0x1000); // BaseOfCode
-    w32(&mut img, opt + 24, 0x2000); // BaseOfData
-    w32(&mut img, opt + 28, 0x1000_0000); // ImageBase
-    w32(&mut img, opt + 32, 0x1000); // SectionAlignment
-    w32(&mut img, opt + 36, 0x200); // FileAlignment
-    w16(&mut img, opt + 40, 6); // MajorOperatingSystemVersion (6.0 — avoids Win8.1+ mandatory /GS LoadConfig cookie)
-    w16(&mut img, opt + 48, 6); // MajorSubsystemVersion (6.0)
-    w32(&mut img, opt + 56, 0x4000); // SizeOfImage
-    w32(&mut img, opt + 60, 0x400); // SizeOfHeaders
-    w16(&mut img, opt + 68, 2); // Subsystem = WINDOWS_GUI
-    w16(&mut img, opt + 70, 0x0140); // DYNAMIC_BASE | NX_COMPAT
-    w32(&mut img, opt + 72, 0x100000); // SizeOfStackReserve
-    w32(&mut img, opt + 76, 0x1000); // SizeOfStackCommit
-    w32(&mut img, opt + 80, 0x100000); // SizeOfHeapReserve
-    w32(&mut img, opt + 84, 0x1000); // SizeOfHeapCommit
-    w32(&mut img, opt + 92, 16); // NumberOfRvaAndSizes
-    // Export Directory @ DataDirectory[0] (opt + 96)
-    w32(&mut img, opt + 96, 0x2000); // Export RVA
-    w32(&mut img, opt + 100, 0x140); // Export Size
-    // Resource Directory @ DataDirectory[2] (opt + 96 + 2*8 = opt + 112)
-    w32(&mut img, opt + 112, 0x3000); // Resource RVA
-    w32(&mut img, opt + 116, rsrc_size); // Resource Size
-    // Base Relocation Directory @ DataDirectory[5] (opt + 96 + 5*8 = opt + 136)
-    w32(&mut img, opt + 136, 0x2180); // BaseReloc RVA
-    w32(&mut img, opt + 140, 12); // BaseReloc Size (valid block with 2 ABSOLUTE pad entries)
-
-    // Section Headers @ 0x98 + 0xE0 = 0x178
-    let sec0 = 0x178;
-    img[sec0..sec0 + 5].copy_from_slice(b".text");
-    w32(&mut img, sec0 + 8, 0x200); // VirtualSize
-    w32(&mut img, sec0 + 12, 0x1000); // VirtualAddress
-    w32(&mut img, sec0 + 16, 0x200); // SizeOfRawData
-    w32(&mut img, sec0 + 20, 0x400); // PointerToRawData
-    w32(&mut img, sec0 + 36, 0x6000_0020); // CODE | EXECUTE | READ
-
-    let sec1 = sec0 + 40;
-    img[sec1..sec1 + 6].copy_from_slice(b".rdata");
-    w32(&mut img, sec1 + 8, 0x200); // VirtualSize
-    w32(&mut img, sec1 + 12, 0x2000); // VirtualAddress
-    w32(&mut img, sec1 + 16, 0x200); // SizeOfRawData
-    w32(&mut img, sec1 + 20, 0x600); // PointerToRawData
-    w32(&mut img, sec1 + 36, 0x4000_0040); // INITIALIZED_DATA | READ
-
-    let sec2 = sec1 + 40;
-    img[sec2..sec2 + 5].copy_from_slice(b".rsrc");
-    w32(&mut img, sec2 + 8, rsrc_size); // VirtualSize
-    w32(&mut img, sec2 + 12, 0x3000); // VirtualAddress
-    w32(&mut img, sec2 + 16, 0x400); // SizeOfRawData
-    w32(&mut img, sec2 + 20, 0x800); // PointerToRawData
-    w32(&mut img, sec2 + 36, 0x4000_0040); // INITIALIZED_DATA | READ
-
-    // .text @ file 0x400 (RVA 0x1000)
-    for k in 0..4usize {
-        let p = 0x400 + k * 0x20;
-        img[p] = 0xB8;
-        w32(&mut img, p + 1, E_NOTIMPL);
-        img[p + 5] = 0xC2;
-        w16(&mut img, p + 6, 4);
-    }
-    // DllMain @ RVA 0x1080 (file 0x480): mov eax, 1; ret 12
-    let dm = 0x480;
-    img[dm] = 0xB8;
-    w32(&mut img, dm + 1, 1);
-    img[dm + 5] = 0xC2;
-    w16(&mut img, dm + 6, 12);
-
-    // .rdata @ file 0x600 (RVA 0x2000): IMAGE_EXPORT_DIRECTORY (40 bytes)
-    let exp = 0x600;
-    let names = [
-        b"OpenAdapter\0".as_slice(),
-        b"OpenAdapter10\0".as_slice(),
-        b"OpenAdapter10_2\0".as_slice(),
-        b"OpenAdapter12\0".as_slice(),
-    ];
-    let dll_name_rva = 0x2080u32;
-    let eat_rva = 0x2030u32;
-    let ent_rva = 0x2040u32;
-    let eot_rva = 0x2050u32;
-
-    w32(&mut img, exp + 12, dll_name_rva);
-    w32(&mut img, exp + 16, 1); // Base ordinal
-    w32(&mut img, exp + 20, 4); // NumberOfFunctions
-    w32(&mut img, exp + 24, 4); // NumberOfNames
-    w32(&mut img, exp + 28, eat_rva);
-    w32(&mut img, exp + 32, ent_rva);
-    w32(&mut img, exp + 36, eot_rva);
-
-    let dll_str = b"glassbone_umd32.dll\0";
-    img[0x680..0x680 + dll_str.len()].copy_from_slice(dll_str);
-    let mut str_cur = 0x6A0usize;
-    for (i, n) in names.iter().enumerate() {
-        w32(&mut img, 0x630 + i * 4, 0x1000 + (i as u32) * 0x20);
-        let nrva = 0x2000 + (str_cur - 0x600) as u32;
-        w32(&mut img, 0x640 + i * 4, nrva);
-        w16(&mut img, 0x650 + i * 2, i as u16);
-        img[str_cur..str_cur + n.len()].copy_from_slice(n);
-        str_cur += n.len();
-    }
-    // Valid IMAGE_BASE_RELOCATION block @ file 0x780 (RVA 0x2180): 2x IMAGE_REL_BASED_ABSOLUTE (0)
-    w32(&mut img, 0x780, 0x1000);
-    w32(&mut img, 0x784, 12);
-    w32(&mut img, 0x788, 0);
-
-    // .rsrc @ file 0x800 (RVA 0x3000): RT_VERSION(16) -> ID(1) -> Lang(0x0409) -> VS_VERSION_INFO
-    let r = 0x800usize;
-    w16(&mut img, r + 14, 1);
-    w32(&mut img, r + 16, 16); // RT_VERSION
-    w32(&mut img, r + 20, 0x8000_0018);
-    w16(&mut img, r + 0x18 + 14, 1);
-    w32(&mut img, r + 0x18 + 16, 1);
-    w32(&mut img, r + 0x18 + 20, 0x8000_0030);
-    w16(&mut img, r + 0x30 + 14, 1);
-    w32(&mut img, r + 0x30 + 16, 0x0409);
-    w32(&mut img, r + 0x30 + 20, 0x0000_0048);
-    w32(&mut img, r + 0x48, 0x3060);
-    w32(&mut img, r + 0x48 + 4, vs_blob.len() as u32);
-    let end = (r + 0x60 + vs_blob.len()).min(img.len());
-    img[r + 0x60..end].copy_from_slice(&vs_blob[..end - (r + 0x60)]);
-    img
-}
-
-/// Build a minimal, valid clean-room Windows PE32+ (AMD64) DLL (`glassbone_umd64.dll`)
-/// exporting `OpenAdapter`, `OpenAdapter10`, `OpenAdapter10_2`, and `OpenAdapter12`.
-/// When the process maps this generated image, the driver binds its DDI exports
-/// directly into Glassbone's pure-Rust WDDM D3D11 UMD (`wddm_d3d11.rs`).
-pub fn build_glassbone_umd_pe64() -> Vec<u8> {
-    let mut img = vec![0u8; 0xC00];
-    let w16 = |buf: &mut [u8], off: usize, v: u16| {
-        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
-    };
-    let w32 = |buf: &mut [u8], off: usize, v: u32| {
-        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-    };
-    let w64 = |buf: &mut [u8], off: usize, v: u64| {
-        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
-    };
-
-    let vs_blob = build_vs_version_info();
-    let rsrc_size = (0x60 + vs_blob.len()) as u32;
-
-    // DOS header
-    img[0] = b'M';
-    img[1] = b'Z';
-    w32(&mut img, 0x3C, 0x80);
-
-    // PE signature + COFF header @ 0x80
-    img[0x80..0x84].copy_from_slice(b"PE\0\0");
-    w16(&mut img, 0x84, 0x8664); // IMAGE_FILE_MACHINE_AMD64
-    w16(&mut img, 0x86, 3); // NumberOfSections
-    w32(&mut img, 0x88, 0x6700_0000);
-    w16(&mut img, 0x94, 0xF0); // SizeOfOptionalHeader (PE32+ = 240)
-    w16(&mut img, 0x96, 0x2022); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL
-
-    // Optional Header (PE32+) @ 0x98
-    let opt = 0x98;
-    w16(&mut img, opt, 0x020B); // PE32+ magic
-    img[opt + 2] = 14;
-    w32(&mut img, opt + 4, 0x1000); // SizeOfCode
-    w32(&mut img, opt + 8, 0x2000); // SizeOfInitializedData
-    w32(&mut img, opt + 16, 0x1080); // AddressOfEntryPoint (DllMain)
-    w32(&mut img, opt + 20, 0x1000); // BaseOfCode
-    w64(&mut img, opt + 24, 0x0000_0001_8000_0000); // ImageBase
-    w32(&mut img, opt + 32, 0x1000); // SectionAlignment
-    w32(&mut img, opt + 36, 0x200); // FileAlignment
-    w16(&mut img, opt + 40, 6); // MajorOperatingSystemVersion
-    w16(&mut img, opt + 48, 6); // MajorSubsystemVersion
-    w32(&mut img, opt + 56, 0x4000); // SizeOfImage
-    w32(&mut img, opt + 60, 0x400); // SizeOfHeaders
-    w16(&mut img, opt + 68, 2); // Subsystem = WINDOWS_GUI
-    w16(&mut img, opt + 70, 0x0160); // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
-    w64(&mut img, opt + 72, 0x10_0000); // SizeOfStackReserve
-    w64(&mut img, opt + 80, 0x1000); // SizeOfStackCommit
-    w64(&mut img, opt + 88, 0x10_0000); // SizeOfHeapReserve
-    w64(&mut img, opt + 96, 0x1000); // SizeOfHeapCommit
-    w32(&mut img, opt + 108, 16); // NumberOfRvaAndSizes
-    // DataDirectory starts at opt + 112 for PE32+
-    w32(&mut img, opt + 112, 0x2000); // Export RVA
-    w32(&mut img, opt + 116, 0x140); // Export Size
-    w32(&mut img, opt + 112 + 2 * 8, 0x3000); // Resource RVA
-    w32(&mut img, opt + 116 + 2 * 8, rsrc_size); // Resource Size
-    w32(&mut img, opt + 112 + 5 * 8, 0x2180); // BaseReloc RVA
-    w32(&mut img, opt + 116 + 5 * 8, 12); // BaseReloc Size
-
-    // Section Headers @ 0x98 + 0xF0 = 0x188
-    let sec0 = 0x188;
-    img[sec0..sec0 + 5].copy_from_slice(b".text");
-    w32(&mut img, sec0 + 8, 0x200);
-    w32(&mut img, sec0 + 12, 0x1000);
-    w32(&mut img, sec0 + 16, 0x200);
-    w32(&mut img, sec0 + 20, 0x400);
-    w32(&mut img, sec0 + 36, 0x6000_0020);
-
-    let sec1 = sec0 + 40;
-    img[sec1..sec1 + 6].copy_from_slice(b".rdata");
-    w32(&mut img, sec1 + 8, 0x200);
-    w32(&mut img, sec1 + 12, 0x2000);
-    w32(&mut img, sec1 + 16, 0x200);
-    w32(&mut img, sec1 + 20, 0x600);
-    w32(&mut img, sec1 + 36, 0x4000_0040);
-
-    let sec2 = sec1 + 40;
-    img[sec2..sec2 + 5].copy_from_slice(b".rsrc");
-    w32(&mut img, sec2 + 8, rsrc_size);
-    w32(&mut img, sec2 + 12, 0x3000);
-    w32(&mut img, sec2 + 16, 0x400);
-    w32(&mut img, sec2 + 20, 0x800);
-    w32(&mut img, sec2 + 36, 0x4000_0040);
-
-    // The process-local DDI bindings are installed only after verifying this exact template.
-    for k in 0..4usize {
-        let p = 0x400 + k * 0x20;
-        img[p] = 0xB8;
-        w32(&mut img, p + 1, E_NOTIMPL);
-        img[p + 5] = 0xC3;
-    }
-    // DllMain @ RVA 0x1080 (file 0x480): mov eax, 1; ret
-    let dm = 0x480;
-    img[dm] = 0xB8;
-    w32(&mut img, dm + 1, 1);
-    img[dm + 5] = 0xC3;
-
-    // .rdata @ file 0x600 (RVA 0x2000): IMAGE_EXPORT_DIRECTORY
-    let exp = 0x600;
-    let names = [
-        b"OpenAdapter\0".as_slice(),
-        b"OpenAdapter10\0".as_slice(),
-        b"OpenAdapter10_2\0".as_slice(),
-        b"OpenAdapter12\0".as_slice(),
-    ];
-    w32(&mut img, exp + 12, 0x2080); // DLL name RVA
-    w32(&mut img, exp + 16, 1); // Base ordinal
-    w32(&mut img, exp + 20, 4); // NumberOfFunctions
-    w32(&mut img, exp + 24, 4); // NumberOfNames
-    w32(&mut img, exp + 28, 0x2030); // EAT RVA
-    w32(&mut img, exp + 32, 0x2040); // ENT RVA
-    w32(&mut img, exp + 36, 0x2050); // EOT RVA
-
-    let dll_str = b"glassbone_umd64.dll\0";
-    img[0x680..0x680 + dll_str.len()].copy_from_slice(dll_str);
-    let mut str_cur = 0x6A0usize;
-    for (i, n) in names.iter().enumerate() {
-        w32(&mut img, 0x630 + i * 4, 0x1000 + (i as u32) * 0x20);
-        let nrva = 0x2000 + (str_cur - 0x600) as u32;
-        w32(&mut img, 0x640 + i * 4, nrva);
-        w16(&mut img, 0x650 + i * 2, i as u16);
-        img[str_cur..str_cur + n.len()].copy_from_slice(n);
-        str_cur += n.len();
-    }
-    w32(&mut img, 0x780, 0x1000);
-    w32(&mut img, 0x784, 12);
-    w32(&mut img, 0x788, 0);
-
-    // .rsrc @ file 0x800 (RVA 0x3000): RT_VERSION(16) -> ID(1) -> Lang(0x0409)
-    let r = 0x800usize;
-    w16(&mut img, r + 14, 1);
-    w32(&mut img, r + 16, 16);
-    w32(&mut img, r + 20, 0x8000_0018);
-    w16(&mut img, r + 0x18 + 14, 1);
-    w32(&mut img, r + 0x18 + 16, 1);
-    w32(&mut img, r + 0x18 + 20, 0x8000_0030);
-    w16(&mut img, r + 0x30 + 14, 1);
-    w32(&mut img, r + 0x30 + 16, 0x0409);
-    w32(&mut img, r + 0x30 + 20, 0x0000_0048);
-    w32(&mut img, r + 0x48, 0x3060);
-    w32(&mut img, r + 0x48 + 4, vs_blob.len() as u32);
-    let end = (r + 0x60 + vs_blob.len()).min(img.len());
-    img[r + 0x60..end].copy_from_slice(&vs_blob[..end - (r + 0x60)]);
-    img
 }
 
 fn fill_d3dcaps9(out: *mut u8, sz: usize) {
@@ -716,12 +338,15 @@ pub unsafe fn umd_adapter_cb_32(
     }
 }
 
-/// Whether an image is one of the display drivers that Glassbone generates. The kernel has their files (nt_file.c). Each
-/// program needs its own copy of the image, because bind_generated_driver() writes this program's addresses into it.
+/// The display drivers for programs. `gbctl boot` puts their files into Windows' folder.
+const GENERATED: [DisplayFile; 2] = [DisplayFile::Program64, DisplayFile::Program32];
+
+/// Whether an image is one of the display drivers that Glassbone generates. Each program needs its own copy of the image,
+/// because bind_generated_driver() writes this program's addresses into it.
 pub fn is_generated_driver(name: &str) -> bool {
-    ["glassbone_umd32.dll", "glassbone_umd64.dll"]
+    GENERATED
         .iter()
-        .any(|driver| name.eq_ignore_ascii_case(driver))
+        .any(|driver| name.eq_ignore_ascii_case(driver.name()))
 }
 
 /// The image of a display driver as this loader makes it, laid out and relocated to the address in the header of `mapped`
@@ -747,15 +372,13 @@ fn laid_out_like(raw: &[u8], mapped: &[u8]) -> Option<Vec<u8>> {
 /// any, whatever its name is.
 pub fn bind_generated_driver(name: &str, mapped: &mut [u8]) -> Result<(), i32> {
     const INVALID_IMAGE: i32 = 0xc000007b_u32 as i32;
-    let raw = match name {
-        "glassbone_umd64.dll" => build_glassbone_umd_pe64(),
-        "glassbone_umd32.dll" => build_glassbone_umd_pe32(),
-        _ => return Ok(()),
+    let Some(&driver) = GENERATED.iter().find(|driver| driver.name() == name) else {
+        return Ok(());
     };
-    if laid_out_like(&raw, mapped).as_deref() != Some(&*mapped) {
+    if laid_out_like(&image(driver), mapped).as_deref() != Some(&*mapped) {
         return Err(INVALID_IMAGE);
     }
-    if name == "glassbone_umd32.dll" {
+    if driver == DisplayFile::Program32 {
         let slot = mapped.get_mut(0x1000..0x1010).ok_or(INVALID_IMAGE)?;
         return crate::wow64_bridge::bind_adapter(slot).ok_or(INVALID_IMAGE);
     }
@@ -777,8 +400,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_valid_pe64_umd_with_open_adapter_exports() {
-        let pe = build_glassbone_umd_pe64();
+    fn only_the_generated_drivers_are_bound() {
+        let pe = image(DisplayFile::Program64);
         let meta = glassbone_pe::validate(&pe).expect("glassbone_umd64.dll must be valid PE32+");
         assert!(!meta.is_pe32);
         let mut mapped = vec![0u8; meta.size_of_image as usize];

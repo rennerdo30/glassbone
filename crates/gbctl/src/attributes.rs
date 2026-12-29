@@ -1,18 +1,22 @@
 //! The attributes of the files in a Windows image: hidden, system, read-only.
 //!
 //! `wimapply` leaves them out on Linux. The image knows them, `wimdir --detailed` lists them, and here they are stored where
-//! the kernel looks for those of every other file (`nt_file.c`): in the file itself. Nearly all files have the usual
+//! the kernel looks for those of every other file (`nt_file_attrs.c`): in the file itself. Nearly all files have the usual
 //! attributes ("archive", a folder none) and stay as they are. The folders of the others get a mark, so that the kernel does
 //! not have to ask for each file.
 
+use crate::drive::c_path;
 use std::ffi::{CString, c_char, c_int, c_void};
+use std::fs;
 use std::io::{self, BufRead, BufReader};
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 const ATTRIBUTES: &str = "user.glassbone.attrs";
+const REPARSE: &str = "user.glassbone.reparse";
 const MARK: &str = "user.glassbone.unusual";
+/// Of the folder with all changes: the folders below have their marks.
+const MARKED: &str = "user.glassbone.marked";
 
 const READ_ONLY: u32 = 0x0001;
 const HIDDEN: u32 = 0x0002;
@@ -32,6 +36,12 @@ unsafe extern "C" {
         size: usize,
         flags: c_int,
     ) -> c_int;
+    fn lgetxattr(
+        path: *const c_char,
+        name: *const c_char,
+        value: *mut c_void,
+        size: usize,
+    ) -> isize;
 }
 
 /// What the file has to say about itself, if anything
@@ -66,7 +76,7 @@ fn read_list(list: impl BufRead) -> io::Result<Vec<(String, u32)>> {
 }
 
 fn store(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
-    let c_path = CString::new(path.as_os_str().as_bytes())?;
+    let c_path = c_path(path)?;
     let c_name = CString::new(name)?;
     let rc = unsafe {
         setxattr(
@@ -82,6 +92,39 @@ fn store(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+fn has(path: &Path, name: &str) -> io::Result<bool> {
+    let c_path = c_path(path)?;
+    let c_name = CString::new(name)?;
+    Ok(unsafe { lgetxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) } >= 0)
+}
+
+/// Before there were marks for all folders, the kernel asked every file outside of the image.
+pub fn mark_folders_once(root: &Path) -> io::Result<()> {
+    if has(root, MARKED)? {
+        return Ok(());
+    }
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let mut unusual = false;
+        for entry in fs::read_dir(&folder)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if !kind.is_dir() && !kind.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            unusual |= has(&path, ATTRIBUTES)? || has(&path, REPARSE)?;
+            if kind.is_dir() {
+                folders.push(path);
+            }
+        }
+        if unusual {
+            store(&folder, MARK, b"1")?;
+        }
+    }
+    store(root, MARKED, b"1")
 }
 
 /// `struct gb_file_dos` of the kernel: the attributes, and no time of creation

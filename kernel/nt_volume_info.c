@@ -107,6 +107,15 @@ static s64 to_units(u64 blocks, const struct kstatfs *fs)
 	return (s64)mul_u64_u32_div(blocks, (u32)(fs->f_frsize ?: fs->f_bsize), UNIT);
 }
 
+u32 gb_volume_serial(char letter)
+{
+	s64 made;
+	u32 hash;
+
+	read_machine(&hash, &made);
+	return hash ^ (letter == 'C' ? 0x43000001U : 0x5a000002U);
+}
+
 NTSTATUS gb_volume_information(char letter, const struct path *where, u32 kind, struct gb_volume_answer *answer)
 {
 	static const WCHAR ntfs[] = { 'N', 'T', 'F', 'S' };
@@ -128,7 +137,7 @@ NTSTATUS gb_volume_information(char letter, const struct path *where, u32 kind, 
 	switch (kind) {
 	case GB_VOLUME_LABEL:
 		read_machine(&hash, &label->made);
-		label->serial = hash ^ (letter == 'C' ? 0x43000001U : 0x5a000002U);
+		label->serial = gb_volume_serial(letter);
 		label->supports_objects = 1;
 		answer->size = offsetof(struct label_information, label);
 		answer->least = sizeof(*label);

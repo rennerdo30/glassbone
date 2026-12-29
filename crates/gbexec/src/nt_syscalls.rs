@@ -139,7 +139,10 @@ fn check_boot_root(root: &Path) -> Result<(), String> {
     };
     match (Path::new(&booted).canonicalize(), root.canonicalize()) {
         (Ok(a), Ok(b)) if a == b => Ok(()),
-        _ => Err("the Windows installation does not match the kernel boot root".into()),
+        _ => Err(format!(
+            "the kernel runs the Windows in {booted}, not the one in {}",
+            root.display()
+        )),
     }
 }
 
@@ -350,30 +353,8 @@ fn drive_device(letter: u8) -> &'static str {
     }
 }
 
-/// Where `glassbone.ko` has the writable `C:` drive.
-const KERNEL_DRIVE_C: &str = "/sys/module/glassbone/parameters/drive_c";
-
-/// Linux directory backing the writable `C:` drive. Files are opened by the kernel, so the kernel's
-/// word counts: services and the programs they start have no `HOME`. That is for runs without the module.
-fn drive_c_dir() -> PathBuf {
-    static KERNEL: OnceLock<Option<PathBuf>> = OnceLock::new();
-    KERNEL
-        .get_or_init(|| {
-            let dir = std::fs::read_to_string(KERNEL_DRIVE_C).ok()?;
-            let dir = dir.trim_end_matches('\n');
-            dir.starts_with('/').then(|| PathBuf::from(dir))
-        })
-        .clone()
-        .unwrap_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-            PathBuf::from(home).join(".local/state/glassbone/drive_c")
-        })
-}
-
-/// Win32 name of a host file as Windows code sees it: the sysroot is `C:\Windows`, the
-/// writable drive_c and the system image around the sysroot are `C:\`, and the rest of the
-/// Linux tree is `Z:\`.
-fn host_path_to_win32(host: &str, windows_root: Option<&Path>, drive_c: &Path) -> String {
+/// Win32 name of a host file as Windows code sees it: `C:\` is the folder around the Windows folder, and all of Linux is `Z:\`.
+fn host_path_to_win32(host: &str, windows_root: Option<&Path>) -> String {
     let strip = |root: &Path| -> Option<String> {
         let r = root.to_string_lossy();
         let r = r.trim_end_matches('/');
@@ -384,32 +365,26 @@ fn host_path_to_win32(host: &str, windows_root: Option<&Path>, drive_c: &Path) -
     if let Some(rest) = windows_root.and_then(strip) {
         return format!("C:\\Windows{rest}");
     }
-    let image = windows_root
-        .filter(|root| {
-            root.file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case("Windows"))
-        })
+    let drive = windows_root
         .and_then(Path::parent)
-        .filter(|image| image.parent().is_some());
-    if let Some(rest) = strip(drive_c).or_else(|| image.and_then(strip)) {
+        .filter(|drive| drive.parent().is_some());
+    if let Some(rest) = drive.and_then(strip) {
         return format!("C:{}", if rest.is_empty() { "\\" } else { &rest });
     }
     format!("Z:{}", host.replace('/', "\\"))
 }
 
 /// Public wrapper translating a Linux host path to its canonical Win32 DOS path
-/// (`C:\Windows\...` for the Windows sysroot, `C:\...` for drive_c, `Z:\...` otherwise).
 pub fn host_path_to_windows_dos(host: &str) -> String {
     let win_root = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone());
-    let dc = drive_c_dir();
-    host_path_to_win32(host, win_root.as_deref(), &dc)
+    host_path_to_win32(host, win_root.as_deref())
 }
 
 /// Converts a Linux host executable path into its NT `\Device\HarddiskVolume1\...`
 /// image path using the active Windows root directory.
 pub fn nt_image_path_for_host(host: &str) -> String {
     let win_root = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone());
-    let win32 = host_path_to_win32(host, win_root.as_deref(), &drive_c_dir());
+    let win32 = host_path_to_win32(host, win_root.as_deref());
     if win32.len() >= 2 && win32.as_bytes()[1] == b':' {
         format!("{}{}", drive_device(win32.as_bytes()[0]), &win32[2..])
     } else {
@@ -441,48 +416,37 @@ mod tests {
 
     #[test]
     fn host_paths_map_to_the_drives_windows_code_sees() {
-        let root = Path::new("/srv/sysroot/Windows");
-        let drive_c = Path::new("/home/u/.local/state/glassbone/drive_c");
-        assert_eq!(
-            host_path_to_win32(
-                "/srv/sysroot/Windows/System32/lsass.exe",
-                Some(root),
-                drive_c
+        let root = Some(Path::new("/run/glassbone/c/Windows"));
+        for (host, root, windows) in [
+            (
+                "/run/glassbone/c/Windows/System32/lsass.exe",
+                root,
+                "C:\\Windows\\System32\\lsass.exe",
             ),
-            "C:\\Windows\\System32\\lsass.exe"
-        );
-        assert_eq!(
-            host_path_to_win32(
-                "/srv/sysroot/windows/system32/lsass.exe",
-                Some(root),
-                drive_c
+            (
+                "/run/glassbone/c/windows/system32/lsass.exe",
+                root,
+                "C:\\Windows\\system32\\lsass.exe",
             ),
-            "C:\\Windows\\system32\\lsass.exe"
-        );
-        assert_eq!(
-            host_path_to_win32(
-                "/home/u/.local/state/glassbone/drive_c/Program Files/app.exe",
-                Some(root),
-                drive_c
+            (
+                "/run/glassbone/c/Program Files/app.exe",
+                root,
+                "C:\\Program Files\\app.exe",
             ),
-            "C:\\Program Files\\app.exe"
-        );
-        assert_eq!(
-            host_path_to_win32("/srv/sysroot/WindowsApps/x.exe", Some(root), drive_c),
-            "C:\\WindowsApps\\x.exe"
-        );
-        // A sysroot of another name, or at the top of the tree, has no image around it.
-        assert_eq!(
-            host_path_to_win32("/srv/x.exe", Some(Path::new("/srv/sysroot")), drive_c),
-            "Z:\\srv\\x.exe"
-        );
-        assert_eq!(
-            host_path_to_win32("/usr/x.exe", Some(Path::new("/Windows")), drive_c),
-            "Z:\\usr\\x.exe"
-        );
-        assert_eq!(
-            host_path_to_win32("/opt/steam/steam.exe", None, drive_c),
-            "Z:\\opt\\steam\\steam.exe"
-        );
+            (
+                "/run/glassbone/c/WindowsApps/x.exe",
+                root,
+                "C:\\WindowsApps\\x.exe",
+            ),
+            (
+                "/run/glassbone/cc/x.exe",
+                root,
+                "Z:\\run\\glassbone\\cc\\x.exe",
+            ),
+            ("/usr/x.exe", Some(Path::new("/Windows")), "Z:\\usr\\x.exe"),
+            ("/opt/steam/steam.exe", None, "Z:\\opt\\steam\\steam.exe"),
+        ] {
+            assert_eq!(host_path_to_win32(host, root), windows);
+        }
     }
 }

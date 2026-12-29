@@ -2,6 +2,7 @@
 
 mod attributes;
 mod display;
+mod drive;
 mod hives;
 mod network;
 mod presenter;
@@ -31,7 +32,9 @@ fn usage(prog: &str) {
          \x20 {prog} load <driver.sys> [name]\n\
          \x20 {prog} unload <driver-or-device-name>\n\
          \x20 {prog} list\n\
-         \x20 {prog} boot <Windows-dir> [--import-journal <user_reg.bin>] [--drivers]\n\
+         \x20 {prog} boot <Windows-dir> [--changes <dir>] [--import-journal <user_reg.bin>] [--drivers]\n\
+         \x20 {prog} mount <Windows-dir> [--changes <dir>]\n\
+         \x20 {prog} unmount\n\
          \x20 {prog} network\n\
          \x20 {prog} ioctl <device-name> <hex-code> [payload]\n\
          \x20 {prog} import-iso <windows.iso|install.wim> <dest-sysroot> [--index N] [--full]\n\
@@ -101,31 +104,62 @@ fn cmd_load(path: &str, custom_name: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-fn boot_options(args: &[String]) -> Result<(Option<&str>, bool), String> {
-    let mut journal = None;
-    let mut drivers = false;
-    let mut args = args.iter().map(String::as_str);
-    while let Some(arg) = args.next() {
-        match arg {
-            "--drivers" if !drivers => drivers = true,
-            "--import-journal" if journal.is_none() => {
-                let path = args
-                    .next()
-                    .filter(|p| {
-                        !p.is_empty() && !p.starts_with("--") && p.len() < GLASSBONE_MAX_WIN_PATH
-                    })
-                    .ok_or("--import-journal needs a path within the kernel path limit")?;
-                journal = Some(path);
-            }
-            _ => return Err(format!("unknown or duplicate boot option '{arg}'")),
-        }
-    }
-    Ok((journal, drivers))
+#[derive(Debug, Default, PartialEq)]
+struct BootOptions<'a> {
+    /// The folder for what programs change on drive C:
+    changes: Option<&'a str>,
+    journal: Option<&'a str>,
+    drivers: bool,
 }
 
-/// Load the installation's machine hives, then optionally start its native drivers.
-fn cmd_boot(windows_dir: &str, options: &[String]) -> Result<(), String> {
-    let (import_journal, drivers) = boot_options(options)?;
+fn boot_options(args: &[String]) -> Result<BootOptions<'_>, String> {
+    let mut options = BootOptions::default();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let place = match arg {
+            "--drivers" if !options.drivers => {
+                options.drivers = true;
+                continue;
+            }
+            "--import-journal" if options.journal.is_none() => &mut options.journal,
+            "--changes" if options.changes.is_none() => &mut options.changes,
+            _ => return Err(format!("unknown or duplicate boot option '{arg}'")),
+        };
+        let path = args
+            .next()
+            .filter(|p| !p.is_empty() && !p.starts_with("--") && p.len() < GLASSBONE_MAX_WIN_PATH)
+            .ok_or_else(|| format!("{arg} needs a path within the kernel path limit"))?;
+        *place = Some(path);
+    }
+    Ok(options)
+}
+
+/// Shows drive C: in Linux without starting the kernel on it.
+fn cmd_mount(windows_dir: &str, args: &[String]) -> Result<(), String> {
+    let options = boot_options(args)?;
+    if options.drivers || options.journal.is_some() {
+        return Err("mount only takes --changes".into());
+    }
+    let windows = drive::put_together(Path::new(windows_dir), options.changes.map(Path::new))?;
+    println!("{}", windows.display());
+    Ok(())
+}
+
+/// Put drive C: together, load the installation's machine hives, then optionally start its native drivers.
+fn cmd_boot(windows_dir: &str, args: &[String]) -> Result<(), String> {
+    let BootOptions {
+        changes,
+        journal: import_journal,
+        drivers,
+    } = boot_options(args)?;
+    if windows_dir.is_empty() || windows_dir.starts_with("--") {
+        return Err("boot requires a Windows directory".into());
+    }
+    let windows = drive::put_together(Path::new(windows_dir), changes.map(Path::new))?;
+    let windows_dir = windows
+        .to_str()
+        .filter(|path| path.len() < GLASSBONE_MAX_WIN_PATH)
+        .ok_or("the path of drive C: is not one for the kernel")?;
     let mut req = GbBoot {
         system_root: [0; GLASSBONE_MAX_WIN_PATH],
         import_journal: [0; GLASSBONE_MAX_WIN_PATH],
@@ -134,14 +168,6 @@ fn cmd_boot(windows_dir: &str, options: &[String]) -> Result<(), String> {
         records_replayed: 0,
         records_imported: 0,
     };
-    if windows_dir.is_empty()
-        || windows_dir.starts_with("--")
-        || windows_dir.len() >= req.system_root.len()
-    {
-        return Err(
-            "boot requires a non-empty Windows directory within the kernel path limit".into(),
-        );
-    }
     copy_str_to_fixed(&mut req.system_root, windows_dir);
     if let Some(j) = import_journal {
         copy_str_to_fixed(&mut req.import_journal, j);
@@ -524,6 +550,8 @@ fn main() -> ExitCode {
         "unload" if args.len() >= 3 => cmd_unload(&args[2]),
         "list" => cmd_list(),
         "boot" if args.len() >= 3 => cmd_boot(&args[2], &args[3..]),
+        "mount" if args.len() >= 3 => cmd_mount(&args[2], &args[3..]),
+        "unmount" => drive::unmount(),
         "network" => open_gb().and_then(|device| network::enter_name_servers(&device)),
         "ioctl" if args.len() >= 4 => {
             cmd_ioctl(&args[2], &args[3], args.get(4).map(String::as_str))
@@ -561,17 +589,42 @@ mod tests {
 
     #[test]
     fn boot_drivers_is_opt_in_and_composes_with_journal_import() {
-        assert_eq!(boot_options(&[]), Ok((None, false)));
-        assert_eq!(boot_options(&["--drivers".into()]), Ok((None, true)));
-        let old = ["--import-journal", "user_reg.bin"].map(str::to_owned);
-        assert_eq!(boot_options(&old), Ok((Some("user_reg.bin"), false)));
+        let options = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            boot_options(&args).map(|o| {
+                (
+                    o.changes.map(str::to_owned),
+                    o.journal.map(str::to_owned),
+                    o.drivers,
+                )
+            })
+        };
+        let journal = Some("user_reg.bin".to_owned());
+        assert_eq!(options(&[]), Ok((None, None, false)));
+        assert_eq!(options(&["--drivers"]), Ok((None, None, true)));
+        assert_eq!(
+            options(&["--import-journal", "user_reg.bin"]),
+            Ok((None, journal.clone(), false))
+        );
         for args in [
-            ["--drivers", "--import-journal", "user_reg.bin"],
-            ["--import-journal", "user_reg.bin", "--drivers"],
+            &[
+                "--drivers",
+                "--import-journal",
+                "user_reg.bin",
+                "--changes",
+                "/c",
+            ],
+            &[
+                "--changes",
+                "/c",
+                "--import-journal",
+                "user_reg.bin",
+                "--drivers",
+            ],
         ] {
             assert_eq!(
-                boot_options(&args.map(str::to_owned)),
-                Ok((Some("user_reg.bin"), true))
+                options(args),
+                Ok((Some("/c".into()), journal.clone(), true))
             );
         }
     }
@@ -583,6 +636,8 @@ mod tests {
             &["--drivers", "--drivers"],
             &["--import-journal"],
             &["--import-journal", "--drivers"],
+            &["--changes"],
+            &["--changes", "/a", "--changes", "/b"],
             &["--import-journal", "a", "--import-journal", "b"],
         ] {
             let values = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();

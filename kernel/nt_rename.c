@@ -114,25 +114,36 @@ int gb_vfs_rename(const struct path *from, const struct path *folder, const char
 	return err;
 }
 
-int gb_vfs_link(const struct path *from, const char *to)
+int gb_vfs_link(const struct path *from, const struct path *folder, const char *name)
 {
+	struct mnt_idmap *idmap = mnt_idmap(folder->mnt);
 	struct dentry *entry;
-	struct path folder;
 	int err;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
-	entry = start_creating_path(AT_FDCWD, to, &folder, 0);
+	if (from->mnt != folder->mnt)
+		return -EXDEV;
+	err = mnt_want_write(folder->mnt);
+	if (err)
+		return err;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+	entry = start_creating(idmap, folder->dentry, &(struct qstr)QSTR_INIT(name, strlen(name)));
+	if (IS_ERR(entry)) {
+		err = PTR_ERR(entry);
+	} else {
+		err = d_is_positive(entry) ? -EEXIST : vfs_link(from->dentry, idmap, d_inode(folder->dentry), entry, NULL);
+		end_creating(entry);
+	}
 #else
-	entry = kern_path_create(AT_FDCWD, to, &folder, 0);
+	inode_lock_nested(d_inode(folder->dentry), I_MUTEX_PARENT);
+	entry = look_up(folder, name);
+	if (IS_ERR(entry)) {
+		err = PTR_ERR(entry);
+	} else {
+		err = d_is_positive(entry) ? -EEXIST : vfs_link(from->dentry, idmap, d_inode(folder->dentry), entry, NULL);
+		dput(entry);
+	}
+	inode_unlock(d_inode(folder->dentry));
 #endif
-	if (IS_ERR(entry))
-		return PTR_ERR(entry);
-	err = from->mnt == folder.mnt ?
-		vfs_link(from->dentry, mnt_idmap(folder.mnt), d_inode(folder.dentry), entry, NULL) : -EXDEV;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
-	end_creating_path(&folder, entry);
-#else
-	done_path_create(&folder, entry);
-#endif
+	mnt_drop_write(folder->mnt);
 	return err;
 }

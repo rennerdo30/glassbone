@@ -6,6 +6,7 @@ version = 4
 name = "gbctl"
 version = "0.2.0"
 dependencies = [
+ "glassbone-display",
  "glassbone-pe",
  "glassbone-uapi",
 ]
@@ -14,6 +15,7 @@ dependencies = [
 name = "gbexec"
 version = "0.2.0"
 dependencies = [
+ "glassbone-display",
  "glassbone-pe",
  "glassbone-uapi",
 ]
@@ -31,6 +33,13 @@ version = "0.2.0"
 dependencies = [
  "glassbone-pe",
  "glassbone-uapi",
+]
+
+[[package]]
+name = "glassbone-display"
+version = "0.2.0"
+dependencies = [
+ "glassbone-pe",
 ]
 
 [[package]]

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/glassbone-uapi",
     "crates/glassbone-pe",
+    "crates/glassbone-display",
     "crates/gbctl",
     "crates/gbexec",
     "crates/gbgui",

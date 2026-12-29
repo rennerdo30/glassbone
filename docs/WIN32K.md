@@ -272,7 +272,7 @@ the real drivers of the set.
     `LPC_KERNELMODE_MESSAGE` (`0x8000`) & exact x64 ALPC message attribute sizing, Ring-0
     `NtCreateTimer2` / `NtSetTimer2` / `NtCancelTimer2` / `NtCreateIRTimer` / `NtSetIRTimer` with
     synchronized `KUSER_SHARED_DATA` clocks (`InterruptTimeBias = 0`), Ring-0 Object Manager drive
-    symlink & `<image_root>`/`drive_c` VFS overlay (`\GLOBAL??\X:` -> `\Device\HarddiskVolume1`),
+    symlink (`\GLOBAL??\X:` -> `\Device\HarddiskVolume1`; the files of the drive: "Drives and names" in KERNEL.md),
     and deadlock-free `ExAcquireFastResource*` teardown (`gb_fast_res_release_current` +
     `gb_fast_res_wq`). Added Ring-0 `apisetschema.dll` v6 parsing during `gb_cm_boot`
     (`kernel/driver_host.c`, `kernel/nt_win32k_exports.c`) enabling `RtlIsApiSetImplemented` and

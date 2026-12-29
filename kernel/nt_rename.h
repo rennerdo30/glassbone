@@ -13,7 +13,7 @@
  */
 int gb_vfs_rename(const struct path *from, const struct path *folder, const char *name, bool replace);
 
-/* Gives the file @from the path @to as one more name. -EEXIST: something has it already. */
-int gb_vfs_link(const struct path *from, const char *to);
+/* Gives the file @from one more name. -EEXIST: something has it already. */
+int gb_vfs_link(const struct path *from, const struct path *folder, const char *name);
 
 #endif

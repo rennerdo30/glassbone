@@ -24,7 +24,6 @@
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
-#include <linux/nls.h>
 #include <linux/path.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -35,6 +34,8 @@
 
 #include "nt_exports.h"
 #include "nt_folder_watch.h"
+#include "nt_lookup.h"
+#include "nt_nls.h"
 #include "nt_ps.h"
 
 #define STATUS_NOTIFY_CLEANUP   ((NTSTATUS)0x0000010BL)
@@ -320,31 +321,25 @@ static struct change *make_change(const struct gb_folder_watch *w, enum gb_chang
 {
 	char *memory, *text = name_in_watch(w, folder, name, length, &memory);
 	struct change *c = NULL;
-	size_t bytes, i;
-	int chars;
+	size_t bytes, chars, i;
 
 	if (!text)
 		goto out;
 	bytes = strlen(text);
-	c = kzalloc(struct_size(c, name, bytes), GFP_KERNEL);
+	c = kzalloc(struct_size(c, name, bytes), GFP_KERNEL); /* never more units than bytes */
 	if (!c)
 		goto out;
 	for (i = 0; i < bytes; i++)
 		if (text[i] == '/')
 			text[i] = '\\';
-	chars = utf8s_to_utf16s(text, bytes, UTF16_LITTLE_ENDIAN, (wchar_t *)c->name, bytes);
-	if (chars <= 0) {
-		kfree(c);
-		c = NULL;
-		goto out;
-	}
+	chars = gb_name_to_wide(text, bytes, c->name, bytes);
 	c->action = action;
 	c->name_bytes = (u32)chars * sizeof(WCHAR);
 	if (w->detailed && entry) {
 		const struct path file = { .mnt = w->root.mnt, .dentry = entry };
 
 		gb_file_change_details(&file, &c->details);
-		c->details.folder_id = d_inode(folder)->i_ino;
+		c->details.folder_id = gb_file_number(gb_volume_of_file(&w->root), &(struct path){ .mnt = w->root.mnt, .dentry = folder });
 	}
 out:
 	kfree(memory);

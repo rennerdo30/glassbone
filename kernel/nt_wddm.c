@@ -7,6 +7,7 @@
  * exposes a PCI hardware GPU adapter (VirtIO 1.0 GPU, 1AF4:1050) pointing
  * unmodified dxgi.dll + d3d11.dll to glassbone_umd64.dll (Mesa OpenGL 4.3).
  */
+#include <linux/fs.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -30,6 +31,7 @@
 #include "nt_ps.h"
 #include "driver_host.h"
 #include "nt_wddm_blit.h"
+#include "pe_loader.h"
 #include "nt_worker.h"
 
 /* Standard WDK IOCTL on \Device\DxgKrnl returning pfnDxgkInitialize */
@@ -3916,13 +3918,37 @@ static NTSTATUS gb_wddm_send_pnp_start(PDEVICE_OBJECT top)
 	return st;
 }
 
+/* Windows looks at the driver's file and at its image: who made it, and which version it is. gbctl makes the file. */
+static const char gb_wddm_image[] = "\\SystemRoot\\System32\\drivers\\gbwddm.sys";
+
+static int gb_wddm_read_own_image(u8 *out, u32 size)
+{
+	struct file *f = gb_file_open_for_kernel(gb_wddm_image);
+	struct gb_pe_image image;
+	loff_t at = 0;
+	ssize_t bytes;
+	u8 *raw;
+	int rc;
+
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	raw = kmalloc(size, GFP_KERNEL);
+	bytes = raw ? kernel_read(f, raw, size, &at) : -ENOMEM;
+	filp_close(f, NULL);
+	rc = bytes < 0 ? (int)bytes : gb_pe_validate(raw, bytes, &image);
+	if (!rc)
+		rc = image.size_of_image > size ? -EFBIG : gb_pe_map_sections(raw, bytes, out, image.size_of_image);
+	kfree(raw);
+	return rc;
+}
+
 static int gb_wddm_start_gpu(void)
 {
 	PDEVICE_OBJECT dxgkrnl, top;
 	void *pfn_dxgk_init = NULL;
 	u8 *init_data;
 	NTSTATUS st;
-	int n, i;
+	int n, i, rc;
 
 	mutex_lock(&gb_wddm_mutex);
 	if (gb_wddm_registered) {
@@ -3960,7 +3986,12 @@ static int gb_wddm_start_gpu(void)
 		goto err_free;
 	}
 
-	gb_file_build_wddm_sys_mapped(gb_wddm_sys_img, 0x4000);
+	rc = gb_wddm_read_own_image(gb_wddm_sys_img, 0x4000);
+	if (rc) {
+		pr_err("glassbone: gbwddm: no %s (%d), gbctl boot puts it there\n", gb_wddm_image, rc);
+		kfree(init_data);
+		goto err_free;
+	}
 
 	n = gb_ascii_to_utf16("\\Driver\\gbwddm", gb_wddm_drv_name_buf,
 			      ARRAY_SIZE(gb_wddm_drv_name_buf) - 1);

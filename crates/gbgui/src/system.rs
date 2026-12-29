@@ -21,10 +21,11 @@ pub const BINFMT_DIR: &str = "/proc/sys/fs/binfmt_misc";
 pub const BINFMT_ENTRY: &str = "glassbone_pe";
 const MZ_MAGIC_HEX: &str = "4d5a";
 const REGISTRY_HIVES: [&str; 5] = ["SOFTWARE", "SYSTEM", "DEFAULT", "SAM", "SECURITY"];
-/// Hives gbexec mounts today (see `gbexec/src/regf.rs`).
+/// Without these Windows does not start.
 pub const REQUIRED_HIVES: [&str; 3] = ["SOFTWARE", "SYSTEM", "DEFAULT"];
 
-const SYSROOT_CANDIDATES: [&str; 3] = [
+const SYSROOT_CANDIDATES: [&str; 4] = [
+    "/run/glassbone/c/Windows",
     "/var/glassbone/glassbone-sysroot/Windows",
     "/opt/glassbone/sysroot/Windows",
     "/usr/local/share/glassbone/sysroot/Windows",
@@ -112,10 +113,6 @@ impl Paths {
         log_info!("gbexec: {}  gbctl: {}", show(&p.gbexec), show(&p.gbctl));
         log_info!("repository: {}", show(&p.repo));
         p
-    }
-
-    pub fn system32(&self) -> Option<PathBuf> {
-        self.sysroot.as_ref().map(|s| s.join("System32"))
     }
 
     pub fn module_ko(&self) -> Option<PathBuf> {

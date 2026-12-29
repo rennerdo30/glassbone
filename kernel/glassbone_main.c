@@ -29,6 +29,7 @@
 #include "nt_section.h"
 #include "nt_file.h"
 #include "nt_image.h"
+#include "nt_lookup.h"
 #include "nt_codepage.h"
 #include "nt_system_data.h"
 #include "nt_system_info.h"
@@ -52,14 +53,6 @@ MODULE_PARM_DESC(trace_session, "Trace NT process startup, GUI conversion and mi
 bool gb_trace_nt;
 module_param_named(trace_nt, gb_trace_nt, bool, 0644);
 MODULE_PARM_DESC(trace_nt, "Log Ring-0 NT driver IAT lookups and key NT kernel API calls");
-
-char *gb_sysroot_dir = "/var/glassbone/glassbone-sysroot";
-module_param_named(sysroot, gb_sysroot_dir, charp, 0644);
-MODULE_PARM_DESC(sysroot, "Linux path to Windows sysroot containing Windows/System32");
-
-char *gb_drive_c_dir = "/home/tom/.local/state/glassbone/drive_c";
-module_param_named(drive_c, gb_drive_c_dir, charp, 0644);
-MODULE_PARM_DESC(drive_c, "Linux path to Glassbone C: drive root");
 
 static long gb_ioctl_load(unsigned long arg)
 {
@@ -289,45 +282,10 @@ out:
 	return rc;
 }
 
-/*
- * The installation the kernel boots on, as the boot loader passes NtSystemRoot
- * to the NT kernel: the configuration manager loads its hives. Tried at load;
- * when its filesystem is not there yet, again at each open of /dev/glassbone
- * until a boot succeeded (gbctl boot does the same by hand).
- */
-static char *gb_system_root;
-module_param_named(system_root, gb_system_root, charp, 0444);
-MODULE_PARM_DESC(system_root, "Linux path of the Windows directory the kernel boots on");
-
-static DEFINE_MUTEX(gb_boot_mutex);
-static bool gb_booted;
-
-static void gb_boot_configured(void)
-{
-	struct gb_boot *req;
-
-	if (!gb_system_root || !gb_system_root[0] || READ_ONCE(gb_booted))
-		return;
-	mutex_lock(&gb_boot_mutex);
-	if (!gb_booted) {
-		req = kzalloc(sizeof(*req), GFP_KERNEL);
-		if (req) {
-			strscpy(req->system_root, gb_system_root, sizeof(req->system_root));
-			/* COLLISION: booted already (gbctl boot) */
-			if (!gb_cm_boot(req) && (req->nt_status == STATUS_SUCCESS ||
-						 req->nt_status == STATUS_OBJECT_NAME_COLLISION))
-				WRITE_ONCE(gb_booted, true);
-			kfree(req);
-		}
-	}
-	mutex_unlock(&gb_boot_mutex);
-}
-
 static int gb_dev_open(struct inode *inode, struct file *filp)
 {
 	(void)inode;
 	(void)filp;
-	gb_boot_configured();
 	return 0;
 }
 
@@ -799,7 +757,6 @@ static int __init glassbone_init(void)
 	}
 
 	pr_info("glassbone: NT 10.0 zero-VM kernel host ready (/dev/glassbone)\n");
-	gb_boot_configured();
 	return 0;
 }
 
@@ -813,6 +770,7 @@ static void __exit glassbone_exit(void)
 	gb_time_zone_exit();
 	gb_driver_host_exit();
 	gb_wddm_exit();
+	gb_drives_close();
 	gb_wfpu_exit_module();
 	gb_system_data_exit();
 	gb_nls_exit();
