@@ -4,6 +4,10 @@
  */
 #include "nt_exports_internal.h"
 #include "nt_ex_lock.h"
+#include "nt_ke.h"
+
+#include <linux/hash.h>
+#include <linux/wait_bit.h>
 
 /* ---- What a thread holds, for the case that its stack is thrown away ---- */
 
@@ -799,6 +803,65 @@ static void NTAPI nt_ExfUnblockPushLock(PULONG_PTR push_lock, PVOID wait_block)
 	(void)wait_block;
 }
 
+/*
+ * A thread sleeps until a value in memory is another one, as WaitOnAddress does for programs. The lock is only the place where
+ * the sleepers are found: whoever has changed the value calls ExUnblockOnAddressPushLockEx with it.
+ */
+#define ADDRESS_SLOTS 64U
+static atomic_t address_calls[ADDRESS_SLOTS];
+
+static atomic_t *calls_for(const void *lock)
+{
+	return &address_calls[hash_ptr(lock, ilog2(ADDRESS_SLOTS))];
+}
+
+static bool still_the_same(const void *address, const void *compare, SIZE_T bytes)
+{
+	switch (bytes) {
+	case 1:
+		return READ_ONCE(*(const u8 *)address) == *(const u8 *)compare;
+	case 2:
+		return READ_ONCE(*(const u16 *)address) == *(const u16 *)compare;
+	case 4:
+		return READ_ONCE(*(const u32 *)address) == *(const u32 *)compare;
+	default:
+		return READ_ONCE(*(const u64 *)address) == *(const u64 *)compare;
+	}
+}
+
+static NTSTATUS NTAPI nt_ExBlockOnAddressPushLock(PEX_PUSH_LOCK lock, const void *address, const void *compare, SIZE_T bytes,
+						  const LARGE_INTEGER *timeout)
+{
+	atomic_t *calls = calls_for(lock);
+	const int before = atomic_read(calls);
+	ktime_t deadline = KTIME_MAX;
+
+	if (!lock || !address || !compare || (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8))
+		return STATUS_INVALID_PARAMETER;
+	smp_mb(); /* the count first, then the value */
+	if (timeout && !gb_ke_compute_deadline(timeout->QuadPart, &deadline))
+		return still_the_same(address, compare, bytes) ? STATUS_TIMEOUT : STATUS_SUCCESS;
+	while (still_the_same(address, compare, bytes) && atomic_read(calls) == before && !gb_ke_is_unloading()) {
+		const s64 left = ktime_to_ms(ktime_sub(deadline, ktime_get()));
+
+		if (left <= 0)
+			return STATUS_TIMEOUT;
+		/* A second at most: the module may have to go. */
+		wait_var_event_timeout(calls, !still_the_same(address, compare, bytes) || atomic_read(calls) != before,
+				       msecs_to_jiffies(min_t(s64, left, MSEC_PER_SEC)));
+	}
+	return STATUS_SUCCESS;
+}
+
+static void NTAPI nt_ExUnblockOnAddressPushLockEx(PEX_PUSH_LOCK lock, PVOID address, ULONG flags)
+{
+	atomic_t *calls = calls_for(lock);
+
+	atomic_inc(calls);
+	smp_mb__after_atomic();
+	wake_up_var(calls);
+}
+
 /* The driver has taken the lock's bit away itself and found that somebody waits. */
 static void NTAPI nt_ExfTryToWakePushLock(PULONG_PTR push_lock)
 {
@@ -1036,6 +1099,8 @@ static const struct nt_export_entry exports[] = {
 	{ "ExfReleasePushLockExclusive", (void *)nt_ExReleasePushLockExclusive },
 	{ "ExfReleasePushLockShared", (void *)nt_ExReleasePushLockShared },
 	{ "ExfTryToWakePushLock", (void *)nt_ExfTryToWakePushLock },
+	{ "ExBlockOnAddressPushLock", (void *)nt_ExBlockOnAddressPushLock },
+	{ "ExUnblockOnAddressPushLockEx", (void *)nt_ExUnblockOnAddressPushLockEx },
 	{ "ExfWaitForRundownProtectionRelease", (void *)nt_ExWaitForRundownProtectionRelease },
 	{ "ExfAcquireRundownProtection", (void *)nt_ExAcquireRundownProtection },
 	{ "ExfReleaseRundownProtection", (void *)nt_ExReleaseRundownProtection },

@@ -2751,10 +2751,14 @@ static ULONG NTAPI rt_KeIsAttachedProcess(void)
 	return gb_ps_thread_apc_process(t) != gb_ps_thread_process(t) ? 1 : 0;
 }
 
+/* mmcss.sys raises the threads of sound and video this way. The answer is the priority before. */
 static LONG NTAPI rt_KeSetActualBasePriorityThread(PETHREAD thread, LONG prio)
 {
-	(void)thread;
-	return prio;
+	const LONG before = *(s8 *)gb_ps_field(thread, gb_ps_layout.kthread_base_priority);
+
+	if (prio > 0 && prio < 32)
+		gb_ps_set_priority(thread, prio, prio);
+	return before;
 }
 
 static ULONG NTAPI rt_KeSetKernelStackSwapEnable(BOOLEAN enable)

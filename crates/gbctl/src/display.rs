@@ -1290,6 +1290,7 @@ const TIME_TO_RESTART: Duration = Duration::from_secs(120);
 
 /// The screen for a person: it stays when Windows restarts, and goes with Windows.
 pub fn show(desktop_mode: bool, stop_on_eof: bool, fps: u32, title: &str) -> Result<(), String> {
+    crate::sound::start();
     loop {
         let fb = MappedFb::open()?;
         // As long as this is open the kernel module stays, and says how Windows has ended.

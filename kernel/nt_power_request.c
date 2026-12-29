@@ -9,9 +9,11 @@
 #include <linux/atomic.h>
 #include <linux/kernel.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 
 #include "nt_ob.h"
 #include "nt_power_request.h"
+#include "nt_power_settings.h"
 #include "nt_caller.h"
 
 /* POWER_REQUEST_TYPE: display, system, away mode, execution, performance boost, active lock screen */
@@ -47,6 +49,25 @@ static POBJECT_TYPE gb_power_request_type;
 /* By type: how many requests are set, and threads that want the same */
 static atomic_t gb_power_wanted[GB_REQUEST_TYPES];
 
+/* Threads end where nobody may sleep, so a worker tells about it. */
+static void tell_display_wanted(struct work_struct *work)
+{
+	static atomic_t told;
+	const int wanted = atomic_read(&gb_power_wanted[GB_REQUEST_DISPLAY]) > 0;
+
+	if (atomic_xchg(&told, wanted) != wanted)
+		gb_power_say_display_wanted(wanted);
+}
+static DECLARE_WORK(display_work, tell_display_wanted);
+
+static void want(unsigned int type, int more)
+{
+	const int now = atomic_add_return(more, &gb_power_wanted[type]);
+
+	if (type == GB_REQUEST_DISPLAY && (now > 0) != (now - more > 0))
+		schedule_work(&display_work);
+}
+
 u32 gb_power_execution_state(void)
 {
 	return (atomic_read(&gb_power_wanted[GB_REQUEST_SYSTEM]) ? GB_ES_SYSTEM_REQUIRED : 0) |
@@ -60,7 +81,7 @@ void gb_power_thread_wants(u32 before, u32 now)
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(bits); i++)
-		atomic_add(!!(now & bits[i]) - !!(before & bits[i]), &gb_power_wanted[i]);
+		want(i, !!(now & bits[i]) - !!(before & bits[i]));
 }
 
 static bool gb_power_text_ok(const UNICODE_STRING *text, NTSTATUS *st)
@@ -151,9 +172,9 @@ NTSTATUS gb_power_request_action(u64 action, u32 bytes)
 		st = STATUS_NOT_SUPPORTED;
 	} else if (a.set) {
 		atomic_inc(&r->set[a.type]);
-		atomic_inc(&gb_power_wanted[a.type]);
+		want(a.type, 1);
 	} else if (atomic_dec_if_positive(&r->set[a.type]) >= 0) {
-		atomic_dec(&gb_power_wanted[a.type]);
+		want(a.type, -1);
 	} else {
 		st = STATUS_NOT_SUPPORTED;
 	}
@@ -167,7 +188,7 @@ static void gb_power_request_delete(PVOID object)
 	unsigned int i;
 
 	for (i = 0; i < GB_REQUEST_TYPES; i++)
-		atomic_sub(atomic_read(&r->set[i]), &gb_power_wanted[i]);
+		want(i, -atomic_read(&r->set[i]));
 }
 
 int gb_power_request_init(void)
@@ -190,5 +211,6 @@ int gb_power_request_init(void)
 
 void gb_power_request_exit(void)
 {
+	cancel_work_sync(&display_work);
 	gb_power_request_type = NULL;
 }

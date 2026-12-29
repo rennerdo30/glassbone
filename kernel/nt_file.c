@@ -1207,7 +1207,8 @@ PDEVICE_OBJECT gb_file_open_device(PVOID file)
 	return f->driver_opened ? f->held_device : NULL;
 }
 
-NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, ACCESS_MASK access,
+/* @below: what comes after the device in the name, see gb_host_reference_device_below() */
+NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, const char *below, ACCESS_MASK access,
 			    ULONG share, ULONG options, ULONG disposition, ULONG attrs, PVOID *out)
 {
 	struct gb_file *f;
@@ -1224,7 +1225,18 @@ NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, ACCESS_MASK
 	f = obj;
 	mutex_init(&f->io_lock);
 	f->nt_name = kstrdup(name, GFP_KERNEL);
-	if (!f->nt_name) {
+	if (below[0]) {
+		const size_t chars = gb_name_to_wide(below, strlen(below), NULL, 0);
+
+		f->nt_name_w = kcalloc(chars + 1, sizeof(*f->nt_name_w), GFP_KERNEL);
+		if (f->nt_name_w) {
+			gb_name_to_wide(below, strlen(below), f->nt_name_w, chars);
+			f->fo.file_name.Length = (u16)(chars * sizeof(*f->nt_name_w));
+			f->fo.file_name.MaximumLength = (u16)((chars + 1) * sizeof(*f->nt_name_w));
+			f->fo.file_name.Buffer = f->nt_name_w;
+		}
+	}
+	if (!f->nt_name || (below[0] && !f->nt_name_w)) {
 		gb_ob_dereference(obj);
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
@@ -2396,7 +2408,7 @@ static bool gb_file_is_reparse_index(HANDLE root, const char *name)
 
 static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_attrs,
 				    ACCESS_MASK desired_access, ULONG share_mode, ULONG create_disp,
-				    ULONG create_opts, u32 file_attrs, u64 ea, u32 ea_len,
+				    ULONG create_opts, u32 file_attrs, u64 ea, u32 ea_len, bool bad_ea_names,
 				    const u8 *raw_bytes, size_t raw_len,
 				    HANDLE *out_handle, u64 *out_info)
 {
@@ -2659,6 +2671,11 @@ device_fail:
 		}
 	}
 
+	/* Only a file system minds. A driver has names of its own: mmcss.sys gets a number in one. */
+	if (bad_ea_names && create_disp != GB_FILE_OPEN && create_disp != GB_FILE_OPEN_IF) {
+		st = GB_STATUS_INVALID_EA_NAME;
+		goto out_free;
+	}
 	{
 		const struct gb_open o = {
 			.access = desired_access, .share = share_mode, .disposition = create_disp, .options = create_opts,
@@ -3706,7 +3723,7 @@ NTSTATUS gb_file_create_kernel(PHANDLE out_handle, ACCESS_MASK desired_access,
 	gb_with_real_root()
 		st = gb_file_open_common(obj_attr->RootDirectory, nt_path,
 					 obj_attr->Attributes | GB_OBJ_KERNEL_HANDLE,
-					 desired_access, share_mode, create_disp, create_opts, file_attrs, 0, 0,
+					 desired_access, share_mode, create_disp, create_opts, file_attrs, 0, 0, false,
 					 (const u8 *)obj_attr->ObjectName->Buffer,
 					 obj_attr->ObjectName->Length, &h, &info);
 	kfree(nt_path);
@@ -4011,10 +4028,6 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 						    create_opts))
 		return STATUS_INVALID_PARAMETER;
 	st = gb_ea_from_user(ea, ea_length, &list);
-	if (NT_SUCCESS(st) && list.bad_names && create_disp != GB_FILE_OPEN && create_disp != GB_FILE_OPEN_IF) {
-		gb_ea_free(&list);
-		st = GB_STATUS_INVALID_EA_NAME;
-	}
 	if (!NT_SUCCESS(st)) {
 		if (st == GB_STATUS_EA_LIST_INCONSISTENT || st == GB_STATUS_INVALID_EA_NAME)
 			gb_file_write_iosb_user(iosb_ptr, st, 0);
@@ -4044,7 +4057,7 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 		goto opened;
 	}
 	st = gb_file_open_common(root_h, nt_name, oa_attrs, desired, (ULONG)a[is_create ? 6 : 4],
-				 create_disp, create_opts, is_create ? (u32)a[5] : 0, ea, ea_length, raw_bytes, raw_len, &h,
+				 create_disp, create_opts, is_create ? (u32)a[5] : 0, ea, ea_length, list.bad_names, raw_bytes, raw_len, &h,
 				 &info);
 	kfree(raw_bytes);
 	socket = !root_h && gb_afd_is_path(nt_name);
@@ -4066,7 +4079,7 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 	gb_ea_free(&list);
 	if (!NT_SUCCESS(st)) {
 		/* The status block stays as it is, but for whoever is to handle a tag. */
-		if (st == GB_STATUS_REPARSE_NOT_HANDLED)
+		if (st == GB_STATUS_REPARSE_NOT_HANDLED || st == GB_STATUS_INVALID_EA_NAME)
 			gb_file_write_iosb_user(iosb_ptr, st, info);
 		return st;
 	}
@@ -4827,7 +4840,7 @@ NTSTATUS gb_svc_NtQueryInformationByName(const u64 *a)
 	if (!NT_SUCCESS(st))
 		return st;
 	st = gb_file_open_common(root, name, GB_OBJ_KERNEL_HANDLE, 0x00100080U /* attributes */, 7, GB_FILE_OPEN,
-				 GB_FILE_SYNCHRONOUS_IO_NONALT, 0, 0, 0, NULL, 0, &h, &how);
+				 GB_FILE_SYNCHRONOUS_IO_NONALT, 0, 0, 0, false, NULL, 0, &h, &how);
 	kfree(name);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -5256,7 +5269,7 @@ NTSTATUS gb_svc_NtDeleteFile(const u64 *a)
 		return st;
 	/* So the rules for deleting are the same as for everybody. */
 	st = gb_file_open_common(root_h, nt_name, GB_OBJ_KERNEL_HANDLE, GB_ACCESS_DELETES, GB_SHARE_ALL, GB_FILE_OPEN,
-				 GB_FILE_DELETE_ON_CLOSE | GB_FILE_OPEN_REPARSE_POINT, 0, 0, 0, NULL, 0, &h, NULL);
+				 GB_FILE_DELETE_ON_CLOSE | GB_FILE_OPEN_REPARSE_POINT, 0, 0, 0, false, NULL, 0, &h, NULL);
 	kfree(nt_name);
 	if (NT_SUCCESS(st))
 		gb_ob_close_handle(h);

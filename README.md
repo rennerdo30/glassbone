@@ -175,7 +175,8 @@ object and syscall implementations that must move to the module. See the
 | Desktop | Windows session startup, DWM composition and interactive input remain under test. |
 | WoW64 | The loader maps the original Windows components. End-to-end 32-bit startup remains unverified. |
 | Graphics | Glassbone WDDM drivers target the Windows runtime. D3D11 uses runtime callbacks. D3D9 presentation is incomplete. |
-| Networking, TLS, audio, credentials | Require the original Windows libraries, services and corresponding drivers. Previous substitute-based tests do not establish compatibility. |
+| Sound | What Windows programs play is heard through PipeWire or PulseAudio, with the volume control of Windows. Tried with VLC, .NET and WASAPI programs. No microphone yet. |
+| Networking, TLS, credentials | Require the original Windows libraries, services and corresponding drivers. Previous substitute-based tests do not establish compatibility. |
 | Service Control Manager | The Windows SCM is services.exe. The Linux helper gbscmd handles privileged driver operations. |
 | USB/HID IRP and URB bridge to Linux `usbcore`/`hid` for Windows-only peripherals | 🗺️ next |
 

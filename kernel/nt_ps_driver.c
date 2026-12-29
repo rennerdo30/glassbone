@@ -612,7 +612,7 @@ static KPRIORITY NTAPI nt_KeSetPriorityThread(PETHREAD thread, KPRIORITY priorit
 		priority = 0;
 	else if (priority > 31)
 		priority = 31;
-	WRITE_ONCE(*prio_p, (s8)priority);
+	gb_ps_set_priority(thread, -1, priority);
 	return old;
 }
 

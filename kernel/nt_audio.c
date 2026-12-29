@@ -8,6 +8,7 @@
  * Windows 11 AudioEndpointBuilder creates the MMDevices Speakers render
  * endpoint and unmodified AudioSrv + audiodg.exe + AudioSes.dll open shared
  * or exclusive WASAPI render streams backed by a cyclic Linux shmem buffer.
+ * nt_sound.c takes what has been played to Linux.
  */
 #include <linux/kernel.h>
 #include <linux/slab.h>
@@ -23,10 +24,13 @@
 #include <linux/hrtimer.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
+#include <linux/shmem_fs.h>
+#include <linux/vmalloc.h>
 #include <linux/version.h>
 
 #include "nt_audio.h"
 #include "nt_cm.h"
+#include "nt_sound.h"
 #include "nt_devnode.h"
 #include "nt_exports.h"
 #include "nt_input.h"
@@ -456,9 +460,17 @@ struct gb_audio_handle {
 	u32 notif_count;
 	u64 mapped_uva;
 
-	/* Monotonic playback position tracking */
+	/* The clock, under ev_lock: @base_play_bytes had been played at @run_start_ns */
 	u64 base_play_bytes;
 	u64 run_start_ns;
+	s32 pace;         /* gb_sound_pace() since then */
+	u64 heard;        /* bytes handed on to Linux */
+	u64 period_bytes; /* the program wants to be told after each */
+	u64 period;       /* the one that plays */
+	u64 told_ns;      /* when the program was told that the one before was over */
+	bool numbers;     /* the program says which pieces it has written: last_write_packet */
+	void *ring;       /* the buffer for the kernel */
+	struct page **ring_pages;
 	u64 write_pos_bytes;
 	u32 last_write_packet;
 
@@ -467,7 +479,6 @@ struct gb_audio_handle {
 	PVOID notif_events[GB_AUDIO_MAX_NOTIF_EVENTS];
 	u32 notif_event_cnt;
 	struct hrtimer timer;
-	u64 period_ns;
 	bool timer_armed;
 };
 
@@ -597,22 +608,78 @@ bool gb_audio_is_pin_subpath(const char *nt_name)
 	return strncasecmp(nt_name, GB_KSSTRING_PIN, GB_KSSTRING_PIN_CHARS) == 0;
 }
 
+#define GB_AUDIO_STEP_NS     (20U * NSEC_PER_MSEC) /* what has played is handed on at least this often */
+#define GB_AUDIO_PATIENCE_NS (200U * NSEC_PER_MSEC) /* for a program that does not write */
+
+static u64 gb_audio_bytes_per_second(const struct gb_audio_handle *h)
+{
+	return (u64)h->sample_rate * h->block_align;
+}
+
+/* What a card that never waits would have played by now. Under ev_lock */
+static u64 gb_audio_clock(const struct gb_audio_handle *h, u64 now)
+{
+	s64 ns = now - h->run_start_ns;
+
+	if (h->state != KSSTATE_RUN)
+		return h->base_play_bytes;
+	ns += div_s64(ns * h->pace, 1000000);
+	return h->base_play_bytes + mul_u64_u64_div_u64(ns, gb_audio_bytes_per_second(h), NSEC_PER_SEC);
+}
+
+/*
+ * What has been played. This card is patient: a piece is only over when the program has been told so, and the next one only begins
+ * when it has been written. When the timer or the program comes late, on a busy computer or in a virtual machine, a real card
+ * would play old samples again. Here the pieces follow each other faster until the clock is right again, and the queue in front
+ * of the real card covers the time. Under ev_lock
+ */
+static u64 gb_audio_played(const struct gb_audio_handle *h, u64 now)
+{
+	const u64 clock = gb_audio_clock(h, now);
+
+	return h->state == KSSTATE_RUN ? min(clock, (h->period + 1) * h->period_bytes) : clock;
+}
+
 static u64 gb_audio_current_play_bytes_locked(struct gb_audio_handle *h)
 {
-	u64 elapsed_ns, bytes_per_sec, delta;
+	unsigned long flags;
+	u64 played;
 
-	if (h->state != KSSTATE_RUN || !h->run_start_ns)
-		return h->base_play_bytes;
-	elapsed_ns = ktime_get_ns() - h->run_start_ns;
-	bytes_per_sec = (u64)h->sample_rate * (u64)h->block_align;
-	delta = mul_u64_u64_div_u64(elapsed_ns, bytes_per_sec, 1000000000ULL);
-	return h->base_play_bytes + delta;
+	spin_lock_irqsave(&h->ev_lock, flags);
+	played = gb_audio_played(h, ktime_get_ns());
+	spin_unlock_irqrestore(&h->ev_lock, flags);
+	return played;
+}
+
+/* Gives Linux what is in the buffer up to a place, and has not been given yet. Under ev_lock */
+static void gb_audio_hand_on(struct gb_audio_handle *h, u64 played)
+{
+	u64 rest;
+
+	div64_u64_rem(played, h->block_align, &rest);
+	played -= rest;
+	if (!h->ring || !h->buffer_bytes)
+		return;
+	if (played > h->heard + h->buffer_bytes) /* the older part has been written over */
+		h->heard = played - h->buffer_bytes;
+	while (h->heard < played) {
+		u32 bytes;
+		u64 at;
+
+		div64_u64_rem(h->heard, h->buffer_bytes, &at);
+		bytes = min_t(u64, played - h->heard, h->buffer_bytes - at);
+		gb_sound_played(h, h->ring + at, bytes);
+		h->heard += bytes;
+	}
 }
 
 static enum hrtimer_restart gb_audio_timer_cb(struct hrtimer *t)
 {
 	struct gb_audio_handle *h = container_of(t, struct gb_audio_handle, timer);
+	const s32 pace = gb_sound_pace();
+	u64 now, clock, played, wait, piece;
 	unsigned long flags;
+	bool wait_for_next;
 	u32 i;
 
 	spin_lock_irqsave(&h->ev_lock, flags);
@@ -620,13 +687,34 @@ static enum hrtimer_restart gb_audio_timer_cb(struct hrtimer *t)
 		spin_unlock_irqrestore(&h->ev_lock, flags);
 		return HRTIMER_NORESTART;
 	}
-	for (i = 0; i < h->notif_event_cnt; i++) {
-		if (h->notif_events[i])
-			gb_ke_set_event((PKEVENT)h->notif_events[i]);
+	now = ktime_get_ns();
+	clock = gb_audio_clock(h, now);
+	played = gb_audio_played(h, now);
+	if (pace != h->pace) {
+		h->base_play_bytes = clock;
+		h->run_start_ns = now;
+		h->pace = pace;
 	}
+	if (!h->numbers) /* else KSPROPERTY_RTAUDIO_SETWRITEPACKET does it */
+		gb_audio_hand_on(h, played); /* before the program writes there again */
+	wait_for_next = h->numbers && (s32)(h->last_write_packet - (u32)(h->period + 1)) < 0 && now - h->told_ns < GB_AUDIO_PATIENCE_NS;
+	if (played == (h->period + 1) * h->period_bytes && !wait_for_next) {
+		h->period++;
+		h->told_ns = now;
+		for (i = 0; i < h->notif_event_cnt; i++)
+			if (h->notif_events[i])
+				gb_ke_set_event((PKEVENT)h->notif_events[i]);
+	}
+	piece = mul_u64_u64_div_u64(h->period_bytes, NSEC_PER_SEC, gb_audio_bytes_per_second(h));
+	if (clock < (h->period + 1) * h->period_bytes)
+		wait = mul_u64_u64_div_u64((h->period + 1) * h->period_bytes - clock, NSEC_PER_SEC, gb_audio_bytes_per_second(h)) + 1;
+	else if (wait_for_next)
+		wait = NSEC_PER_MSEC;
+	else
+		wait = piece / 4; /* late: the program needs a moment for the next piece */
 	spin_unlock_irqrestore(&h->ev_lock, flags);
 
-	hrtimer_forward_now(t, ns_to_ktime(h->period_ns));
+	hrtimer_set_expires(t, ns_to_ktime(now + clamp_t(u64, wait, 50U * NSEC_PER_USEC, GB_AUDIO_STEP_NS)));
 	return HRTIMER_RESTART;
 }
 
@@ -640,28 +728,94 @@ static void gb_audio_stop_timer(struct gb_audio_handle *h)
 	hrtimer_cancel(&h->timer);
 }
 
+/* The stream runs from here on. */
 static void gb_audio_start_timer_locked(struct gb_audio_handle *h)
 {
-	u64 bytes_per_sec = (u64)h->sample_rate * (u64)h->block_align;
-	u64 period_bytes, period_ns;
+	const struct gb_sound_format format = {
+		.rate = h->sample_rate, .channels = h->channels, .bits = h->bits_per_sample, .is_float = h->is_float,
+	};
+	const u64 second = gb_audio_bytes_per_second(h);
 	unsigned long flags;
 
-	if (!bytes_per_sec)
+	if (!second)
 		return;
-	period_bytes = h->buffer_bytes ? h->buffer_bytes : (bytes_per_sec / 100U);
-	if (h->notif_count > 1U)
-		period_bytes = div_u64(period_bytes, h->notif_count);
-	period_ns = mul_u64_u64_div_u64(period_bytes, 1000000000ULL, bytes_per_sec);
-	if (period_ns < 2000000ULL) /* clamp >= 2 ms */
-		period_ns = 2000000ULL;
-	if (period_ns > 100000000ULL) /* clamp <= 100 ms */
-		period_ns = 100000000ULL;
-
-	h->period_ns = period_ns;
+	gb_sound_begin(h, &format);
 	spin_lock_irqsave(&h->ev_lock, flags);
+	h->period_bytes = h->buffer_bytes ? h->buffer_bytes / max(h->notif_count, 1U) : div_u64(second, 100U);
+	h->period = div64_u64(h->base_play_bytes, h->period_bytes);
+	h->heard = max(h->heard, h->base_play_bytes);
+	h->run_start_ns = ktime_get_ns();
+	h->pace = gb_sound_pace();
+	h->numbers = false;
+	h->told_ns = h->run_start_ns;
+	h->state = KSSTATE_RUN;
 	h->timer_armed = true;
 	spin_unlock_irqrestore(&h->ev_lock, flags);
-	hrtimer_start(&h->timer, ns_to_ktime(period_ns), HRTIMER_MODE_REL);
+	hrtimer_start(&h->timer, ns_to_ktime(NSEC_PER_MSEC), HRTIMER_MODE_REL);
+}
+
+/* The stream stands still where it is, or at its beginning. */
+static void gb_audio_halt_locked(struct gb_audio_handle *h, u32 state)
+{
+	unsigned long flags;
+
+	gb_audio_stop_timer(h);
+	spin_lock_irqsave(&h->ev_lock, flags);
+	h->base_play_bytes = gb_audio_played(h, ktime_get_ns());
+	if (h->state == KSSTATE_RUN && !h->numbers)
+		gb_audio_hand_on(h, h->base_play_bytes);
+	h->state = state;
+	if (state == KSSTATE_STOP) {
+		h->base_play_bytes = 0;
+		h->heard = 0;
+		h->write_pos_bytes = 0;
+		h->last_write_packet = 0;
+	}
+	spin_unlock_irqrestore(&h->ev_lock, flags);
+	gb_sound_end(h);
+}
+
+static void gb_audio_unmap_ring(struct gb_audio_handle *h)
+{
+	const u32 pages = h->buffer_bytes >> PAGE_SHIFT;
+	u32 i;
+
+	if (h->ring)
+		vunmap(h->ring);
+	h->ring = NULL;
+	for (i = 0; h->ring_pages && i < pages; i++)
+		if (h->ring_pages[i])
+			put_page(h->ring_pages[i]);
+	kvfree(h->ring_pages);
+	h->ring_pages = NULL;
+}
+
+/* An interrupt reads the buffer, so its pages have to be there all the time. */
+static bool gb_audio_map_ring(struct gb_audio_handle *h)
+{
+	const u32 pages = h->buffer_bytes >> PAGE_SHIFT;
+	u32 i;
+
+	h->ring_pages = kvcalloc(pages, sizeof(*h->ring_pages), GFP_KERNEL);
+	for (i = 0; h->ring_pages && i < pages; i++) {
+		struct page *page = shmem_read_mapping_page(h->shmem_file->f_mapping, i);
+
+		if (IS_ERR(page))
+			break;
+		h->ring_pages[i] = page;
+	}
+	if (h->ring_pages && i == pages)
+		h->ring = vmap(h->ring_pages, pages, VM_MAP, PAGE_KERNEL);
+	if (!h->ring)
+		gb_audio_unmap_ring(h);
+	return h->ring;
+}
+
+void gb_audio_levels(s32 volume[2], u32 *muted)
+{
+	volume[0] = READ_ONCE(gb_audio_volume_db[0]);
+	volume[1] = READ_ONCE(gb_audio_volume_db[1]);
+	*muted = (READ_ONCE(gb_audio_muted[0]) ? 1U : 0U) | (READ_ONCE(gb_audio_muted[1]) ? 2U : 0U);
 }
 
 static void gb_audio_fill_wfext(struct gb_ks_dataformat_wfext *out,
@@ -1157,6 +1311,7 @@ void gb_audio_close(struct gb_audio_handle *h)
 		return;
 
 	gb_audio_stop_timer(h);
+	gb_sound_end(h);
 
 	mutex_lock(&gb_audio_global_lock);
 	list_del_init(&h->link);
@@ -1185,6 +1340,7 @@ void gb_audio_close(struct gb_audio_handle *h)
 		h->mapped_uva = 0;
 		h->mapped_mm = NULL;
 	}
+	gb_audio_unmap_ring(h);
 	if (h->shmem_file) {
 		fput(h->shmem_file);
 		h->shmem_file = NULL;
@@ -1983,21 +2139,10 @@ static NTSTATUS gb_audio_prop_connection(struct gb_audio_handle *h,
 			if (new_state > KSSTATE_RUN)
 				return STATUS_INVALID_PARAMETER;
 			mutex_lock(&h->lock);
-			if (h->state == KSSTATE_RUN && new_state != KSSTATE_RUN) {
-				h->base_play_bytes = gb_audio_current_play_bytes_locked(h);
-				h->run_start_ns = 0;
-				gb_audio_stop_timer(h);
-			}
-			if (new_state == KSSTATE_STOP) {
-				h->base_play_bytes = 0;
-				h->write_pos_bytes = 0;
-				h->last_write_packet = 0;
-			}
-			if (h->state != KSSTATE_RUN && new_state == KSSTATE_RUN) {
-				h->run_start_ns = ktime_get_ns();
+			if (new_state != KSSTATE_RUN)
+				gb_audio_halt_locked(h, new_state);
+			else if (h->state != KSSTATE_RUN)
 				gb_audio_start_timer_locked(h);
-			}
-			h->state = new_state;
 			mutex_unlock(&h->lock);
 			*info = sizeof(u32);
 			return STATUS_SUCCESS;
@@ -2136,16 +2281,19 @@ static NTSTATUS gb_audio_prop_rtaudio(struct gb_audio_handle *h,
 				mutex_unlock(&h->lock);
 				return STATUS_INSUFFICIENT_RESOURCES;
 			}
-			uva = vm_mmap(shmem_f, 0, aligned_sz,
-				      PROT_READ | PROT_WRITE, MAP_SHARED | gb_wow64_map_flag(), 0);
+			h->shmem_file = shmem_f;
+			h->buffer_bytes = aligned_sz;
+			uva = gb_audio_map_ring(h) ? vm_mmap(shmem_f, 0, aligned_sz, PROT_READ | PROT_WRITE,
+							     MAP_SHARED | gb_wow64_map_flag(), 0) : (unsigned long)-ENOMEM;
 			if (IS_ERR_VALUE(uva)) {
+				gb_audio_unmap_ring(h);
+				h->shmem_file = NULL;
+				h->buffer_bytes = 0;
 				fput(shmem_f);
 				mutex_unlock(&h->lock);
 				return STATUS_INSUFFICIENT_RESOURCES;
 			}
-			h->shmem_file = shmem_f;
 			h->mapped_mm = current->mm;
-			h->buffer_bytes = aligned_sz;
 			h->notif_count = notif_cnt;
 			h->mapped_uva = uva;
 			if (unlikely(gb_trace_session))
@@ -2160,6 +2308,7 @@ static NTSTATUS gb_audio_prop_rtaudio(struct gb_audio_handle *h,
 		return gb_audio_copy_out(out_ptr, out_len, &out, sizeof(out), info);
 	}
 	case 2U: /* KSPROPERTY_RTAUDIO_HWLATENCY */ {
+		/* The queue of "gbctl display" is not told: the audio engine takes no card with a delay of 50 ms (AUDCLNT_E_BUFFER_SIZE_ERROR). */
 		struct gb_ksrt_hwlatency lat = { 0, 0, 0 };
 
 		return gb_audio_copy_out(out_ptr, out_len, &lat, sizeof(lat), info);
@@ -2242,14 +2391,13 @@ static NTSTATUS gb_audio_prop_rtaudio(struct gb_audio_handle *h,
 		return gb_audio_copy_out(out_ptr, out_len, &supported, sizeof(supported), info);
 	}
 	case 9U: /* KSPROPERTY_RTAUDIO_PACKETCOUNT */ {
-		u64 pkts = 0;
-
+		u32 pkts = 0; /* a ULONG */
 		mutex_lock(&h->lock);
 		if (h->buffer_bytes) {
 			u64 pkt_bytes = div_u64(h->buffer_bytes, max_t(u32, h->notif_count, 1U));
 
 			if (pkt_bytes)
-				pkts = div64_u64(gb_audio_current_play_bytes_locked(h), pkt_bytes);
+				pkts = (u32)div64_u64(gb_audio_current_play_bytes_locked(h), pkt_bytes);
 		}
 		mutex_unlock(&h->lock);
 		return gb_audio_copy_out(out_ptr, out_len, &pkts, sizeof(pkts), info);
@@ -2267,13 +2415,20 @@ static NTSTATUS gb_audio_prop_rtaudio(struct gb_audio_handle *h,
 	}
 	case 12U: /* KSPROPERTY_RTAUDIO_SETWRITEPACKET */ {
 		struct gb_ksrt_setwritepacket_info wp;
+		unsigned long flags;
 
 		if (!out_ptr || out_len < sizeof(wp))
 			return STATUS_INVALID_PARAMETER;
 		if (copy_from_user(&wp, u64_to_user_ptr(out_ptr), sizeof(wp)))
 			return STATUS_ACCESS_VIOLATION;
 		mutex_lock(&h->lock);
+		spin_lock_irqsave(&h->ev_lock, flags);
 		h->last_write_packet = wp.PacketNumber;
+		h->numbers = true;
+		/* Now, because a program that catches up writes over this piece before its time has come. */
+		if (h->state == KSSTATE_RUN && h->period_bytes)
+			gb_audio_hand_on(h, (wp.PacketNumber + 1ULL) * h->period_bytes);
+		spin_unlock_irqrestore(&h->ev_lock, flags);
 		if (h->buffer_bytes) {
 			u64 pkt_bytes = div_u64(h->buffer_bytes, max_t(u32, h->notif_count, 1U));
 
@@ -2662,11 +2817,14 @@ NTSTATUS gb_audio_ioctl(struct gb_audio_handle *h, ACCESS_MASK grant,
 				return STATUS_ACCESS_VIOLATION;
 		}
 		if (reset_val == 0U /* KSRESET_BEGIN */) {
+			const bool ran = h->state == KSSTATE_RUN;
+			const u32 state = h->state;
+
 			mutex_lock(&h->lock);
-			h->base_play_bytes = 0;
-			h->write_pos_bytes = 0;
-			h->last_write_packet = 0;
-			h->run_start_ns = (h->state == KSSTATE_RUN) ? ktime_get_ns() : 0;
+			gb_audio_halt_locked(h, KSSTATE_STOP);
+			h->state = state;
+			if (ran)
+				gb_audio_start_timer_locked(h);
 			mutex_unlock(&h->lock);
 		}
 		return STATUS_SUCCESS;
@@ -3090,8 +3248,10 @@ void gb_audio_exit(void)
 	struct gb_audio_handle *h, *tmp;
 	LIST_HEAD(leftovers);
 
-	if (!READ_ONCE(gb_audio_ready))
+	if (!READ_ONCE(gb_audio_ready)) {
+		gb_sound_exit();
 		return;
+	}
 	WRITE_ONCE(gb_audio_ready, false);
 	atomic_set(&gb_audio_reg_seeded, 0);
 	atomic_set(&gb_audio_trace_count, 0);
@@ -3117,4 +3277,5 @@ void gb_audio_exit(void)
 	}
 	kfree(gb_audio_drv);
 	gb_audio_drv = NULL;
+	gb_sound_exit();
 }

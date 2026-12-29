@@ -405,6 +405,34 @@ files offer the same function. What these files share is in `nt_exports_internal
 - Not done: thread and handle callbacks are accepted and never called. A driver that asks for the registry
   key of its state gets none (`IoOpenDriverRegistryKey`), because it is not documented where Windows has it.
 
+### Priorities
+
+A thread has a rank from 1 to 31: that of its process and up to two more or less, or one that a driver or a privileged program sets.
+Programs are told the difference, not the rank (`samples/thread_priority`). `gb_ps_apply_priority` makes a nice value of the rank, from
+19 for the lowest over 0 for a normal program (8) to -20. Windows lets a thread wait as long as one of a higher rank wants to run,
+Linux gives it a smaller part. No thread becomes a real-time thread of Linux. Programs of Linux that ask the kernel something keep
+their own nice value.
+
+### Sound
+
+`nt_audio.c` is the sound card of Windows: a WaveRT device with a volume control, for which the audio service makes its loudspeakers.
+Mixing, formats and effects are done by the audio engine of Windows (`audiodg.exe`). It writes into a ring buffer of some 20 ms, piece
+by piece, and tells the number of each piece that is ready (`KSPROPERTY_RTAUDIO_SETWRITEPACKET`).
+
+- At this moment the piece goes into a store in `nt_sound.c`. `gbctl display`, which runs in the session of the user, takes it from
+  there (`GLASSBONE_IOC_READ_SOUND`) and plays it with PipeWire or PulseAudio (`crates/gbctl/src/sound.rs`). The volume control of
+  Windows is applied there. With two windows open only one of them is heard.
+- The card is patient. A real one goes on when the computer is busy, and old samples are heard again. This one begins with a piece
+  when it has been written, and catches up afterwards. The queue in front of the real card, 60 ms, covers the time.
+- Two clocks never agree. The listener measures how long its queue is, and the card of Windows runs up to half a percent faster or
+  slower. Nothing is stretched or left out.
+- The audio service plays nothing before the power manager has said that it may (`WNF_PO_STANDBY_AUDIO_POLICY`). `nt_power_settings.c`
+  tells this and the other states that Windows always has; `samples/power_states` compares them.
+- `mmcss.sys`, the original, raises the threads of sound and video. A program opens `\Device\MMCSS\MmThread` for that: a driver can
+  have names below its device, and finds the rest of the name in the file object. What a program sends along as extended attributes
+  is the driver's business, only file systems look at the names in there.
+- Not done: microphones, more than two channels, and a card of its own for each program.
+
 ### What every program gets from the system
 
 Windows makes sections of the API set, the code pages, the table of upper and lower case and `ntdll.dll` once and shows them to each

@@ -524,6 +524,28 @@ struct gb_pointer {
 };
 
 /*
+ * What Windows has played: the next piece, for whoever shows Windows to play it in the session of the user. Only one descriptor of
+ * the device gets it at a time, the others get EBUSY until that one is closed.
+ */
+struct gb_sound {
+	__u64 position; /* in and out: the byte to go on with */
+	__u64 buffer;   /* in: room for the piece */
+	__u32 length;   /* in: how much room; out: how much has come */
+	__u32 wait_ms;  /* in: for how long to wait for something new */
+	__s32 pace;     /* in: how much faster the sound card of the listener runs than it should, in millionths */
+	__u32 stream;   /* in and out: another number when another sound begins, which can have another format */
+	__u32 rate;     /* out: samples in a second */
+	__u32 channels; /* out */
+	__u32 bits;     /* out: of a sample of one channel */
+	__u32 is_float; /* out */
+	__u32 plays;    /* out: 0 when nothing plays now */
+	__u32 behind;   /* out: bytes that are there already and had no room */
+	__s32 volume[2]; /* out: left and right, 1/65536 dB */
+	__u32 muted;    /* out: bit 0 left, bit 1 right */
+	__u32 reserved;
+};
+
+/*
  * Input event injected from a host presenter (e.g. Wayland wl_seat in
  * `gbctl display`) into glassbone.ko's Ring-0 PointerClass0 / KeyboardClass0
  * NT devices, which deliver authentic MOUSE_INPUT_DATA / KEYBOARD_INPUT_DATA
@@ -614,5 +636,6 @@ struct gb_image_layout {
 #define GLASSBONE_IOC_SYSTEM_DATA         _IOWR(GLASSBONE_IOC_MAGIC, 24, struct gb_system_data)
 #define GLASSBONE_IOC_SET_SCREEN_SIZE     _IOW(GLASSBONE_IOC_MAGIC,  25, struct gb_screen_size)
 #define GLASSBONE_IOC_GET_POINTER         _IOWR(GLASSBONE_IOC_MAGIC, 26, struct gb_pointer)
+#define GLASSBONE_IOC_READ_SOUND          _IOWR(GLASSBONE_IOC_MAGIC, 27, struct gb_sound)
 
 #endif /* _GLASSBONE_UAPI_H */

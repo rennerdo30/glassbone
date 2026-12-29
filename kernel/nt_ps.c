@@ -1565,6 +1565,28 @@ static struct gb_ps_object *gb_ps_user_caller_locked(void)
 	return thread;
 }
 
+/*
+ * Linux shares the processor by weight, Windows by rank: in Windows a thread of a lower rank waits as long as one of a higher rank
+ * wants to run. Here it gets a small part then. The search indexer and the updates (4) stay in the background, and the threads of
+ * the audio engine (up to 26) are heard on a busy computer. The ranks from 16 up are not made real-time threads of Linux: one of
+ * them in an endless loop would stop the computer. Any context
+ */
+static void gb_ps_apply_priority(struct gb_ps_object *thread)
+{
+	static const s8 nice[32] = {
+		19, 19, 17, 15, 12, 8,  5,  2,  0,   -1,  -2,  -4,  -5,  -7,  -8,  -10,
+		-11, -11, -12, -12, -13, -13, -14, -14, -15, -15, -16, -16, -17, -18, -19, -20,
+	};
+	struct task_struct *task;
+
+	rcu_read_lock();
+	task = thread->pid ? pid_task(thread->pid, PIDTYPE_PID) : NULL;
+	/* Not for a program of Linux that only asks something */
+	if (task && (thread->user_thread || (task->flags & PF_KTHREAD)))
+		set_user_nice(task, nice[*(u8 *)gb_ps_at(thread, L.kthread_priority) & 31]);
+	rcu_read_unlock();
+}
+
 NTSTATUS gb_ps_register_user_thread(u64 teb)
 {
 	struct gb_ps_object *thread, *proc;
@@ -1594,6 +1616,7 @@ NTSTATUS gb_ps_register_user_thread(u64 teb)
 	} else {
 		proc->user_mm = current->mm;
 		thread->user_thread = true;
+		gb_ps_apply_priority(thread); /* Linux gave it that of its creator */
 		WRITE_ONCE(*(u64 *)gb_ps_at(thread, L.kthread_teb), teb);
 		WRITE_ONCE(proc->registered_threads, proc->registered_threads + 1);
 		is_new = true;
@@ -2165,7 +2188,6 @@ u32 gb_ps_process_cookie(PEPROCESS process)
 
 /* Preserve relative thread priorities across class changes, including deltas
  * clipped by the old class. Explicit current-priority overrides stay intact.
- * This updates only NT dispatcher objects, never Linux scheduler policy.
  */
 static void gb_ps_rebase_thread_locked(struct gb_ps_object *thread, int base, bool reset)
 {
@@ -2177,6 +2199,17 @@ static void gb_ps_rebase_thread_locked(struct gb_ps_object *thread, int base, bo
 	if (reset || READ_ONCE(*priority) == READ_ONCE(*old))
 		WRITE_ONCE(*priority, (s8)next);
 	WRITE_ONCE(*old, (s8)next);
+	gb_ps_apply_priority(thread);
+}
+
+void gb_ps_set_priority(PETHREAD thread, s32 base, s32 priority)
+{
+	struct gb_ps_object *obj = container_of((u8 *)thread, struct gb_ps_object, body[0]);
+
+	if (base >= 0)
+		WRITE_ONCE(*(s8 *)gb_ps_at(obj, L.kthread_base_priority), (s8)base);
+	WRITE_ONCE(*(s8 *)gb_ps_at(obj, L.kthread_priority), (s8)priority);
+	gb_ps_apply_priority(obj);
 }
 
 static void gb_ps_rebase_process_locked(struct gb_ps_object *proc, s8 base)
@@ -2218,6 +2251,21 @@ NTSTATUS gb_ps_set_thread_priority_delta(PETHREAD thread, s32 delta, s32 *previo
 	}
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 	return st;
+}
+
+/* By how much a thread is above or below its process. 16 and -16 stand for the end of the range. */
+s32 gb_ps_thread_priority_delta(PETHREAD thread)
+{
+	struct gb_ps_object *obj = container_of((u8 *)thread, struct gb_ps_object, body[0]);
+	unsigned long flags;
+	s32 delta;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	delta = obj->priority_delta;
+	if (abs(delta) != 16)
+		delta = *(s8 *)gb_ps_at(obj, L.kthread_base_priority) - *(s8 *)gb_ps_at(obj->process, L.kprocess_base_priority);
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return delta;
 }
 
 u8 gb_ps_get_priority_info(PEPROCESS process, u8 *foreground)

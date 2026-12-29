@@ -367,12 +367,13 @@ NTSTATUS gb_open_driver_file(const char *name, ACCESS_MASK access, ULONG share,
 				    PVOID *file, PDEVICE_OBJECT *device)
 {
 	PDEVICE_OBJECT top = gb_dev_iface_lookup_device(name);
+	const char *rest = "";
 	NTSTATUS st;
 
 	*file = NULL;
 	*device = NULL;
 	if (!top) {
-		PDEVICE_OBJECT base = gb_host_reference_device(name);
+		PDEVICE_OBJECT base = gb_host_reference_device_below(name, &rest);
 
 		if (!base)
 			return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -385,7 +386,7 @@ NTSTATUS gb_open_driver_file(const char *name, ACCESS_MASK access, ULONG share,
 		if (!top)
 			return STATUS_NO_SUCH_DEVICE;
 	}
-	st = gb_file_new_device(top, name, access, share, options, disposition, attrs, file);
+	st = gb_file_new_device(top, name, rest, access, share, options, disposition, attrs, file);
 	if (NT_SUCCESS(st))
 		*device = top;
 	gb_ob_dereference(top);

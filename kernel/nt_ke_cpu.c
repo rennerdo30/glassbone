@@ -461,7 +461,32 @@ int gb_ke_init_driver_data(void)
 	return 0;
 }
 
+/* What mmcss.sys tells about its work. Only traces and the power estimation of Windows look at it. */
+static void NTAPI nt_KeUpdateThreadTag(PETHREAD thread, ULONG tag)
+{
+}
+
+static void NTAPI nt_PoNotifyMediaBuffering(BOOLEAN buffering)
+{
+}
+
+/* mmcss.sys gives other threads a turn when a processor never rests. Linux shares it out anyway. */
+static BOOLEAN NTAPI nt_PoCpuIdledSinceLastCallImprecise(void)
+{
+	return 1;
+}
+
+/* Nobody estimates how much energy a program takes. */
+static BOOLEAN NTAPI nt_PoEnergyEstimationEnabled(void)
+{
+	return 0;
+}
+
 static const struct nt_export_entry exports[] = {
+	{ "KeUpdateThreadTag", (void *)nt_KeUpdateThreadTag },
+	{ "PoNotifyMediaBuffering", (void *)nt_PoNotifyMediaBuffering },
+	{ "PoCpuIdledSinceLastCallImprecise", (void *)nt_PoCpuIdledSinceLastCallImprecise },
+	{ "PoEnergyEstimationEnabled", (void *)nt_PoEnergyEstimationEnabled },
 	{ "KeQueryActiveProcessorCountEx", (void *)nt_KeQueryActiveProcessorCountEx },
 	{ "KeQueryActiveProcessorCount", (void *)nt_KeQueryActiveProcessorCount },
 	{ "KeGetCurrentProcessorNumberEx", (void *)nt_KeGetCurrentProcessorNumberEx },

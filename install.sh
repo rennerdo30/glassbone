@@ -253,7 +253,7 @@ install_deps() {
             [ "$DO_MODULE" -eq 1 ] && req+=("linux-headers-${KVER}")
             opt=(wimtools)
             [ "$DO_MODULE" -eq 1 ] && opt+=(linux-headers-amd64 linux-headers-generic)
-            [ "$DO_GUI" -eq 1 ] && opt+=(libfreetype6 libxkbcommon0 fonts-noto-core fonts-dejavu-core pkexec policykit-1)
+            [ "$DO_GUI" -eq 1 ] && opt+=(libfreetype6 libxkbcommon0 libpulse0 fonts-noto-core fonts-dejavu-core pkexec policykit-1)
             [ "$DO_SAMPLES" -eq 1 ] && opt+=(gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64)
             ;;
         dnf)
@@ -261,7 +261,7 @@ install_deps() {
             [ "$DO_MODULE" -eq 1 ] && req+=("kernel-devel-${KVER}")
             opt=(wimlib-utils)
             [ "$DO_MODULE" -eq 1 ] && opt+=(kernel-devel)
-            [ "$DO_GUI" -eq 1 ] && opt+=(freetype libxkbcommon dejavu-sans-fonts dejavu-sans-mono-fonts polkit)
+            [ "$DO_GUI" -eq 1 ] && opt+=(freetype libxkbcommon pulseaudio-libs dejavu-sans-fonts dejavu-sans-mono-fonts polkit)
             [ "$DO_SAMPLES" -eq 1 ] && opt+=(mingw64-gcc)
             ;;
         pacman)
@@ -269,14 +269,14 @@ install_deps() {
             [ "$DO_MODULE" -eq 1 ] && req+=("$(arch_headers_pkg)")
             have cargo || req+=(rust)
             opt=(wimlib)
-            [ "$DO_GUI" -eq 1 ] && opt+=(freetype2 libxkbcommon inter-font noto-fonts ttf-dejavu polkit)
+            [ "$DO_GUI" -eq 1 ] && opt+=(freetype2 libxkbcommon libpulse inter-font noto-fonts ttf-dejavu polkit)
             [ "$DO_SAMPLES" -eq 1 ] && opt+=(mingw-w64-gcc)
             ;;
         zypper)
             req=(gcc make git curl kmod)
             [ "$DO_MODULE" -eq 1 ] && req+=("kernel-${KVER##*-}-devel")
             opt=(wimtools)
-            [ "$DO_GUI" -eq 1 ] && opt+=(libfreetype6 libxkbcommon0 dejavu-fonts noto-sans-fonts polkit)
+            [ "$DO_GUI" -eq 1 ] && opt+=(libfreetype6 libxkbcommon0 libpulse0 dejavu-fonts noto-sans-fonts polkit)
             [ "$DO_SAMPLES" -eq 1 ] && opt+=(cross-x86_64-w64-mingw32-gcc)
             ;;
     esac

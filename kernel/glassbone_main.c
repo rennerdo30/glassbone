@@ -16,6 +16,8 @@
 
 #include "../include/glassbone_uapi.h"
 #include "driver_host.h"
+#include "nt_power_settings.h"
+#include "nt_sound.h"
 #include "nt_pcw.h"
 #include "nt_exports.h"
 #include "win_fpu.h"
@@ -294,6 +296,7 @@ static int gb_dev_open(struct inode *inode, struct file *filp)
 static int gb_dev_release(struct inode *inode, struct file *filp)
 {
 	(void)inode;
+	gb_sound_release(filp);
 	gb_nt_unregister_process(filp, 0);
 	gb_host_release_files(filp);
 	return 0;
@@ -520,8 +523,10 @@ static long gb_ioctl_boot(unsigned long arg)
 		rc = -EIO;
 	else if (copy_to_user((void __user *)arg, req, sizeof(*req)))
 		rc = -EFAULT;
-	if (!rc && req->system_root[0] && NT_SUCCESS(req->nt_status))
+	if (!rc && req->system_root[0] && NT_SUCCESS(req->nt_status)) {
+		gb_power_say_states();
 		gb_windows_started();
+	}
 	kfree(req);
 	return rc;
 }
@@ -703,6 +708,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_get_fb_info(arg);
 	case GLASSBONE_IOC_GET_POINTER:
 		return gb_ioctl_get_pointer(arg);
+	case GLASSBONE_IOC_READ_SOUND:
+		return gb_sound_read(filp, arg);
 	case GLASSBONE_IOC_SET_SCREEN_SIZE:
 		return gb_ioctl_set_screen_size(arg);
 	case GLASSBONE_IOC_INJECT_INPUT:
@@ -761,9 +768,13 @@ static int __init glassbone_init(void)
 
 	rc = gb_battery_init();
 	if (!rc) {
-		rc = gb_audio_init();
-		if (rc)
+		rc = gb_sound_init();
+		if (!rc)
+			rc = gb_audio_init();
+		if (rc) {
+			gb_sound_exit();
 			gb_battery_exit();
+		}
 	}
 	if (rc) {
 		gb_input_exit();

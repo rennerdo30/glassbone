@@ -14,6 +14,7 @@ mod presenter;
 mod registry;
 mod seamless;
 mod session;
+mod sound;
 mod sysimage;
 mod wim;
 

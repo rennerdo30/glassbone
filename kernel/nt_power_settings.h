@@ -17,6 +17,9 @@ NTSTATUS gb_power_setting_value(const u8 guid[GB_POWER_GUID_LEN], u8 out[GB_POWE
 NTSTATUS gb_power_setting_now(const u8 guid[GB_POWER_GUID_LEN], u8 *value, u32 *size);
 /* The name that a program can watch for the setting. The first value is waiting there. @guid NULL: a name without a value */
 NTSTATUS gb_power_setting_name(const u8 *guid, u64 *name);
+/* The states that everybody can watch, once Windows starts */
+void gb_power_say_states(void);
+void gb_power_say_display_wanted(bool wanted);
 /* Batteries or mains have changed. */
 void gb_power_settings_changed(void);
 void gb_power_process_exit(struct pid *owner, u64 exec_id);

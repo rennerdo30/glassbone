@@ -50,6 +50,7 @@ glassbone-y += nt_wsk.o
 glassbone-y += nt_wmi.o
 glassbone-y += nt_driver_load.o
 glassbone-y += nt_audio.o
+glassbone-y += nt_sound.o
 glassbone-y += nt_condrv.o
 glassbone-y += nt_thread.o
 glassbone-y += nt_power.o

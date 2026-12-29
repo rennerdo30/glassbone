@@ -508,10 +508,8 @@ NTSTATUS gb_info_set_thread(PETHREAD thread, const struct gb_info_call *c)
 			st = STATUS_INVALID_PARAMETER;
 		if (NT_SUCCESS(st) && value > 15)
 			st = need_privilege(PRIVILEGE_PRIORITY);
-		if (NT_SUCCESS(st)) {
-			WRITE_ONCE(FIELD(thread, gb_ps_layout.kthread_base_priority, s8), (s8)value);
-			WRITE_ONCE(FIELD(thread, gb_ps_layout.kthread_priority, s8), (s8)value);
-		}
+		if (NT_SUCCESS(st))
+			gb_ps_set_priority(thread, value, value);
 		return st;
 	case 33:
 		st = take(c, &number, sizeof(number));

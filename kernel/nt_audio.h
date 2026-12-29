@@ -27,6 +27,9 @@ void gb_audio_exit(void);
  * call repeatedly (no-op before boot or after first successful seed). */
 void gb_audio_seed_registry(void);
 
+/* What the volume control of Windows says, left and right: 1/65536 dB, and a bit for each that is muted */
+void gb_audio_levels(s32 volume[2], u32 *muted);
+
 /* Returns true if dev is the Ring-0 KS audio PDO (\Device\GbAudio). */
 bool gb_audio_is_device(PDEVICE_OBJECT dev);
 

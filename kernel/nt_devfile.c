@@ -327,7 +327,7 @@ unsigned int gb_devfile_cancel(PVOID file, bool (*match)(struct gb_device_reques
 }
 
 /* A driver's link is in the folder of the DOS devices, which has several names. */
-static PDEVICE_OBJECT find_device(const char *name)
+static PDEVICE_OBJECT find_device(const char *name, const char **rest)
 {
 	static const char *const folders[] = { "\\??\\", "\\DosDevices\\", "\\Global??\\" };
 	PDEVICE_OBJECT device;
@@ -338,13 +338,16 @@ static PDEVICE_OBJECT find_device(const char *name)
 		if (!strncasecmp(name, folders[i], strlen(folders[i])))
 			break;
 	if (i == ARRAY_SIZE(folders))
-		return strncasecmp(name, "\\Device\\", 8) ? NULL : gb_host_reference_device(name);
+		return strncasecmp(name, "\\Device\\", 8) ? NULL : gb_host_reference_device_below(name, rest);
 	name += strlen(folders[i]);
-	if (!name[0] || name[1] == ':' || strchr(name, '\\')) /* a file, on a drive or elsewhere */
+	if (!name[0] || name[1] == ':') /* a file on a drive */
 		return NULL;
 	for (j = 0, device = NULL; j < ARRAY_SIZE(folders) && !device; j++)
 		if (snprintf(other, sizeof(other), "%s%s", folders[j], name) < (int)sizeof(other))
-			device = gb_host_reference_device(other);
+			device = gb_host_reference_device_below(other, rest);
+	/* The rest as a part of the caller's text */
+	if (device)
+		*rest = name + strlen(name) - strlen(*rest);
 	return device;
 }
 
@@ -352,7 +355,8 @@ NTSTATUS gb_devfile_open(const char *name, ACCESS_MASK access, ULONG share, ULON
 			 ULONG attributes, u64 extras, u32 extras_len, PVOID *file, u64 *info)
 {
 	const struct gb_device_question q = { .in = extras, .in_len = extras ? extras_len : 0 };
-	PDEVICE_OBJECT device = find_device(name), top;
+	const char *rest = "";
+	PDEVICE_OBJECT device = find_device(name, &rest), top;
 	NTSTATUS st;
 
 	*file = NULL;
@@ -366,7 +370,7 @@ NTSTATUS gb_devfile_open(const char *name, ACCESS_MASK access, ULONG share, ULON
 	gb_ob_dereference(device);
 	if (!top)
 		return STATUS_NO_SUCH_DEVICE;
-	st = gb_file_new_device(top, name, access, share, options, disposition, attributes, file);
+	st = gb_file_new_device(top, name, rest, access, share, options, disposition, attributes, file);
 	if (NT_SUCCESS(st)) {
 		st = send_irp(top, *file, IRP_MJ_CREATE, &q, NULL, info);
 		if (NT_SUCCESS(st)) {

@@ -1,0 +1,24 @@
+class 2 -> 00000000: 00000000 base 0, of the process 8
+at first: 00000000 base 0, of the process 8
+1 more -> 00000000: 00000000 base 1, of the process 8
+2 more -> 00000000: 00000000 base 2, of the process 8
+-1 more -> 00000000: 00000000 base -1, of the process 8
+-2 more -> 00000000: 00000000 base -2, of the process 8
+0 more -> 00000000: 00000000 base 0, of the process 8
+3 more -> c000000d: 00000000 base 0, of the process 8
+-3 more -> c000000d: 00000000 base 0, of the process 8
+15 more -> c000000d: 00000000 base 0, of the process 8
+-15 more -> c000000d: 00000000 base 0, of the process 8
+16 more -> 00000000: 00000000 base 16, of the process 8
+-16 more -> 00000000: 00000000 base -16, of the process 8
+17 more -> c000000d: 00000000 base -16, of the process 8
+0 more -> 00000000: 00000000 base 0, of the process 8
+class 3 -> 00000000: 00000000 base 0, of the process 13
+2 more -> 00000000: 00000000 base 2, of the process 13
+15 more -> c000000d: 00000000 base 2, of the process 13
+-15 more -> c000000d: 00000000 base 2, of the process 13
+0 more -> 00000000: 00000000 base 0, of the process 13
+class 1 -> 00000000: 00000000 base 0, of the process 4
+-2 more -> 00000000: 00000000 base -2, of the process 4
+0 more -> 00000000: 00000000 base 0, of the process 4
+class 2 -> 00000000: 00000000 base 0, of the process 8

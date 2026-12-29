@@ -57,7 +57,6 @@ static const struct {
 	{ SETTING(0xa7ad8041, 0xb45a, 0x4cae, 0x87, 0xa3, 0xee, 0xcb, 0xb4, 0x68, 0xa9, 0xe1), BATTERY_PERCENT },
 	{ SETTING(0xe00958c0, 0xc213, 0x4ace, 0xac, 0x77, 0xfe, 0xcc, 0xed, 0x2e, 0xee, 0xa5), ALWAYS_OFF }, /* saving */
 	{ SETTING(0x550e8400, 0xe29b, 0x41d4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00), ALWAYS_OFF }, /* saving, new */
-	{ SETTING(0x98a7f580, 0x01f7, 0x48aa, 0x9c, 0x0f, 0x44, 0x35, 0x2c, 0x29, 0xe5, 0xc0), ALWAYS_OFF }, /* away mode */
 	{ SETTING(0x1e626b4e, 0xcf04, 0x4f8d, 0x9c, 0xc7, 0xc9, 0x7c, 0x5b, 0x0f, 0x23, 0x91), ALWAYS_OFF }, /* mixed reality */
 	/* Its name is not public. Many programs watch it, and Windows 11 says 0. */
 	{ SETTING(0xe1233993, 0xeaa4, 0x470f, 0x9d, 0xe7, 0xa3, 0x51, 0xc1, 0xb6, 0xfb, 0x71), ALWAYS_OFF },
@@ -271,6 +270,45 @@ NTSTATUS gb_power_setting_value(const u8 guid[GB_POWER_GUID_LEN], u8 out[GB_POWE
 	}
 	*size = at;
 	return STATUS_SUCCESS;
+}
+
+/* ---- What the power manager tells everybody ---- */
+
+/*
+ * States with public names (WNF_PO_...). Whoever watches one waits until something is said: the audio service plays nothing
+ * before it has read that sound is allowed. The values are those of Windows 11 on a computer that is awake.
+ */
+void gb_power_say_states(void)
+{
+	static const struct {
+		u64 name;
+		u8 size;
+		u8 data[12];
+	} states[] = {
+		{ 0x41c6013da3bde075ULL, 4, { 1 } },                                              /* STANDBY_AUDIO_POLICY: allowed */
+		{ 0x41c6013da3bcd875ULL, 4, { 100 } },                                            /* BRIGHTNESS_ALS_OFFSET: no change */
+		{ 0x41c6013da3bc6075ULL, 8, { 255, 255, 255, 255, 255, 255, 255, 255 } },         /* CHARGE_ESTIMATE: unknown */
+		{ 0x41c6013da3bc5075ULL, 8, { 255, 255, 255, 255, 255, 255, 255, 255 } },         /* DISCHARGE_ESTIMATE: unknown */
+		{ 0x41c6013da3bc2875ULL, 12, { 2 } },                                             /* ENERGY_SAVER_SETTING */
+		{ 0x41c6013da3bc2075ULL, 8, { 1, 0, 0, 0, 255, 255, 255, 255 } },                 /* ENERGY_SAVER_STATE: off */
+		{ 0x41c6013da3bd2875ULL, 1, { 0 } },                                              /* OPPORTUNISTIC_CS */
+		{ 0x41c6013da3bca075ULL, 4, { 1 } },                                              /* PRIMARY_DISPLAY_VISIBLE_STATE */
+		{ 0x41c6013da3bce075ULL, 1, { 1 } },                                              /* VIDEO_INITIALIALIZED */
+	};
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(states); i++)
+		(void)gb_wnf_update_kernel(&states[i].name, states[i].data, states[i].size, NULL, 0, 0, false);
+	gb_power_say_display_wanted(false);
+}
+
+/* WNF_PO_DISPLAY_REQUEST_ACTIVE: some program wants the screen to stay on. */
+void gb_power_say_display_wanted(bool wanted)
+{
+	static const u64 name = 0x41c6013da3bc7835ULL;
+	const u8 value = wanted;
+
+	(void)gb_wnf_update_kernel(&name, &value, sizeof(value), NULL, 0, 0, false);
 }
 
 /* ---- Names to watch ---- */

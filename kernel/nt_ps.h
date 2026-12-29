@@ -525,6 +525,9 @@ u8 gb_ps_get_priority_class(PEPROCESS process);
 void gb_ps_set_priority_class(PEPROCESS process, u8 priority_class);
 NTSTATUS gb_ps_set_base_priority(PEPROCESS process, s32 base, bool may_raise);
 NTSTATUS gb_ps_set_thread_priority_delta(PETHREAD thread, s32 delta, s32 *previous);
+s32 gb_ps_thread_priority_delta(PETHREAD thread);
+/* What the priority is now, and what it is based on (left alone when negative). Any context */
+void gb_ps_set_priority(PETHREAD thread, s32 base, s32 priority);
 
 /* Drops the table references of objects whose tasks are gone. */
 void gb_ps_reap(void);

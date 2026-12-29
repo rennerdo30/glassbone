@@ -216,7 +216,7 @@ static int base_matches(int32_t qp, int32_t qt, int32_t process_base, int32_t th
 
 	return svc_call(qp, CURRENT_PROCESS, 0, (uintptr_t)&process, sizeof(process), 0, 0) == 0 &&
 	       svc_call(qt, CURRENT_THREAD, 0, (uintptr_t)&thread, sizeof(thread), 0, 0) == 0 &&
-	       process.base_priority == process_base && thread.base_priority == thread_base &&
+	       process.base_priority == process_base && thread.base_priority == thread_base - process_base &&
 	       thread.priority == thread_base;
 }
 
@@ -228,7 +228,7 @@ static void priority_checks(int32_t open_proc, int32_t set, int32_t query, int32
 	struct priority_ex ex = { 3, 5, 1 };
 	struct inherited_priority inherited = { .query = query_thread };
 	int nice_before = getpriority(PRIO_PROCESS, 0), policy = sched_getscheduler(0);
-	int32_t delta = 3, raw_base = 12;
+	int32_t delta = 2, raw_base = 12;
 	uint8_t normal[] = { 0, 2 }, idle[] = { 1, 1 }, realtime[] = { 0, 4 }, foreground = 0;
 	pthread_t worker;
 	int created;
@@ -552,18 +552,18 @@ static void priority_checks(int32_t open_proc, int32_t set, int32_t query, int32
 	      priority_matches(query, read, 1, 5) && base_matches(query, query_thread, 6, 6),
 	      "priority Ex applies both fields and process and thread bases");
 	CHECK(svc_call(set_thread, CURRENT_THREAD, 3, (uintptr_t)&delta, 4, 0, 0) == 0 &&
-	      base_matches(query, query_thread, 6, 9), "thread increment uses the active process base");
+	      base_matches(query, query_thread, 6, 8), "thread increment uses the active process base");
 	ex = (struct priority_ex){ 2, 3, 0 };
 	CHECK(svc_call(set, CURRENT_PROCESS, 108, (uintptr_t)&ex, 4, 0, 0) == 0 &&
 	      priority_matches(query, read, 1, 3) && base_matches(query, query_thread, 13, 15),
-	      "class-only update keeps foreground and clips a thread increment at 15");
+	      "class-only update keeps foreground and the thread increment");
 	ex = (struct priority_ex){ 2, 6, 0 };
 	CHECK(svc_call(set, write, 108, (uintptr_t)&ex, 4, 0, 0) == 0 &&
-	      priority_matches(query, read, 1, 6) && base_matches(query, query_thread, 10, 13),
+	      priority_matches(query, read, 1, 6) && base_matches(query, query_thread, 10, 12),
 	      "above-normal class restores the original thread increment");
 	created = pthread_create(&worker, NULL, read_inherited_priority, &inherited);
 	CHECK(created == 0 && pthread_join(worker, NULL) == 0 && inherited.status == 0 &&
-	      inherited.info.base_priority == 10 && inherited.info.priority == 10,
+	      inherited.info.base_priority == 0 && inherited.info.priority == 10,
 	      "a fresh thread inherits the process base without another thread's increment");
 	CHECK(svc_call(set, limited, 25, (uintptr_t)&foreground, 1, 0, 0) == 0 &&
 	      priority_matches(query, read, 0, 6), "limited foreground update leaves class untouched");
@@ -583,10 +583,10 @@ static void priority_checks(int32_t open_proc, int32_t set, int32_t query, int32
 	      "reserved priority flags rejected");
 	ex.valid = 0;
 	CHECK(svc_call(set, write, 108, (uintptr_t)&ex, 4, 0, 0) == STATUS_INVALID_PARAMETER &&
-	      priority_matches(query, read, 1, 6) && base_matches(query, query_thread, 10, 13),
+	      priority_matches(query, read, 1, 6) && base_matches(query, query_thread, 10, 12),
 	      "failed priority requests leave all state untouched");
 	CHECK(svc_call(set, write, 18, (uintptr_t)idle, 2, 0, 0) == 0 &&
-	      priority_matches(query, read, 1, 1) && base_matches(query, query_thread, 4, 7),
+	      priority_matches(query, read, 1, 1) && base_matches(query, query_thread, 4, 6),
 	      "legacy idle class preserves the thread increment");
 	delta = 0;
 	CHECK(svc_call(set_thread, CURRENT_THREAD, 3, (uintptr_t)&delta, 4, 0, 0) == 0 &&

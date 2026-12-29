@@ -136,6 +136,7 @@ NTSTATUS gb_host_register_symlink(const char *sym_name, const char *dev_name);
 NTSTATUS gb_host_unregister_symlink(const char *sym_name);
 PDEVICE_OBJECT gb_host_find_device_object(const char *name);
 PDEVICE_OBJECT gb_host_reference_device(const char *name);
+PDEVICE_OBJECT gb_host_reference_device_below(const char *name, const char **rest);
 PDEVICE_OBJECT gb_host_reference_stack(PDEVICE_OBJECT device, bool base);
 bool gb_host_claim_request(PDEVICE_OBJECT device, struct hlist_node *request);
 void gb_host_release_request(struct hlist_node *request);

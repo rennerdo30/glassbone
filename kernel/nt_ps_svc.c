@@ -3610,7 +3610,7 @@ NTSTATUS gb_svc_NtQueryInformationThread(const u64 *a)
 		tbi.unique_thread = (u64)(uintptr_t)cid->UniqueThread;
 		tbi.affinity_mask = gb_info_thread_affinity(thread);
 		tbi.priority = (s32)(*(s8 *)gb_ps_field(thread, l->kthread_priority));
-		tbi.base_priority = (s32)(*(s8 *)gb_ps_field(thread, l->kthread_base_priority));
+		tbi.base_priority = gb_ps_thread_priority_delta(thread);
 		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, &tbi, sizeof(tbi));
 		break;
 	}
@@ -3746,7 +3746,7 @@ NTSTATUS gb_svc_NtSetInformationThread(const u64 *a)
 			st = STATUS_INVALID_PARAMETER;
 			break;
 		}
-		WRITE_ONCE(*(s8 *)gb_ps_field(thread, l->kthread_priority), (s8)prio);
+		gb_ps_set_priority(thread, -1, prio);
 		st = STATUS_SUCCESS;
 		break;
 	}
@@ -3766,7 +3766,10 @@ NTSTATUS gb_svc_NtSetInformationThread(const u64 *a)
 			st = STATUS_ACCESS_VIOLATION;
 			break;
 		}
-		st = gb_ps_set_thread_priority_delta(thread, delta, NULL);
+		if (abs(delta) > 2 && abs(delta) != 16) /* the ends of the range are 16 and -16 */
+			st = STATUS_INVALID_PARAMETER;
+		else
+			st = gb_ps_set_thread_priority_delta(thread, delta, NULL);
 		break;
 	}
 	case GB_THRD_INFO_WIN32_START_ADDR: {

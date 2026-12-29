@@ -1843,6 +1843,27 @@ PDEVICE_OBJECT gb_host_reference_device(const char *name)
 	return obj;
 }
 
+/*
+ * A driver can have names below its device: \Device\MMCSS\MmThread belongs to the device \Device\MMCSS, whose driver finds
+ * \MmThread in the file object. @rest: that part of @name, "" for the device itself
+ */
+PDEVICE_OBJECT gb_host_reference_device_below(const char *name, const char **rest)
+{
+	PDEVICE_OBJECT device = NULL;
+	char *part = kstrdup(name, GFP_KERNEL), *cut;
+
+	*rest = "";
+	while (part && !(device = gb_host_reference_device(part))) {
+		cut = strrchr(part, '\\');
+		if (!cut || cut == part)
+			break;
+		*rest = name + (cut - part);
+		*cut = 0;
+	}
+	kfree(part);
+	return device;
+}
+
 /* An explicit unload must not race a driver-facing Zw dispatch or a pending
  * completion. Built-in devices have no dynamically loaded owner to pin.
  */
@@ -4259,7 +4280,7 @@ static struct gb_nt_file_object *gb_alloc_file_obj(struct gb_nt_device *ndev,
 	/* The host UAPI opens synchronous, shared read/write files. Use the same
 	 * File object and reference rules as driver-originated opens.
 	 */
-	if (!NT_SUCCESS(gb_file_new_device(ndev->dev_obj, ndev->name, 0x100003,
+	if (!NT_SUCCESS(gb_file_new_device(ndev->dev_obj, ndev->name, "", 0x100003,
 					   3, 0x20, 1, 0, &fobj->fo))) {
 		kfree(fobj);
 		return NULL;
