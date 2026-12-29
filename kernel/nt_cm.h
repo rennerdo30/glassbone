@@ -43,8 +43,13 @@ NTSTATUS gb_cm_load_own_hive(const char *name, const char *file);
 #define GB_REG_SZ     1U
 #define GB_REG_BINARY 3U
 #define GB_REG_DWORD  4U
+#define GB_REG_MULTI_SZ 7U
+void gb_cm_put_hardware(const char *key, const char *name, u32 type, const void *data, u32 bytes);
 /* One value of the kernel's own settings. gb_cm_read: how many bytes were there, at most @room. Without the value @data stays. */
+u64      gb_cm_changed_at(const char *key); /* since the start, 0: not at all. The key has its real name, without links. */
 u32      gb_cm_read(const char *key, const char *value, void *data, u32 room);
+/* Makes the key and those above it that are missing. They stay. */
+NTSTATUS gb_cm_make_key(const char *path);
 NTSTATUS gb_cm_write(const char *key, const char *value, u32 type, const void *data, u32 len);
 /* The security of the key that a Key object stands for. The caller frees a loaded one. */
 bool gb_cm_is_key_object(PVOID object);

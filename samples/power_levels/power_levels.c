@@ -128,6 +128,21 @@ int main(int argc, char **argv)
 	st = ask(11, 0, 0, ROOM);
 	say("all processors: %08x, number %u, speeds in order %d", st, *(uint32_t *)g_out,
 	    ((uint32_t *)g_out)[2] <= ((uint32_t *)g_out)[1] && ((uint32_t *)g_out)[1] < 20000 && ((uint32_t *)g_out)[2] > 0);
+	{
+		static uint8_t all[ROOM];
+		uint16_t group[2] = { 0, 0 };
+		uint32_t bytes = 0;
+
+		memcpy(all, g_out, ROOM);
+		st = ask(46, group, 2, ROOM);
+		for (bytes = 0; bytes < 24 && all[bytes] == g_out[bytes]; bytes++)
+			;
+		say("the processors of group 0: %08x, the first as before %d", st, bytes == 24 || bytes / 4 == 2); /* the speed changes */
+		say("no group: %08x, half a number: %08x, more than a number: %08x", ask(46, 0, 0, ROOM), ask(46, group, 1, ROOM), ask(46, group, 4, ROOM));
+		say("one processor of many: %08x, no room: %08x", ask(46, group, 2, 24), ask(46, group, 2, 0));
+		group[0] = 1;
+		say("group 1: %08x, a group for all processors: %08x", ask(46, group, 2, ROOM), ask(11, group, 2, ROOM));
+	}
 	settings();
 	return end_test("power_levels");
 }

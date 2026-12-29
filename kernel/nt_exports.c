@@ -3,6 +3,7 @@
  * ntoskrnl.exe and hal.dll for drivers: finding their functions by name, start and end. The functions are in files by topic,
  * each with a table of its own.
  */
+#include "nt_machine.h"
 #include "nt_power.h"
 #include "nt_power_request.h"
 #include "nt_exports_internal.h"
@@ -252,6 +253,7 @@ static const struct {
 	{ gb_section_init, gb_section_exit },
 	{ gb_zw_init, NULL },
 	{ gb_cm_init, gb_cm_exit },
+	{ gb_machine_start, gb_machine_stop },
 	{ gb_wnf_init, gb_wnf_exit },
 	{ gb_power_init, gb_power_exit },
 	{ gb_etw_init, gb_etw_exit },
@@ -267,7 +269,7 @@ static void (*const gb_ends[])(void) = {
 	gb_win_procs_exit, /* first, so that no process adds work to the queues that end next */
 	gb_timers_exit, gb_work_exit, gb_dpc_exit, gb_driver_requests_drain, gb_callbacks_exit, gb_pnp_exit, gb_pool_exit, gb_irp_exit, gb_ps_exit_driver_data,
 	gb_feat_exit, gb_po_setting_exit, gb_boot_fb_exit, gb_win32k_exports_exit, gb_section_exit, gb_file_exit,
-	gb_power_exit, gb_alpc_exit, gb_wnf_exit, gb_etw_exit, gb_license_exit, gb_ps_exit, gb_cm_exit, gb_ke_obj_exit, gb_iocp_exit, gb_se_exit,
+	gb_power_exit, gb_alpc_exit, gb_wnf_exit, gb_etw_exit, gb_license_exit, gb_ps_exit, gb_machine_stop, gb_cm_exit, gb_ke_obj_exit, gb_iocp_exit, gb_se_exit,
 	gb_shutdown_exit, gb_time_slip_exit, gb_power_request_exit, gb_ps_types_exit, gb_ob_exit, gb_ke_exit, gb_exports_drop_index,
 };
 

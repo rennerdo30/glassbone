@@ -16,6 +16,8 @@
 
 #include "../include/glassbone_uapi.h"
 #include "driver_host.h"
+#include "nt_wmi.h"
+#include "nt_netcard.h"
 #include "nt_power_settings.h"
 #include "nt_sound.h"
 #include "nt_pcw.h"
@@ -525,6 +527,8 @@ static long gb_ioctl_boot(unsigned long arg)
 		rc = -EFAULT;
 	if (!rc && req->system_root[0] && NT_SUCCESS(req->nt_status)) {
 		gb_power_say_states();
+		gb_wmi_start();
+		gb_netcards_start();
 		gb_windows_started();
 	}
 	kfree(req);
@@ -803,6 +807,7 @@ static int __init glassbone_init(void)
 static void __exit glassbone_exit(void)
 {
 	misc_deregister(&gb_misc_dev);
+	gb_netcards_stop();
 	gb_audio_exit();
 	gb_battery_exit();
 	gb_input_exit();

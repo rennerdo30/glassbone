@@ -916,29 +916,6 @@ static void test_round11_sysinfo_classes(void)
 	      read_u32(buf, 0) == 1U,
 	      "ObjectSecurityMode(0x46): returns standard mode (1)");
 
-	/* 0x4C SystemFirmwareTableInformation: 16B header, Enumerate/Get/unknown provider */
-	ret_len = 0;
-	CHECK(qsi(0x4CU, buf, 8, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 16U,
-	      "FirmwareTable(0x4c): short buffer reports 16");
-	memset(buf, 0, 32);
-	CHECK(qsi(0x4CU, buf, 16, &ret_len) == (int32_t)0xC0000002 && ret_len == 0U,
-	      "FirmwareTable(0x4c): unknown provider returns STATUS_NOT_IMPLEMENTED");
-	{
-		uint32_t hdr[4] = { 0x41435049U, 0U, 0U, 0U }; /* 'ACPI', Enumerate */
-
-		CHECK(qsi(0x4CU, hdr, sizeof(hdr), &ret_len) == STATUS_SUCCESS &&
-		      ret_len == 16U && hdr[3] == 0U,
-		      "FirmwareTable(0x4c): ACPI Enumerate returns 0 tables cleanly");
-		hdr[1] = 1U; /* Get */
-		hdr[2] = 0x12345678U;
-		CHECK(qsi(0x4CU, hdr, sizeof(hdr), &ret_len) == (int32_t)0xC0000225 &&
-		      ret_len == 16U,
-		      "FirmwareTable(0x4c): ACPI Get unknown table returns STATUS_NOT_FOUND");
-		hdr[1] = 2U; /* Invalid action */
-		CHECK(qsi(0x4CU, hdr, sizeof(hdr), &ret_len) == (int32_t)0xC00000EF,
-		      "FirmwareTable(0x4c): invalid action returns STATUS_INVALID_PARAMETER_1");
-	}
-
 	/* 0x4F SystemSuperfetchInformation: 32B length check & privilege check */
 	ret_len = 0x55U;
 	CHECK(qsi(0x4FU, buf, 24, &ret_len) == STATUS_INFO_LENGTH_MISMATCH && ret_len == 0U,

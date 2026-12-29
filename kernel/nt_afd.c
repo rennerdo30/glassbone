@@ -177,7 +177,7 @@ struct gb_afd {
 	int type, protocol;
 	PKEVENT select_event;
 	u32 select_mask, select_told, select_new, select_there;
-	bool closed, nonblocking, bound, listening, connecting, connected, no_send, end_sent, no_receive;
+	bool closed, nonblocking, bound, accepted, listening, connecting, connected, no_send, end_sent, no_receive;
 	bool unreachable_ignored; /* SIO_UDP_CONNRESET off */
 	bool unreachable;         /* the next receive tells that nobody listens at some port */
 	bool context_set;
@@ -2884,7 +2884,7 @@ static u32 afd_tcp_state(const struct sock *sk)
 	case TCP_CLOSE_WAIT: return 8;
 	case TCP_CLOSING: return 9;
 	case TCP_LAST_ACK: return 10;
-	default: return 0; /* not in the table: Windows lists no socket that is only bound */
+	default: return GB_AFD_BOUND;
 	}
 }
 
@@ -2897,11 +2897,8 @@ static bool afd_describe(struct gb_afd *ep, bool tcp, struct gb_afd_entry *e)
 	if (!ep->sock || ep->type != (tcp ? SOCK_STREAM : SOCK_DGRAM) || !ep->bound)
 		return false;
 	sk = ep->sock->sk;
-	if (tcp) {
+	if (tcp)
 		e->state = afd_tcp_state(sk);
-		if (!e->state)
-			return false;
-	}
 	if (kernel_getsockname(ep->sock, (struct sockaddr *)&local) < 0)
 		return false;
 	afd_inet(e->local, &local);
@@ -2909,8 +2906,16 @@ static bool afd_describe(struct gb_afd *ep, bool tcp, struct gb_afd_entry *e)
 		afd_inet(e->peer, &peer);
 	else if (tcp)
 		memcpy(e->peer, e->local, sizeof(u16)); /* the family */
+	if (tcp && e->state != GB_AFD_LISTENS && !ep->accepted) {
+		e->own_port = true;
+		/* Linux has chosen the address of a connection. The program did not. */
+		if (sk->sk_userlocks & SOCK_BINDADDR_LOCK)
+			memcpy(e->bound, e->local, sizeof(e->bound));
+		else
+			memcpy(e->bound, e->local, offsetof(struct sockaddr_in, sin_addr));
+	}
 	e->both = e->state == GB_AFD_LISTENS && ep->linux_family == AF_INET6 && !ipv6_only_sock(sk);
-	if (tcp && e->state != GB_AFD_LISTENS) {
+	if (tcp && e->state != GB_AFD_LISTENS && e->state != GB_AFD_BOUND) {
 		e->scaled = tcp_sk(sk)->rx_opt.wscale_ok;
 		e->send_scale = tcp_sk(sk)->rx_opt.snd_wscale;
 		e->receive_scale = tcp_sk(sk)->rx_opt.rcv_wscale;
@@ -3020,7 +3025,7 @@ NTSTATUS gb_afd_new(u16 family, int type, int protocol, struct socket *accepted,
 		return afd_error(err);
 	}
 	if (accepted) {
-		ep->bound = true;
+		ep->bound = ep->accepted = true;
 		gb_afd_is_connected(ep);
 	} else {
 		afd_set_standards(ep);

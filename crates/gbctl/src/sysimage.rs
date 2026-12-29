@@ -214,6 +214,8 @@ const BOOT_DRIVERS: &[(&str, &[&str])] = &[
     ("pcw.sys", &[]),
     ("cng.sys", &[]),
     ("ksecdd.sys", &[]),
+    // The tables of the mainboard for WMI, and what kind of computer this is
+    ("mssmbios.sys", &[]),
     (
         "win32k.sys",
         &[

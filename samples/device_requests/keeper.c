@@ -34,6 +34,7 @@ IMPORT void NTAPI IoCsqInsertIrp(struct queue *queue, PIRP irp, PVOID ticket);
 IMPORT PIRP NTAPI IoCsqRemoveNextIrp(struct queue *queue, PVOID context);
 IMPORT PVOID NTAPI ExAllocatePoolWithTag(ULONG type, SIZE_T bytes, ULONG tag);
 IMPORT NTSTATUS NTAPI IoWMIWriteEvent(PVOID event);
+IMPORT NTSTATUS NTAPI IoWMIRegistrationControl(PDEVICE_OBJECT device, ULONG action);
 
 #define FILE_DEVICE_UNKNOWN 0x22U
 #define NO_MORE_ENTRIES     ((NTSTATUS)0x8000001AL)
@@ -179,6 +180,173 @@ static NTSTATUS announce(PIRP irp)
 	return over(irp, IoWMIWriteEvent(e), 0); /* the memory is not ours any more */
 }
 
+/* ---- WMI: a block with two instances, "First" and "Second", each a number, and a method that adds to it ---- */
+
+#define IRP_MJ_SYSTEM_CONTROL 0x17
+#define TOO_SMALL             0x20U
+#define NAME_LIST             4U
+#define EVENT_ONLY            0x40U
+#define NO_BLOCK              ((NTSTATUS)0xC0000295L)
+#define NO_ITEM               ((NTSTATUS)0xC0000297L)
+
+struct reg_block {
+	unsigned char guid[16];
+	ULONG flags, instances;
+	ULONGLONG names;
+};
+struct reg_info {
+	ULONG bytes, next, key, resource, count, rest;
+	struct reg_block blocks[2];
+	struct {
+		USHORT first_bytes;
+		WCHAR first[5];
+		USHORT second_bytes;
+		WCHAR second[6];
+	} names;
+};
+struct node {
+	ULONG bytes, provider, version, linkage;
+	ULONGLONG time;
+	unsigned char guid[16];
+	ULONG client, flags;
+	union {
+		struct { ULONG data, instances, names, place[4], values[2]; } all;
+		struct { ULONG name, instance, data, bytes; } one;
+		struct { ULONG name, instance, item, data, bytes; } part; /* also for a method */
+	} u;
+};
+
+static const unsigned char numbers_guid[16] = { 0x21, 0x22, 0x33, 0x44, 1, 0, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10 };
+static const unsigned char event_guid[16] = { 0x11, 0x22, 0x33, 0x44, 1, 0, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10 };
+static ULONG numbers[2] = { 11, 22 };
+static ULONG listeners;
+
+static int is_guid(const unsigned char *a, const unsigned char *b)
+{
+	int i;
+
+	for (i = 0; i < 16; i++)
+		if (a[i] != b[i])
+			return 0;
+	return 1;
+}
+
+static NTSTATUS say_blocks(struct reg_info *info, ULONG room, ULONG *bytes)
+{
+	static const WCHAR first[] = L"First", second[] = L"Second";
+	int i;
+
+	if (room < sizeof(*info)) {
+		*(ULONG *)info = sizeof(*info);
+		*bytes = sizeof(ULONG);
+		return STATUS_BUFFER_TOO_SMALL;
+	}
+	*info = (struct reg_info){ .bytes = sizeof(*info), .count = 2 };
+	for (i = 0; i < 16; i++) {
+		info->blocks[0].guid[i] = numbers_guid[i];
+		info->blocks[1].guid[i] = event_guid[i];
+	}
+	info->blocks[0].flags = NAME_LIST;
+	info->blocks[0].instances = 2;
+	info->blocks[0].names = offsetof(struct reg_info, names);
+	info->blocks[1].flags = EVENT_ONLY;
+	info->names.first_bytes = sizeof(info->names.first);
+	info->names.second_bytes = sizeof(info->names.second);
+	for (i = 0; i < 5; i++)
+		info->names.first[i] = first[i];
+	for (i = 0; i < 6; i++)
+		info->names.second[i] = second[i];
+	*bytes = sizeof(*info);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS too_small(struct node *n, ULONG needed, ULONG *bytes)
+{
+	n->bytes = 56;
+	n->flags |= TOO_SMALL;
+	n->u.all.data = needed;
+	*bytes = 56;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS all_numbers(struct node *n, ULONG room, ULONG *bytes)
+{
+	const ULONG at = offsetof(struct node, u.all.values), needed = at + sizeof(numbers);
+
+	if (room < needed)
+		return too_small(n, needed, bytes);
+	n->bytes = *bytes = needed;
+	n->u.all.data = at;
+	n->u.all.instances = 2;
+	n->u.all.place[0] = at;
+	n->u.all.place[1] = n->u.all.place[3] = sizeof(numbers[0]);
+	n->u.all.place[2] = at + sizeof(numbers[0]);
+	n->u.all.values[0] = numbers[0];
+	n->u.all.values[1] = numbers[1];
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI system_control(PDEVICE_OBJECT device, PIRP irp)
+{
+	const PIO_STACK_LOCATION at = place(irp);
+	const unsigned char *guid = at->Parameters.Others.Arg2;
+	struct node *n = at->Parameters.Others.Arg4;
+	const ULONG room = (ULONG)(ULONG_PTR)at->Parameters.Others.Arg3;
+	ULONG bytes = 0, i = 0;
+	NTSTATUS st = STATUS_SUCCESS;
+
+	if (at->Parameters.Others.Arg1 != device)
+		return over(irp, STATUS_INVALID_PARAMETER, 0);
+	if (at->MinorFunction == 11) {
+		st = say_blocks((struct reg_info *)n, room, &bytes);
+		return over(irp, st, bytes);
+	}
+	if (at->MinorFunction == 4 || at->MinorFunction == 5) { /* the first listener has come, the last has gone */
+		if (is_guid(guid, event_guid))
+			listeners += at->MinorFunction == 4 ? 1 : 0x10000;
+		return over(irp, STATUS_SUCCESS, 0);
+	}
+	if (!guid || !is_guid(guid, numbers_guid))
+		return over(irp, NO_BLOCK, 0);
+	if (at->MinorFunction)
+		i = n->u.one.instance & 1;
+	switch (at->MinorFunction) {
+	case 0:
+		st = all_numbers(n, room, &bytes);
+		break;
+	case 1:
+		if (room < n->u.one.data + sizeof(numbers[0])) {
+			st = too_small(n, n->u.one.data + sizeof(numbers[0]), &bytes);
+			break;
+		}
+		*(ULONG *)((unsigned char *)n + n->u.one.data) = numbers[i];
+		n->u.one.bytes = sizeof(numbers[0]);
+		n->bytes = bytes = n->u.one.data + sizeof(numbers[0]);
+		break;
+	case 2:
+		numbers[i] = *(ULONG *)((unsigned char *)n + n->u.one.data);
+		break;
+	case 3:
+		if (n->u.part.item == 1)
+			numbers[i] = *(ULONG *)((unsigned char *)n + n->u.part.data);
+		else
+			st = NO_ITEM;
+		break;
+	case 9:
+		if (n->u.part.item != 7) {
+			st = NO_ITEM;
+			break;
+		}
+		numbers[i] += *(ULONG *)((unsigned char *)n + n->u.part.data);
+		*(ULONG *)((unsigned char *)n + n->u.part.data) = numbers[i];
+		n->bytes = bytes = n->u.part.data + sizeof(numbers[0]);
+		break;
+	default:
+		st = STATUS_INVALID_DEVICE_REQUEST;
+	}
+	return over(irp, st, bytes);
+}
+
 static NTSTATUS NTAPI control(PDEVICE_OBJECT device, PIRP irp)
 {
 	ULONG *buffer = irp->AssociatedIrp.SystemBuffer;
@@ -199,6 +367,11 @@ static NTSTATUS NTAPI control(PDEVICE_OBJECT device, PIRP irp)
 			break;
 		*(struct keeper_extras *)buffer = last;
 		return over(irp, STATUS_SUCCESS, sizeof(last));
+	case KEEPER_LISTENERS:
+		if (place(irp)->Parameters.DeviceIoControl.OutputBufferLength < sizeof(*buffer))
+			break;
+		*buffer = listeners;
+		return over(irp, STATUS_SUCCESS, sizeof(*buffer));
 	case KEEPER_COUNT:
 		if (place(irp)->Parameters.DeviceIoControl.OutputBufferLength < sizeof(*buffer))
 			break;
@@ -249,6 +422,7 @@ static NTSTATUS NTAPI cleanup(PDEVICE_OBJECT device, PIRP irp)
 
 static void NTAPI unload(PDRIVER_OBJECT driver)
 {
+	IoWMIRegistrationControl(driver->DeviceObject, 2);
 	IoDeleteDevice(driver->DeviceObject);
 }
 
@@ -273,6 +447,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path)
 	driver->MajorFunction[IRP_MJ_CLEANUP] = cleanup;
 	driver->MajorFunction[IRP_MJ_READ] = keep_read;
 	driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = control;
+	driver->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = system_control;
 	driver->DriverUnload = unload;
-	return STATUS_SUCCESS;
+	return IoWMIRegistrationControl(device, 1);
 }

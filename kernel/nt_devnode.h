@@ -25,25 +25,38 @@
 #define GB_DEVNODE_SIBLING 3U
 
 bool gb_devnode_instance(PDEVICE_OBJECT device, char *out, size_t size);
+bool gb_devnode_description(PDEVICE_OBJECT device, char *out, size_t size);
+bool gb_devnode_driver(PDEVICE_OBJECT device, char *out, size_t size);
 void gb_devnode_name_child(PDEVICE_OBJECT child, PDEVICE_OBJECT parent, const char *id, const char *number, u32 capabilities,
 			   unsigned int traits);
 u32 gb_devnode_status(const char *instance, u32 capabilities, unsigned int traits);
 void gb_devnode_started(PDEVICE_OBJECT device, u32 capabilities, unsigned int traits);
 
+/* An interface that programs find a device by */
+struct gb_devnode_interface {
+	GUID class;
+};
+
 /* A device that the kernel makes itself, without a driver of Windows and its installation */
 struct gb_devnode_own {
-	const char *name, *id;       /* "Battery", "ROOT\\GLASSBONE_BATTERY": the only one with this id */
+	const char *name, *id;       /* "Battery", "ROOT\\GLASSBONE_BATTERY" */
+	const char *number;          /* of the device among those with this id; NULL: it is the only one */
 	const char *class_name;
 	GUID class_guid;             /* of setup */
+	const char *maker;           /* may be NULL */
+	const char *driver_key;      /* the key with the notes of the installation, below that of the class. NULL: there are none */
 	const char *nt_name;         /* "\\Device\\GlassboneBattery" */
-	GUID interface;
+	const char *reference;       /* goes behind the names of the interfaces. NULL: nothing */
+	const struct gb_devnode_interface *interfaces;
+	u32 interface_count;
 	unsigned int traits;
 };
 
-/* Gives the device everything that programs ask about it, and its interface, which is a link to it */
+/* Gives the device everything that programs ask about it, and its interfaces, which are links to it */
 NTSTATUS gb_devnode_make_own(PDEVICE_OBJECT device, const struct gb_devnode_own *own);
 void gb_devnode_end_own(PDEVICE_OBJECT device, const struct gb_devnode_own *own);
 
+NTSTATUS gb_devnode_root_property(const void *key, void *out, u32 room, u32 *bytes, u32 *type);
 NTSTATUS gb_devnode_status_of(const char *instance, u32 *status);
 bool gb_devnode_exists(const char *instance);
 /* CONFIGFLAG_*: what setup has noted about the device, in its key below "Enum" */

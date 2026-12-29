@@ -1,0 +1,62 @@
+== ACPI
+list without room: c0000023, both lengths 1, data 0
+list with half of the room: c0000023, both lengths 1, data 0
+list: 00000000, both lengths 1, data 1
+numbers of tables: 1
+table without room: c0000023, both lengths 1, data 0
+one byte less: c0000023, both lengths 1, data 0
+just enough, and no length: 00000000, both lengths 1, data 1
+table: 00000000, both lengths 1, data 1
+another table: c0000225, both lengths 1, data 0
+no such action: c0000002, both lengths 1, data 0
+the table begins with its name 1 and its length 1
+the one that belongs to another: 00000000, both lengths 1, data 1
+the one that Windows keeps: c0000225, both lengths 1, data 0
+== SMBIOS
+list without room: c0000023, both lengths 1, data 0
+list with half of the room: c0000023, both lengths 1, data 0
+list: 00000000, both lengths 1, data 1
+numbers of tables: 1
+table without room: c0000023, both lengths 1, data 0
+one byte less: c0000023, both lengths 1, data 0
+just enough, and no length: 00000000, both lengths 1, data 1
+table: 00000000, both lengths 1, data 1
+another table: 00000000, both lengths 1, data 1
+no such action: c00000ef, both lengths 1, data 0
+a new version 1, the length of the rest 1
+== nobody
+list: c0000002, 0
+table: c0000002, 0
+half of a question: c0000004, 16
+== WMI
+the device: 00000000
+a block that nobody has: c0000295
+with the right 00000001: 00000000
+with the right 00000004: 00000000
+with the right 80000000: 00000000
+with the right 02000000: 00000000
+all without room: 00000000, 56 bytes, flags 20, the block 1, the handle 1
+one byte less: 00000000, as much as before 1
+all: 00000000, as many bytes as it said 1, flags 81, data at 72, instances 1
+its place and length: 72, 1, the same table 1
+the name behind it: 1, 22 bytes with its end
+too little for any answer: c0000023
+a request that is too short: c0000001, too long: c0000001
+with another length in it: c0000001
+without a kind: c0000001
+without a block: c0000008
+without the right to ask: c0000022
+the instance without room: 00000000, flags 20, what it needs 1
+the instance: 00000000, bytes 1, flags 82, number 0, the same table 1
+in other capitals without room: 00000000, flags 20, what it needs 1
+in other capitals: 00000000, bytes 1, flags 82, number 0, the same table 1
+with another name without room: c0000296, flags 0, what it needs 1
+with another name: c0000296
+twice at once: 00000000, the second behind the first 1
+about the block: 00000000, it costs something 0
+half of that question: 00000000, half of the room: c0000023
+names of blocks: 00000000, too little for the number: c0000023
+one of them: 00000000, 1, 44 bytes
+descriptions: 00000000, the first begins behind the list 1, is a file 1
+too little for them: 00000000, 4 bytes, the right number 1
+no such request: c0000010

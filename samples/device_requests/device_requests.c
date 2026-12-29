@@ -380,6 +380,12 @@ static void test_extras(uint64_t other)
 }
 
 /* What a program hears of the events of drivers, through \Device\WMIDataDevice as wmiclnt.dll uses it */
+#define WMI_OPEN_DATA   0x0022413CU
+#define WMI_QUERY_ALL   0x00224000U
+#define WMI_QUERY_ONE   0x00224004U
+#define WMI_CHANGE      0x00228008U
+#define WMI_CHANGE_ITEM 0x0022800CU
+#define WMI_METHOD      0x00228024U
 #define WMI_OPEN_EVENT  0x00224140U
 #define WMI_RECEIVE     0x00228144U
 #define NOTIFICATION    4U
@@ -403,7 +409,7 @@ struct happened { /* the event of keeper.sys */
 	uint32_t value, rest;
 };
 
-static uint64_t open_event(uint64_t wmi, const char *guid, uint32_t access, uint32_t *status)
+static uint64_t open_wmi(uint64_t wmi, uint32_t code, const char *guid, uint32_t access, uint32_t *status)
 {
 	struct {
 		uint16_t length, room;
@@ -427,8 +433,13 @@ static uint64_t open_event(uint64_t wmi, const char *guid, uint32_t access, uint
 		wide[i] = (uint8_t)name[i];
 	us.length = us.room = (uint16_t)(i * 2);
 	us.text = PTR(wide);
-	*status = control(wmi, 0, 0, &io, WMI_OPEN_EVENT, &ask, sizeof(ask), &ask, sizeof(ask));
+	*status = control(wmi, 0, 0, &io, code, &ask, sizeof(ask), &ask, sizeof(ask));
 	return *status ? 0 : ask.handle;
+}
+
+static uint64_t open_event(uint64_t wmi, const char *guid, uint32_t access, uint32_t *status)
+{
+	return open_wmi(wmi, WMI_OPEN_EVENT, guid, access, status);
 }
 
 static uint32_t announce(uint64_t keeper, uint8_t first, uint32_t value)
@@ -497,6 +508,112 @@ static void test_events(uint64_t other)
 	CALL("NtClose", now);
 }
 
+/* ---- Data that a driver offers ---- */
+
+#define NUMBERS "44332221-0001-0002-0304-05060708090a"
+struct node {
+	uint32_t bytes, provider, version, next;
+	uint64_t time;
+	uint8_t guid[16];
+	uint32_t client, flags;
+	uint32_t body[52];
+};
+
+/* A request for one instance. @item: of it, or the number of a method; the value goes with it when @code changes something. */
+static uint32_t one(uint64_t wmi, uint64_t block, uint32_t code, const char *instance, uint32_t item, uint32_t value, struct node *got)
+{
+	const int part = code == WMI_CHANGE_ITEM || code == WMI_METHOD, ask = code == WMI_QUERY_ONE;
+	const uint32_t head = part ? 68 : 64;
+	struct node n = { .time = block, .flags = code == WMI_METHOD ? 0x8000 : code == WMI_CHANGE_ITEM ? 4 : 2 };
+	uint8_t *raw = (uint8_t *)&n;
+	uint16_t length = (uint16_t)(2 * strlen(instance));
+	const uint32_t data = (head + 2 + length + 7) & ~7U;
+	struct iosb io = { 0 };
+	uint32_t i, st;
+
+	n.body[0] = head;
+	if (part)
+		n.body[2] = item;
+	n.body[part ? 3 : 2] = data;
+	n.body[part ? 4 : 3] = ask ? 0 : sizeof(value);
+	memcpy(raw + head, &length, 2);
+	for (i = 0; instance[i]; i++)
+		raw[head + 2 + 2 * i] = (uint8_t)instance[i];
+	memcpy(raw + data, &value, sizeof(value));
+	n.bytes = data + (ask ? 0 : sizeof(value));
+	memset(got, 0, sizeof(*got));
+	st = control(wmi, 0, 0, &io, code, &n, n.bytes, got, ask || code == WMI_METHOD ? sizeof(*got) : 12);
+	if (!st && (ask || code == WMI_METHOD))
+		memcpy(&got->client, (uint8_t *)got + data, sizeof(value)); /* where the test looks */
+	return st;
+}
+
+static uint32_t listeners(uint64_t keeper)
+{
+	struct iosb io;
+	uint32_t n = 0;
+
+	control(keeper, 0, 0, &io, KEEPER_LISTENERS, NULL, 0, &n, sizeof(n));
+	return n;
+}
+
+static void test_data(uint64_t other)
+{
+	const uint64_t wmi = open_device("\\Device\\WMIDataDevice", SYNC_NONALERT);
+	struct node n = { .bytes = 48, .flags = 1 }, got;
+	struct iosb io = { 0 };
+	uint64_t block, reader, event, again;
+	uint32_t st, before = listeners(other);
+
+	block = open_wmi(wmi, WMI_OPEN_DATA, NUMBERS, 0x13, &st);
+	check(block != 0, "a block of a driver", st);
+	open_wmi(wmi, WMI_OPEN_DATA, "44332229-0001-0002-0304-05060708090a", 1, &st);
+	check(st == 0xC0000295U, "a block that it does not have", st);
+	n.time = block;
+	st = control(wmi, 0, 0, &io, WMI_QUERY_ALL, &n, 48, &got, 72);
+	check(!st && got.flags == 0x20 && got.body[0] == 0x80, "all of it: how much room it takes", got.body[0]);
+	st = control(wmi, 0, 0, &io, WMI_QUERY_ALL, &n, 48, &got, sizeof(got));
+	check(!st && io.info == 0x80 && got.bytes == 0x80 && got.flags == 0x81 && got.body[1] == 2, "all of it", (uint32_t)io.info);
+	check(got.body[7] == 11 && got.body[8] == 22, "the numbers of both instances", got.body[8]);
+	{
+		const uint8_t *raw = (const uint8_t *)&got;
+		const uint32_t *places = (const uint32_t *)(raw + got.body[2]);
+
+		check(got.body[2] == 84 && places[0] == 92 && places[1] == 106, "where their names are", places[1]);
+		check(*(const uint16_t *)(raw + places[0]) == 12 && raw[places[0] + 2] == 'F' && *(const uint16_t *)(raw + places[1]) == 14 &&
+		      raw[places[1] + 2] == 'S' && !raw[places[1] + 14], "the names, with an end", raw[places[1] + 2]);
+	}
+	st = one(wmi, block, WMI_QUERY_ONE, "second", 0, 0, &got);
+	check(!st && got.client == 22 && got.body[1] == 1 && got.flags == 0x82, "the second one by its name", got.client);
+	st = one(wmi, block, WMI_QUERY_ONE, "Third", 0, 0, &got);
+	check(st == 0xC0000296U, "one that is not there", st);
+	st = one(wmi, block, WMI_CHANGE, "First", 0, 100, &got);
+	check(!st && !one(wmi, block, WMI_QUERY_ONE, "First", 0, 0, &got) && got.client == 100, "another number", got.client);
+	st = one(wmi, block, WMI_CHANGE_ITEM, "First", 1, 200, &got);
+	check(!st && !one(wmi, block, WMI_QUERY_ONE, "First", 0, 0, &got) && got.client == 200, "another item", got.client);
+	st = one(wmi, block, WMI_CHANGE_ITEM, "First", 2, 200, &got);
+	check(st == 0xC0000297U, "what the driver refuses", st);
+	st = one(wmi, block, WMI_METHOD, "Second", 7, 5, &got);
+	check(!st && got.client == 27, "a method, and its answer", got.client);
+	one(wmi, block, WMI_CHANGE, "First", 0, 11, &got);
+	one(wmi, block, WMI_CHANGE, "Second", 0, 22, &got);
+	reader = open_wmi(wmi, WMI_OPEN_DATA, NUMBERS, 1, &st);
+	st = one(wmi, reader, WMI_CHANGE, "First", 0, 1, &got);
+	check(st == 0xC0000022U, "without the right to change", st);
+
+	/* The driver hears when the first program listens to its event, and when the last one stops. */
+	event = open_event(wmi, "44332211-0001-0002-0304-05060708090a", NOTIFICATION, &st);
+	again = open_event(wmi, "44332211-0001-0002-0304-05060708090a", NOTIFICATION, &st);
+	check(listeners(other) == before + 1, "somebody listens", listeners(other));
+	CALL("NtClose", event);
+	check(listeners(other) == before + 1, "still", listeners(other));
+	CALL("NtClose", again);
+	check(listeners(other) == before + 0x10001, "nobody any more", listeners(other));
+	CALL("NtClose", reader);
+	CALL("NtClose", block);
+	CALL("NtClose", wmi);
+}
+
 int main(void)
 {
 	uint64_t other;
@@ -518,6 +635,7 @@ int main(void)
 	test_buffers(other);
 	test_extras(other);
 	test_events(other);
+	test_data(other);
 	CALL("NtClose", other);
 	printf("device_requests: %u passed, %u failed\n", g_passed, g_failed);
 	return g_failed != 0;

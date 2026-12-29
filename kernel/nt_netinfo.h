@@ -8,6 +8,7 @@
 
 #define GB_NET_ADDRESS_MAX   16U
 #define GB_NET_MAC_MAX       32U
+#define GB_NET_ALIAS_MAX     256U
 #define GB_NET_FOREVER       0xffffffffU /* a lifetime without an end */
 
 struct gb_net_card {
@@ -17,9 +18,14 @@ struct gb_net_card {
 	bool ethernet;
 	bool enabled;   /* the owner wants it to work */
 	bool connected; /* it does */
+	bool filter;    /* not a card but what is above it (nt_nsi.c) */
 	u8 mac_length;
 	u8 mac[GB_NET_MAC_MAX];
 	char name[IFNAMSIZ];
+	/* What Windows calls it (nt_netcard.c): the number in its LUID and a name that the user can change */
+	u32 number;
+	u16 alias_bytes; /* 0: as in Linux */
+	u16 alias[GB_NET_ALIAS_MAX];
 	u64 in_octets, in_packets, in_multicast, in_errors, in_discards, in_unknown;
 	u64 out_octets, out_packets, out_errors, out_discards;
 	u64 in_octets6, in_packets6, out_octets6, out_packets6; /* the part of IPv6 */

@@ -2,6 +2,7 @@
 /*
  * Notifications: processes, images, objects, callbacks, power, shutdown, WMI.
  */
+#include "nt_wmi_data.h"
 #include "nt_exports_internal.h"
 #include "nt_power_settings.h"
 
@@ -380,9 +381,7 @@ void gb_ex_notify_callback(PVOID cb_obj, PVOID arg1, PVOID arg2)
 
 static NTSTATUS NTAPI nt_IoWMIRegistrationControl(PDEVICE_OBJECT dev_obj, ULONG action)
 {
-	(void)dev_obj;
-	(void)action;
-	return STATUS_SUCCESS;
+	return gb_wmi_register(dev_obj, action);
 }
 
 static NTSTATUS NTAPI nt_IoWMIWriteEvent(PVOID wnode_event_item)
@@ -740,33 +739,23 @@ static NTSTATUS NTAPI nt_WmiTraceMessageVa(ULONGLONG logger, ULONG flags, PVOID 
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI nt_IoWMIOpenBlock(GUID *guid, ULONG access, PVOID *data_blk)
+static NTSTATUS NTAPI nt_IoWMIOpenBlock(GUID *guid, ULONG access, PVOID *block)
 {
-	(void)guid;
-	(void)access;
-	if (data_blk)
-		*data_blk = NULL;
-	return STATUS_OBJECT_NAME_NOT_FOUND;
+	const NTSTATUS st = gb_wmi_open_block(guid, access, block);
+
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: IoWMIOpenBlock(%pUl, %x) -> 0x%08x\n", guid, access, (u32)st);
+	return st;
 }
 
-static NTSTATUS NTAPI nt_IoWMIQueryAllData(PVOID data_blk, PULONG buf_sz, PVOID buf)
+static NTSTATUS NTAPI nt_IoWMIQueryAllData(PVOID block, PULONG bytes, PVOID out)
 {
-	(void)data_blk;
-	(void)buf;
-	if (buf_sz)
-		*buf_sz = 0;
-	return STATUS_NOT_SUPPORTED;
+	return gb_wmi_query_block(block, NULL, out, bytes);
 }
 
-static NTSTATUS NTAPI nt_IoWMIQuerySingleInstance(PVOID data_blk, PUNICODE_STRING inst,
-						  PULONG buf_sz, PVOID buf)
+static NTSTATUS NTAPI nt_IoWMIQuerySingleInstance(PVOID block, PUNICODE_STRING instance, PULONG bytes, PVOID out)
 {
-	(void)data_blk;
-	(void)inst;
-	(void)buf;
-	if (buf_sz)
-		*buf_sz = 0;
-	return STATUS_NOT_SUPPORTED;
+	return gb_wmi_query_block(block, instance, out, bytes);
 }
 
 static PVOID NTAPI nt_KeRegisterBoundCallback(PVOID cb)

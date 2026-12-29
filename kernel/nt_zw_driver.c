@@ -31,8 +31,6 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 					     sys_info_len, ret_len);
 	case 77: /* SystemModuleInformationEx */
 		return gb_host_query_modules_ex(sys_info, sys_info_len, ret_len);
-	case 76: /* SystemFirmwareTableInformation (e.g. ACPI BGRT query) */
-		return STATUS_NOT_FOUND;
 	case 90: /* SystemBootEnvironmentInformation */
 		if (ret_len)
 			*ret_len = sizeof(struct gb_boot_environment);

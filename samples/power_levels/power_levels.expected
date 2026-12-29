@@ -101,6 +101,10 @@ no question at all: c000000d
 battery: 00000000 booleans 1, not charging and discharging 1
 one processor of many: c0000023
 all processors: 00000000, number 0, speeds in order 1
+the processors of group 0: 00000000, the first as before 1
+no group: c000000d, half a number: c000000d, more than a number: 00000000
+one processor of many: c0000023, no room: c000000d
+group 1: c000000d, a group for all processors: c000000d
 display: 00000000, sizes 1
 display, one byte less: c0000023
 display, more room: 00000000, more than that written 0

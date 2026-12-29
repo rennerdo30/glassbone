@@ -18,6 +18,7 @@
  * Not done: changes to the network of Linux, open connections, and the smaller structures of 32-bit programs.
  */
 #include <linux/in.h>
+#include <linux/jhash.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
@@ -31,6 +32,7 @@
 #include "nt_exports.h"
 #include "nt_icmp.h"
 #include "nt_lrpc.h"
+#include "nt_netcard.h"
 #include "nt_netinfo.h"
 #include "nt_nsi.h"
 #include "nt_ps.h"
@@ -66,6 +68,7 @@
 #define OPERATION_DORMANT      5U
 #define DUPLEX_FULL            2U
 #define CARD_IS_HARDWARE       0x21U
+#define CARD_IS_FILTER         0x02U
 #define ORIGIN_MANUAL          1U
 #define ORIGIN_WELL_KNOWN      2U
 #define ORIGIN_DHCP            3U
@@ -333,7 +336,7 @@ struct row {
 };
 
 /* Which list of the network a table shows */
-enum source { NOTHING, CARDS, ADDRESSES, ROUTES, NEIGHBOURS, SOCKETS };
+enum source { NOTHING, NETWORK, CARDS, ADDRESSES, ROUTES, NEIGHBOURS, SOCKETS };
 
 struct table {
 	u8 module;
@@ -346,11 +349,18 @@ struct table {
 
 /* ---- Rows ---- */
 
+/*
+ * On Windows filters stand above every card, and each is an entry of its own. The service that knows the state of the
+ * networks ("netprofm") finds a card only when something is above it. In Linux that is the scheduler of the card's packets.
+ */
+#define FILTER_NAME  "-QoS Packet Scheduler-0000"
+#define FILTER_INDEX 0x10000U /* and the number of the card */
+
 static u64 card_luid(const struct gb_net_card *card)
 {
 	const u64 type = card->loopback ? TYPE_LOOPBACK : card->ethernet ? TYPE_ETHERNET : TYPE_OTHER;
 
-	return type << 48 | (u64)(card->loopback ? 0 : card->index) << 24;
+	return type << 48 | (u64)(card->loopback ? 0 : card->number) << 24;
 }
 
 static u32 card_type(const struct gb_net_card *card)
@@ -358,14 +368,15 @@ static u32 card_type(const struct gb_net_card *card)
 	return (u32)(card_luid(card) >> 48);
 }
 
-/* The same for a card as long as Linux gives it the same number */
-static GUID card_guid(const struct gb_net_card *card)
+/* The same for a card as long as Linux gives it the same name */
+GUID gb_nsi_card_guid(const struct gb_net_card *card)
 {
 	GUID guid = { 0x67626e69U, (u16)card_type(card), 0x4000, { 0x80 } };
+	const u32 length = strlen(card->name), hash = jhash(card->name, length, 0), more = jhash(card->name, length, 1);
 
-	guid.Data4[5] = (u8)(card->index >> 16);
-	guid.Data4[6] = (u8)(card->index >> 8);
-	guid.Data4[7] = (u8)card->index;
+	guid.Data4[1] = card->filter;
+	memcpy(&guid.Data4[2], &hash, sizeof(hash));
+	memcpy(&guid.Data4[6], &more, sizeof(u16));
 	return guid;
 }
 
@@ -390,14 +401,32 @@ static void set_alias(struct counted_text *out, const struct gb_net_card *card)
 		set_text(out, "Loopback Pseudo-Interface 1");
 	else
 		set_text(out, "%s", card->name);
+	if (card->alias_bytes) {
+		out->bytes = card->alias_bytes;
+		memcpy(out->text, card->alias, card->alias_bytes);
+	}
+	if (card->filter) {
+		const u32 at = out->bytes / sizeof(u16);
+		const int more = gb_ascii_to_utf16(FILTER_NAME, out->text + at, TEXT_CHARS - at);
+
+		out->bytes += max(more, 0) * sizeof(u16);
+	}
+}
+
+void gb_nsi_card_description(const struct gb_net_card *card, char *out, size_t size)
+{
+	if (card->loopback)
+		strscpy(out, "Software Loopback Interface 1", size);
+	else
+		snprintf(out, size, "Linux Network Adapter (%s)%s", card->name, card->filter ? FILTER_NAME : "");
 }
 
 static void set_description(struct counted_text *out, const struct gb_net_card *card)
 {
-	if (card->loopback)
-		set_text(out, "Software Loopback Interface 1");
-	else
-		set_text(out, "Linux Network Adapter (%s)", card->name);
+	char text[96];
+
+	gb_nsi_card_description(card, text, sizeof(text));
+	set_text(out, "%s", text);
 }
 
 static void set_hardware(struct hardware_address *out, const struct gb_net_card *card)
@@ -457,10 +486,10 @@ static void fill_card(const struct table *table, const struct gb_net_info *info,
 	fixed->type = card_type(card);
 	fixed->access = card_access(card);
 	fixed->connection = CONNECTION_DEDICATED;
-	fixed->guid = card_guid(card);
-	fixed->has_connector = card->ethernet;
+	fixed->guid = gb_nsi_card_guid(card);
+	fixed->has_connector = card->ethernet && !card->filter;
 	set_hardware(&fixed->permanent, card);
-	fixed->flags = card->ethernet ? CARD_IS_HARDWARE : 0;
+	fixed->flags = card->filter ? CARD_IS_FILTER : card->ethernet ? CARD_IS_HARDWARE : 0;
 	fixed->medium = card->loopback ? MEDIUM_LOOPBACK : MEDIUM_ETHERNET;
 	fixed->physical_medium = card->ethernet ? PHYSICAL_ETHERNET : 0;
 }
@@ -489,14 +518,25 @@ static void fill_brief(const struct table *table, const struct gb_net_info *info
 	fixed->type = card_type(card);
 	fixed->access = card_access(card);
 	fixed->connection = CONNECTION_DEDICATED;
-	fixed->guid = card_guid(card);
-	fixed->has_connector = card->ethernet;
-	fixed->flags = card->ethernet ? CARD_IS_HARDWARE : 0;
+	fixed->guid = gb_nsi_card_guid(card);
+	fixed->has_connector = card->ethernet && !card->filter;
+	fixed->flags = card->filter ? CARD_IS_FILTER : card->ethernet ? CARD_IS_HARDWARE : 0;
 	fixed->medium = card->loopback ? MEDIUM_LOOPBACK : MEDIUM_ETHERNET;
 	fixed->physical_medium = card->ethernet ? PHYSICAL_ETHERNET : 0;
 }
 
 /* The number of a card leads to its key. */
+/* Which of the entries is above which */
+struct stack_key {
+	u32 above, below;
+};
+static void fill_stack(const struct table *table, const struct gb_net_info *info, u32 entry, struct row *row)
+{
+	const u32 filter = info->cards[entry].index;
+
+	*(struct stack_key *)row->part[KEY] = (struct stack_key){ filter, filter & ~FILTER_INDEX };
+}
+
 static void fill_index(const struct table *table, const struct gb_net_info *info, u32 entry, struct row *row)
 {
 	*(u32 *)row->part[KEY] = info->cards[entry].index;
@@ -769,6 +809,17 @@ static void fill_connection(const struct table *table, const struct gb_net_info 
 		.process = e->process, .made = e->made };
 }
 
+static void fill_bound(const struct table *table, const struct gb_net_info *info, u32 entry, struct row *row)
+{
+	const struct gb_afd_entry *e = &info->sockets[entry];
+	struct connection_key *key = (struct connection_key *)row->part[KEY];
+
+	memcpy(key->local, e->bound, sizeof(key->local));
+	memcpy(key->peer, e->bound, sizeof(u16)); /* the family */
+	*(struct connection_dynamic *)row->part[DYNAMIC] = (struct connection_dynamic){ .state = GB_AFD_BOUND, .alive = 1, .offload = 6 };
+	*(struct connection_static *)row->part[STATIC] = (struct connection_static){ .process = e->process, .made = e->made };
+}
+
 static void fill_port(const struct table *table, const struct gb_net_info *info, u32 entry, struct row *row)
 {
 	const struct gb_afd_entry *e = &info->sockets[entry];
@@ -776,6 +827,46 @@ static void fill_port(const struct table *table, const struct gb_net_info *info,
 	memcpy(row->part[KEY], e->local, sizeof(e->local));
 	memcpy(((struct port_dynamic *)row->part[DYNAMIC])->peer, e->peer, sizeof(e->peer));
 	*(struct port_static *)row->part[STATIC] = (struct port_static){ .process = e->process, .made = e->made };
+}
+
+/* A network with everything that belongs to it: its loopback card and its name */
+struct network_rw {
+	u8 type, revision;
+	u16 bytes;
+	u32 rest;
+	u64 loopback;
+	GUID loopback_network, loopback_guid;
+	struct counted_text loopback_description, loopback_alias;
+	GUID guid;
+	struct counted_text name;
+	u32 unknown[2]; /* 1 and 4 for the first network */
+	GUID identifier;
+};
+#define NETWORK_ROW_TYPE     0xADU
+#define NETWORK_ROW_REVISION 3U
+static const GUID network_identifier = {
+	0x67626e69U, 0, 0x4000, { 0x80, 0, 0, 0, 0, 0, 0, COMPARTMENT }
+};
+
+static void fill_network(const struct table *table, const struct gb_net_info *info, u32 entry, struct row *row)
+{
+	const struct gb_net_card loopback = { .loopback = true, .name = "lo" };
+	struct network_rw *n = (struct network_rw *)row->part[RW];
+
+	BUILD_BUG_ON(sizeof(*n) != 0x668);
+	*(u32 *)row->part[KEY] = COMPARTMENT;
+	n->type = NETWORK_ROW_TYPE;
+	n->revision = NETWORK_ROW_REVISION;
+	n->bytes = sizeof(*n);
+	n->loopback = card_luid(&loopback);
+	n->loopback_network = the_network;
+	n->loopback_guid = gb_nsi_card_guid(&loopback);
+	set_description(&n->loopback_description, &loopback);
+	set_alias(&n->loopback_alias, &loopback);
+	n->guid = n->identifier = network_identifier;
+	set_text(&n->name, "Default Compartment");
+	n->unknown[0] = 1;
+	n->unknown[1] = 4;
 }
 
 /* ---- Tables ---- */
@@ -794,6 +885,8 @@ static const struct module_id any_module = {
 	.guid = { 0xeb004a00U, 0x9b1a, 0x11d4, { 0x91, 0x23, 0x00, 0x50, 0x04, 0x77, 0x59, 0xbc } },
 };
 
+#define TABLE_NETWORK         7U
+#define TABLE_STACK           14U
 #define TABLE_ECHOES          4U /* of IPv4 and IPv6 */
 #define TABLE_IP_CARDS        7U
 #define ACTION_CHANGE         0U
@@ -803,6 +896,7 @@ static const struct module_id any_module = {
 #define TABLE_CONNECTIONS_ALL 3U /* with the listeners */
 #define TABLE_CONNECTIONS     4U
 #define TABLE_LISTENERS       5U
+#define TABLE_BOUND           35U /* ports that programs have, also for connections */
 
 static const struct table tables[] = {
 	{ NDIS, 0, false, CARDS, { 8, sizeof(struct card_rw), sizeof(struct card_dynamic), sizeof(struct card_static) }, fill_card },
@@ -825,26 +919,24 @@ static const struct table tables[] = {
 	{ TCP, TABLE_CONNECTIONS_ALL, false, SOCKETS, { sizeof(struct connection_key), 0, sizeof(struct connection_dynamic), sizeof(struct connection_static) }, fill_connection },
 	{ TCP, TABLE_CONNECTIONS, false, SOCKETS, { sizeof(struct connection_key), 0, sizeof(struct connection_dynamic), sizeof(struct connection_static) }, fill_connection },
 	{ TCP, TABLE_LISTENERS, false, SOCKETS, { sizeof(struct connection_key), 0, sizeof(struct connection_dynamic), sizeof(struct connection_static) }, fill_connection },
+	{ TCP, TABLE_BOUND, false, SOCKETS, { sizeof(struct connection_key), 0, sizeof(struct connection_dynamic), sizeof(struct connection_static) }, fill_bound },
+	{ NDIS, TABLE_STACK, false, CARDS, { sizeof(struct stack_key), 0, 0, 0 }, fill_stack },
+	{ NDIS, TABLE_NETWORK, false, NETWORK, { 4, sizeof(struct network_rw), 0, 0 }, fill_network },
 	/* Always empty: anycast and multicast addresses, neighbours */
 	{ IPV4, 8, false, NOTHING, { 16, 0, 0, 0 } },
 	{ IPV6, 8, true, NOTHING, { 24, 0, 0, 0 } },
 	{ IPV4, 9, false, NOTHING, { 16, 0, 12, 4 } },
 	{ IPV6, 9, true, NOTHING, { 24, 0, 12, 4 } },
-	{ NDIS, 14, false, NOTHING, { 8, 0, 0, 0 } }, /* which card is above which: there are no filters */
 };
 
 /*
  * Single values: the identifier of a network, the network of this thread, of a session, and the
  * number that belongs to an identifier.
  */
-#define TABLE_NETWORK          7U
 #define TABLE_THREAD_NETWORK   8U
 #define TABLE_SESSION_NETWORK  9U
 #define TABLE_NETWORK_NUMBER   11U
-#define NETWORK_IDENTIFIER_AT  0x654U /* in the changeable part of a network */
-static const GUID network_identifier = {
-	0x67626e69U, 0, 0x4000, { 0x80, 0, 0, 0, 0, 0, 0, COMPARTMENT }
-};
+#define NETWORK_IDENTIFIER_AT  offsetof(struct network_rw, identifier)
 struct thread_network {
 	u32 compartment, scope;
 };
@@ -949,10 +1041,38 @@ static u32 lists_for(enum source source)
 	return source == ADDRESSES ? GB_NET_ADDRESSES : source == ROUTES ? GB_NET_ROUTES : source == NEIGHBOURS ? GB_NET_NEIGHBOURS : 0;
 }
 
+/* The filters are behind the cards. */
+static int add_filters(struct gb_net_info *info)
+{
+	struct gb_net_card *more = krealloc_array(info->cards, 2 * info->card_count, sizeof(*more), GFP_KERNEL);
+	const u32 cards = info->card_count;
+	u32 i;
+
+	if (!more)
+		return cards ? -ENOMEM : 0;
+	info->cards = more;
+	for (i = 0; i < cards; i++)
+		if (more[i].ethernet) {
+			more[info->card_count] = more[i];
+			more[info->card_count].index |= FILTER_INDEX;
+			more[info->card_count].number |= FILTER_INDEX;
+			more[info->card_count++].filter = true;
+		}
+	return 0;
+}
+
 static int read_lists(const struct table *table, struct gb_net_info *info)
 {
-	if (table->source != SOCKETS)
-		return gb_net_read(info, lists_for(table->source));
+	int rc;
+
+	if (table->source != SOCKETS) {
+		rc = gb_net_read(info, lists_for(table->source));
+		if (!rc && table->module == NDIS)
+			rc = add_filters(info);
+		if (rc)
+			gb_net_free(info);
+		return rc;
+	}
 	memset(info, 0, sizeof(*info));
 	return gb_afd_snapshot(table->module == TCP, &info->sockets, &info->socket_count);
 }
@@ -960,6 +1080,8 @@ static int read_lists(const struct table *table, struct gb_net_info *info)
 static u32 entry_count(const struct table *table, const struct gb_net_info *info)
 {
 	switch (table->source) {
+	case NETWORK:
+		return 1;
 	case SOCKETS:
 		return info->socket_count;
 	case CARDS:
@@ -978,8 +1100,16 @@ static u32 entry_count(const struct table *table, const struct gb_net_info *info
 /* One list holds the entries of both protocols. */
 static bool entry_belongs(const struct table *table, const struct gb_net_info *info, u32 entry)
 {
-	if (table->source == SOCKETS && table->module == TCP && table->number != TABLE_CONNECTIONS_ALL)
-		return (info->sockets[entry].state == GB_AFD_LISTENS) == (table->number == TABLE_LISTENERS);
+	if (table->source == SOCKETS && table->module == TCP) {
+		const struct gb_afd_entry *e = &info->sockets[entry];
+
+		if (table->number == TABLE_BOUND)
+			return e->own_port;
+		return e->state != GB_AFD_BOUND &&
+		       (table->number == TABLE_CONNECTIONS_ALL || (e->state == GB_AFD_LISTENS) == (table->number == TABLE_LISTENERS));
+	}
+	if (table->module == NDIS && table->number == TABLE_STACK)
+		return info->cards[entry].filter;
 	if (table->source == ADDRESSES)
 		return info->addresses[entry].v6 == table->v6;
 	if (table->source == NEIGHBOURS)
@@ -1201,7 +1331,8 @@ union way_answer {
 /* The number that Linux gave the card with this key */
 static u32 card_of_luid(u64 luid)
 {
-	return luid >> LUID_TYPE_SHIFT == TYPE_LOOPBACK ? LOOPBACK_IFINDEX : (u32)(luid >> LUID_INDEX_SHIFT) & LUID_INDEX_MASK;
+	return luid >> LUID_TYPE_SHIFT == TYPE_LOOPBACK ? LOOPBACK_IFINDEX :
+							  gb_netcards_index((u32)(luid >> LUID_INDEX_SHIFT) & LUID_INDEX_MASK);
 }
 
 static NTSTATUS read_target(bool v6, u64 from, struct gb_net_target *target)
@@ -1967,6 +2098,8 @@ static void network_changed(u32 lists)
 	mutex_unlock(&waiting_lock);
 	end_waits(&over, STATUS_SUCCESS);
 	queue_work(system_long_wq, &telling_work);
+	if (lists & GB_NET_CARDS)
+		gb_netcards_changed();
 }
 
 static bool is_watched(u8 module, u32 table, u32 *lists)
@@ -1986,6 +2119,20 @@ static bool listen_locked(void)
 	if (!listening)
 		listening = !gb_net_listen(network_changed);
 	return listening;
+}
+
+/* A card has another name now. */
+void gb_nsi_renamed(void)
+{
+	network_changed(GB_NET_CARDS);
+}
+
+/* From now on Linux tells about changes, also when no program waits for one. */
+void gb_nsi_listen(void)
+{
+	mutex_lock(&waiting_lock);
+	listen_locked();
+	mutex_unlock(&waiting_lock);
 }
 
 static NTSTATUS answer_registration(PVOID file, u64 in, u32 in_size, u64 *used)

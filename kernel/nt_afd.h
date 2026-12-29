@@ -66,6 +66,8 @@ NTSTATUS gb_file_afd_get(HANDLE h, PVOID *ref, struct gb_afd **ep);
 struct gb_afd_entry {
 	u8 local[GB_AFD_INET_BYTES], peer[GB_AFD_INET_BYTES];
 	u32 state; /* MIB_TCP_STATE */
+	bool own_port;               /* of TCP: taken by the program, not that of a listener */
+	u8 bound[GB_AFD_INET_BYTES]; /* and with which address */
 	bool both; /* takes connections of IPv4, too */
 	bool scaled;
 	u8 send_scale, receive_scale;
@@ -73,7 +75,8 @@ struct gb_afd_entry {
 	u32 since; /* it is in this state, in milliseconds */
 	u64 made;  /* when, as Windows counts time */
 };
-#define GB_AFD_LISTENS 2U /* MIB_TCP_STATE_LISTEN */
+#define GB_AFD_LISTENS 2U   /* MIB_TCP_STATE_LISTEN */
+#define GB_AFD_BOUND   100U /* and nothing else yet */
 /* All open sockets of TCP or UDP of Windows programs. The caller frees the list (kvfree). */
 int gb_afd_snapshot(bool tcp, struct gb_afd_entry **list, u32 *count);
 

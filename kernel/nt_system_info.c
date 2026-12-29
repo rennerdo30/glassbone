@@ -44,6 +44,7 @@
 #endif
 
 #include "driver_host.h"
+#include "nt_machine.h"
 #include "nt_system_info.h"
 #include "nt_info_classes.h"
 #include "nt_time_zone.h"
@@ -816,6 +817,41 @@ static NTSTATUS gb_sysinfo_handles(bool extended, const struct gb_sysinfo_dst *d
 	return st;
 }
 
+/* The question is at the start of the caller's memory, the answer behind it: a list of tables, or one of them. */
+static NTSTATUS gb_sysinfo_firmware_table(const struct gb_sysinfo_dst *dst, ULONG len)
+{
+	struct gb_firmware_question q;
+	const void *data;
+	struct gb_sysinfo_dst behind = *dst;
+	u32 bytes;
+	NTSTATUS st, written;
+
+	if (len < sizeof(q))
+		return gb_sysinfo_complete_mismatch(dst, sizeof(q));
+	st = gb_sysinfo_copy_in(dst, &q, sizeof(q));
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_machine_table(&q, &data, &bytes);
+	if (!NT_SUCCESS(st)) {
+		const bool nobody = !gb_machine_has_provider(q.provider);
+
+		written = gb_sysinfo_write_ret(dst, nobody ? 0U : (u32)sizeof(q) + q.bytes);
+		return NT_SUCCESS(written) ? st : written;
+	}
+	q.bytes = bytes;
+	if (len - sizeof(q) >= bytes) {
+		behind.user_buf += sizeof(q);
+		behind.kern_buf += sizeof(q);
+		st = gb_sysinfo_copy_out(&behind, data, bytes);
+	} else {
+		st = STATUS_BUFFER_TOO_SMALL;
+	}
+	written = gb_sysinfo_copy_out(dst, &q, sizeof(q));
+	if (NT_SUCCESS(written))
+		written = gb_sysinfo_write_ret(dst, (u32)sizeof(q) + bytes);
+	return NT_SUCCESS(written) ? st : written;
+}
+
 static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 					const struct gb_sysinfo_dst *dst,
 					u32 len)
@@ -1023,45 +1059,8 @@ static NTSTATUS gb_sysinfo_query_common(u32 info_class,
 			return gb_sysinfo_complete_mismatch(dst, sizeof(mode));
 		return gb_sysinfo_complete_copy(dst, &mode, sizeof(mode));
 	}
-	case GB_SYSINFO_FIRMWARE_TABLE: {
-		/*
-		 * SystemFirmwareTableInformation (0x4C / 76):
-		 * 16-byte SYSTEM_FIRMWARE_TABLE_INFORMATION header { ProviderSignature,
-		 * Action, TableID, TableBufferLength }.
-		 */
-		struct {
-			u32 provider_sig;
-			u32 action;
-			u32 table_id;
-			u32 table_buf_len;
-		} hdr = { };
-		NTSTATUS st;
-
-		if (len < sizeof(hdr))
-			return gb_sysinfo_complete_mismatch(dst, sizeof(hdr));
-		st = gb_sysinfo_copy_in(dst, &hdr, sizeof(hdr));
-		if (!NT_SUCCESS(st))
-			return st;
-		if (hdr.provider_sig != 0x41435049U && /* 'ACPI' */
-		    hdr.provider_sig != 0x52534D42U) { /* 'RSMB' */
-			st = gb_sysinfo_write_ret(dst, 0U);
-			return NT_SUCCESS(st) ? (NTSTATUS)0xC0000002L : st;
-		}
-		if (hdr.action == 0U) { /* SystemFirmwareTable_Enumerate */
-			hdr.table_buf_len = 0U;
-			return gb_sysinfo_complete_copy(dst, &hdr, sizeof(hdr));
-		}
-		if (hdr.action == 1U) { /* SystemFirmwareTable_Get */
-			hdr.table_buf_len = 0U;
-			st = gb_sysinfo_copy_out(dst, &hdr, sizeof(hdr));
-			if (!NT_SUCCESS(st))
-				return st;
-			st = gb_sysinfo_write_ret(dst, len);
-			return NT_SUCCESS(st) ? (NTSTATUS)0xC0000225L : st;
-		}
-		st = gb_sysinfo_write_ret(dst, len);
-		return NT_SUCCESS(st) ? (NTSTATUS)0xC00000EFL : st;
-	}
+	case GB_SYSINFO_FIRMWARE_TABLE:
+		return gb_sysinfo_firmware_table(dst, len);
 	case GB_SYSINFO_SUPERFETCH: {
 		/*
 		 * SystemSuperfetchInformation (0x4F / 79):

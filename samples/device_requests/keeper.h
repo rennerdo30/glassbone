@@ -15,6 +15,8 @@
 
 #define KEEPER_EXTRAS      0x00222018U /* what came with the last open */
 
+#define KEEPER_LISTENERS   0x0022201CU /* how often the first listener to its event has come (low half) and the last has gone */
+
 #define KEEPER_NOW_VALUE   0x600D600DU
 
 struct keeper_answer {

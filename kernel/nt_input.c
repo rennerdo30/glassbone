@@ -11,6 +11,7 @@
 #include <linux/string.h>
 #include <linux/ktime.h>
 
+#include "nt_cm.h"
 #include "nt_devnode.h"
 #include "nt_input.h"
 #include "nt_exports.h"
@@ -590,7 +591,8 @@ static const struct gb_devnode_own gb_input_mouse = {
 	.class_name = "Mouse",
 	.class_guid = GB_INPUT_CLASS(0x4d36e96fU),
 	.nt_name = "\\Device\\PointerClass0",
-	.interface = { 0x378de44cU, 0x56efU, 0x11d1U, { 0xbc, 0x8c, 0x00, 0xa0, 0xc9, 0x14, 0x05, 0xdd } },
+	.interfaces = (const struct gb_devnode_interface[]){ { { 0x378de44cU, 0x56efU, 0x11d1U, { 0xbc, 0x8c, 0x00, 0xa0, 0xc9, 0x14, 0x05, 0xdd } } } },
+	.interface_count = 1,
 };
 
 static const struct gb_devnode_own gb_input_keyboard = {
@@ -599,9 +601,14 @@ static const struct gb_devnode_own gb_input_keyboard = {
 	.class_name = "Keyboard",
 	.class_guid = GB_INPUT_CLASS(0x4d36e96bU),
 	.nt_name = "\\Device\\KeyboardClass0",
-	.interface = { 0x884b96c3U, 0x56efU, 0x11d1U, { 0xbc, 0x8c, 0x00, 0xa0, 0xc9, 0x14, 0x05, 0xdd } },
+	.interfaces = (const struct gb_devnode_interface[]){ { { 0x884b96c3U, 0x56efU, 0x11d1U, { 0xbc, 0x8c, 0x00, 0xa0, 0xc9, 0x14, 0x05, 0xdd } } } },
+	.interface_count = 1,
 	.traits = GB_DEVNODE_STAYS_ON,
 };
+
+#define DEVICE_MAP       "\\REGISTRY\\MACHINE\\HARDWARE\\DEVICEMAP\\"
+#define MOUSE_SERVICE    L"\\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Services\\mouclass"
+#define KEYBOARD_SERVICE L"\\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Services\\kbdclass"
 
 static int gb_input_create_class_dev(struct gb_input_channel *ch,
 				     ULONG dev_type,
@@ -622,6 +629,9 @@ static int gb_input_create_class_dev(struct gb_input_channel *ch,
 	dev->Flags |= 0x00000004U; /* DO_BUFFERED_IO */
 	dev->Flags &= ~0x00000080U; /* clear DO_DEVICE_INITIALIZING */
 	ch->dev_obj = dev;
+	/* Which driver has the device: programs without setup functions look here for the mouse and the keyboard. */
+	gb_cm_put_hardware(ch->is_mouse ? DEVICE_MAP "PointerClass" : DEVICE_MAP "KeyboardClass", own->nt_name, GB_REG_SZ,
+			   ch->is_mouse ? MOUSE_SERVICE : KEYBOARD_SERVICE, ch->is_mouse ? sizeof(MOUSE_SERVICE) : sizeof(KEYBOARD_SERVICE));
 	st = gb_devnode_make_own(dev, own);
 	if (!NT_SUCCESS(st)) {
 		gb_host_unregister_device(dev);

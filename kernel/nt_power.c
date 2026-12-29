@@ -38,6 +38,7 @@
 #define SESSION_POWER_INIT   41U
 #define REQUEST_CREATE       43U
 #define REQUEST_ACTION       44U
+#define PROCESSORS_OF_GROUP  46U
 #define SETTING_NAME         58U
 #define SETTING_VALUE        59U
 #define SESSION_CONNECTED    62U
@@ -348,7 +349,9 @@ static NTSTATUS answer(struct question *q)
 		return STATUS_INVALID_PARAMETER;
 	switch (q->level) {
 	case PROCESSORS:
-		return processors(q);
+		return q->in_size ? STATUS_INVALID_PARAMETER : processors(q);
+	case PROCESSORS_OF_GROUP: /* the same for a group of processors; there is one group here */
+		return q->in_size < sizeof(u16) || *(const u16 *)q->in ? STATUS_INVALID_PARAMETER : processors(q);
 	case SETTING_NAME:
 		return setting_name(q);
 	case SETTING_VALUE:

@@ -15,4 +15,8 @@ bool gb_wmi_is_event(PVOID object);
 /* IoWMIWriteEvent */
 NTSTATUS gb_wmi_write_event(PVOID event);
 
+/* IoWMIOpenBlock and the questions of drivers. @bytes: the room for the answer, and how much there is */
+NTSTATUS gb_wmi_open_block(const GUID *guid, u32 access, PVOID *block);
+NTSTATUS gb_wmi_query_block(PVOID block, const UNICODE_STRING *name, void *out, u32 *bytes);
+
 #endif

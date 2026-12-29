@@ -241,23 +241,32 @@ static void test_cards(void)
 {
 	struct if_nameindex *cards = if_nameindex();
 	uint64_t count = MAX_ROWS, brief = MAX_ROWS, loopback = LOOPBACK_LUID;
-	uint32_t i, linux_count = 0, connected = 0;
+	uint32_t i, linux_count = 0, entries, connected = 0;
 
 	for (i = 0; cards && cards[i].if_index; i++)
 		linux_count++;
-	check(list(NDIS, 1, SIZES(8, 0, 0x290, 0x238), &brief) == SUCCESS && brief == linux_count, "every card is in the list");
+	entries = 2 * linux_count - 1; /* above each card, but not the loopback one, is its packet scheduler */
+	check(list(NDIS, 1, SIZES(8, 0, 0x290, 0x238), &brief) == SUCCESS && brief == entries, "every card is in the list");
 	for (i = 0; i < brief && i < MAX_ROWS; i++)
 		if (word(room[2] + i * 0x290 + 0x218) == 1)
 			connected++;
 	check(connected >= 1, "a card works");
-	check(list(NDIS, 0, SIZES(8, 0x444, 0xd8, 0x258), &count) == SUCCESS && count == linux_count, "with counters, too");
+	check(list(NDIS, 0, SIZES(8, 0x444, 0xd8, 0x258), &count) == SUCCESS && count == entries, "with counters, too");
 	check(row(NDIS, 0, &loopback, SIZES(8, 0x444, 0xd8, 0x258)) == SUCCESS, "the loopback card");
 	check(word(room[3]) == if_nametoindex("lo") && word(room[3] + 0x208) == 24 && word(room[2]) == 1,
 	      "its number, type and state");
 	count = 1;
 	if (linux_count > 1) {
-		check(list(NDIS, 1, SIZES(8), &count) == MORE_ENTRIES && count == linux_count, "too little room");
+		check(list(NDIS, 1, SIZES(8), &count) == MORE_ENTRIES && count == entries, "too little room");
 		check(room[0][8] == 0xee, "nothing is written past it");
+		count = MAX_ROWS;
+		check(list(NDIS, 14, SIZES(8), &count) == SUCCESS && count == linux_count - 1, "what is above a card");
+		for (i = connected = 0; i < count && i < MAX_ROWS; i++) {
+			const uint32_t above = word(room[0] + 8 * i), below = word(room[0] + 8 * i + 4);
+
+			connected += above != below && cards && below > 1 && below <= 0xffff;
+		}
+		check(connected == count, "it is an entry of its own");
 	}
 	count = MAX_ROWS;
 	check(list(IPV4, 7, SIZES(8, 0xf0, 0x58, 0x20), &count) == SUCCESS && count == linux_count, "the cards of IPv4");

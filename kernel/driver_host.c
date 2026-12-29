@@ -51,6 +51,7 @@
 #include <linux/uaccess.h>
 #include "nt_net_exports.h"
 #include "nt_wfp.h"
+#include "nt_wmi_data.h"
 #include "nt_wmi.h"
 #include "nt_wsk.h"
 #include "nt_win32k_exports.h"
@@ -1746,6 +1747,7 @@ void gb_host_unregister_device(PDEVICE_OBJECT dev_obj)
 	WRITE_ONCE(dev_obj->DriverObject, NULL);
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
 
+	gb_wmi_forget(dev_obj);
 	gb_host_unregister_shutdown(dev_obj);
 	gb_dev_iface_unregister_pdo(dev_obj);
 	gb_ob_unpublish_device(dev_obj);

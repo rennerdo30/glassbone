@@ -328,8 +328,30 @@ with the device until something happens. The codes and the layouts are measured 
   `Winmgmt` lets its thread pool wait for it and ends when that is impossible.
 - The wait ends with `c0000008` when one of the handles is closed.
 - `samples/device_requests` has a driver that announces events.
-- Not done: the data that drivers offer (asking for it, changing it, methods), telling a driver that somebody listens,
-  drivers that listen themselves, and the requests of 32-bit programs.
+- A driver hears when the first program listens to its event and when the last one stops.
+- Not done: drivers that listen themselves, and the requests of 32-bit programs.
+
+### Data of drivers (WMI)
+
+Windows knows the mainboard, the monitor or a counter of a network card through data that a driver offers under a GUID. The
+driver tells that a device has some (`IoWMIRegistrationControl`), and is asked which (`IRP_MN_REGINFO_EX`): blocks, each with
+instances that have names. `nt_wmi_data.c` keeps the list and turns the questions of programs into requests to the driver, as
+the Windows Driver Kit describes them. Most drivers let the original `WMILIB.SYS` answer.
+
+- The requests of `wmiclnt.dll` on `\Device\WMIDataDevice`: open a block, all of it, one instance, several blocks at once,
+  change an instance or an item, call a method, the list of blocks, and where the descriptions of the classes are. The service
+  `Winmgmt` needs that list, or it knows no class such as `WmiMonitorID`. Codes and layouts are measured on Windows 11.
+- A driver may register before it can answer. It is asked by a worker a little later, or when a program wants something first.
+- The kernel is such a driver itself (`nt_wmi_own.c`): it offers the SMBIOS table. The original `mssmbios.sys` reads it, writes
+  `HARDWARE\DESCRIPTION\System\BIOS` and the hardware ids of the computer, and describes the class for WMI.
+- `samples/machine_data` compares the questions with Windows 11, `samples/device_requests` has a driver with data.
+- Not done: telling programs that a driver with new classes has come.
+
+### The computer
+
+`nt_machine.c` has what Windows knows about the computer. `GetSystemFirmwareTable` gives the tables of Linux: those of ACPI, and
+SMBIOS from `/sys/firmware/dmi`. The kernel describes the processors and the kind of the computer in
+`HARDWARE\DESCRIPTION\System` at the start. Not done: the memory of a BIOS (`FIRM`) and the table of tables (`XSDT`).
 
 ### Performance counters
 
@@ -865,6 +887,13 @@ the moment of the question. The layouts and the refusals are measured on Windows
 - Services keep a few things with a card, for example whether its network is a public one and whether the internet can be
   reached through it. The kernel remembers them until it is unloaded. Administrators, LocalService and NetworkService may
   write them. What belongs to Linux, such as the metric or the MTU, cannot be changed from here and is refused.
+- Each card is a device of the class "Net" as well (`nt_netcard.c`). The original service `NetSetupSvc` finds and installs it as on
+  Windows: it gives the card a name ("Ethernet") and the number in its LUID, and the tables take both from its notes below
+  `Control\NetworkSetup2`. A user may change the name. A card is the same one as long as Linux gives it the same name. The first
+  program that asks for network adapters starts the service; until then the card has its Linux name.
+- Above each card is an entry for the scheduler of its packets, which Linux has as well. On Windows something is always there,
+  and `netprofm` finds a card only when there is: without it Settings says "Not connected".
+- The table of ports that programs have, with those that are bound and not connected (state 100).
 - `Wcmsvc` (connections) and `iphlpsvc` (IP helper) run with this.
 - A program can reserve ports and gets a number for them (`nt_afd_ports.c`). Only a socket that shows this number can be
   bound to them. Programs of Linux know nothing of it: if one of them has the port already it cannot be reserved, but

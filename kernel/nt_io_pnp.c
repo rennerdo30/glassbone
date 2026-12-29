@@ -601,8 +601,10 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 			str = "Standard PS/2 Keyboard";
 		else if (gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii)))
 			str = "Generic PnP Monitor";
+		else if (gb_devnode_description(dev, ascii, sizeof(ascii)))
+			str = ascii;
 		else
-			str = "Glassbone Root Device";
+			return STATUS_OBJECT_NAME_NOT_FOUND;
 		break;
 	case 1: /* DevicePropertyHardwareID */
 	case 2: /* DevicePropertyCompatibleIDs */
@@ -1066,7 +1068,10 @@ static void gb_pnp_build_dev_reg_path(PDEVICE_OBJECT dev, const char *instance_i
 {
 	char hwids[192];
 
-	if (gb_audio_is_device(dev)) {
+	/* The device itself knows which key its driver has. */
+	if ((key_type & 2) && gb_devnode_driver(dev, hwids, sizeof(hwids))) {
+		snprintf(out, cap, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\%s", hwids);
+	} else if (gb_audio_is_device(dev)) {
 		if (key_type & 2)
 			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96c-e325-11ce-bfc1-08002be10318}\\0000", cap);
 		else
@@ -1754,6 +1759,8 @@ NTSTATUS gb_pnp_get_object_prop(bool is_iface, const char *object_name,
 		if (!gb_pnp_iface_lookup_meta(object_name, &iface_enabled, &iface_guid, &pdo))
 			return STATUS_OBJECT_NAME_NOT_FOUND;
 	} else {
+		if (!strcasecmp(object_name, GB_DEVNODE_ROOT))
+			return gb_devnode_root_property(prop_key, out_data, cap_bytes, req_bytes, prop_type);
 		pdo = gb_pnp_find_pdo_by_instance_id(object_name);
 		if (!pdo)
 			return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -2047,14 +2054,6 @@ NTSTATUS gb_pnp_get_object_prop(bool is_iface, const char *object_name,
 				case 4U: /* DriverDesc */
 					dstr = gb_audio_is_device(pdo) ? "Glassbone Audio" :
 									 "Glassbone Device";
-					break;
-				case 5U: /* DriverInfPath */
-					dstr = gb_audio_is_device(pdo) ? "gbaudio.inf" :
-									 "glassbone.inf";
-					break;
-				case 6U: /* DriverInfSection */
-					dstr = gb_audio_is_device(pdo) ? "GbAudio.NT" :
-									 "Glassbone.NT";
 					break;
 				case 8U: /* MatchingDeviceId */
 					dstr = gb_audio_is_device(pdo) ? "ROOT\\GBAUDIO" :

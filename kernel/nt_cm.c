@@ -922,6 +922,44 @@ static NTSTATUS gb_cm_open_setting(const char *key, const char *value, WCHAR *wi
 	return st;
 }
 
+NTSTATUS gb_cm_make_key(const char *path)
+{
+	const ULONG flags = GB_OBJ_KERNEL_HANDLE | GB_OBJ_CASE_INSENSITIVE;
+	WCHAR *wide = kmalloc_array(GB_SETTING_CHARS, sizeof(*wide), GFP_KERNEL);
+	const int chars = wide ? gb_ascii_to_utf16(path, wide, GB_SETTING_CHARS) : 0;
+	NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
+	HANDLE h;
+	int i;
+
+	for (i = 1; i <= chars; i++) {
+		if (i < chars && wide[i] != '\\')
+			continue;
+		st = gb_cm_open_key(NULL, wide, i, flags, &h);
+		if (st == STATUS_OBJECT_NAME_NOT_FOUND)
+			st = gb_cm_create_key(NULL, wide, i, flags, NULL, 0, 0, &h, NULL);
+		if (NT_SUCCESS(st))
+			gb_ob_close_handle(h);
+	}
+	kfree(wide);
+	return st;
+}
+
+/* When a key was changed for the last time since the start, 0: not at all */
+u64 gb_cm_changed_at(const char *key)
+{
+	WCHAR *wide = kmalloc_array(GB_SETTING_CHARS, sizeof(*wide), GFP_KERNEL);
+	const int chars = wide ? gb_ascii_to_utf16(key, wide, GB_SETTING_CHARS) : 0;
+	u64 time = 0;
+
+	if (chars > 0) {
+		down_read(&gb_cm_lock);
+		time = gb_cmo_key_time(NULL, wide, chars);
+		up_read(&gb_cm_lock);
+	}
+	kfree(wide);
+	return time;
+}
+
 u32 gb_cm_read(const char *key, const char *value, void *data, u32 room)
 {
 	u8 *buf = kmalloc(GB_KEY_VALUE_PARTIAL_HDR + room, GFP_KERNEL);
@@ -4597,101 +4635,25 @@ static const struct gb_object_type_initializer gb_cm_key_type_init = {
 	.ValidAccessMask = 0x000F003FU,
 };
 
-static size_t gb_cm_ascii_to_utf16z(const char *src, WCHAR *dst, size_t cap)
+#define HARDWARE_PATH_CHARS 128U
+
+/* A key below HKLM\HARDWARE, which is gone after a restart, with one value. Without a name only the key is made. */
+void gb_cm_put_hardware(const char *key, const char *name, u32 type, const void *data, u32 bytes)
 {
-	size_t i = 0;
+	static const char machine[] = "\\REGISTRY\\MACHINE\\";
+	WCHAR path[HARDWARE_PATH_CHARS], value[HARDWARE_PATH_CHARS];
+	const int chars = gb_ascii_to_utf16(key, path, ARRAY_SIZE(path));
+	const int name_chars = name ? gb_ascii_to_utf16(name, value, ARRAY_SIZE(value)) : 0;
+	int i;
 
-	if (!cap)
-		return 0;
-	while (src && src[i] && i + 1 < cap) {
-		dst[i] = (WCHAR)(unsigned char)src[i];
-		i++;
-	}
-	dst[i] = 0;
-	return i + 1;
-}
-
-static void gb_cm_seed_hardware_keys(void)
-{
-	static const WCHAR *const hw_keys[] = {
-		L"\\REGISTRY\\MACHINE\\HARDWARE",
-		L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION",
-		L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\System",
-		L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor",
-		L"\\REGISTRY\\MACHINE\\HARDWARE\\DEVICEMAP",
-		L"\\REGISTRY\\MACHINE\\HARDWARE\\DEVICEMAP\\VIDEO",
-		L"\\REGISTRY\\MACHINE\\HARDWARE\\RESOURCEMAP",
-	};
-	static const WCHAR val_mhz[] = L"~MHz";
-	static const WCHAR val_name[] = L"ProcessorNameString";
-	static const WCHAR val_vendor[] = L"VendorIdentifier";
-	static const WCHAR val_ident[] = L"Identifier";
-	static const WCHAR val_feat[] = L"FeatureSet";
-	static const WCHAR val_comp[] = L"Component Information";
-	static const u8 comp_info[16] = { 0 };
-	char cpu_path_a[128];
-	char ident_a[96];
-	WCHAR cpu_path[128];
-	WCHAR wstr[128];
-	const char *model_str;
-	const char *vendor_str;
-	u32 mhz, feat = 0x201B3FFFU;
-	unsigned int cpu, ncpus;
-	size_t i;
-
-	mhz = (tsc_khz >= 1000U) ? (tsc_khz / 1000U) : 2400U;
-	model_str = boot_cpu_data.x86_model_id[0] ? boot_cpu_data.x86_model_id : "x86-64 Processor";
-	vendor_str = boot_cpu_data.x86_vendor_id[0] ? boot_cpu_data.x86_vendor_id : "GenuineIntel";
-	snprintf(ident_a, sizeof(ident_a), "AMD64 Family %u Model %u Stepping %u",
-		 (unsigned int)boot_cpu_data.x86,
-		 (unsigned int)boot_cpu_data.x86_model,
-		 (unsigned int)boot_cpu_data.x86_stepping);
-
-	ncpus = num_online_cpus();
-	if (ncpus == 0)
-		ncpus = 1;
-	if (ncpus > 64)
-		ncpus = 64;
-
+	if (chars <= 0 || name_chars < 0)
+		return;
 	down_write(&gb_cm_lock);
-	for (i = 0; i < ARRAY_SIZE(hw_keys); i++) {
-		size_t n = gb_wlen(hw_keys[i]);
-
-		if (!gb_cmo_key_created(NULL, hw_keys[i], n))
-			(void)gb_cmo_create_key(NULL, hw_keys[i], n, NULL, 0, true, false);
-	}
-	for (cpu = 0; cpu < ncpus; cpu++) {
-		size_t plen, wlen;
-
-		snprintf(cpu_path_a, sizeof(cpu_path_a),
-			 "\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\%u",
-			 cpu);
-		plen = gb_cm_ascii_to_utf16z(cpu_path_a, cpu_path, ARRAY_SIZE(cpu_path)) - 1;
-		if (!gb_cmo_key_created(NULL, cpu_path, plen))
-			(void)gb_cmo_create_key(NULL, cpu_path, plen, NULL, 0, true, false);
-
-		(void)gb_cmo_set_value(NULL, cpu_path, plen, val_mhz, gb_wlen(val_mhz),
-				       GB_REG_DWORD, (const u8 *)&mhz, sizeof(mhz), true);
-		(void)gb_cmo_set_value(NULL, cpu_path, plen, val_feat, gb_wlen(val_feat),
-				       GB_REG_DWORD, (const u8 *)&feat, sizeof(feat), true);
-		(void)gb_cmo_set_value(NULL, cpu_path, plen, val_comp, gb_wlen(val_comp),
-				       3 /* REG_BINARY */, comp_info, sizeof(comp_info), true);
-
-		wlen = gb_cm_ascii_to_utf16z(model_str, wstr, ARRAY_SIZE(wstr));
-		(void)gb_cmo_set_value(NULL, cpu_path, plen, val_name, gb_wlen(val_name),
-				       1 /* REG_SZ */, (const u8 *)wstr,
-				       (u32)(wlen * sizeof(WCHAR)), true);
-
-		wlen = gb_cm_ascii_to_utf16z(vendor_str, wstr, ARRAY_SIZE(wstr));
-		(void)gb_cmo_set_value(NULL, cpu_path, plen, val_vendor, gb_wlen(val_vendor),
-				       1 /* REG_SZ */, (const u8 *)wstr,
-				       (u32)(wlen * sizeof(WCHAR)), true);
-
-		wlen = gb_cm_ascii_to_utf16z(ident_a, wstr, ARRAY_SIZE(wstr));
-		(void)gb_cmo_set_value(NULL, cpu_path, plen, val_ident, gb_wlen(val_ident),
-				       1 /* REG_SZ */, (const u8 *)wstr,
-				       (u32)(wlen * sizeof(WCHAR)), true);
-	}
+	for (i = sizeof(machine); i <= chars; i++) /* also the keys above it */
+		if ((i == chars || path[i] == '\\') && !gb_cmo_key_created(NULL, path, i))
+			(void)gb_cmo_create_key(NULL, path, i, NULL, 0, true, false);
+	if (name)
+		(void)gb_cmo_set_value(NULL, path, chars, value, name_chars, type, data, bytes, true);
 	up_write(&gb_cm_lock);
 }
 
@@ -4716,9 +4678,7 @@ int gb_cm_init(void)
 											  : 0;
 	if (!rc)
 		rc = gb_tm_init();
-	if (!rc)
-		gb_cm_seed_hardware_keys();
-	else
+	if (rc)
 		gb_cmo_exit();
 	return rc;
 }

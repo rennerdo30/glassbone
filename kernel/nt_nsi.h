@@ -20,4 +20,11 @@ void gb_nsi_tell_echo(bool v6, const u8 *key, const void *answer, u32 size);
 void gb_nsi_close(PVOID file);
 void gb_nsi_exit(void);
 
+/* How the tables call a card, for its device (nt_netcard.c) */
+struct gb_net_card;
+GUID gb_nsi_card_guid(const struct gb_net_card *card);
+void gb_nsi_card_description(const struct gb_net_card *card, char *out, size_t size);
+void gb_nsi_listen(void);
+void gb_nsi_renamed(void);
+
 #endif

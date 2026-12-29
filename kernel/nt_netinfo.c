@@ -19,6 +19,7 @@
 #include <net/ipv6.h>
 #include <net/netlink.h>
 #include <net/sock.h>
+#include "nt_netcard.h"
 #include "nt_netinfo.h"
 
 #define REPLY_SIZE     32768
@@ -390,6 +391,8 @@ int gb_net_read(struct gb_net_info *info, u32 lists)
 	sock_release(socket);
 	if (error)
 		gb_net_free(info);
+	else
+		gb_netcards_name(info->cards, info->card_count);
 out:
 	kvfree(reply);
 	return error;
@@ -455,6 +458,8 @@ static int find_way(struct socket *socket, void *reply, struct gb_net_way *way, 
 	int error;
 
 	error = ask_list(socket, info, RTM_GETLINK, reply, read_card);
+	if (!error)
+		gb_netcards_name(info->cards, info->card_count);
 	if (!error && target->card && find_card(info, target->card, &card))
 		error = -ENODEV;
 	if (!error && chosen)

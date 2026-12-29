@@ -2,6 +2,7 @@
 /*
  * Processors, asynchronous calls and what the hardware offers. Interrupt levels and affinity are in nt_ke_dpc.c.
  */
+#include "nt_machine.h"
 #include "nt_exports_internal.h"
 
 u32 gb_opaque_handle_sentinel                    = 0x47425354U;
@@ -438,16 +439,31 @@ static ULONG NTAPI nt_KeCapturePersistentThreadState(PVOID ctx, PETHREAD th, ULO
 	return 0;
 }
 
-static NTSTATUS NTAPI nt_ExGetSystemFirmwareTable(ULONG prov_sig, ULONG tbl_id, PVOID buf,
-						  ULONG len, PULONG ret_len)
+static NTSTATUS firmware_answer(u32 provider, u32 action, u32 table, void *buffer, ULONG room, PULONG needed)
 {
-	(void)prov_sig;
-	(void)tbl_id;
-	(void)buf;
-	(void)len;
-	if (ret_len)
-		*ret_len = 0;
-	return STATUS_NOT_FOUND;
+	const struct gb_firmware_question q = { .provider = provider, .action = action, .table = table };
+	const void *data;
+	u32 bytes = 0;
+	NTSTATUS st = gb_machine_table(&q, &data, &bytes);
+
+	if (needed)
+		*needed = bytes;
+	if (!NT_SUCCESS(st))
+		return st;
+	if (!buffer || room < bytes)
+		return STATUS_BUFFER_TOO_SMALL;
+	memcpy(buffer, data, bytes);
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_ExGetSystemFirmwareTable(ULONG provider, ULONG table, PVOID buffer, ULONG room, PULONG needed)
+{
+	return firmware_answer(provider, GB_FIRMWARE_GET, table, buffer, room, needed);
+}
+
+static NTSTATUS NTAPI nt_ExEnumerateSystemFirmwareTables(ULONG provider, PVOID buffer, ULONG room, PULONG needed)
+{
+	return firmware_answer(provider, GB_FIRMWARE_LIST, 0, buffer, room, needed);
 }
 
 static USHORT NTAPI nt_KeQueryMaximumGroupCount(void)
@@ -537,6 +553,7 @@ static const struct nt_export_entry exports[] = {
 	{ "HalQueryRealTimeClock", (void *)nt_HalQueryRealTimeClock },
 	{ "KeCapturePersistentThreadState", (void *)nt_KeCapturePersistentThreadState },
 	{ "ExGetSystemFirmwareTable", (void *)nt_ExGetSystemFirmwareTable },
+	{ "ExEnumerateSystemFirmwareTables", (void *)nt_ExEnumerateSystemFirmwareTables },
 	{ "KeQueryMaximumGroupCount", (void *)nt_KeQueryMaximumGroupCount },
 };
 
