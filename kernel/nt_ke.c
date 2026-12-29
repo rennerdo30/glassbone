@@ -1048,6 +1048,17 @@ void gb_ke_thread_exited(PETHREAD thread)
 	gb_ke_close_apcs(kt);
 	spin_lock_irqsave(&gb_ke_lock, flags);
 	kt->iocp_wait_task = NULL;
+	spin_unlock_irqrestore(&gb_ke_lock, flags);
+}
+
+void gb_ke_abandon_mutants(PETHREAD thread)
+{
+	struct gb_ke_thread *kt = thread ? gb_ps_thread_ke(thread) : NULL;
+	unsigned long flags;
+
+	if (!kt)
+		return;
+	spin_lock_irqsave(&gb_ke_lock, flags);
 	while (!ke_list_empty(&kt->mutants)) {
 		LIST_ENTRY *e = kt->mutants.Flink;
 		PKMUTANT m = container_of(e, KMUTANT, MutantListEntry);

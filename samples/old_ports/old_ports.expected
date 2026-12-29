@@ -1,0 +1,106 @@
+NtCreatePort: 00000000
+a connection is asked for: 00000000 type a data 64 total 104 info 0 process own thread client id yes number no context 0 text 'let me in'
+accept: 00000000 handle yes
+complete: 00000000
+complete again: 00000000
+a question: 00000000 type 1 data 9 total 49 info 0 process own thread client id yes number yes context 1234 text 'question'
+impersonate: 00000000
+the request's data: read c00000bb write c00000bb
+information: 00000000 00000000
+answer: 00000000
+answer again: refused
+the next question: 00000000 type 1 data 9 total 49 info 0 process own thread client id yes number yes context 1234 text 'question'
+answered, a note: 00000000 type 3 data 5 total 45 info 0 process own thread client id yes number yes context 1234 text 'note'
+answer to a note: c0000702
+a third question: 00000000 type 1 data 9 total 49 info 0 process own thread client id yes number yes context 1234 text 'question'
+answered, the client hangs up: 00000000 type 5 data 8 total 48 info 0 process none thread none id yes number yes context 1234 time ''
+nobody is there: 00000102
+client: connect 00000000 most 200 length 8 text 'welcome'
+client: its answer: 00000000 type 2 data 9 total 49 info 0 process own thread own id yes number yes context 0 text 'answer 1'
+client: its answer: 00000000 type 2 data 9 total 49 info 0 process own thread own id yes number yes context 0 text 'answer 2'
+client: step 3 00000000
+client: its answer: 00000000 type 2 data 0 total 40 info 0 process own thread own id yes number yes context 0 text ''
+client: step 5 00000000
+close: 00000000 00000000
+NtCreateWaitablePort: 00000000
+a connection is asked for: 00000000 type a data 64 total 104 info 0 process own thread client id yes number no context 0 text 'let me in'
+accept: 00000000 handle yes
+complete: 00000000
+complete again: 00000000
+a question: 00000000 type 1 data 9 total 49 info 0 process own thread client id yes number yes context 1234 text 'question'
+impersonate: 00000000
+the request's data: read c00000bb write c00000bb
+information: 00000000 00000000
+answer: 00000000
+answer again: refused
+the next question: 00000000 type 1 data 9 total 49 info 0 process own thread client id yes number yes context 1234 text 'question'
+answered, a note: 00000000 type 3 data 5 total 45 info 0 process own thread client id yes number yes context 1234 text 'note'
+answer to a note: c0000702
+a third question: 00000000 type 1 data 9 total 49 info 0 process own thread client id yes number yes context 1234 text 'question'
+answered, the client hangs up: 00000000 type 5 data 8 total 48 info 0 process none thread none id yes number yes context 1234 time ''
+nobody is there: 00000102
+client: connect 00000000 most 200 length 8 text 'welcome'
+client: its answer: 00000000 type 2 data 9 total 49 info 0 process own thread own id yes number yes context 0 text 'answer 1'
+client: its answer: 00000000 type 2 data 9 total 49 info 0 process own thread own id yes number yes context 0 text 'answer 2'
+client: step 3 00000000
+client: its answer: 00000000 type 2 data 0 total 40 info 0 process own thread own id yes number yes context 0 text ''
+client: step 5 00000000
+close: 00000000 00000000
+NtCreatePort: 00000000
+a connection is asked for: 00000000 type a data 64 total 104 info 0 process own thread client id yes number no context 0 text 'let me in'
+refuse: 00000000 handle 77
+client: connect c0000041 length 64 text 'let me in'
+refuse again: c0000702
+a connection is asked for: 00000000 type a data 64 total 104 info 0 process own thread client id yes number no context 0 text 'let me in'
+close: 00000000
+client: connect c0000041
+NtCreatePort: 00000000
+a note comes first: 00000000
+listen: 00000000 type a data 64 total 104 info 0 process own thread client id yes number no context 0 text 'let me in'
+accept: 00000000
+complete: 00000000
+a question: 00000000 type 1 data 9 total 49 info 0 process own thread client id yes number yes context 1 text 'question'
+close: 00000000
+answer after the close: c0000702
+close: 00000000
+client: its answer: c0000253
+nobody listens: c0000034
+NtCreatePort: 00000000
+accept what nobody asked: c000021f
+answer what nobody asked: c0000702
+complete a listening port: 00000000
+impersonate nobody: c000021f
+a note to a listening port: 00000000
+nothing comes: 00000000 type 3 data 2 total 42 info 0 process own thread own id yes number yes context 0 text 'x'
+a note that is too long: c000002f
+a note that is too long with its header: c000002f
+the longest note: 00000000
+it comes: 00000000 type 3 data 160 total 200 info 0 process own thread own id yes number yes context 0 text 'sizes'
+one more: c000002f
+typed: 00000000 type 3 data 6 total 46 info 0 process own thread own id yes number yes context 0 text 'typed'
+a note of type 1: c000000d
+a note of type 2: c000000d
+a note of type 3: c000000d
+a note of type 4: c000000d
+a note of type 5: c000000d
+a note of type 6: c000000d
+a note of type 7: c000000d
+a note of type 8: c000000d
+a note of type 9: c000000d
+a note of type 10: c000000d
+a note of type 11: c000000d
+a note of type 12: c000000d
+a note of type 13: c000000d
+a note of type 14: c000000d
+a note of type 15: c000000d
+a note with flags: 00000000
+typed: 00000000 type 3 data 6 total 46 info 0 process own thread own id yes number yes context 0 text 'typed'
+a note without its length: c000000d
+a note with room: 00000000
+it comes: 00000000 type 3 data 6 total 46 info 0 process own thread own id yes number yes context 0 text 'sizes'
+information: 00000000 c0000008
+answer nothing: c0000702
+answer what nobody asked and receive: c0000702
+an answer with impossible lengths: c000000d
+close: 00000000
+a closed port: c0000008 00000000

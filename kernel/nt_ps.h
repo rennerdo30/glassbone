@@ -265,6 +265,8 @@ void gb_ps_retire_teb(PETHREAD thread);
 
 /* Marks a thread as terminated: signals waiters and records the exit status. */
 void gb_ps_thread_terminated(PETHREAD thread, NTSTATUS status);
+/* win32k has nothing more of this ended thread: now those who wait for it hear about it. Any context */
+void gb_ps_thread_windows_gone(PETHREAD thread);
 
 /* Callers hold a thread reference through arm/wait and all count operations. */
 NTSTATUS gb_ps_arm_start_suspended(PETHREAD thread);

@@ -127,6 +127,27 @@ static ULONG NTAPI rt_KeAddSystemServiceTable(PVOID base, PVOID count, ULONG lim
 }
 
 /*
+ * What a window call answers when its thread cannot become a window thread, for example while the user signs out. Every call
+ * says failure in its own way, so win32k has one byte for each of them right behind the table of its services: 0 and -1 are the
+ * answer, 1 stands for a status. gdi32.dll does not load then, and the program ends before it has begun.
+ */
+static u64 gb_w32_refusal(u32 ssn)
+{
+	struct gb_w32_service_table table;
+	const s8 *answers;
+	const u32 index = ssn - 0x1000U;
+
+	mutex_lock(&gb_w32rt_lock);
+	table = gb_w32_ssdt[1];
+	mutex_unlock(&gb_w32rt_lock);
+	answers = (const s8 *)table.base + (size_t)table.limit * sizeof(u32);
+	if (!table.registered || index >= table.limit || gb_host_find_image_base_for_ptr((PVOID)(answers + index)) != table.image_base ||
+	    answers[index] > 0)
+		return (u32)STATUS_INVALID_SYSTEM_SERVICE;
+	return (u64)(s64)answers[index];
+}
+
+/*
  * Windows 11 unified W32CalloutDispatch parameter block passed to the
  * win32k.sys callback registered via PsEstablishWin32Callouts.
  *   +0x00 state:  2 = current session
@@ -1197,7 +1218,7 @@ static void gb_w32_run_frame(struct gb_call *call)
 		st = STATUS_PROCESS_IS_TERMINATING;
 	else if (!call->cleanup)
 		st = gb_w32_ensure_gui_thread(is_user_init);
-	frame->ret = (u32)st;
+	frame->ret = NT_SUCCESS(st) || call->cleanup ? (u32)st : gb_w32_refusal(frame->ssn);
 	if (NT_SUCCESS(st)) {
 		gb_w32_pin_teb_peb(call->thread, process, &env);
 		if (call->cleanup) {
@@ -1344,6 +1365,7 @@ struct gb_w32_exit {
 	bool done;              /* the thread's part */
 	bool gave_up;           /* the last window thread of the process brings it back */
 	bool session_ends;      /* a thread of a csrss that ends as a whole */
+	bool windows_left;      /* nobody has heard about the thread's end yet: gb_w32_exit_tell() */
 };
 
 #define GB_W32_EXIT_STEP_MS     50U
@@ -1560,8 +1582,18 @@ static void gb_w32_exit_callout(PETHREAD thread, struct mm_struct *mm, u32 callo
 	gb_w32_frame_put(frame);
 }
 
+/* The thread's windows are gone. */
+static void gb_w32_exit_tell(struct gb_w32_exit *x)
+{
+	if (!x->windows_left)
+		return;
+	x->windows_left = false;
+	gb_ps_thread_windows_gone(x->thread);
+}
+
 static void gb_w32_exit_free(struct gb_w32_exit *x)
 {
+	gb_w32_exit_tell(x);
 	if (x->mm)
 		mmput(x->mm);
 	if (x->thread)
@@ -1839,6 +1871,9 @@ static void gb_w32_exit_fn(struct work_struct *work)
 		gb_w32_release_parked(x->thread);
 		if (!x->process_dead)
 			gb_ps_retire_teb(x->thread);
+		/* What win32k keeps of its own threads is only over with the rest of csrss. */
+		if (!given_away)
+			gb_w32_exit_tell(x);
 	}
 	if (gb_w32_exit_is_last(x, process, &finished)) {
 		PETHREAD thread = NULL;
@@ -1851,6 +1886,8 @@ static void gb_w32_exit_fn(struct work_struct *work)
 		if (READ_ONCE(*gb_w32_process_slot(process)) && !READ_ONCE(gb_ps_process_attrs(process)->threads_left))
 			gb_w32_exit_callout(thread, mm, GB_W32_CALLOUT_PROCESS, process,
 					    GB_W32_PROCESS_EXIT);
+		list_for_each_entry(y, &finished, node)
+			gb_w32_exit_tell(y);
 		gb_w32_end_cleanup(process);
 		if (gb_w32_is_window_server(process) && gb_ps_process_session_id(process) < BITS_PER_LONG) {
 			set_bit(gb_ps_process_session_id(process), &gb_w32_silent_sessions);
@@ -1879,15 +1916,19 @@ static bool gb_w32_exit_is_listed(PEPROCESS process)
 
 /*
  * Called for every NT thread that ends, and for the last task of a process, from do_exit() before
- * the task gives up its memory (Linux 6.16 and later). Must not sleep.
+ * the task gives up its memory (Linux 6.16 and later). Must not sleep. gb_ps_thread_windows_gone() is
+ * called for the thread, here or when a worker has cleaned up. Returns whether that worker also takes care of its TEB.
  */
 bool gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm, bool process_dead)
 {
 	struct gb_w32_exit *x;
 	unsigned long flags;
-	bool found;
+	bool found, windows;
 
 	found = thread && gb_w32_end_calls(thread, false);
+	windows = found || (thread && gb_ps_is_window_thread(thread));
+	if (thread && !windows)
+		gb_ps_thread_windows_gone(thread);
 	if (unlikely(gb_trace_session))
 		pr_info("glassbone[session]: thread %u (task %d of %d) of process %u ended: window thread %d, calls %d, process %s\n",
 			thread ? (u32)(uintptr_t)gb_ps_thread_id(thread) : 0U,
@@ -1895,18 +1936,23 @@ bool gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm
 			process ? (u32)(uintptr_t)gb_ps_process_id(process) : 0U,
 			thread && READ_ONCE(*gb_w32_thread_slot(thread)), found,
 			process_dead ? "gone" : "lives");
-	if (!process)
+	if (!process) {
+		if (windows)
+			gb_ps_thread_windows_gone(thread);
 		return false;
+	}
 	/*
 	 * A program that ended during its first window call has a thread to clean up and no process
 	 * data. The other threads and the process report their end all the same: an entry waits for it.
 	 */
-	if (!found && !READ_ONCE(*gb_w32_process_slot(process)) && !gb_w32_exit_is_listed(process))
+	if (!windows && !READ_ONCE(*gb_w32_process_slot(process)) && !gb_w32_exit_is_listed(process))
 		return false;
 	x = kzalloc(sizeof(*x), GFP_ATOMIC);
 	if (!x || !gb_ps_reference(process)) {
 		pr_warn_once("glassbone: win32k cannot clean up an ended thread\n");
 		kfree(x);
+		if (windows)
+			gb_ps_thread_windows_gone(thread);
 		return false;
 	}
 	x->process = process;
@@ -1918,8 +1964,10 @@ bool gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm
 			    gb_ps_process_id(process) == gb_ps_encode_cid(task_tgid_nr(current))));
 	if (x->session_ends && gb_ps_process_session_id(process) < BITS_PER_LONG)
 		set_bit(gb_ps_process_session_id(process), &gb_w32_ended_sessions);
-	if (thread && gb_ps_reference(thread))
+	if (thread && gb_ps_reference(thread)) {
 		x->thread = thread;
+		x->windows_left = windows;
+	}
 	if (mm) {
 		mmget(mm);
 		x->mm = mm;

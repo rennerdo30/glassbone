@@ -3602,7 +3602,9 @@ NTSTATUS gb_svc_NtQueryInformationThread(const u64 *a)
 
 		(void)gb_ps_has_ended(thread);
 		memset(&tbi, 0, sizeof(tbi));
-		tbi.exit_status = READ_ONCE(*(s32 *)gb_ps_field(thread, l->ethread_exit_status));
+		/* As long as it can be waited for it is still active. */
+		tbi.exit_status = gb_ke_read_state((DISPATCHER_HEADER *)thread) ?
+				  READ_ONCE(*(s32 *)gb_ps_field(thread, l->ethread_exit_status)) : STATUS_PENDING;
 		tbi.teb_base_address = READ_ONCE(*(u64 *)gb_ps_field(thread, l->kthread_teb));
 		tbi.unique_process = (u64)(uintptr_t)cid->UniqueProcess;
 		tbi.unique_thread = (u64)(uintptr_t)cid->UniqueThread;

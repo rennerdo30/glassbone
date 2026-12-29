@@ -144,6 +144,8 @@ static inline bool gb_alpc_kthread_stopping(void)
 #define GB_ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS 0x00010000U
 #define GB_ALPC_HANDLEFLG_INDIRECT              0x00040000U
 #define GB_ALPC_HANDLEFLG_DUPLICATE_INHERIT     0x00080000U
+#define GB_ALPC_PORFLG_LPC_MODE                0x00001000U
+#define GB_ALPC_PORFLG_ALLOW_IMPERSONATION     0x00010000U
 #define GB_ALPC_PORFLG_ALLOW_LPC_REQUESTS      0x00020000U
 #define GB_ALPC_PORFLG_WAITABLE_PORT           0x00040000U
 #define GB_ALPC_PORFLG_ALLOW_MULTIHANDLE_ATTR   0x02000000U
@@ -173,6 +175,8 @@ static inline bool gb_alpc_kthread_stopping(void)
 #define GB_STATUS_MESSAGE_NOT_FOUND       ((NTSTATUS)0xC0000109L)
 #define GB_STATUS_MESSAGE_LOST            ((NTSTATUS)0xC0000701L)
 #define GB_STATUS_INVALID_MESSAGE         ((NTSTATUS)0xC0000702L)
+#define GB_STATUS_PORT_MESSAGE_TOO_LONG   ((NTSTATUS)0xC000002FL)
+#define GB_STATUS_REPLY_LOST              ((NTSTATUS)0xC0000253L)
 #define GB_STATUS_REQUEST_CANCELED        ((NTSTATUS)0xC0000703L)
 #define GB_STATUS_MESSAGE_RETRIEVED       ((NTSTATUS)0x4000002EL)
 #define GB_STATUS_REPLY_MESSAGE_MISMATCH  ((NTSTATUS)0xC000021FL)
@@ -2049,6 +2053,7 @@ static bool gb_alpc_disconnect_port_obj(struct gb_alpc_port *port, bool last)
 			closed_msg->conn = c;
 			gb_alpc_conn_get(c);
 			closed_msg->msg_id = gb_alpc_alloc_msg_id();
+			closed_msg->callback_id = gb_alpc_alloc_callback_id();
 			closed_msg->msg_type = GB_LPC_PORT_CLOSED;
 			closed_msg->port_context = READ_ONCE(c->port_context);
 			if (c->client_proc) {
@@ -2342,6 +2347,9 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, bool wow, u32 hdr_len,
 	pm.total_length = (u16)total;
 	pm.type = m->msg_type | (reply_cont ? GB_LPC_CONTINUATION_REQUIRED : 0U) |
 		  (hdr_len == GB_PORT_MESSAGE32_LEN ? GB_LPC_WOW64_MESSAGE : 0U);
+	/* Programs from before ALPC compare the whole type. */
+	if (READ_ONCE(port->port_flags) & GB_ALPC_PORFLG_LPC_MODE)
+		pm.type &= GB_LPC_TYPE_MASK;
 	pm.unique_process = m->sender_pid;
 	pm.unique_thread = m->sender_tid;
 	pm.message_id = m->msg_id;
@@ -2826,23 +2834,38 @@ NTSTATUS gb_svc_NtAlpcCreatePort(const u64 *a)
 	return gb_alpc_NtAlpcCreatePort(false, a);
 }
 
+static NTSTATUS gb_alpc_create_port(bool from_kernel, u64 out_ptr, u64 oa_ptr, u32 max_msg_len, u32 pa_flags);
+
+/* NtCreatePort and NtCreateWaitablePort(PortHandle, OA, MaxConnectionInfoLength, MaxMessageLength, MaxPoolUsage) */
 NTSTATUS gb_svc_NtCreatePort(const u64 *a)
 {
-	u64 alpc_args[3];
+	const u32 most = (u32)a[3];
 
-	/* Legacy LPC NtCreatePort / NtCreateWaitablePort(PortHandle, OA, MaxConn, MaxMsg, MaxPool).
-	 * Clear a[2] (ALPC PortAttributes pointer) so gb_alpc_NtAlpcCreatePort uses defaults. */
-	alpc_args[0] = a[0];
-	alpc_args[1] = a[1];
-	alpc_args[2] = 0;
-	return gb_alpc_NtAlpcCreatePort(false, alpc_args);
+	return gb_alpc_create_port(false, a[0], a[1],
+				   most >= GB_PORT_MESSAGE_LEN && most <= GB_MAX_PORT_MESSAGE_TOTAL ? most : GB_MAX_PORT_MESSAGE_TOTAL,
+				   GB_ALPC_PORFLG_LPC_MODE | GB_ALPC_PORFLG_ALLOW_IMPERSONATION);
 }
 
 NTSTATUS gb_alpc_NtAlpcCreatePort(bool from_kernel, const u64 *a)
 {
-	u64 out_ptr = a[0];
-	u64 oa_ptr = a[1];
-	u64 pa_ptr = a[2];
+	u32 max_msg_len = GB_MAX_PORT_MESSAGE_TOTAL;
+	u32 flags = 0;
+
+	if (a[2]) {
+		struct gb_alpc_port_attrs_u pa;
+
+		if (!gb_alpc_copy_in(from_kernel, &pa, a[2], sizeof(pa))) {
+			flags = pa.flags;
+			if (pa.max_msg_len >= GB_PORT_MESSAGE_LEN &&
+			    pa.max_msg_len <= GB_MAX_PORT_MESSAGE_TOTAL)
+				max_msg_len = (u32)pa.max_msg_len;
+		}
+	}
+	return gb_alpc_create_port(from_kernel, a[0], a[1], max_msg_len, flags);
+}
+
+static NTSTATUS gb_alpc_create_port(bool from_kernel, u64 out_ptr, u64 oa_ptr, u32 max_msg_len, u32 pa_flags)
+{
 	char key[256];
 	ULONG handle_attrs = 0;
 	bool has_name;
@@ -2851,8 +2874,6 @@ NTSTATUS gb_alpc_NtAlpcCreatePort(bool from_kernel, const u64 *a)
 	UNICODE_STRING path = {};
 	struct gb_alpc_port *port;
 	HANDLE h = NULL;
-	u32 max_msg_len = GB_MAX_PORT_MESSAGE_TOTAL;
-	u32 pa_flags = 0;
 	NTSTATUS st;
 
 	if (!out_ptr)
@@ -2860,17 +2881,6 @@ NTSTATUS gb_alpc_NtAlpcCreatePort(bool from_kernel, const u64 *a)
 	has_name = gb_alpc_read_oa_key(from_kernel, oa_ptr, key, sizeof(key), &handle_attrs);
 	if (gb_alpc_is_kptr(from_kernel, out_ptr))
 		handle_attrs |= GB_OBJ_KERNEL_HANDLE;
-	if (pa_ptr) {
-		struct gb_alpc_port_attrs_u pa;
-
-		if (!gb_alpc_copy_in(from_kernel, &pa, pa_ptr, sizeof(pa))) {
-			pa_flags = pa.flags;
-			if (pa.max_msg_len >= GB_PORT_MESSAGE_LEN &&
-			    pa.max_msg_len <= GB_MAX_PORT_MESSAGE_TOTAL)
-				max_msg_len = (u32)pa.max_msg_len;
-		}
-	}
-
 	owner_proc = (handle_attrs & GB_OBJ_KERNEL_HANDLE) ?
 		     gb_ps_system_process() : gb_ps_current_process();
 	if (!owner_proc || !gb_ps_reference(owner_proc))
@@ -3824,7 +3834,7 @@ static NTSTATUS gb_alpc_legacy_connect(bool from_kernel, const u64 *a, bool secu
 	cli->conn = conn;
 	gb_alpc_conn_get(conn);
 	cli->max_msg_len = max_msg;
-	cli->port_flags = 0x00011000U; /* ALPC_PORFLG_LPC_MODE | ALPC_PORFLG_ALLOW_IMPERSONATION */
+	cli->port_flags = GB_ALPC_PORFLG_LPC_MODE | GB_ALPC_PORFLG_ALLOW_IMPERSONATION;
 	gb_alpc_port_attach_inbox(cli, inbox, true);
 
 	if (srv_view_ptr && conn->server_view_file) {
@@ -3912,18 +3922,6 @@ NTSTATUS gb_alpc_NtSecureConnectPort(bool from_kernel, const u64 *a)
 	return gb_alpc_legacy_connect(from_kernel, a, true);
 }
 
-NTSTATUS gb_svc_NtRequestWaitReplyPort(const u64 *a)
-{
-	u64 swr[11];
-
-	memset(swr, 0, sizeof(swr));
-	swr[0] = a[0]; /* PortHandle */
-	swr[1] = GB_ALPC_MSGFLG_SYNC_REQUEST;
-	swr[2] = a[1]; /* RequestMessage */
-	swr[4] = a[2]; /* ReplyMessage */
-	return gb_svc_NtAlpcSendWaitReceivePort(swr);
-}
-
 /*
  * NtAlpcAcceptConnectPort(PHANDLE PortHandle, HANDLE ConnectionPort, ULONG Flags,
  *                         POBJECT_ATTRIBUTES OA, PALPC_PORT_ATTRIBUTES PortAttrs,
@@ -3937,7 +3935,53 @@ NTSTATUS gb_svc_NtAlpcAcceptConnectPort(const u64 *a)
 	return gb_alpc_NtAlpcAcceptConnectPort(false, a);
 }
 
+static NTSTATUS gb_alpc_accept(bool from_kernel, const u64 *a, bool old);
+
 NTSTATUS gb_alpc_NtAlpcAcceptConnectPort(bool from_kernel, const u64 *a)
+{
+	return gb_alpc_accept(from_kernel, a, false);
+}
+
+/*
+ * NtAcceptConnectPort(PHANDLE PortHandle, PVOID PortContext, PPORT_MESSAGE ConnectionRequest, BOOLEAN Accept,
+ *                     PPORT_VIEW ServerView, PREMOTE_PORT_VIEW ClientView)
+ * Sections do not go along: nothing in Windows 11 uses that any more.
+ */
+NTSTATUS gb_svc_NtAcceptConnectPort(const u64 *a)
+{
+	const u64 b[9] = { [0] = a[0], [5] = a[1], [6] = a[2], [8] = (u8)a[3] };
+
+	if (a[4] || a[5])
+		return STATUS_NOT_IMPLEMENTED;
+	return gb_alpc_accept(false, b, true);
+}
+
+/* The listening port of the caller that has received this connection request, referenced */
+static struct gb_alpc_port *gb_alpc_asked_port(u32 msg_id)
+{
+	const PEPROCESS process = gb_ps_current_process();
+	struct gb_alpc_pending_conn *pc;
+	struct gb_alpc_port *port, *found = NULL;
+
+	mutex_lock(&gb_alpc_lock);
+	list_for_each_entry(pc, &gb_alpc_pending_conns, node) {
+		if (pc->msg_id != msg_id || !pc->sender.delivered || !pc->conn->server_inbox)
+			continue;
+		list_for_each_entry(port, &pc->conn->server_inbox->ports, inbox_node) {
+			if (port->kind == GB_ALPC_CONNECTION && port->owner_proc == process && !port->closing) {
+				gb_ob_reference(port);
+				found = port;
+				break;
+			}
+		}
+		break;
+	}
+	mutex_unlock(&gb_alpc_lock);
+	return found;
+}
+
+/* @old: the caller does not say at which port, only which request it means. */
+static NTSTATUS gb_alpc_accept(bool from_kernel, const u64 *a, bool old)
 {
 	u64 out_ptr = a[0];
 	HANDLE listen_h = (HANDLE)(uintptr_t)a[1];
@@ -4003,7 +4047,12 @@ NTSTATUS gb_alpc_NtAlpcAcceptConnectPort(bool from_kernel, const u64 *a)
 		}
 	}
 
-	st = gb_ob_reference_by_handle(listen_h, gb_alpc_port_type, &listen_obj, NULL);
+	if (old) {
+		listen_obj = pm.message_id ? gb_alpc_asked_port(pm.message_id) : NULL;
+		st = listen_obj ? STATUS_SUCCESS : pm.message_id ? GB_STATUS_INVALID_MESSAGE : GB_STATUS_REPLY_MESSAGE_MISMATCH;
+	} else {
+		st = gb_ob_reference_by_handle(listen_h, gb_alpc_port_type, &listen_obj, NULL);
+	}
 	if (!NT_SUCCESS(st)) {
 		kfree(reply_data);
 		return st;
@@ -4637,53 +4686,132 @@ static bool gb_alpc_inbox_has_matching(struct gb_alpc_inbox *in, u64 only_conn_i
  *                           PSIZE_T BufferLength, PALPC_MESSAGE_ATTRIBUTES RecvAttr,
  *                           PLARGE_INTEGER Timeout)
  */
-static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_out_ptr);
+/* What a message is: with ALPC its header says it, before ALPC the call did. */
+enum gb_alpc_sends {
+	GB_ALPC_SENDS_ANY,
+	GB_LPC_SENDS_NOTE,
+	GB_LPC_SENDS_QUESTION,
+	GB_LPC_SENDS_ANSWER,
+};
+
+static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_out_ptr, enum gb_alpc_sends what);
 
 NTSTATUS gb_svc_NtAlpcSendWaitReceivePort(const u64 *a)
 {
 	if (gb_ob_is_kernel_handle((HANDLE)(uintptr_t)a[0]))
 		return STATUS_INVALID_HANDLE;
-	return gb_alpc_swr_impl(false, a, 0);
+	return gb_alpc_swr_impl(false, a, 0, GB_ALPC_SENDS_ANY);
 }
 
 NTSTATUS gb_alpc_NtAlpcSendWaitReceivePort(bool from_kernel, const u64 *a)
 {
-	return gb_alpc_swr_impl(from_kernel, a, 0);
+	return gb_alpc_swr_impl(from_kernel, a, 0, GB_ALPC_SENDS_ANY);
 }
 
-/* Legacy LPC NtReplyWaitReceivePort(Port, PortContext, ReplyMsg, RecvMsg) */
-NTSTATUS gb_svc_NtReplyWaitReceivePort(const u64 *a);
+/* ---- The port calls from before ALPC, as samples/old_ports measured them on Windows 11 ---- */
+
+static NTSTATUS gb_lpc_call(u64 port, u32 flags, u64 send, enum gb_alpc_sends what, u64 receive, u64 context, u64 timeout)
+{
+	const u64 a[11] = { [0] = port, [1] = flags, [2] = send, [4] = receive, [7] = timeout };
+
+	if (gb_ob_is_kernel_handle((HANDLE)(uintptr_t)port))
+		return STATUS_INVALID_HANDLE;
+	return gb_alpc_swr_impl(false, a, context, what);
+}
+
+/* The header of a message to send: its number and type count only for an answer. */
+static NTSTATUS gb_lpc_check_header(const struct gb_alpc_port *port, struct gb_port_message_u *pm, enum gb_alpc_sends what)
+{
+	if (GB_PORT_MESSAGE_LEN + pm->data_length > pm->total_length)
+		return STATUS_INVALID_PARAMETER;
+	if (GB_PORT_MESSAGE_LEN + pm->data_length > port->max_msg_len)
+		return GB_STATUS_PORT_MESSAGE_TOO_LONG;
+	if (what == GB_LPC_SENDS_NOTE) {
+		if (pm->type & GB_LPC_TYPE_MASK)
+			return STATUS_INVALID_PARAMETER;
+		pm->type = GB_LPC_DATAGRAM;
+	}
+	if (what != GB_LPC_SENDS_ANSWER)
+		pm->message_id = 0;
+	return STATUS_SUCCESS;
+}
+
+/* NtReplyWaitReceivePort(Port, PortContext, ReplyMessage, ReceiveMessage) */
 NTSTATUS gb_svc_NtReplyWaitReceivePort(const u64 *a)
 {
-	u64 swr[11];
-
-	if (gb_ob_is_kernel_handle((HANDLE)(uintptr_t)a[0]))
-		return STATUS_INVALID_HANDLE;
-	if (!a[3])
-		return STATUS_INVALID_PARAMETER;
-	memset(swr, 0, sizeof(swr));
-	swr[0] = a[0]; /* PortHandle */
-	swr[2] = a[2]; /* ReplyMessage */
-	swr[4] = a[3]; /* ReceiveMessage */
-	return gb_alpc_swr_impl(false, swr, a[1]);
+	return a[3] ? gb_lpc_call(a[0], 0, a[2], GB_LPC_SENDS_ANSWER, a[3], a[1], 0) : STATUS_INVALID_PARAMETER;
 }
 
-/* Legacy LPC NtReplyWaitReceivePortEx(Port, PortContext, ReplyMsg, RecvMsg, Timeout) */
-NTSTATUS gb_svc_NtReplyWaitReceivePortEx(const u64 *a);
+/* NtReplyWaitReceivePortEx(Port, PortContext, ReplyMessage, ReceiveMessage, Timeout) */
 NTSTATUS gb_svc_NtReplyWaitReceivePortEx(const u64 *a)
 {
-	u64 swr[11];
+	return a[3] ? gb_lpc_call(a[0], 0, a[2], GB_LPC_SENDS_ANSWER, a[3], a[1], a[4]) : STATUS_INVALID_PARAMETER;
+}
 
-	if (gb_ob_is_kernel_handle((HANDLE)(uintptr_t)a[0]))
-		return STATUS_INVALID_HANDLE;
-	if (!a[3])
-		return STATUS_INVALID_PARAMETER;
-	memset(swr, 0, sizeof(swr));
-	swr[0] = a[0]; /* PortHandle */
-	swr[2] = a[2]; /* ReplyMessage */
-	swr[4] = a[3]; /* ReceiveMessage */
-	swr[7] = a[4]; /* Timeout */
-	return gb_alpc_swr_impl(false, swr, a[1]);
+/* NtRequestWaitReplyPort(Port, RequestMessage, ReplyMessage) */
+NTSTATUS gb_svc_NtRequestWaitReplyPort(const u64 *a)
+{
+	const NTSTATUS st = gb_lpc_call(a[0], GB_ALPC_MSGFLG_SYNC_REQUEST, a[1], GB_LPC_SENDS_QUESTION, a[2], 0, 0);
+
+	return st == GB_STATUS_REQUEST_CANCELED || st == GB_STATUS_MESSAGE_LOST ? GB_STATUS_REPLY_LOST : st;
+}
+
+/* NtRequestPort(Port, RequestMessage) */
+NTSTATUS gb_svc_NtRequestPort(const u64 *a)
+{
+	return a[1] ? gb_lpc_call(a[0], 0, a[1], GB_LPC_SENDS_NOTE, 0, 0, 0) : STATUS_ACCESS_VIOLATION;
+}
+
+/* NtReplyPort(Port, ReplyMessage) */
+NTSTATUS gb_svc_NtReplyPort(const u64 *a)
+{
+	return a[1] ? gb_lpc_call(a[0], 0, a[1], GB_LPC_SENDS_ANSWER, 0, 0, 0) : STATUS_ACCESS_VIOLATION;
+}
+
+/* NtListenPort(Port, ConnectionRequest): other messages that come are thrown away. */
+NTSTATUS gb_svc_NtListenPort(const u64 *a)
+{
+	struct gb_port_message_u pm;
+	NTSTATUS st;
+
+	do {
+		st = a[1] ? gb_lpc_call(a[0], 0, 0, GB_LPC_SENDS_ANSWER, a[1], 0, 0) : STATUS_ACCESS_VIOLATION;
+		if (st == STATUS_SUCCESS && gb_alpc_header_in(false, GB_PORT_MESSAGE_LEN, &pm, a[1]))
+			st = STATUS_ACCESS_VIOLATION;
+	} while (st == STATUS_SUCCESS && (pm.type & GB_LPC_TYPE_MASK) != GB_LPC_CONNECTION_REQUEST);
+	return st;
+}
+
+/* NtCompleteConnectPort(Port): the client goes on as soon as it is accepted, so nothing is left to do here. */
+NTSTATUS gb_svc_NtCompleteConnectPort(const u64 *a)
+{
+	return STATUS_SUCCESS;
+}
+
+/* NtImpersonateClientOfPort(Port, Message) */
+NTSTATUS gb_svc_NtImpersonateClientOfPort(const u64 *a)
+{
+	const u64 b[3] = { a[0], a[1], 0 };
+	const NTSTATUS st = gb_svc_NtAlpcImpersonateClientOfPort(b);
+
+	return st == GB_STATUS_INVALID_MESSAGE ? GB_STATUS_REPLY_MESSAGE_MISMATCH : st;
+}
+
+/* NtReadRequestData and NtWriteRequestData: memory of the client that a message names. Windows 11 does not do it either. */
+NTSTATUS gb_svc_NtReadRequestData(const u64 *a)
+{
+	return STATUS_NOT_SUPPORTED;
+}
+
+/* NtQueryInformationPort(Port, Class, Buffer, Length, ReturnLength): there is nothing to know, but the port has to exist. */
+NTSTATUS gb_svc_NtQueryInformationPort(const u64 *a)
+{
+	PVOID port;
+	NTSTATUS st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_alpc_port_type, &port, NULL);
+
+	if (NT_SUCCESS(st))
+		gb_ob_dereference(port);
+	return st;
 }
 
 /*
@@ -4806,7 +4934,7 @@ static NTSTATUS gb_alpc_await_reply(const struct gb_alpc_receiver *to, struct gb
 	return st;
 }
 
-static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_out_ptr)
+static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_out_ptr, enum gb_alpc_sends what)
 {
 	HANDLE port_h = (HANDLE)(uintptr_t)a[0];
 	u32 flags = (u32)a[1];
@@ -4872,9 +5000,13 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 			gb_ob_dereference(port_obj);
 			return STATUS_ACCESS_VIOLATION;
 		}
-		if (pm.data_length > GB_MAX_PORT_MESSAGE_TOTAL - hdr_len) {
+		if (what != GB_ALPC_SENDS_ANY)
+			st = gb_lpc_check_header(port, &pm, what);
+		else if (pm.data_length > GB_MAX_PORT_MESSAGE_TOTAL - hdr_len)
+			st = STATUS_INVALID_PARAMETER;
+		if (st) {
 			gb_ob_dereference(port_obj);
-			return STATUS_INVALID_PARAMETER;
+			return st;
 		}
 		if (pm.data_length > 0) {
 			payload = kmalloc(pm.data_length, GFP_KERNEL);
@@ -4923,6 +5055,8 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 			if (late)
 				gb_alpc_awaiting_put(late);
 		}
+		if (what == GB_LPC_SENDS_ANSWER && !aw)
+			st = GB_STATUS_INVALID_MESSAGE;
 
 		/* The executive originates error and connection notifications. */
 		if (st || (!aw && ((pm.type & GB_LPC_TYPE_MASK) == GB_LPC_ERROR_EVENT ||

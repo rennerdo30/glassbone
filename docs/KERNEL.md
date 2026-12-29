@@ -138,6 +138,10 @@ window thread, then once the process, then the exit callbacks of the drivers run
 are closed. Win32k takes the process data away first and lets GDI and `dxgkrnl` clean up after that,
 so an empty `Win32Process` does not mean that it is done.
 
+A thread is signaled after its own cleanup, too, and only then its mutexes count as abandoned and `csrss.exe` hears of its end.
+Whoever waits for a thread may rely on its windows being gone. Drivers do so as well: `cdd.dll` watches the thread it draws for, and
+stopped the kernel with a breakpoint when that thread was signaled before win32k had told `cdd.dll` that it goes.
+
 win32k has lists of what a thread has locked on the stack of its driver call, and goes through them when it cleans the thread up. So
 the stack of a call that was thrown away stays with the thread object, and the worker gets another one.
 
@@ -619,6 +623,14 @@ parent then; environment, parameters and standard handles from the creator, whom
 its program had that right. Without this Task Manager and the question of UAC opened behind other windows. Not done: the
 processor mask, which no process has yet.
 
+#### A thread that cannot have windows
+
+win32k refuses new window threads while the user signs out (`STATUS_DLL_INIT_FAILED_LOGOFF`). A window call has no status to say so:
+one answers with a handle, another with a number. For this win32k has one byte for each of its calls, right behind the table of its
+services: 0 and -1 are the answer, 1 stands for `STATUS_INVALID_SYSTEM_SERVICE`. `gb_w32_refusal` looks there. `gdi32.dll` then does
+not load, and a program that is started during the sign-out ends before its own code runs. With the status as an answer such programs
+went on with a window class and an atom that do not exist, crashed, and held the sign-out up with an error message.
+
 #### Shell programs
 
 Only a shell program may put windows into the bands above normal windows, where the taskbar and
@@ -781,6 +793,11 @@ WRITE_OWNER to change, ACCESS_SYSTEM_SECURITY for the audit list.
   (class 6) are refused. With them a busy `rpcrt4` server reads its messages from shared memory.
   It goes on without them when it hears that they do not exist. An empty "success" made the
   server wait at a list that nobody fills, and all its clients with it.
+  The port calls from before ALPC (`NtCreatePort`, `NtAcceptConnectPort`, `NtReplyPort`, ...) are the same ports with other manners:
+  the call says what a message is, not its header, and a receiver gets the bare type without the flags of ALPC. The link tracking
+  service compares the whole type, so it never saw the connection that should end its worker, and hung whenever it was stopped.
+  `samples/old_ports` compares them with Windows 11. Not done: sections that go along with an accepted connection, and
+  `NtReplyWaitReplyPort`.
   A kernel callback of a port (class 9) runs in the process that sent the message, as in Windows:
   win32k finds the input thread of the DWM by the session of that process.
   Not done: completion lists, and a port does not check who may connect to it.
@@ -1169,6 +1186,8 @@ A session that ends wants nothing any more. This is what fills the logs of the e
 event log service reads its sessions through `EtwRealtimeConnect`.
 A reader is told of a buffer only when its list was empty before. It takes the whole list at once, and one that is woken up for nothing
 takes that for the end of the session: with a signal for each buffer the event log stopped shortly after its start.
+`CloseTrace` disconnects the reader from another thread. The kernel sets the reader's second event then, which makes `ProcessTrace`
+return. Without it services such as the diagnostic policy service never stopped, and each shutdown waited for them.
 
 A session keeps the list of providers it does not want from a group, and whether it wants the events
 about program files of providers. Neither has an effect yet: there are no groups of providers, and

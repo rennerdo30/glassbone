@@ -209,6 +209,8 @@ struct gb_ps_object {
 	struct list_head     retired_tebs;  /* processes: struct gb_ps_teb, for new threads */
 	u64                  sequence;    /* threads: a later one has a higher number */
 	int                  linux_exit;  /* what Linux knows about the end, as for waitpid() */
+	atomic_t             end_steps;   /* threads: what is left until it is signaled, see gb_ps_thread_end_step() */
+	bool                 windows_left; /* threads: win32k may still have something of it */
 	bool                 torn_down;   /* processes: nothing is left but the object */
 	bool                 user_thread;
 	bool                 rundown_owner;
@@ -508,6 +510,7 @@ static struct gb_ps_object *gb_ps_alloc(bool process)
 		init_waitqueue_head(&obj->start_wait);
 		gb_pause_init(&obj->pause);
 		atomic_set(&obj->start_count, GB_START_UNARMED);
+		atomic_set(&obj->end_steps, 1);
 		gb_ke_thread_init(&obj->ke);
 	}
 	return obj;
@@ -602,10 +605,21 @@ static void gb_ps_mark_process_exited(struct gb_ps_object *proc)
 		WRITE_ONCE(*status, gb_ps_status_of_linux(proc->linux_exit));
 }
 
+/*
+ * A thread is signaled when its exit status is known and win32k has cleaned up after it, in whichever order that happens.
+ * In Windows the thread does the second itself on its way out. Whoever waits for it relies on that: its windows are gone
+ * then, and drivers that watch it have been told about its end. cdd.dll stopped the kernel when it was the other way round.
+ */
+static void gb_ps_thread_end_step(struct gb_ps_object *thread)
+{
+	if (!atomic_dec_and_test(&thread->end_steps))
+		return;
+	gb_ke_abandon_mutants((PETHREAD)thread->body);
+	gb_ke_signal_object((DISPATCHER_HEADER *)thread->body);
+}
+
 static void gb_ps_mark_thread_exited(struct gb_ps_object *thread, NTSTATUS status)
 {
-	DISPATCHER_HEADER *hdr = (DISPATCHER_HEADER *)thread->body;
-
 	if (atomic_xchg(&thread->start_count, GB_START_TERMINATED) != GB_START_TERMINATED)
 		wake_up_all(&thread->start_wait);
 	*(s32 *)gb_ps_at(thread, L.ethread_exit_status) = status;
@@ -613,7 +627,7 @@ static void gb_ps_mark_thread_exited(struct gb_ps_object *thread, NTSTATUS statu
 	*(u32 *)gb_ps_at(thread, L.ethread_cross_thread_flags) |= GB_ETHREAD_CROSS_TERMINATED;
 	gb_power_thread_wants(xchg(&thread->thread_attrs.execution_state, 0), 0);
 	gb_ke_thread_exited((PETHREAD)thread->body);
-	gb_ke_signal_object(hdr);
+	gb_ps_thread_end_step(thread);
 }
 
 static void gb_ps_maybe_reap(void)
@@ -2897,6 +2911,29 @@ static void gb_ps_clean_up_locked(struct gb_ps_object *obj, work_func_t how)
 	queue_work(gb_ps_wq ? gb_ps_wq : system_wq, &obj->teardown);
 }
 
+static void gb_ps_tell_ports_locked(struct gb_ps_object *thread)
+{
+	gb_ps_report_to_exception_port_locked(thread);
+	if (thread->term_ports)
+		gb_ps_clean_up_locked(thread, gb_ps_teardown_thread_ports);
+}
+
+void gb_ps_thread_windows_gone(PETHREAD thread)
+{
+	struct gb_ps_object *obj = container_of((u8 *)thread, struct gb_ps_object, body[0]);
+	unsigned long flags;
+	bool left;
+
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	left = obj->windows_left;
+	obj->windows_left = false;
+	if (left)
+		gb_ps_tell_ports_locked(obj);
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	if (left)
+		gb_ps_thread_end_step(obj);
+}
+
 static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **victims)
 {
 	WRITE_ONCE(obj->pid_hashed, false);
@@ -2910,9 +2947,8 @@ static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **
 		gb_ps_finish_thread_locked(obj);
 		gb_ps_list_remove(gb_ps_at(obj, L.ethread_thread_list_entry));
 		(*(u32 *)gb_ps_at(obj->process, L.eprocess_active_threads))--;
-		gb_ps_report_to_exception_port_locked(obj);
-		if (obj->term_ports)
-			gb_ps_clean_up_locked(obj, gb_ps_teardown_thread_ports);
+		if (!obj->windows_left)
+			gb_ps_tell_ports_locked(obj);
 	}
 	obj->reap_next = *victims;
 	*victims = obj;
@@ -3598,6 +3634,10 @@ static void gb_ps_exit_probe(void *data, struct task_struct *p)
 		thread->linux_exit = linux_exit;
 		thread->used.user_ns = p->utime;
 		thread->used.kernel_ns = p->stime;
+		if (!(*(u32 *)gb_ps_at(thread, L.ethread_cross_thread_flags) & GB_ETHREAD_CROSS_TERMINATED)) {
+			thread->windows_left = true; /* until gb_w32_thread_exit() or its worker says otherwise */
+			atomic_inc(&thread->end_steps);
+		}
 		gb_ps_unhash_locked(thread, &victims);
 	}
 	if (group_dead) {

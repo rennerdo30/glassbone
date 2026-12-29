@@ -1567,6 +1567,7 @@ static NTSTATUS gb_etw_realtime_disconnect(u64 in, u32 in_len, u32 *ret)
 	PVOID obj = NULL;
 	struct gb_etw_rt_conn *c;
 	unsigned long irq_flags;
+	bool first;
 	NTSTATUS st;
 
 	*ret = 0;
@@ -1581,10 +1582,14 @@ static NTSTATUS gb_etw_realtime_disconnect(u64 in, u32 in_len, u32 *ret)
 		return st;
 	c = obj;
 	spin_lock_irqsave(&gb_etw_rt_lock, irq_flags);
+	first = !c->disconnected;
 	c->disconnected = true;
 	if (!list_empty(&c->node))
 		list_del_init(&c->node);
 	spin_unlock_irqrestore(&gb_etw_rt_lock, irq_flags);
+	/* CloseTrace comes here while another thread of the program sits in ProcessTrace: this makes it return. */
+	if (first && c->disc_ev)
+		(void)gb_ke_set_event((PKEVENT)c->disc_ev);
 	gb_ob_dereference(obj);
 	gb_ob_close_handle((HANDLE)(uintptr_t)ch);
 	return STATUS_SUCCESS;

@@ -197,7 +197,9 @@ void     gb_ke_alert_by_id(PETHREAD thread);
 NTSTATUS gb_ke_wait_alert_by_id(const s64 *timeout);
 void gb_ke_set_iocp_wait_task(PETHREAD thread, struct task_struct *task);
 
-/* `thread` ended: the mutants it owns are abandoned (KiRundownThread). */
+/* The task of @thread is gone: it takes no more APCs. */
 void gb_ke_thread_exited(PETHREAD thread);
+/* Nothing is done in the name of @thread any more: the mutants it still owns are abandoned (KiRundownThread). */
+void gb_ke_abandon_mutants(PETHREAD thread);
 
 #endif /* _GLASSBONE_NT_KE_H */
