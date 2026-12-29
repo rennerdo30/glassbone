@@ -101,7 +101,6 @@ pub(crate) fn adopt() -> Result<Option<u32>, i32> {
         ..Default::default()
     };
     handle_op(&mut op)?;
-    set_own_protection(&op);
     // On success the kernel has authenticated the descriptor and parent.
     drop(unsafe { File::from_raw_fd(fd) });
     Ok(Some(op.kind))
@@ -164,7 +163,6 @@ pub(super) fn become_system() -> Result<(), i32> {
             ..Default::default()
         };
         handle_op(&mut op)?;
-        set_own_protection(&op);
         return Ok(());
     }
     if initial {
@@ -468,24 +466,6 @@ fn protection(exe: &Path, windows: &Path, flags: u32, asked: Option<u8>) -> Resu
         return Err(STATUS_INVALID_IMAGE_HASH);
     }
     Ok(level)
-}
-
-/// This process' own PS_PROTECTION, as the kernel told it at its start
-static OWN_PROTECTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-pub(super) fn set_own_protection(op: &GbHandleOp) {
-    OWN_PROTECTION.store(op.access as u8, Ordering::Release);
-}
-
-/// The bits PEB->BitField has for it: IsProtectedProcess and IsProtectedProcessLight
-pub(crate) fn peb_protection_bits() -> u8 {
-    const IS_PROTECTED: u8 = 0x02;
-    const IS_PROTECTED_LIGHT: u8 = 0x40;
-    match OWN_PROTECTION.load(Ordering::Acquire) & PROTECTION_TYPE {
-        0 => 0,
-        PROTECTED_FULL => IS_PROTECTED,
-        _ => IS_PROTECTED | IS_PROTECTED_LIGHT,
-    }
 }
 
 /// PS_STD_HANDLE_INFO: how to treat the standard handles (2 bits), which of them are pseudo handles (3 bits), then

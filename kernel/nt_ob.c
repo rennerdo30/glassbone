@@ -914,7 +914,8 @@ static NTSTATUS gb_ob_link_name(struct gb_ob_object *o, struct gb_ob_object *dir
 	/* Creating a section or symbolic link in a different session's namespace
 	 * needs SeCreateGlobalPrivilege. Opening an existing name does not. A directory
 	 * belongs to the session of who made it: programs of Cygwin make one among the
-	 * global names, and their sections in it.
+	 * global names, and their sections in it. Among the names of a session it belongs to
+	 * that one: a service makes the folder of an app, and the app makes a section in it.
 	 * Resolve the token before entering the namespace spinlock.
 	 */
 	if (!(o->attributes & GB_OBJ_KERNEL_HANDLE) &&
@@ -952,6 +953,15 @@ static NTSTATUS gb_ob_link_name(struct gb_ob_object *o, struct gb_ob_object *dir
 			}
 			break;
 		}
+	}
+	if (gb_ob_rec(o)->body == gb_ob_directory_type) {
+		const struct gb_ob_object *above = dir;
+		u32 of_parent = U32_MAX;
+
+		for (; above && of_parent == U32_MAX; above = above->parent)
+			of_parent = ((const struct gb_ob_dir *)above->body)->session_id;
+		if (of_parent && of_parent != U32_MAX && ((struct gb_ob_dir *)o->body)->session_id != U32_MAX)
+			((struct gb_ob_dir *)o->body)->session_id = of_parent;
 	}
 	o->name_info.Directory = dir->body;
 	o->parent = dir;

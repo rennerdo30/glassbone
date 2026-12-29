@@ -56,9 +56,11 @@ static uint64_t snapshot_event, unselected_event;
 static void check_snapshot(void);
 
 
+static uint8_t peb[4096] __attribute__((aligned(4096)));
+
 static void register_image(void)
 {
-	static uint8_t peb[4096], image[4096];
+	static uint8_t image[4096];
 	struct gb_register_process reg = {
 		.peb_addr = PTR(peb), .image_base = PTR(image), .image_size = sizeof(image),
 		.image_path = "C:\\GbTest\\ps_child.exe", .command_line = "ps_child.exe",
@@ -403,6 +405,48 @@ static void test_kinship(void)
 			operation(GB_HANDLE_OP_PREPARE_CHILD, token, 0, PRIVILEGE_MISSING);
 		close_token(token);
 	}
+}
+
+/* The kernel writes into the PEB what kind of program it is, also when that changes later. */
+#define PEB_KIND          3
+#define PEB_APP_CONTAINER 0x20U
+#define PEB_CROSS_FLAGS   0x50
+#define PEB_IN_JOB        1U
+
+static void test_kind(int in_container)
+{
+	static const uint8_t package[] = { 1, 4, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 1, 1, 0, 0, 2, 1, 0, 0, 3, 1, 0, 0 };
+	uint64_t token = open_primary(0xf01ff), app = 0;
+	int ticket, status;
+	pid_t pid;
+
+	if (in_container)
+		CHECK(CALL("NtCreateLowBoxToken", PTR(&app), token, 0xf01ff, 0, PTR(package), 0, 0, 0, 0) == 0);
+	ticket = prepare(in_container ? app : token, 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (!pid) {
+		uint64_t job = 0;
+
+		alarm(10);
+		close(fd);
+		fd = open(GLASSBONE_DEVICE_PATH, O_RDWR | O_CLOEXEC);
+		CHECK(fd >= 0);
+		operation(GB_HANDLE_OP_ADOPT_CHILD, ticket, 0, 0);
+		peb[PEB_KIND] = 4; /* the loader's own bit stays */
+		register_image();
+		CHECK(peb[PEB_KIND] == (in_container ? 4U | PEB_APP_CONTAINER : 4U));
+		CHECK(!(peb[PEB_CROSS_FLAGS] & PEB_IN_JOB));
+		CHECK(CALL("NtCreateJobObject", PTR(&job), 0x1f003f, 0) == 0);
+		CHECK(CALL("NtAssignProcessToJobObject", job, (uint64_t)-1) == 0);
+		CHECK(peb[PEB_CROSS_FLAGS] & PEB_IN_JOB);
+		_exit(0);
+	}
+	close(ticket);
+	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	if (app)
+		close_token(app);
+	close_token(token);
 }
 
 static int32_t open_by_id(const char *name, pid_t pid, pid_t tid, uint32_t access, uint64_t *handle)
@@ -757,6 +801,8 @@ int main(void)
 	test_protection();
 	test_other_parent();
 	test_kinship();
+	test_kind(0);
+	test_kind(1);
 	test_child_and_impersonation_tokens();
 	close(fd);
 	puts("ps_child: PASS (inherited slot reuse, token checks, single use, concurrent sessions 0/1, descendant, protection, another parent)");

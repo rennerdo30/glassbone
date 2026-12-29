@@ -1,0 +1,213 @@
+a token of an app: 00000000
+all apps among the groups of an app: 00000000, 0
+privileges of an app: 00000000, 2
+  23
+  33
+forbidden to the app: 1 2 3 f0007 no
+forbidden to the user: 1 no no f0005 no
+no label, the user alone: no no no no no
+no label, the app alone: no no no 60000 no
+no label, user and app: 1 2 3 f0007 no
+no label, user and a capability: 1 2 3 f0007 no
+no label, user and a named capability: 1 2 3 f0007 no
+no label, user and a capability it does not have: no no no no no
+no label, user and all apps: 1 2 3 f0007 no
+no label, all apps alone: no no no 60000 no
+no label, user and another app: no no no no no
+no label, the user reads, the app all: 1 no no 60001 no
+no label, the user all, the app reads: 1 no no 20001 no
+no label, no list: no no no no no
+low, the user alone: no no no no no
+low, the app alone: no no no 60000 no
+low, user and app: 1 2 3 f0007 no
+low, user and a capability: 1 2 3 f0007 no
+low, user and a named capability: 1 2 3 f0007 no
+low, user and a capability it does not have: no no no no no
+low, user and all apps: 1 2 3 f0007 no
+low, all apps alone: no no no 60000 no
+low, user and another app: no no no no no
+low, the user reads, the app all: 1 no no 60001 no
+low, the user all, the app reads: 1 no no 20001 no
+low, no list: no no no no no
+medium, the user alone: no no no no no
+medium, the app alone: no no no 60000 no
+medium, user and app: 1 2 3 f0007 no
+medium, user and a capability: 1 2 3 f0007 no
+medium, user and a named capability: 1 2 3 f0007 no
+medium, user and a capability it does not have: no no no no no
+medium, user and all apps: 1 2 3 f0007 no
+medium, all apps alone: no no no 60000 no
+medium, user and another app: no no no no no
+medium, the user reads, the app all: 1 no no 60001 no
+medium, the user all, the app reads: 1 no no 20001 no
+medium, no list: no no no no no
+medium, not to be read, the user alone: no no no no no
+medium, not to be read, the app alone: no no no 60000 no
+medium, not to be read, user and app: 1 2 3 f0007 no
+medium, not to be read, user and a capability: 1 2 3 f0007 no
+medium, not to be read, user and a named capability: 1 2 3 f0007 no
+medium, not to be read, user and a capability it does not have: no no no no no
+medium, not to be read, user and all apps: 1 2 3 f0007 no
+medium, not to be read, all apps alone: no no no 60000 no
+medium, not to be read, user and another app: no no no no no
+medium, not to be read, the user reads, the app all: 1 no no 60001 no
+medium, not to be read, the user all, the app reads: 1 no no 20001 no
+medium, not to be read, no list: no no no no no
+medium, only not to be read, the user alone: no no no no no
+medium, only not to be read, the app alone: no no no 60000 no
+medium, only not to be read, user and app: 1 2 3 f0007 no
+medium, only not to be read, user and a capability: 1 2 3 f0007 no
+medium, only not to be read, user and a named capability: 1 2 3 f0007 no
+medium, only not to be read, user and a capability it does not have: no no no no no
+medium, only not to be read, user and all apps: 1 2 3 f0007 no
+medium, only not to be read, all apps alone: no no no 60000 no
+medium, only not to be read, user and another app: no no no no no
+medium, only not to be read, the user reads, the app all: 1 no no 60001 no
+medium, only not to be read, the user all, the app reads: 1 no no 20001 no
+medium, only not to be read, no list: no no no no no
+medium, not to be executed, the user alone: no no no no no
+medium, not to be executed, the app alone: no no no 60000 no
+medium, not to be executed, user and app: 1 2 3 f0007 no
+medium, not to be executed, user and a capability: 1 2 3 f0007 no
+medium, not to be executed, user and a named capability: 1 2 3 f0007 no
+medium, not to be executed, user and a capability it does not have: no no no no no
+medium, not to be executed, user and all apps: 1 2 3 f0007 no
+medium, not to be executed, all apps alone: no no no 60000 no
+medium, not to be executed, user and another app: no no no no no
+medium, not to be executed, the user reads, the app all: 1 no no 60001 no
+medium, not to be executed, the user all, the app reads: 1 no no 20001 no
+medium, not to be executed, no list: no no no no no
+medium, nothing of that, the user alone: no no no no no
+medium, nothing of that, the app alone: no no no 60000 no
+medium, nothing of that, user and app: 1 2 3 f0007 no
+medium, nothing of that, user and a capability: 1 2 3 f0007 no
+medium, nothing of that, user and a named capability: 1 2 3 f0007 no
+medium, nothing of that, user and a capability it does not have: no no no no no
+medium, nothing of that, user and all apps: 1 2 3 f0007 no
+medium, nothing of that, all apps alone: no no no 60000 no
+medium, nothing of that, user and another app: no no no no no
+medium, nothing of that, the user reads, the app all: 1 no no 60001 no
+medium, nothing of that, the user all, the app reads: 1 no no 20001 no
+medium, nothing of that, no list: no no no no no
+medium, nothing said, the user alone: no no no no no
+medium, nothing said, the app alone: no no no 60000 no
+medium, nothing said, user and app: 1 2 3 f0007 no
+medium, nothing said, user and a capability: 1 2 3 f0007 no
+medium, nothing said, user and a named capability: 1 2 3 f0007 no
+medium, nothing said, user and a capability it does not have: no no no no no
+medium, nothing said, user and all apps: 1 2 3 f0007 no
+medium, nothing said, all apps alone: no no no 60000 no
+medium, nothing said, user and another app: no no no no no
+medium, nothing said, the user reads, the app all: 1 no no 60001 no
+medium, nothing said, the user all, the app reads: 1 no no 20001 no
+medium, nothing said, no list: no no no no no
+high, the user alone: no no no no no
+high, the app alone: no no no 20000 no
+high, user and app: 1 no no 20005 no
+high, user and a capability: 1 no no 20005 no
+high, user and a named capability: 1 no no 20005 no
+high, user and a capability it does not have: no no no no no
+high, user and all apps: 1 no no 20005 no
+high, all apps alone: no no no 20000 no
+high, user and another app: no no no no no
+high, the user reads, the app all: 1 no no 20001 no
+high, the user all, the app reads: 1 no no 20001 no
+high, no list: no no no no no
+a token with medium integrity: 00000000
+no label, everybody all: 1 2 3 f000f no
+no label, everybody reads: 1 no no 60001 no
+no label, no list: 1 2 3 f0007 no
+low, everybody all: 1 2 3 f000f no
+low, everybody reads: 1 no no 60001 no
+low, no list: 1 2 3 f0007 no
+medium, everybody all: 1 2 3 f000f no
+medium, everybody reads: 1 no no 60001 no
+medium, no list: 1 2 3 f0007 no
+medium, not to be read, everybody all: 1 2 3 f000f no
+medium, not to be read, everybody reads: 1 no no 60001 no
+medium, not to be read, no list: 1 2 3 f0007 no
+medium, only not to be read, everybody all: 1 2 3 f000f no
+medium, only not to be read, everybody reads: 1 no no 60001 no
+medium, only not to be read, no list: 1 2 3 f0007 no
+medium, not to be executed, everybody all: 1 2 3 f000f no
+medium, not to be executed, everybody reads: 1 no no 60001 no
+medium, not to be executed, no list: 1 2 3 f0007 no
+medium, nothing of that, everybody all: 1 2 3 f000f no
+medium, nothing of that, everybody reads: 1 no no 60001 no
+medium, nothing of that, no list: 1 2 3 f0007 no
+medium, nothing said, everybody all: 1 2 3 f000f no
+medium, nothing said, everybody reads: 1 no no 60001 no
+medium, nothing said, no list: 1 2 3 f0007 no
+high, everybody all: 1 no no 20005 no
+high, everybody reads: 1 no no 20001 no
+high, no list: 1 no no 20005 no
+a token with low integrity: 00000000
+no label, everybody all: 1 no no 20005 no
+no label, everybody reads: 1 no no 20001 no
+no label, no list: 1 no no 20005 no
+low, everybody all: 1 2 3 f000f no
+low, everybody reads: 1 no no 60001 no
+low, no list: 1 2 3 f0007 no
+medium, everybody all: 1 no no 20005 no
+medium, everybody reads: 1 no no 20001 no
+medium, no list: 1 no no 20005 no
+medium, not to be read, everybody all: no no no 4 no
+medium, not to be read, everybody reads: no no no no no
+medium, not to be read, no list: no no no 4 no
+medium, only not to be read, everybody all: no no no 4 no
+medium, only not to be read, everybody reads: no no no no no
+medium, only not to be read, no list: no no no 4 no
+medium, not to be executed, everybody all: 1 no no 20001 no
+medium, not to be executed, everybody reads: 1 no no 20001 no
+medium, not to be executed, no list: 1 no no 20001 no
+medium, nothing of that, everybody all: no no no no no
+medium, nothing of that, everybody reads: no no no no no
+medium, nothing of that, no list: no no no no no
+medium, nothing said, everybody all: 1 no no 20005 no
+medium, nothing said, everybody reads: 1 no no 20001 no
+medium, nothing said, no list: 1 no no 20005 no
+high, everybody all: 1 no no 20005 no
+high, everybody reads: 1 no no 20001 no
+high, no list: 1 no no 20005 no
+a token that is not trusted: 00000000
+no label, everybody all: 1 no no 20005 no
+no label, everybody reads: 1 no no 20001 no
+no label, no list: 1 no no 20005 no
+low, everybody all: 1 no no 20005 no
+low, everybody reads: 1 no no 20001 no
+low, no list: 1 no no 20005 no
+medium, everybody all: 1 no no 20005 no
+medium, everybody reads: 1 no no 20001 no
+medium, no list: 1 no no 20005 no
+medium, not to be read, everybody all: no no no 4 no
+medium, not to be read, everybody reads: no no no no no
+medium, not to be read, no list: no no no 4 no
+medium, only not to be read, everybody all: no no no 4 no
+medium, only not to be read, everybody reads: no no no no no
+medium, only not to be read, no list: no no no 4 no
+medium, not to be executed, everybody all: 1 no no 20001 no
+medium, not to be executed, everybody reads: 1 no no 20001 no
+medium, not to be executed, no list: 1 no no 20001 no
+medium, nothing of that, everybody all: no no no no no
+medium, nothing of that, everybody reads: no no no no no
+medium, nothing of that, no list: no no no no no
+medium, nothing said, everybody all: 1 no no 20005 no
+medium, nothing said, everybody reads: 1 no no 20001 no
+medium, nothing said, no list: 1 no no 20005 no
+high, everybody all: 1 no no 20005 no
+high, everybody reads: 1 no no 20001 no
+high, no list: 1 no no 20005 no
+a restricted token: 00000000
+restricted, everybody all: no no no no no
+restricted, everybody reads: no no no no no
+restricted, the restricting one alone: no no no no no
+restricted, both: 1 2 3 f0007 no
+restricted, both, the restricting one reads: 1 no no 20001 no
+restricted, no list: 1 2 3 f0007 no
+a token restricted for writing: 00000000
+restricted for writing, everybody all: 1 no no 2000d no
+restricted for writing, everybody reads: 1 no no 20001 no
+restricted for writing, the restricting one alone: no no no no no
+restricted for writing, both: 1 2 3 f0007 no
+restricted for writing, both, the restricting one reads: 1 no no 20005 no
+restricted for writing, no list: 1 2 3 f0007 no

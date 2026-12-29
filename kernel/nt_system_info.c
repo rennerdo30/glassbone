@@ -54,6 +54,7 @@
 #include "nt_pagefile.h"
 #include "nt_ps.h"
 #include "nt_se.h"
+#include "nt_etw.h"
 #include "nt_topology.h"
 
 #ifndef STATUS_PRIVILEGE_NOT_HELD
@@ -1660,6 +1661,8 @@ NTSTATUS gb_svc_NtQuerySystemInformation(const u64 *a)
 	if (info_class == GB_SYSINFO_PAGEFILE || info_class == GB_SYSINFO_PAGEFILE_EX)
 		return gb_pagefile_query(a[1], len, a[3], info_class == GB_SYSINFO_PAGEFILE_EX);
 	switch (info_class) {
+	case 0x1f: /* SystemPerformanceTraceInformation */
+		return gb_etw_query_information(a);
 	case 5: /* SystemProcessInformation */
 		return gb_ps_query_system_process_info(a, false);
 	case 0x39: /* SystemExtendedProcessInformation */

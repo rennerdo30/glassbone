@@ -145,10 +145,15 @@ static ULONGLONG NTAPI ps_PsGetProcessSequenceNumber(PEPROCESS process)
 	return F(process, L.eprocess_sequence_number, u64);
 }
 
-static ULONGLONG NTAPI ps_PsGetProcessStartKey(PEPROCESS process)
+u64 gb_ps_start_key(PEPROCESS process)
 {
 	return ((u64)gb_kuser_read_u32(GB_KUSD_BOOT_ID) << GB_PS_START_KEY_BOOT_SHIFT) |
 	       F(process, L.eprocess_sequence_number, u64);
+}
+
+static ULONGLONG NTAPI ps_PsGetProcessStartKey(PEPROCESS process)
+{
+	return gb_ps_start_key(process);
 }
 
 static USHORT NTAPI ps_PsGetProcessMachine(PEPROCESS process)

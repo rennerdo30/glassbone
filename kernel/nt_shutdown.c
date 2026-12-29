@@ -17,6 +17,7 @@
 #include "driver_host.h"
 #include "nt_caller.h"
 #include "nt_cm.h"
+#include "nt_etw.h"
 #include "nt_ke.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
@@ -138,6 +139,7 @@ NTSTATUS gb_shutdown_system(u32 action)
 	if (event)
 		gb_ke_set_event(event);
 	gb_host_tell_shutdown();
+	gb_etw_windows_ends();
 	gb_cm_flush_all();
 	WRITE_ONCE(gb_windows, gb_after[action]);
 	gb_end_programs();

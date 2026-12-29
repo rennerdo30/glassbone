@@ -71,8 +71,9 @@ afterwards. win32k's table of activation objects depends on it.
 All of them are done. Each one moved one area into the kernel.
 
 1. **K1: object manager.** Object headers, types, reference counts, handle tables per
-   process, the namespace (directories, symbolic links, `\??`, `\Sessions\<n>`; a directory belongs to the session of who
-   made it, and only who has `SeCreateGlobalPrivilege` makes sections and links in those of another session),
+   process, the namespace (directories, symbolic links, `\??`, `\Sessions\<n>`; a directory below the names of a session
+   belongs to that session, any other to the session of who made it, and only who has `SeCreateGlobalPrivilege` makes
+   sections and links in those of another session),
    `NtClose`/`NtDuplicateObject`/`NtQueryObject`, `Ob*` exports.
 2. **K2: dispatcher objects and waits.** Events, mutants, semaphores, timers, keyed events,
    `NtWaitFor*Object(s)`, `NtSignalAndWaitForSingleObject`, APC delivery.
@@ -343,7 +344,7 @@ the Windows Driver Kit describes them. Most drivers let the original `WMILIB.SYS
   `Winmgmt` needs that list, or it knows no class such as `WmiMonitorID`. Codes and layouts are measured on Windows 11.
 - A driver may register before it can answer. It is asked by a worker a little later, or when a program wants something first.
 - The kernel is such a driver itself (`nt_wmi_own.c`): it offers the SMBIOS table. The original `mssmbios.sys` reads it, writes
-  `HARDWARE\DESCRIPTION\System\BIOS` and the hardware ids of the computer, and describes the class for WMI.
+  the hardware ids of the computer and describes the class for WMI. Not done: `HARDWARE\DESCRIPTION\System\BIOS`.
 - `samples/machine_data` compares the questions with Windows 11, `samples/device_requests` has a driver with data.
 - Not done: telling programs that a driver with new classes has come.
 
@@ -652,7 +653,10 @@ Service, for example, ends at once when it is not protected.
   rights nobody below gets. They apply to opening processes and threads, to walking over them and
   to handles that are passed on. The process that started a protected one may still end it.
 - `gbexec` finds the level when it starts a program, the kernel keeps it and hands it to the
-  child. The PEB says it as well.
+  child. The kernel writes it into the PEB as well (`nt_peb.c`), with two more things that libraries look up there instead of asking for
+  the token: whether the program is part of a package and whether it is an app in a container. Another bit says that it is in a job, and
+  comes when that happens. COM leaves the identity of an app out of its answers when its PEB does not tell, and nobody can reach the
+  app then (`samples/ps_child`).
 - The creator gets the handles of a new process from `GB_HANDLE_OP_FINISH_CHILD`. Whoever asks for as many rights as
   possible gets what the protection leaves, and may always end the child (`0x103901` and `0x101c03` for `sppsvc.exe`
   under `services.exe`). Rights that are asked for by name and that the protection takes make the creation fail. Before
@@ -1091,6 +1095,17 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
 - What a program below the level "medium" creates gets a label with its level, or it could not write to its own pipe: files, pipes,
   and other objects that have a name, a given security or a type that needs one (folders, jobs). The pages of a browser run like
   this. Nobody below "low" may create a pipe. `samples/integrity_labels` compares this with Windows 11.
+- One function decides who gets which rights to an object (`gb_se_decide` in `nt_se.c`), for programs, drivers and the kernel's own
+  checks. `samples/access_rights` compares about 200 cases with Windows 11:
+  - An app in a container gets the rights that both its user and the app itself have: its package, one of its capabilities or "all
+    application packages" has to be on the list. Entries that deny something to the app do not count, and no list means no access.
+    Its level counts as medium, so only labels above that keep it out.
+  - A program below the level of an object never writes to it. Whether it may read and execute depends on the label.
+  - A token with a second list of SIDs (`NtFilterToken`) needs both lists to agree, or only for writing if it was made that way. The
+    owner's own rights count if the owner is on the second list.
+  - A server that works for an app sees the app's rights in the copy of its token.
+  - The token of an app keeps two privileges and has no group "all application packages". `CheckTokenMembershipEx` finds that out from
+    the kind of the token, and gives a wrong answer when the group is there.
 - Processes, threads, tokens and jobs always have an integrity label (`gb_se_usual_label`,
   `samples/se_services`). Browsers look for it and do not expect that there is none.
 - A File object has an event that ends of requests set, so programs can wait for the handle itself.
@@ -1229,14 +1244,28 @@ kernel before it frees memory of its own process. The hold ends with the process
 `NtTraceControl` is the kernel's (`nt_etw.c`): provider registration creates
 `EtwRegistration` objects (EventRegister), providers set their traits once per
 registration (TraceLogging providers do right after registering; the Local Session Manager
-stops when that fails), each process registers its notification event once (accepting real
-K2 kernel `Event` handles), activity ids are created, LSA's security provider is accepted,
-and trace sessions (`EtwStartLoggerCode`, `EtwStopLoggerCode`, `EtwQueryLoggerCode`,
-`EtwUpdateLoggerCode`, `EtwFlushLoggerCode`) manage up to 63 live sessions with
-`WMI_LOGGER_INFORMATION` (`0xb0` bytes + inline `LoggerName`/`LogFileName` fixups) and
-`STATUS_WMI_INSTANCE_NOT_FOUND` / `STATUS_OBJECT_NAME_COLLISION` semantics. This unblocks
-`SystemEventsBroker` (`UBPM` session), `SleepStudyTraceSession`, and `SCM` so
-`SystemEventsBroker` reaches `RUNNING`.
+stops when that fails), each process registers its notification event once, activity ids are created, LSA's security provider is
+accepted, and up to 63 sessions can be started, stopped, asked, changed and flushed. Windows' own tools work with them: `logman`
+starts and stops sessions, `tracerpt` shows them live and reads their files. Windows 11 reads the files, too.
+
+What a session collects goes through its buffers (`nt_etw_collect.c`). A buffer is handed out when it is full, when the session is
+flushed or ended, and after the flush time, one second for a session with readers. Then it goes
+
+- to the readers (`nt_etw_reader.c`). As long as there are none the session keeps the last ones.
+- into the log file (`nt_etw_log.c`, `samples/etw_log`): one that grows up to a limit, a circular one, one that goes on behind what is
+  there, or a new file each time one is full. The first buffer is a header. The number of buffers and the end of the session are
+  written into it when the file is closed, also when Windows shuts down.
+- nowhere, if the session only collects. It keeps the newest ones and writes them into a file when it is told to.
+
+An event is written the way the reader's libraries expect it (`nt_etw_event.c`): behind its header come what a TraceLogging provider
+says about its fields, the activity it belongs to, and what the session asked for in addition, such as the user and the Windows session.
+Events of the older kinds (`TraceEvent`, WPP) have headers of their own.
+
+Each session and provider has a security descriptor (`Control\WMI\Security`, or the default one there). It says who may start,
+stop, ask and read a session.
+
+Not done: numbered files and the most files of a boot session, call stacks, the key of an app's process, and the check whether a program
+may enable a certain provider.
 
 At boot the kernel starts the sessions below `Control\WMI\Autologger` and enables the providers
 they list, several hundred for the event log alone. A provider learns from the answer to its registration, and

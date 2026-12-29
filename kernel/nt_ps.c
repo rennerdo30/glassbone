@@ -42,6 +42,7 @@
 
 #include "../include/glassbone_uapi.h"
 #include "nt_net_exports.h"
+#include "nt_peb.h"
 #include "nt_ps.h"
 #include "nt_etw_notify.h"
 #include "nt_pause.h"
@@ -4087,6 +4088,7 @@ NTSTATUS gb_ps_job_assign(struct gb_ps_job *job, PEPROCESS process)
 	iocp = gb_ps_job_port_for(job, GB_JOB_MSG_NEW_PROCESS);
 	key = job->iocp_key;
 	mutex_unlock(&gb_ps_job_lock);
+	gb_peb_in_job(process);
 
 	if (iocp) {
 		pid_val = (u64)(uintptr_t)gb_ps_process_id(process);
@@ -4137,6 +4139,13 @@ NTSTATUS gb_ps_job_check_breakaway(PEPROCESS parent)
 }
 
 /* A new process joins the jobs of its parent before it runs any code. */
+bool gb_ps_has_job(PEPROCESS process)
+{
+	const struct gb_ps_object *obj = gb_ps_job_process(process);
+
+	return obj && READ_ONCE(obj->has_job);
+}
+
 NTSTATUS gb_ps_job_inherit(PEPROCESS parent, PEPROCESS child, bool breakaway)
 {
 	struct gb_ps_object *obj = gb_ps_job_process(parent);

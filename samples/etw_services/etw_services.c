@@ -203,24 +203,62 @@ static int has_signal(uint64_t event)
 	return service("NtWaitForSingleObject", event, 0, (uint64_t)(uintptr_t)&now, 0, 0, 0) == 0;
 }
 
+/* What ntdll hands to NtTraceEvent for EventWrite: EVENT_HEADER, then where the data is */
+#define EVENT_OF_A_PROVIDER 0x00000300U
+#define ETW_FLUSH           5
+struct event_request {
+	uint8_t header[0x50];
+	uint32_t unknown, pieces;
+	uint64_t list, rest[3];
+};
+struct piece {
+	uint64_t at;
+	uint32_t bytes, type;
+};
+
+static int32_t send_event(uint64_t provider, uint32_t number)
+{
+	uint32_t data[4] = { number, number, number, number };
+	struct piece one = { (uint64_t)(uintptr_t)data, sizeof(data), 0 };
+	struct event_request ask;
+
+	memset(&ask, 0, sizeof(ask));
+	ask.pieces = 1;
+	ask.list = (uint64_t)(uintptr_t)&one;
+	return service("NtTraceEvent", provider, EVENT_OF_A_PROVIDER, sizeof(ask), (uint64_t)(uintptr_t)&ask, 0, 0);
+}
+
+/* The session hands out what it has. Otherwise it waits until a buffer is full or a second is over. */
+static int32_t flush_session(uint32_t id)
+{
+	uint8_t wli[WLI_SIZE + 64] = { 0 };
+	uint32_t ret = 0;
+
+	*(uint32_t *)wli = sizeof(wli);
+	*(uint64_t *)(wli + 0x08) = id;
+	return trace_control(ETW_FLUSH, wli, sizeof(wli), wli, sizeof(wli), &ret);
+}
+
 /*
  * A reader hears of the first buffer in its list, not of those that come while it has not looked. It takes the whole list at once, and one
  * that is woken up for nothing takes that for the end of the session.
  */
-static void check_reader_signal(uint64_t provider, uint64_t event, uint64_t *list, uint64_t *pages)
+static void check_reader_signal(uint32_t session, uint64_t provider, uint64_t event, uint64_t *list, uint64_t *pages)
 {
-	uint8_t ev[96] = { 0 };
 	int i;
 
-	*(uint16_t *)ev = sizeof(ev);
 	for (i = 0; i < 2; i++) {
 		__atomic_store_n(&list[0], 0, __ATOMIC_SEQ_CST);
 		__atomic_store_n(pages, 0, __ATOMIC_SEQ_CST);
 		has_signal(event);
-		service("NtTraceEvent", provider, 0x00000100U, sizeof(ev), (uint64_t)(uintptr_t)ev, 0, 0);
+		send_event(provider, 1);
+		check(!list[0] && !has_signal(event), "an event waits in the session");
+		flush_session(session);
 		check(list[0] && has_signal(event) && !has_signal(event), "a reader hears of the first buffer");
-		service("NtTraceEvent", provider, 0x00000100U, sizeof(ev), (uint64_t)(uintptr_t)ev, 0, 0);
-		service("NtTraceEvent", provider, 0x00000100U, sizeof(ev), (uint64_t)(uintptr_t)ev, 0, 0);
+		send_event(provider, 2);
+		flush_session(session);
+		send_event(provider, 3);
+		flush_session(session);
 		check(!has_signal(event), "it hears nothing of others before it has taken the list");
 	}
 }
@@ -338,24 +376,23 @@ static void check_boot_sessions(void)
 #define READER_PAGE 0x1000U
 #define READER_PAGES 8U
 #define READER_EVENTS 60U
-static void check_reader_pages(uint64_t reg_h, uint8_t *reserve, uint64_t *map)
+static void check_reader_pages(uint32_t session, uint64_t reg_h, uint8_t *reserve, uint64_t *map)
 {
-	const struct timespec pause = { 0, 50 * 1000 * 1000 };
+	const struct timespec pause = { 0, 5 * 1000 * 1000 };
 	const uint64_t all = (1ULL << READER_PAGES) - 1U;
-	uint8_t ev[96];
 	uint32_t used, pages, i;
 	uint64_t held;
 
-	memset(ev, 0, sizeof(ev));
-	*(uint16_t *)ev = sizeof(ev);
 	__atomic_store_n(map, all, __ATOMIC_SEQ_CST);
 	for (i = 0; i < READER_EVENTS; i++)
-		(void)service("NtTraceEvent", reg_h, 0x00000100U, sizeof(ev),
-			      (uint64_t)(uintptr_t)ev, 0, 0);
+		(void)send_event(reg_h, i);
+	(void)flush_session(session);
 	check(__atomic_load_n(map, __ATOMIC_SEQ_CST) == all,
 	      "without a free page nothing is delivered");
 	memset(reserve, 0, READER_PAGES * READER_PAGE);
 	__atomic_store_n(map, 0, __ATOMIC_SEQ_CST);
+	for (i = 0; i < 200 && !__atomic_load_n(map, __ATOMIC_SEQ_CST); i++)
+		nanosleep(&pause, NULL);
 	nanosleep(&pause, NULL);
 
 	used = *(uint32_t *)(reserve + 0x30);
@@ -366,8 +403,8 @@ static void check_reader_pages(uint64_t reg_h, uint8_t *reserve, uint64_t *map)
 	if (pages <= 1U || pages >= READER_PAGES)
 		return;
 
-	(void)service("NtTraceEvent", reg_h, 0x00000100U, sizeof(ev),
-		      (uint64_t)(uintptr_t)ev, 0, 0);
+	(void)send_event(reg_h, 1);
+	(void)flush_session(session);
 	check(__atomic_load_n(map, __ATOMIC_SEQ_CST) == (held | 1ULL << pages) &&
 	      *(uint32_t *)(reserve + pages * READER_PAGE + 0x30) > 0x48U &&
 	      *(uint32_t *)(reserve + 0x30) == used,
@@ -376,9 +413,10 @@ static void check_reader_pages(uint64_t reg_h, uint8_t *reserve, uint64_t *map)
 	/* The first buffer comes back; the second is still being read. */
 	__atomic_and_fetch(map, ~held, __ATOMIC_SEQ_CST);
 	memset(reserve + pages * READER_PAGE + 0x38, 0x5a, 16);
-	for (i = 0; i < pages; i++)
-		(void)service("NtTraceEvent", reg_h, 0x00000100U, sizeof(ev),
-			      (uint64_t)(uintptr_t)ev, 0, 0);
+	for (i = 0; i < pages; i++) {
+		(void)send_event(reg_h, i);
+		(void)flush_session(session);
+	}
 	check(__atomic_load_n(map, __ATOMIC_SEQ_CST) == (held | 1ULL << pages) &&
 	      reserve[pages * READER_PAGE + 0x38] == 0x5a,
 	      "buffers fill the free pages and leave one being read alone");
@@ -949,18 +987,9 @@ int main(void)
 			      "Enable provider GUID on real-time logger");
 
 			if (st == STATUS_SUCCESS && reg_h != 0 && rt_ctx.conn_handle != 0) {
-				uint8_t ev1[96], ev2[96];
-
-				memset(ev1, 0, sizeof(ev1));
-				memset(ev2, 0, sizeof(ev2));
-				*(uint16_t *)(ev1 + 0x00) = sizeof(ev1);
-				*(uint32_t *)(ev1 + 0x50) = 0x11223344U;
-				*(uint16_t *)(ev2 + 0x00) = sizeof(ev2);
-				*(uint32_t *)(ev2 + 0x50) = 0x55667788U;
-				(void)service("NtTraceEvent", reg_h, 0x00000100U,
-					      sizeof(ev1), (uint64_t)(uintptr_t)ev1, 0, 0);
-				(void)service("NtTraceEvent", reg_h, 0x00000100U,
-					      sizeof(ev2), (uint64_t)(uintptr_t)ev2, 0, 0);
+				check(send_event(reg_h, 0x11223344U) == STATUS_SUCCESS && send_event(reg_h, 0x55667788U) == STATUS_SUCCESS,
+				      "two events of the provider");
+				check(flush_session(lid) == STATUS_SUCCESS, "FlushLogger(5)");
 
 				uint16_t proc_idx = *(uint16_t *)(rt_reserve + 0x28);
 				uint32_t saved_off = *(uint32_t *)(rt_reserve + 0x04);
@@ -978,8 +1007,8 @@ int main(void)
 				      "Realtime multi-event delivery uses ProcessorIndex=0 and delivers both payloads");
 				check(*(uint64_t *)(rt_reserve + 0x48 + 0x10) > 0x01d0000000000000ULL,
 				      "an event has the time of the clock that its session asked for");
-				check_reader_pages(reg_h, rt_reserve, &rt_bitmap);
-				check_reader_signal(reg_h, data_ev, rt_slist, &rt_bitmap);
+				check_reader_pages(lid, reg_h, rt_reserve, &rt_bitmap);
+				check_reader_signal(lid, reg_h, data_ev, rt_slist, &rt_bitmap);
 			}
 			if (rt_ctx.conn_handle) {
 				uint64_t ch = rt_ctx.conn_handle;

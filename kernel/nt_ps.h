@@ -388,6 +388,8 @@ bool gb_ps_mark_wnf_active(PEPROCESS process);
 
 /* The Windows session a process belongs to */
 u32  gb_ps_process_session_id(PEPROCESS process);
+/* Tells a process from all others, also from those before the last start */
+u64  gb_ps_start_key(PEPROCESS process);
 void gb_ps_set_process_session_id(PEPROCESS process, u32 session_id);
 struct gb_child_session *gb_ps_get_child_session(PEPROCESS process);
 /* The process that a new one is to belong to: @parent, or the caller for NULL. Referenced. */
@@ -402,6 +404,7 @@ void gb_ps_process_set_w32_callout_done(PEPROCESS process, bool done);
 
 /* Per-process primary token and per-thread impersonation token (referenced Token objects). */
 PVOID gb_ps_get_primary_token(PEPROCESS process);
+bool  gb_ps_has_job(PEPROCESS process);
 PVOID gb_ps_get_primary_token_session(PEPROCESS process, u32 *session_id);
 PVOID gb_ps_reference_token_of(PVOID object);
 void gb_ps_set_security(PVOID object, u8 *sd, u32 len); /* takes the descriptor over */

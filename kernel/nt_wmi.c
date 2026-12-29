@@ -53,11 +53,6 @@
 #define IOCTL_OPEN_FOR_EVENTS 0x224140U
 #define IOCTL_RECEIVE         0x228144U
 
-#define WMIGUID_QUERY         0x0001U
-#define WMIGUID_SET           0x0002U
-#define WMIGUID_NOTIFICATION  0x0004U
-#define WMIGUID_EXECUTE       0x0010U
-#define WMIGUID_ALL_ACCESS    0x00120FFFU
 
 
 #define OBJECT_FOLDER         "\\WmiGuid\\"
@@ -350,24 +345,33 @@ static u8 *read_security(HANDLE key, const char *guid, u32 *bytes)
 	return NULL;
 }
 
-static NTSTATUS check_access(const char *guid, u32 access)
+u8 *gb_wmi_security(const char *guid, u32 *bytes)
 {
 	static const WCHAR path[] = SECURITY_KEY;
-	struct gb_se_captured_sd *sd;
 	HANDLE key;
 	u8 *value;
-	u32 bytes;
-	NTSTATUS st = gb_cm_open_key(NULL, path, ARRAY_SIZE(path) - 1, GB_OBJ_KERNEL_HANDLE | GB_OBJ_CASE_INSENSITIVE, &key);
 
-	if (!NT_SUCCESS(st))
-		return STATUS_ACCESS_DENIED;
-	value = read_security(key, guid, &bytes);
+	if (!NT_SUCCESS(gb_cm_open_key(NULL, path, ARRAY_SIZE(path) - 1, GB_OBJ_KERNEL_HANDLE | GB_OBJ_CASE_INSENSITIVE, &key)))
+		return NULL;
+	value = read_security(key, guid, bytes);
 	if (!value)
-		value = read_security(key, DEFAULT_SECURITY, &bytes);
+		value = read_security(key, DEFAULT_SECURITY, bytes);
 	gb_ob_close_handle(key);
+	if (value)
+		memmove(value, value + PARTIAL_HEADER, *bytes);
+	return value;
+}
+
+NTSTATUS gb_wmi_check_access(const char *guid, u32 access)
+{
+	struct gb_se_captured_sd *sd;
+	u32 bytes;
+	u8 *value = gb_wmi_security(guid, &bytes);
+	NTSTATUS st;
+
 	if (!value)
 		return STATUS_ACCESS_DENIED;
-	st = gb_se_capture_state_sd_blob(value + PARTIAL_HEADER, bytes, &sd);
+	st = gb_se_capture_state_sd_blob(value, bytes, &sd);
 	kfree(value);
 	if (!NT_SUCCESS(st))
 		return STATUS_ACCESS_DENIED;
@@ -444,7 +448,7 @@ static NTSTATUS open_event(PIRP irp, u32 in, u32 out, bool data)
 		return STATUS_OBJECT_NAME_INVALID;
 	BUILD_BUG_ON(sizeof(parsed) != sizeof(guid));
 	memcpy(&guid, &parsed, sizeof(guid));
-	st = check_access(text, ask->access);
+	st = gb_wmi_check_access(text, ask->access);
 	if (NT_SUCCESS(st) && data && !gb_wmi_has_block(&guid))
 		st = STATUS_WMI_GUID_NOT_FOUND;
 	if (NT_SUCCESS(st))

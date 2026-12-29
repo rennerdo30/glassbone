@@ -583,6 +583,16 @@ static struct gb_wnf_entry *gb_wnf_user_entry_locked(u64 name,
 	return e;
 }
 
+/* gb_se_check_state_sd(), with a line in the trace of a session when it says no */
+static NTSTATUS gb_wnf_check_sd(u64 name, const struct gb_se_captured_sd *sd, u32 access)
+{
+	const NTSTATUS st = gb_se_check_state_sd(sd, access, &gb_wnf_access_map);
+
+	if (unlikely(gb_trace_session) && !NT_SUCCESS(st))
+		pr_info("glassbone[wnf]: state %016llx, access %x refused to %s\n", name, access, current->comm);
+	return st;
+}
+
 static NTSTATUS gb_wnf_access_locked(const struct gb_wnf_entry *e, u32 access)
 {
 	if (!e)
@@ -591,7 +601,7 @@ static NTSTATUS gb_wnf_access_locked(const struct gb_wnf_entry *e, u32 access)
 	    gb_wnf_decode_lifetime(e->state_name) == GB_WNF_LIFETIME_WELLKNOWN)
 		return STATUS_ACCESS_DENIED;
 	if (e->security && e->security->sd)
-		return gb_se_check_state_sd(e->security->sd, access, &gb_wnf_access_map);
+		return gb_wnf_check_sd(e->state_name, e->security->sd, access);
 	if (e->unrestricted_sd)
 		return STATUS_SUCCESS;
 	/* A kernel producer owns its source. */
@@ -627,7 +637,7 @@ static NTSTATUS gb_wnf_open_locked(u64 name, const struct gb_wnf_scope_target *t
 		/* Enforce the provisioned SD before materializing any entry so
 		 * denied probes (e.g. scope=3 WNF_ETW without S-1-5-11) do not
 		 * leak unused entries into gb_wnf_table or mark processes active. */
-		st = gb_se_check_state_sd(security, access, &gb_wnf_access_map);
+		st = gb_wnf_check_sd(name, security, access);
 		if (!NT_SUCCESS(st)) {
 			gb_se_release_state_sd(security);
 			return st;

@@ -13,6 +13,9 @@ int  gb_etw_init(void);
 void gb_etw_boot(void);
 void gb_etw_exit(void);
 
+/* NtQuerySystemInformation(SystemPerformanceTraceInformation), with its arguments */
+NTSTATUS gb_etw_query_information(const u64 *a);
+
 /* What all sessions together want from a provider; or what one of them wants */
 struct gb_etw_wish {
 	u16 logger_id;
@@ -33,6 +36,15 @@ static inline bool gb_etw_wanted(u8 have_level, u32 property, u64 any, u64 all, 
 		return !(property & GB_ETW_PROPERTY_IGNORE_KEYWORD_0);
 	return (!any || (keyword & any)) && (keyword & all) == all;
 }
+
+/* A session that wants an event, and what it wants to know in addition (EVENT_ENABLE_PROPERTY_...) */
+struct gb_etw_target {
+	u16 session;
+	u32 property;
+};
+u32 gb_etw_targets(const u8 *guid, u8 level, u64 keyword, u16 own, struct gb_etw_target *targets, u32 room);
+/* Windows ends: the sessions end, too, and close their files. */
+void gb_etw_windows_ends(void);
 
 /* False: no session wants anything from the provider @guid. */
 bool gb_etw_total_wish(const u8 *guid, struct gb_etw_wish *w);

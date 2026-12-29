@@ -58,6 +58,7 @@
 #define GB_SE_TAKE_OWNERSHIP_PRIVILEGE 9ULL
 #define GB_SE_BACKUP_PRIVILEGE         17ULL
 #define GB_SE_CHANGE_NOTIFY_PRIVILEGE  23ULL
+#define GB_SE_INC_WORKING_SET_PRIVILEGE 33ULL
 #define GB_SE_AUDIT_PRIVILEGE         21U
 
 /* Standard / generic / special access mask bits */
@@ -129,6 +130,7 @@
 #define GB_SACL_PARTS                            0x000000F8U
 #define GB_LABEL_NO_WRITE_UP                     1U
 #define GB_LABEL_NO_READ_UP                      2U
+#define GB_LABEL_NO_EXECUTE_UP                   4U
 #define GB_SYSTEM_LEVEL                          0x4000U
 #define GB_UNPROTECTED_SACL_SECURITY_INFORMATION 0x10000000U
 #define GB_UNPROTECTED_DACL_SECURITY_INFORMATION 0x20000000U
@@ -747,7 +749,7 @@ static const struct gb_ob_native_procs gb_se_token_procs = {
 	.delete_proc = gb_se_token_delete,
 };
 
-static NTSTATUS gb_se_secure_token(struct gb_se_token *tok, struct gb_se_token *creator, u64 sd_ptr);
+static NTSTATUS gb_se_secure_token(struct gb_se_token *tok, struct gb_se_token *creator, const struct gb_se_sid *level, u64 sd_ptr);
 static NTSTATUS gb_se_copy_client_token(PETHREAD thread, PVOID *token);
 static NTSTATUS gb_se_acl_allow(u8 **acl, u32 *len, const void *sid, u32 sid_len, u32 rights);
 
@@ -925,7 +927,7 @@ static NTSTATUS gb_se_create_builtin_token(bool system, bool trusted, struct gb_
 	gb_se_derive_integrity(tok);
 	st = gb_se_build_default_dacl(&tok->user, &tok->default_dacl, &tok->default_dacl_len);
 	if (NT_SUCCESS(st))
-		st = gb_se_secure_token(tok, tok, 0);
+		st = gb_se_secure_token(tok, tok, NULL, 0);
 	if (!NT_SUCCESS(st)) {
 		gb_ob_dereference(tok);
 		return st;
@@ -1134,7 +1136,7 @@ static NTSTATUS gb_se_duplicate_token_obj(struct gb_se_token *src, u32 new_type,
 	up_read(&src->lock);
 
 	/* A program's own token. One that a program makes gets the creator's security instead. */
-	st = gb_se_secure_token(dst, dst, 0);
+	st = gb_se_secure_token(dst, dst, NULL, 0);
 	if (!NT_SUCCESS(st)) {
 		gb_ob_dereference(dst);
 		return st;
@@ -1313,8 +1315,8 @@ static bool gb_se_token_lists_priv_locked(const struct gb_se_token *tok, u64 lui
 	return false;
 }
 
-static bool gb_se_token_matches_sid_locked(const struct gb_se_token *tok,
-					   const struct gb_se_sid *sid, bool for_deny)
+/* The user and the groups */
+static bool gb_se_matches_user_locked(const struct gb_se_token *tok, const struct gb_se_sid *sid, bool for_deny)
 {
 	u32 i;
 
@@ -1333,23 +1335,42 @@ static bool gb_se_token_matches_sid_locked(const struct gb_se_token *tok,
 		if (gb_se_sid_equal(&tok->groups[i].sid, sid))
 			return true;
 	}
-	if (tok->is_app_container) {
-		if (tok->app_container_sid.len >= 8 &&
-		    gb_se_sid_equal(&tok->app_container_sid, sid))
+	return false;
+}
+
+/* The app in a container, and what it is allowed to use */
+static bool gb_se_matches_app_locked(const struct gb_se_token *tok, const struct gb_se_sid *sid)
+{
+	u32 i;
+
+	if (!tok->is_app_container)
+		return false;
+	if (tok->app_container_sid.len >= 8 && gb_se_sid_equal(&tok->app_container_sid, sid))
+		return true;
+	if (!tok->is_less_privileged_ac && gb_se_sid_equal_raw(sid, gb_sid_all_app_packages, sizeof(gb_sid_all_app_packages)))
+		return true;
+	if (gb_se_sid_equal_raw(sid, gb_sid_all_restr_app_packages, sizeof(gb_sid_all_restr_app_packages)))
+		return true;
+	for (i = 0; i < tok->capability_count; i++)
+		if ((tok->capabilities[i].attributes & GB_SE_GROUP_ENABLED) && gb_se_sid_equal(&tok->capabilities[i].sid, sid))
 			return true;
-		if (!tok->is_less_privileged_ac &&
-		    gb_se_sid_equal_raw(sid, gb_sid_all_app_packages,
-					sizeof(gb_sid_all_app_packages)))
+	return false;
+}
+
+static bool gb_se_token_matches_sid_locked(const struct gb_se_token *tok,
+					   const struct gb_se_sid *sid, bool for_deny)
+{
+	return gb_se_matches_user_locked(tok, sid, for_deny) || gb_se_matches_app_locked(tok, sid);
+}
+
+/* The second list of SIDs, which has to agree */
+static bool gb_se_matches_restricting_locked(const struct gb_se_token *tok, const struct gb_se_sid *sid)
+{
+	u32 i;
+
+	for (i = 0; i < tok->restricted_sid_count; i++)
+		if (gb_se_sid_equal(&tok->restricted_sids[i].sid, sid))
 			return true;
-		if (gb_se_sid_equal_raw(sid, gb_sid_all_restr_app_packages,
-					sizeof(gb_sid_all_restr_app_packages)))
-			return true;
-		for (i = 0; i < tok->capability_count; i++) {
-			if ((tok->capabilities[i].attributes & GB_SE_GROUP_ENABLED) &&
-			    gb_se_sid_equal(&tok->capabilities[i].sid, sid))
-				return true;
-		}
-	}
 	return false;
 }
 
@@ -2086,175 +2107,171 @@ static enum gb_se_cond_result gb_se_eval_cond_expr_locked(const struct gb_se_tok
 	return sp == 1U ? gb_se_cond_truth(&stack[0]) : GB_COND_UNKNOWN;
 }
 
-/* ---- Access check core (evaluates DACL + Owner + Privileges) ---- */
+/* ---- Who may do what ---- */
 
-static NTSTATUS gb_se_eval_access(struct gb_se_token *tok,
-				  bool has_sd, bool dacl_present,
-				  const u8 *dacl, u32 dacl_len,
-				  const struct gb_se_sid *owner_sid,
-				  const struct gb_se_sid *principal_self_sid,
-				  u32 desired_access,
-				  const struct gb_generic_mapping *map,
-				  u32 *granted_out, NTSTATUS *access_status_out)
+#define GB_SE_LEVEL_MEDIUM 0x2000U
+
+/* An object's security, as the decision needs it */
+struct gb_se_rules {
+	const u8 *dacl; /* NULL: everybody may do everything */
+	u32 dacl_len;
+	const struct gb_se_sid *owner, *self; /* or NULL */
+	u32 level, policy; /* of its label */
+};
+
+/* Whose rights are looked for in the list. All of them have to agree. */
+enum gb_se_side {
+	GB_SE_SIDE_USER,
+	GB_SE_SIDE_RESTRICTING,
+	GB_SE_SIDE_APP,
+};
+
+/* What the entries of the list give to one side */
+static u32 gb_se_walk_locked(struct gb_se_token *tok, const struct gb_se_rules *rules, enum gb_se_side side, const struct gb_generic_mapping *map)
 {
-	u32 desired = gb_se_map_generic(desired_access, map);
-	u32 full_all = map ? map->generic_all : 0x001F0FFFU;
-	bool want_max = (desired & GB_MAXIMUM_ALLOWED) != 0;
-	u32 req_explicit = desired & ~GB_MAXIMUM_ALLOWED;
-	u32 granted = 0, denied = 0;
+	const ACL *acl = (const ACL *)rules->dacl;
+	u32 granted = 0, denied = 0, off = sizeof(ACL);
+	u16 idx;
 
-	/*
-	 * ACCESS_SYSTEM_SECURITY requires SeSecurityPrivilege regardless of
-	 * whether the security descriptor has a NULL or non-NULL DACL.
-	 */
-	if (req_explicit & GB_ACCESS_SYSTEM_SECURITY) {
-		bool has_sec_priv;
+	if (!acl)
+		return side == GB_SE_SIDE_APP ? 0 : ~0U; /* An app needs to be mentioned. */
+	for (idx = 0; idx < acl->AceCount && off + sizeof(ACE_HEADER) <= rules->dacl_len; idx++) {
+		const u8 *entry = rules->dacl + off;
+		const ACE_HEADER *ah = (const ACE_HEADER *)entry;
+		const u32 size = ah->AceSize, type = ah->AceType;
+		const bool of_object = type == GB_ACCESS_ALLOWED_OBJECT_ACE_TYPE || type == GB_ACCESS_DENIED_OBJECT_ACE_TYPE ||
+				       type == GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE || type == GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE;
+		const bool conditional = type == GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE || type == GB_ACCESS_DENIED_CALLBACK_ACE_TYPE ||
+					 type == GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE || type == GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE;
+		const bool deny = type == GB_ACCESS_DENIED_ACE_TYPE || type == GB_ACCESS_DENIED_OBJECT_ACE_TYPE ||
+				  type == GB_ACCESS_DENIED_CALLBACK_ACE_TYPE || type == GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE;
+		u32 mask, sid_off = 8;
+		struct gb_se_sid sid;
+		bool meant;
 
-		down_read(&tok->lock);
-		has_sec_priv = gb_se_token_has_priv_locked(tok, GB_SE_SECURITY_PRIVILEGE);
-		up_read(&tok->lock);
-		if (!has_sec_priv) {
-			*granted_out = 0;
-			*access_status_out = STATUS_PRIVILEGE_NOT_HELD;
-			return STATUS_SUCCESS;
+		if (size < 8 || off + size > rules->dacl_len)
+			break;
+		off += size;
+		if ((ah->AceFlags & GB_INHERIT_ONLY_ACE) ||
+		    (!deny && type != GB_ACCESS_ALLOWED_ACE_TYPE && type != GB_ACCESS_ALLOWED_OBJECT_ACE_TYPE &&
+		     type != GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE && type != GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE))
+			continue;
+		if (of_object) {
+			u32 flags;
+
+			if (size < 12)
+				continue;
+			memcpy(&flags, entry + 8, sizeof(flags));
+			sid_off = 12 + (flags & 1 ? 16 : 0) + (flags & 2 ? 16 : 0);
 		}
-		granted |= GB_ACCESS_SYSTEM_SECURITY;
-	}
+		if (sid_off >= size || !gb_se_sid_from_buf(entry + sid_off, size - sid_off, &sid))
+			continue;
+		memcpy(&mask, entry + 4, sizeof(mask));
+		mask = gb_se_map_generic(mask, map);
 
-	if (!has_sd || !dacl_present || !dacl) {
-		/* NULL DACL or absent DACL grants all requested access in NT. */
-		granted |= req_explicit;
-		if (want_max)
-			granted |= full_all;
-		*granted_out = granted;
-		*access_status_out = STATUS_SUCCESS;
-		return STATUS_SUCCESS;
-	}
+		if (side == GB_SE_SIDE_APP) {
+			/* An entry that forbids something to the app itself does not count. */
+			meant = !deny && gb_se_matches_app_locked(tok, &sid);
+		} else if (side == GB_SE_SIDE_RESTRICTING) {
+			meant = gb_se_matches_restricting_locked(tok, &sid);
+		} else {
+			if (rules->self && rules->self->len >= 8 && gb_se_sid_equal_raw(&sid, gb_sid_principal_self, sizeof(gb_sid_principal_self)))
+				sid = *rules->self;
+			meant = gb_se_matches_user_locked(tok, &sid, deny);
+		}
+		if (meant && conditional) {
+			const u32 at = sid_off + sid.len;
+			const enum gb_se_cond_result holds = gb_se_eval_cond_expr_locked(tok, entry + at, size - at);
 
+			meant = deny ? holds != GB_COND_FALSE : holds == GB_COND_TRUE;
+		}
+		if (!meant)
+			continue;
+		if (deny)
+			denied |= mask & ~granted;
+		else
+			granted |= mask & ~denied;
+	}
+	return granted;
+}
+
+/* What the label of an object leaves to those with less integrity. Writing is never among it. */
+static u32 gb_se_below_label(u32 policy, const struct gb_generic_mapping *map)
+{
+	u32 left = 0;
+
+	if (!(policy & GB_LABEL_NO_EXECUTE_UP))
+		left |= map->generic_execute;
+	if (policy & GB_LABEL_NO_READ_UP)
+		left &= ~map->generic_read; /* also what both have in common */
+	else
+		left |= map->generic_read;
+	return left;
+}
+
+static u32 gb_se_level_locked(const struct gb_se_token *tok)
+{
+	u32 level = GB_SE_LEVEL_MEDIUM;
+
+	if (tok->integrity.len == 12 && !memcmp(tok->integrity.bytes, gb_sid_label_medium, 8))
+		memcpy(&level, tok->integrity.bytes + 8, sizeof(level));
+	/* What an app may do is said by the entries for apps. Only objects with more than medium are out of its reach. */
+	return tok->is_app_container ? max(level, GB_SE_LEVEL_MEDIUM) : level;
+}
+
+/* Everything that the token may do with the object */
+static u32 gb_se_rights_locked(struct gb_se_token *tok, const struct gb_se_rules *rules, const struct gb_generic_mapping *map)
+{
+	u32 can = gb_se_walk_locked(tok, rules, GB_SE_SIDE_USER, map);
+
+	/* The owner may always read the security and change who may do what. */
+	if (rules->owner && rules->owner->len >= 8 && gb_se_matches_user_locked(tok, rules->owner, false) &&
+	    (!tok->restricted_sid_count || gb_se_matches_restricting_locked(tok, rules->owner)))
+		can |= GB_READ_CONTROL | GB_WRITE_DAC;
+	if (gb_se_token_has_priv_locked(tok, GB_SE_TAKE_OWNERSHIP_PRIVILEGE))
+		can |= GB_WRITE_OWNER;
+	if (tok->restricted_sid_count) {
+		const u32 agreed = gb_se_walk_locked(tok, rules, GB_SE_SIDE_RESTRICTING, map);
+		u32 free = 0;
+
+		if (tok->write_restricted && map) /* The second list is asked only about changes. */
+			free = ~((map->generic_write | GB_DELETE | GB_WRITE_DAC | GB_WRITE_OWNER) & ~(map->generic_read | map->generic_execute));
+		can &= agreed | free;
+	}
+	if (tok->is_app_container)
+		can &= gb_se_walk_locked(tok, rules, GB_SE_SIDE_APP, map);
+	if (map && gb_se_level_locked(tok) < rules->level)
+		can &= gb_se_below_label(rules->policy, map);
+	return can;
+}
+
+static void gb_se_decide(struct gb_se_token *tok, const struct gb_se_rules *rules, u32 wish, const struct gb_generic_mapping *map, u32 *granted,
+			 NTSTATUS *status)
+{
+	const u32 desired = gb_se_map_generic(wish, map), all = map ? map->generic_all : 0x001F0FFFU;
+	const bool as_much = desired & GB_MAXIMUM_ALLOWED;
+	const u32 explicit = desired & ~GB_MAXIMUM_ALLOWED;
+	u32 can;
+
+	*granted = 0;
+	*status = STATUS_SUCCESS;
 	down_read(&tok->lock);
-
-	/* SeTakeOwnershipPrivilege grants WRITE_OWNER */
-	if (((req_explicit & GB_WRITE_OWNER) || want_max) &&
-	    gb_se_token_has_priv_locked(tok, GB_SE_TAKE_OWNERSHIP_PRIVILEGE))
-		granted |= GB_WRITE_OWNER;
-
-	/* Object owner implicitly receives READ_CONTROL and WRITE_DAC */
-	if (owner_sid && owner_sid->len >= 8 &&
-	    gb_se_token_matches_sid_locked(tok, owner_sid, false))
-		granted |= GB_READ_CONTROL | GB_WRITE_DAC;
-
-	/* Walk the DACL ACEs in order */
-	if (dacl_len >= sizeof(ACL)) {
-		const ACL *acl = (const ACL *)dacl;
-		u32 off = sizeof(ACL);
-		u16 idx;
-
-		for (idx = 0; idx < acl->AceCount && off + sizeof(ACE_HEADER) <= dacl_len; idx++) {
-			const ACE_HEADER *ah = (const ACE_HEADER *)(dacl + off);
-			u32 ace_sz = ah->AceSize;
-			bool is_deny, is_allow;
-			u32 ace_mask, sid_off;
-			struct gb_se_sid ace_sid;
-
-			if (ace_sz < 8 || off + ace_sz > dacl_len)
-				break;
-			if (ah->AceFlags & GB_INHERIT_ONLY_ACE) {
-				off += ace_sz;
-				continue;
-			}
-
-			is_allow = (ah->AceType == GB_ACCESS_ALLOWED_ACE_TYPE ||
-				    ah->AceType == GB_ACCESS_ALLOWED_OBJECT_ACE_TYPE ||
-				    ah->AceType == GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE ||
-				    ah->AceType == GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE);
-			is_deny = (ah->AceType == GB_ACCESS_DENIED_ACE_TYPE ||
-				   ah->AceType == GB_ACCESS_DENIED_OBJECT_ACE_TYPE ||
-				   ah->AceType == GB_ACCESS_DENIED_CALLBACK_ACE_TYPE ||
-				   ah->AceType == GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE);
-			if (!is_allow && !is_deny) {
-				off += ace_sz;
-				continue;
-			}
-
-			ace_mask = *(const u32 *)(dacl + off + 4);
-			sid_off = 8;
-			if (ah->AceType == GB_ACCESS_ALLOWED_OBJECT_ACE_TYPE ||
-			    ah->AceType == GB_ACCESS_DENIED_OBJECT_ACE_TYPE ||
-			    ah->AceType == GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE ||
-			    ah->AceType == GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE) {
-				u32 obj_flags;
-
-				if (ace_sz < 12) {
-					off += ace_sz;
-					continue;
-				}
-				obj_flags = *(const u32 *)(dacl + off + 8);
-				sid_off = 12;
-				if (obj_flags & 1)
-					sid_off += 16;
-				if (obj_flags & 2)
-					sid_off += 16;
-			}
-			if (sid_off >= ace_sz ||
-			    !gb_se_sid_from_buf(dacl + off + sid_off, ace_sz - sid_off, &ace_sid)) {
-				off += ace_sz;
-				continue;
-			}
-
-			if (principal_self_sid && principal_self_sid->len >= 8 &&
-			    gb_se_sid_equal_raw(&ace_sid, gb_sid_principal_self,
-						sizeof(gb_sid_principal_self)))
-				ace_sid = *principal_self_sid;
-
-			ace_mask = gb_se_map_generic(ace_mask, map);
-			if (gb_se_token_matches_sid_locked(tok, &ace_sid, is_deny)) {
-				bool applies = true;
-
-				if (ah->AceType == GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE ||
-				    ah->AceType == GB_ACCESS_DENIED_CALLBACK_ACE_TYPE ||
-				    ah->AceType == GB_ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE ||
-				    ah->AceType == GB_ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE) {
-					u32 app_off = sid_off + ace_sid.len;
-					u32 app_len = ace_sz - app_off;
-					enum gb_se_cond_result cr;
-
-					cr = gb_se_eval_cond_expr_locked(tok,
-									 dacl + off + app_off,
-									 app_len);
-					applies = is_deny ? (cr != GB_COND_FALSE)
-							  : (cr == GB_COND_TRUE);
-				}
-				if (applies) {
-					if (is_deny)
-						denied |= ace_mask & ~granted;
-					else
-						granted |= ace_mask & ~denied;
-				}
-			}
-			off += ace_sz;
-		}
-	}
-
+	if ((explicit & GB_ACCESS_SYSTEM_SECURITY) && !gb_se_token_has_priv_locked(tok, GB_SE_SECURITY_PRIVILEGE))
+		*status = STATUS_PRIVILEGE_NOT_HELD;
+	/* An object without any security is open for all. */
+	can = rules ? gb_se_rights_locked(tok, rules, map) : ~0U;
 	up_read(&tok->lock);
-
-	if (want_max) {
-		if ((req_explicit & ~granted) != 0 || (granted == 0 && req_explicit == 0)) {
-			*granted_out = 0;
-			*access_status_out = STATUS_ACCESS_DENIED;
-		} else {
-			*granted_out = granted;
-			*access_status_out = STATUS_SUCCESS;
-		}
-	} else {
-		if ((req_explicit & ~granted) == 0) {
-			*granted_out = req_explicit;
-			*access_status_out = STATUS_SUCCESS;
-		} else {
-			*granted_out = 0;
-			*access_status_out = STATUS_ACCESS_DENIED;
-		}
+	if (!NT_SUCCESS(*status))
+		return;
+	/* That right comes from the privilege alone. */
+	can = (can & ~GB_ACCESS_SYSTEM_SECURITY) | (explicit & GB_ACCESS_SYSTEM_SECURITY);
+	*granted = explicit;
+	if (as_much)
+		*granted |= rules && rules->dacl ? can : can & all;
+	if ((explicit & ~can) || !*granted) { /* Who asks for nothing gets a no, too. */
+		*granted = 0;
+		*status = STATUS_ACCESS_DENIED;
 	}
-	return STATUS_SUCCESS;
 }
 
 /* Copies owner SID and DACL bytes out of a user-mode SECURITY_DESCRIPTOR (self-relative or abs). */
@@ -2414,7 +2431,7 @@ static NTSTATUS gb_se_validate_state_acl(const struct gb_se_captured_sd *sd)
 /* The level of an object is in the first label of its list. What else is there, such as audits, is for others.
  * https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-system_mandatory_label_ace
  * https://learn.microsoft.com/windows/win32/secauthz/mandatory-integrity-control */
-static NTSTATUS gb_se_state_label(struct gb_se_captured_sd *sd, const u8 *data, size_t size)
+static NTSTATUS gb_se_read_label(const u8 *data, size_t size, u32 *level, u32 *policy)
 {
 	const ACL *acl = (const ACL *)data;
 	u32 off = sizeof(*acl);
@@ -2437,11 +2454,38 @@ static NTSTATUS gb_se_state_label(struct gb_se_captured_sd *sd, const u8 *data, 
 			return STATUS_INVALID_ACL;
 		if (memcmp(sid, gb_sid_label_medium, 8)) /* no level: Windows takes the list all the same */
 			continue;
-		memcpy(&sd->integrity, sid + 8, sizeof(sd->integrity));
-		sd->policy = ace->Mask;
+		memcpy(level, sid + 8, sizeof(*level));
+		*policy = ace->Mask;
 		break;
 	}
 	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_se_state_label(struct gb_se_captured_sd *sd, const u8 *data, size_t size)
+{
+	return gb_se_read_label(data, size, &sd->integrity, &sd->policy);
+}
+
+/* The label in the descriptor of a program: medium when it has none that can be read */
+static void gb_se_label_from_user(u64 sd_ptr, u32 *level, u32 *policy)
+{
+	struct gb_sd_relative_u rel;
+	SECURITY_DESCRIPTOR abs_sd;
+	u64 at = 0;
+	u8 *acl = NULL;
+	u32 len = 0;
+
+	*level = GB_SE_LEVEL_MEDIUM;
+	*policy = GB_LABEL_NO_WRITE_UP;
+	if (!sd_ptr || copy_from_user(&rel, (const void __user *)(uintptr_t)sd_ptr, sizeof(rel)) || !(rel.control & GB_SE_SACL_PRESENT))
+		return;
+	if (rel.control & SE_SELF_RELATIVE)
+		at = rel.sacl ? sd_ptr + rel.sacl : 0;
+	else if (!copy_from_user(&abs_sd, (const void __user *)(uintptr_t)sd_ptr, sizeof(abs_sd)))
+		at = (u64)(uintptr_t)abs_sd.Sacl;
+	if (at && NT_SUCCESS(gb_se_copy_acl_from_user(at, &acl, &len)))
+		(void)gb_se_read_label(acl, len, level, policy);
+	kfree(acl);
 }
 
 static bool gb_se_state_integrity(const struct gb_se_token *tok, u32 *level)
@@ -2700,71 +2744,6 @@ out_err:
 	return st;
 }
 
-/* Restricting SIDs must independently grant access. The regular evaluator
- * already handles the account and enabled or deny-only group memberships.
- * For WRITE_RESTRICTED tokens (NtFilterToken flag 0x8), restricting SIDs apply
- * only to write/modify rights, not read/query/execute/SYNCHRONIZE/READ_CONTROL.
- * https://learn.microsoft.com/windows/win32/secauthz/restricted-tokens */
-static bool gb_se_state_restricted_access(const struct gb_se_captured_sd *sd,
-					 struct gb_se_token *tok, u32 need,
-					 const struct gb_generic_mapping *map)
-{
-	const ACL *acl = (const ACL *)sd->dacl;
-	u32 i, j, off = sizeof(*acl);
-
-	if (!acl || !tok->restricted_sid_count)
-		return true;
-	if (tok->write_restricted) {
-		u32 non_write = GB_READ_CONTROL | GB_SYNCHRONIZE |
-				(map ? (map->generic_read | map->generic_execute) : 0U);
-
-		need &= ~non_write;
-		if (!need)
-			return true;
-	}
-	for (i = 0; i < acl->AceCount && need; i++) {
-		const ACCESS_ALLOWED_ACE *ace = (const ACCESS_ALLOWED_ACE *)(sd->dacl + off);
-		const u8 *sid = sd->dacl + off + 8;
-		struct gb_se_sid ace_sid;
-		bool is_deny, is_cb;
-
-		off += ace->Header.AceSize;
-		if (ace->Header.AceFlags & GB_INHERIT_ONLY_ACE)
-			continue;
-		if (ace->Header.AceSize < 16 ||
-		    !gb_se_sid_from_buf(sid, ace->Header.AceSize - 8, &ace_sid))
-			continue;
-		is_cb = (ace->Header.AceType == GB_ACCESS_ALLOWED_CALLBACK_ACE_TYPE ||
-			 ace->Header.AceType == GB_ACCESS_DENIED_CALLBACK_ACE_TYPE);
-		is_deny = (ace->Header.AceType == GB_ACCESS_DENIED_ACE_TYPE ||
-			   ace->Header.AceType == GB_ACCESS_DENIED_CALLBACK_ACE_TYPE);
-		if (!is_deny && !is_cb && ace->Header.AceType != GB_ACCESS_ALLOWED_ACE_TYPE)
-			continue; /* audit entries and unknown ones grant nothing */
-		for (j = 0; j < tok->restricted_sid_count; j++) {
-			u32 mask;
-
-			if (!gb_se_sid_equal(&tok->restricted_sids[j].sid, &ace_sid))
-				continue;
-			if (is_cb) {
-				u32 app_off = 8U + ace_sid.len;
-				enum gb_se_cond_result cr;
-
-				cr = gb_se_eval_cond_expr_locked(tok,
-								 (const u8 *)ace + app_off,
-								 ace->Header.AceSize - app_off);
-				if (is_deny ? (cr == GB_COND_FALSE) : (cr != GB_COND_TRUE))
-					break;
-			}
-			mask = gb_se_map_generic(ace->Mask, map);
-			if (is_deny && (mask & need))
-				return false;
-			need &= ~mask;
-			break;
-		}
-	}
-	return !need;
-}
-
 static void gb_se_sid_summary(const struct gb_se_sid *sid, char *out, size_t cap);
 static struct gb_se_token *gb_se_ref_effective_token(void);
 
@@ -2791,6 +2770,17 @@ bool gb_se_current_user_name(char *text, size_t room)
 	if (tok)
 		gb_se_dereference_token(tok);
 	return known;
+}
+
+/* The SID of the user that the thread acts for; its length, 0 when there is none or it does not fit */
+u32 gb_se_current_user_sid(u8 *sid, u32 room)
+{
+	struct gb_se_token *tok = gb_se_ref_effective_token();
+	const size_t len = tok ? gb_se_copy_token_user_sid(tok, sid, room) : 0;
+
+	if (tok)
+		gb_se_dereference_token(tok);
+	return len <= room ? (u32)len : 0;
 }
 
 bool gb_se_app_container_name(PEPROCESS process, char *text, size_t room)
@@ -2834,28 +2824,16 @@ NTSTATUS gb_se_state_sd_rights(const struct gb_se_captured_sd *sd, u32 access, c
 		st = STATUS_BAD_IMPERSONATION_LEVEL;
 		deny_reason = "level";
 	} else if (tok) {
-		gb_se_eval_access(tok, true, sd->present, sd->dacl, sd->len,
-				  sd->has_owner ? &sd->owner : NULL, NULL, access, map, &granted, &st);
-		if (!NT_SUCCESS(st)) {
-			deny_reason = "dacl";
-		} else {
-			down_read(&tok->lock);
-			if (!gb_se_state_integrity(tok, &tok_il) ||
-			    (tok_il < sd->integrity &&
-			     (((sd->policy & 1) && (access & (map->generic_write | GB_DELETE))) ||
-			      ((sd->policy & 2) && (access & map->generic_read)) ||
-			      ((sd->policy & 4) && (access & map->generic_execute))))) {
-				st = STATUS_ACCESS_DENIED;
-				deny_reason = "integrity";
-			} else if (!gb_se_state_restricted_access(sd, tok, access, map)) {
-				st = STATUS_ACCESS_DENIED;
-				deny_reason = "restricted";
-			} else if (tok_il < sd->integrity) { /* what is left of all rights */
-				granted &= ~((sd->policy & 1 ? map->generic_write | GB_DELETE : 0) |
-					     (sd->policy & 2 ? map->generic_read : 0) | (sd->policy & 4 ? map->generic_execute : 0));
-			}
-			up_read(&tok->lock);
-		}
+		const struct gb_se_rules rules = {
+			.dacl = sd->present ? sd->dacl : NULL, .dacl_len = sd->len, .owner = sd->has_owner ? &sd->owner : NULL,
+			.level = sd->integrity, .policy = sd->policy,
+		};
+
+		deny_reason = "rights";
+		gb_se_decide(tok, &rules, access, map, &granted, &st);
+		down_read(&tok->lock);
+		tok_il = gb_se_level_locked(tok);
+		up_read(&tok->lock);
 	}
 	if (unlikely(gb_trace_session && !NT_SUCCESS(st) && tok)) {
 		char user_s[64] = "";
@@ -3471,6 +3449,7 @@ static BOOLEAN gb_se_check_token(struct gb_se_token *tok, PVOID sd, u32 desired_
 				 const struct gb_generic_mapping *mapping, u8 access_mode, u32 *granted_access,
 				 NTSTATUS *access_status)
 {
+	struct gb_se_rules rules = { .level = GB_SE_LEVEL_MEDIUM, .policy = GB_LABEL_NO_WRITE_UP };
 	bool dacl_present = false;
 	const u8 *dacl = NULL;
 	u32 dacl_len = 0;
@@ -3483,20 +3462,28 @@ static BOOLEAN gb_se_check_token(struct gb_se_token *tok, PVOID sd, u32 desired_
 		const struct gb_sd_relative_u *rel = sd;
 		const SECURITY_DESCRIPTOR *abs_sd = sd;
 		const u8 *owner_p = NULL;
-		const ACL *acl_p = NULL;
+		const ACL *acl_p = NULL, *sacl_p = NULL;
 
 		if (rel->revision == SECURITY_DESCRIPTOR_REVISION) {
+			const bool audited = rel->control & GB_SE_SACL_PRESENT;
+
 			dacl_present = (rel->control & SE_DACL_PRESENT) != 0;
 			if (rel->control & SE_SELF_RELATIVE) {
 				if (rel->owner)
 					owner_p = (const u8 *)sd + rel->owner;
 				if (dacl_present && rel->dacl)
 					acl_p = (const ACL *)((const u8 *)sd + rel->dacl);
+				if (audited && rel->sacl)
+					sacl_p = (const ACL *)((const u8 *)sd + rel->sacl);
 			} else {
 				owner_p = abs_sd->Owner;
 				if (dacl_present)
 					acl_p = abs_sd->Dacl;
+				if (audited)
+					sacl_p = abs_sd->Sacl;
 			}
+			if (sacl_p)
+				(void)gb_se_read_label((const u8 *)sacl_p, sacl_p->AclSize, &rules.level, &rules.policy);
 			if (owner_p && gb_se_sid_from_buf(owner_p, GB_SE_MAX_SID_LEN, &owner_sid))
 				has_owner = true;
 			if (acl_p && acl_p->AclSize >= sizeof(ACL) &&
@@ -3510,9 +3497,11 @@ static BOOLEAN gb_se_check_token(struct gb_se_token *tok, PVOID sd, u32 desired_
 	mapped_desired = gb_se_map_generic(desired_access, mapping);
 	rem_desired = (mapped_desired & ~previously_granted) |
 		      (desired_access & GB_MAXIMUM_ALLOWED);
-	gb_se_eval_access(tok, sd != NULL, dacl_present, dacl, dacl_len,
-			  has_owner ? &owner_sid : NULL, NULL,
-			  rem_desired, mapping, &granted, &st);
+	rules.dacl = dacl;
+	rules.dacl_len = dacl_len;
+	rules.owner = has_owner ? &owner_sid : NULL;
+	if (rem_desired)
+		gb_se_decide(tok, sd ? &rules : NULL, rem_desired, mapping, &granted, &st);
 	if (NT_SUCCESS(st)) {
 		*granted_access = granted | previously_granted;
 		*access_status = STATUS_SUCCESS;
@@ -4236,7 +4225,7 @@ NTSTATUS NTAPI gb_se_duplicate_for_driver(HANDLE from, ACCESS_MASK access, POBJE
 	gb_ob_dereference(src);
 	if (!NT_SUCCESS(st))
 		return st;
-	st = gb_se_secure_token(dst, NULL, 0);
+	st = gb_se_secure_token(dst, NULL, NULL, 0);
 	if (NT_SUCCESS(st) && oa && oa->SecurityDescriptor)
 		st = gb_se_set_object_sd_for_driver(dst, GB_OWNER_SECURITY_INFORMATION | GB_GROUP_SECURITY_INFORMATION |
 							 GB_DACL_SECURITY_INFORMATION, oa->SecurityDescriptor);
@@ -4291,7 +4280,7 @@ NTSTATUS gb_svc_NtDuplicateToken(const u64 *a)
 
 	if (access & GB_MAXIMUM_ALLOWED)
 		access = GB_TOKEN_ALL_ACCESS;
-	st = gb_se_secure_token(dst, NULL, sd_ptr);
+	st = gb_se_secure_token(dst, NULL, NULL, sd_ptr);
 	if (NT_SUCCESS(st))
 		st = gb_ob_create_handle(dst, access ? access : granted, handle_attrs & GB_OBJ_INHERIT, &h);
 	gb_ob_dereference(dst);
@@ -4537,7 +4526,7 @@ static NTSTATUS gb_se_create_token_common(const u64 *a, bool is_ex)
 	gb_se_derive_integrity(tok);
 	tok->elevated = gb_se_grants_elevation(tok);
 
-	st = gb_se_secure_token(tok, NULL, sd_ptr);
+	st = gb_se_secure_token(tok, NULL, NULL, sd_ptr);
 	if (NT_SUCCESS(st))
 		st = gb_ob_create_handle(tok, access ? access : GB_TOKEN_ALL_ACCESS,
 					 handle_attrs & GB_OBJ_INHERIT, &h);
@@ -4686,7 +4675,7 @@ NTSTATUS gb_svc_NtFilterToken(const u64 *a)
 		dst->privilege_count = keep;
 	}
 
-	st = gb_se_secure_token(dst, NULL, 0);
+	st = gb_se_secure_token(dst, NULL, NULL, 0);
 	if (NT_SUCCESS(st))
 		st = gb_ob_create_handle(dst, GB_TOKEN_ALL_ACCESS, 0, &h);
 	gb_ob_dereference(dst);
@@ -4834,37 +4823,10 @@ NTSTATUS gb_svc_NtCreateLowBoxToken(const u64 *a)
 		}
 	}
 
-	/* Ensure ALL APPLICATION PACKAGES (S-1-15-2-1) is in groups */
-	{
-		bool has_aap = false;
-
-		for (i = 0; i < dst->group_count; i++) {
-			if (gb_se_sid_equal_raw(&dst->groups[i].sid, gb_sid_all_app_packages,
-						sizeof(gb_sid_all_app_packages))) {
-				has_aap = true;
-				break;
-			}
-		}
-		if (!has_aap) {
-			struct gb_se_group *ng = kcalloc(dst->group_count + 1, sizeof(*ng),
-							 GFP_KERNEL);
-			if (ng) {
-				if (dst->groups && dst->group_count)
-					memcpy(ng, dst->groups, dst->group_count * sizeof(*ng));
-				gb_se_sid_set(&ng[dst->group_count].sid, gb_sid_all_app_packages,
-					      sizeof(gb_sid_all_app_packages));
-				ng[dst->group_count].attributes = GB_GROUP_ON;
-				kfree(dst->groups);
-				dst->groups = ng;
-				dst->group_count++;
-			}
-		}
-	}
-
-	/* Keep only AppContainer-safe privileges (SeChangeNotifyPrivilege) */
+	/* An app keeps two privileges. */
 	keep = 0;
 	for (i = 0; i < dst->privilege_count; i++) {
-		if (dst->privileges[i].luid == GB_SE_CHANGE_NOTIFY_PRIVILEGE)
+		if (dst->privileges[i].luid == GB_SE_CHANGE_NOTIFY_PRIVILEGE || dst->privileges[i].luid == GB_SE_INC_WORKING_SET_PRIVILEGE)
 			dst->privileges[keep++] = dst->privileges[i];
 	}
 	dst->privilege_count = keep;
@@ -4890,7 +4852,7 @@ NTSTATUS gb_svc_NtCreateLowBoxToken(const u64 *a)
 	st = dst->default_dacl ? gb_se_acl_allow(&dst->default_dacl, &dst->default_dacl_len, pkg_sid.bytes, pkg_sid.len,
 						 GB_GENERIC_ALL) : STATUS_SUCCESS;
 	if (NT_SUCCESS(st))
-		st = gb_se_secure_token(dst, dst, sd_ptr);
+		st = gb_se_secure_token(dst, dst, &src->integrity, sd_ptr); /* The token itself is not one of the things that the app makes. */
 	if (NT_SUCCESS(st))
 		st = gb_ob_create_handle(dst, desired ? desired : GB_TOKEN_ALL_ACCESS, handle_attrs, &h);
 	gb_ob_dereference(dst);
@@ -6741,6 +6703,7 @@ static NTSTATUS gb_se_access_check_user(u64 sd_ptr, u64 principal_sid_ptr,
 	u8 *dacl = NULL;
 	u32 dacl_len = 0;
 	struct gb_se_sid owner_sid, pself_sid;
+	struct gb_se_rules rules = { };
 	u32 granted = 0;
 	NTSTATUS access_st = STATUS_SUCCESS;
 	NTSTATUS st;
@@ -6809,11 +6772,12 @@ static NTSTATUS gb_se_access_check_user(u64 sd_ptr, u64 principal_sid_ptr,
 		}
 	}
 
-	gb_se_eval_access(tok, sd_ptr != 0, dacl_present, dacl, dacl_len,
-			  has_owner ? &owner_sid : NULL,
-			  has_pself ? &pself_sid : NULL,
-			  desired_access, has_map ? &map : NULL,
-			  &granted, &access_st);
+	gb_se_label_from_user(sd_ptr, &rules.level, &rules.policy);
+	rules.dacl = dacl_present ? dacl : NULL;
+	rules.dacl_len = dacl_len;
+	rules.owner = has_owner ? &owner_sid : NULL;
+	rules.self = has_pself ? &pself_sid : NULL;
+	gb_se_decide(tok, sd_ptr ? &rules : NULL, desired_access, has_map ? &map : NULL, &granted, &access_st);
 	if (unlikely((gb_trace_session || gb_trace_nt) && !NT_SUCCESS(access_st)))
 		gb_se_trace_access_denied(tok_h, tok, has_owner ? &owner_sid : NULL,
 					  desired_access, granted, access_st,
@@ -6963,6 +6927,7 @@ static NTSTATUS gb_se_access_check_result_list_user(u64 sd_ptr, u64 principal_si
 		u8 *dacl = NULL;
 		u32 dacl_len = 0;
 		struct gb_se_sid owner_sid, pself_sid;
+		struct gb_se_rules rules = { };
 
 		if (mapping_ptr) {
 			if (copy_from_user(&map, (const void __user *)(uintptr_t)mapping_ptr,
@@ -7008,11 +6973,12 @@ static NTSTATUS gb_se_access_check_result_list_user(u64 sd_ptr, u64 principal_si
 				return STATUS_ACCESS_VIOLATION;
 			}
 		}
-		gb_se_eval_access(tok, sd_ptr != 0, dacl_present, dacl, dacl_len,
-				  has_owner ? &owner_sid : NULL,
-				  has_pself ? &pself_sid : NULL,
-				  desired_access, has_map ? &map : NULL,
-				  &granted, &access_st);
+		gb_se_label_from_user(sd_ptr, &rules.level, &rules.policy);
+		rules.dacl = dacl_present ? dacl : NULL;
+		rules.dacl_len = dacl_len;
+		rules.owner = has_owner ? &owner_sid : NULL;
+		rules.self = has_pself ? &pself_sid : NULL;
+		gb_se_decide(tok, sd_ptr ? &rules : NULL, desired_access, has_map ? &map : NULL, &granted, &access_st);
 		if (unlikely((gb_trace_session || gb_trace_nt) && !NT_SUCCESS(access_st)))
 			gb_se_trace_access_denied(tok_h, tok, has_owner ? &owner_sid : NULL,
 						  desired_access, granted, access_st,
@@ -8531,6 +8497,12 @@ static u8 *gb_se_changed_sd(const void *old, u32 info, const void *change, const
 	return packed;
 }
 
+/* The parts of @sd that @info names, self-relative. To be freed with kfree(), or NULL */
+u8 *gb_se_parts_of_sd(const void *sd, u32 info, u32 *len)
+{
+	return gb_se_changed_sd(NULL, info, sd, NULL, len);
+}
+
 /* A copy in pool memory, which the caller gives back with ObReleaseObjectSecurity */
 NTSTATUS NTAPI gb_se_object_sd_for_driver(PVOID object, PVOID *sd, BOOLEAN *allocated)
 {
@@ -9513,7 +9485,8 @@ static NTSTATUS gb_se_acl_allow(u8 **acl, u32 *len, const void *sid, u32 sid_len
  * is one, else what the creator gives out by default. Administrators may always look at the token then. The creator is
  * the calling thread; the token of a process counts as its own.
  */
-static NTSTATUS gb_se_secure_token(struct gb_se_token *tok, struct gb_se_token *creator, u64 sd_ptr)
+/* @level: of whom the label is, if not of the creator */
+static NTSTATUS gb_se_secure_token(struct gb_se_token *tok, struct gb_se_token *creator, const struct gb_se_sid *level, u64 sd_ptr)
 {
 	struct gb_se_creator *c = NULL;
 	struct gb_generic_mapping map;
@@ -9524,6 +9497,8 @@ static NTSTATUS gb_se_secure_token(struct gb_se_token *tok, struct gb_se_token *
 	st = creator ? gb_se_capture_creator_token(creator, sd_ptr, &c) : gb_se_capture_creator(sd_ptr, &c);
 	if (!NT_SUCCESS(st))
 		return st;
+	if (level)
+		c->integrity = *level;
 	if (!c->has_dacl && c->default_dacl && !gb_se_admins_may_query(c->default_dacl, c->default_dacl_len))
 		st = gb_se_acl_allow(&c->default_dacl, &c->default_dacl_len, gb_sid_administrators,
 				     sizeof(gb_sid_administrators), GB_TOKEN_QUERY);
@@ -9548,9 +9523,9 @@ static struct gb_se_ace_spec gb_se_all_token_rights(const struct gb_se_sid *sid)
 static NTSTATUS gb_se_copy_client_token(PETHREAD thread, PVOID *token)
 {
 	struct gb_se_token *client = *token, *own = NULL, *primary;
-	struct gb_se_sid server;
-	struct gb_se_ace_spec dacl[4];
-	u32 len = 0;
+	struct gb_se_sid server, app = { };
+	struct gb_se_ace_spec dacl[5];
+	u32 len = 0, count = 4;
 	NTSTATUS st;
 	u8 *sd;
 
@@ -9559,6 +9534,8 @@ static NTSTATUS gb_se_copy_client_token(PETHREAD thread, PVOID *token)
 		return STATUS_NO_TOKEN;
 	down_read(&primary->lock);
 	server = primary->user;
+	if (primary->is_app_container)
+		app = primary->app_container_sid;
 	up_read(&primary->lock);
 	gb_ob_dereference(primary);
 	st = gb_se_duplicate_token_obj(client, GB_TOKEN_IMPERSONATION, client->impersonation_level, false, false, &own);
@@ -9570,8 +9547,10 @@ static NTSTATUS gb_se_copy_client_token(PETHREAD thread, PVOID *token)
 					   sizeof(gb_sid_administrators) };
 	dacl[3] = (struct gb_se_ace_spec){ GB_ACCESS_ALLOWED_ACE_TYPE, 0, GB_TOKEN_ALL_ACCESS, gb_sid_local_system,
 					   sizeof(gb_sid_local_system) };
+	if (app.len) /* An app that is the server has to be mentioned by itself. */
+		dacl[count++] = gb_se_all_token_rights(&app);
 	sd = gb_se_pack_sd_specs(own->owner.bytes, own->owner.len, own->primary_group.bytes, own->primary_group.len, 0,
-				 dacl, ARRAY_SIZE(dacl), NULL, 0, &len);
+				 dacl, count, NULL, 0, &len);
 	st = sd ? gb_ob_set_security_desc(own, sd, len) : STATUS_NO_MEMORY;
 	kfree(sd);
 	if (!NT_SUCCESS(st)) {

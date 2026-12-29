@@ -3,6 +3,7 @@
  * Programs: which processes are registered, and the images in their memory.
  */
 #include "nt_exports_internal.h"
+#include "nt_peb.h"
 
 DEFINE_SPINLOCK(gb_win_proc_lock);
 
@@ -240,6 +241,8 @@ int gb_nt_register_process(struct file *owner, const struct gb_register_process 
 	gb_ps_set_current_process_image(req->peb_addr, req->wow64_peb_addr,
 					req->image_base, req->image_size, wp->image_basename,
 					req->image_path);
+	if (gb_ps_current_process())
+		gb_peb_begin(gb_ps_current_process(), req->peb_addr, req->wow64_peb_addr);
 	if (req->flags & GB_PROC_FLAG_HAS_SESSION) {
 		PEPROCESS cur_p = gb_ps_current_process();
 
