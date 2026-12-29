@@ -1088,6 +1088,9 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
     without a layout flag (`NtAlpcImpersonateClientOfPort`, `NtAlpcQueryInformationMessage`) go by that.
   - Memory that the kernel maps into such a program has to be at a low address (`gb_wow64_map_flag`).
   - `samples/wow64_requests` has all of this with the answers of Windows 11 to a 32-bit program.
+- What a program below the level "medium" creates gets a label with its level, or it could not write to its own pipe: files, pipes,
+  and other objects that have a name, a given security or a type that needs one (folders, jobs). The pages of a browser run like
+  this. Nobody below "low" may create a pipe. `samples/integrity_labels` compares this with Windows 11.
 - Processes, threads, tokens and jobs always have an integrity label (`gb_se_usual_label`,
   `samples/se_services`). Browsers look for it and do not expect that there is none.
 - A File object has an event that ends of requests set, so programs can wait for the handle itself.

@@ -483,7 +483,7 @@ static NTSTATUS pipe_new(const char *name, char *low, const struct gb_pipe_shape
 
 	if (!p)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	st = gb_se_make_creator_sd(sd, &pipe_mapping, &p->security, &p->security_length);
+	st = gb_se_make_creator_sd(sd, &pipe_mapping, false, &p->security, &p->security_length);
 	if (NT_SUCCESS(st))
 		st = gb_se_capture_state_sd_blob(p->security, p->security_length, &p->sd);
 	if (!NT_SUCCESS(st)) {
@@ -569,6 +569,8 @@ NTSTATUS gb_pipe_create(const char *name, const struct gb_pipe_shape *shape, u32
 		st = STATUS_OBJECT_NAME_NOT_FOUND;
 	} else if (!shape->timeout_given) {
 		st = STATUS_INVALID_PARAMETER;
+	} else if (!gb_se_may_create_pipe()) {
+		st = STATUS_ACCESS_DENIED;
 	} else {
 		st = pipe_new(name, low, shape, share, sd, &p);
 		if (NT_SUCCESS(st)) {

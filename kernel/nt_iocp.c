@@ -24,6 +24,7 @@
 #include <linux/sched/mm.h>
 #include "../include/glassbone_uapi.h"
 #include "driver_host.h"
+#include "nt_se.h"
 #include "nt_exports.h"
 #include "nt_iocp.h"
 #include "nt_alpc.h"
@@ -1172,7 +1173,9 @@ NTSTATUS gb_svc_NtCreateIoCompletion(const u64 *a)
 		spin_unlock_irqrestore(&gb_iocp_all_lock, flags);
 	}
 
-	st = gb_ob_create_handle(obj, desired, handle_attrs, &h);
+	st = gb_se_set_creator_sd(obj, oa_ptr);
+	if (NT_SUCCESS(st))
+		st = gb_ob_create_handle(obj, desired, handle_attrs, &h);
 	gb_ob_dereference(obj);
 	if (!NT_SUCCESS(st))
 		return st;

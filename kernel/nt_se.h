@@ -163,7 +163,8 @@ NTSTATUS gb_se_state_sd_rights(const struct gb_se_captured_sd *sd, u32 access, c
  * The complete descriptor of a new object, in one piece: what its creator gave (@address, or 0 for nothing), and the rest from the
  * token. To be freed with kfree().
  */
-NTSTATUS gb_se_make_creator_sd(u64 address, const struct gb_generic_mapping *map, u8 **sd, u32 *length);
+bool gb_se_may_create_pipe(void);
+NTSTATUS gb_se_make_creator_sd(u64 address, const struct gb_generic_mapping *map, bool label, u8 **sd, u32 *length);
 NTSTATUS gb_se_capture_state_sd_blob(const u8 *data, size_t size, struct gb_se_captured_sd **out);
 NTSTATUS gb_se_capture_state_sd_kernel(const void *sd_ptr, struct gb_se_captured_sd **out);
 void gb_se_release_state_sd(struct gb_se_captured_sd *sd);

@@ -417,7 +417,7 @@ static void test_duplicate_grants(void)
 
 	{
 		/* Creator of a Directory requesting specific rights (0xf) can duplicate to 0xf000f,
-		 * whereas an NtOpenDirectoryObject(0x1) handle cannot widen to 0xf000f. */
+		 * and so can whoever opened it with 0x1: the security of the directory lets its owner do that. */
 		uint16_t dbuf[NAME_MAX_CHARS];
 		struct ustr dname;
 		struct oattr doa;
@@ -445,8 +445,8 @@ static void test_duplicate_grants(void)
 			       (uintptr_t)&doa, 0, 0, 0, 0) && d_open != 0,
 		      "NtOpenDirectoryObject(0x1) opens existing directory");
 		check(nt_duplicate(CURRENT_PROCESS, d_open, CURRENT_PROCESS, &d_dup,
-				   0xf000f, 0, 0) == STATUS_ACCESS_DENIED && !d_dup,
-		      "opened Directory(0x1) cannot widen to 0xf000f");
+				   0xf000f, 0, 0) == STATUS_SUCCESS && d_dup,
+		      "opened Directory(0x1) can widen to 0xf000f");
 		if (d_open)
 			close_handle(d_open);
 		if (d_new)

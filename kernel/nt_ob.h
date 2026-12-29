@@ -193,6 +193,7 @@ bool gb_ob_has_security(PVOID object);
 /* The integrity level of the one who made a token or a job */
 u32 gb_ob_creator_level(PVOID object);
 struct gb_generic_mapping;
+bool gb_ob_needs_security(PVOID object);
 bool gb_ob_generic_mapping(PVOID object, struct gb_generic_mapping *map);
 /*
  * Whether the calling thread may open an object with these rights: `granted` is what the handle gets. as_self: the

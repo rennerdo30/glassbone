@@ -1,0 +1,82 @@
+== medium: 00000000
+medium, an event: 00000000, no label
+medium, a mutant: 00000000, no label
+medium, a semaphore: 00000000, no label
+medium, a timer: 00000000, no label
+medium, a section: 00000000, no label
+medium, a port for completions: 00000000, no label
+medium, a job: 00000000, 1 entries, kind 17, forbids 1, level 2000
+medium, a folder: 00000000, no label
+medium, for everybody, an event: 00000000, no label
+medium, for everybody, a mutant: 00000000, no label
+medium, for everybody, a semaphore: 00000000, no label
+medium, for everybody, a timer: 00000000, no label
+medium, for everybody, a section: 00000000, no label
+medium, for everybody, a port for completions: 00000000, no label
+medium, for everybody, a job: 00000000, 1 entries, kind 17, forbids 1, level 2000
+medium, for everybody, a folder: 00000000, no label
+medium, opening its own pipe to write: 00000000
+medium, somebody below it, to write: c0000022
+medium, a pipe: 00000000, no label
+back: 00000000
+== below medium: 00000000
+below medium, an event: 00000000, no label
+below medium, a mutant: 00000000, no label
+below medium, a semaphore: 00000000, no label
+below medium, a timer: 00000000, no label
+below medium, a section: 00000000, no label
+below medium, a port for completions: 00000000, no label
+below medium, a job: 00000000, 1 entries, kind 17, forbids 1, level 1fff
+below medium, a folder: 00000000, 1 entries, kind 17, forbids 1, level 1fff
+below medium, for everybody, an event: 00000000, 1 entries, kind 17, forbids 1, level 1fff
+below medium, for everybody, a mutant: 00000000, 1 entries, kind 17, forbids 1, level 1fff
+below medium, for everybody, a semaphore: 00000000, 1 entries, kind 17, forbids 1, level 1fff
+below medium, for everybody, a timer: 00000000, 1 entries, kind 17, forbids 1, level 1fff
+below medium, for everybody, a section: 00000000, 1 entries, kind 17, forbids 1, level 1fff
+below medium, for everybody, a port for completions: 00000000, 1 entries, kind 17, forbids 1, level 1fff
+below medium, for everybody, a job: 00000000, 1 entries, kind 17, forbids 1, level 1fff
+below medium, for everybody, a folder: 00000000, 1 entries, kind 17, forbids 1, level 1fff
+below medium, opening its own pipe to write: 00000000
+below medium, somebody below it, to write: c0000022
+below medium, a pipe: 00000000, 1 entries, kind 17, forbids 1, level 1fff
+back: 00000000
+== low: 00000000
+low, an event: 00000000, no label
+low, a mutant: 00000000, no label
+low, a semaphore: 00000000, no label
+low, a timer: 00000000, no label
+low, a section: 00000000, no label
+low, a port for completions: 00000000, no label
+low, a job: 00000000, 1 entries, kind 17, forbids 1, level 1000
+low, a folder: 00000000, 1 entries, kind 17, forbids 1, level 1000
+low, for everybody, an event: 00000000, 1 entries, kind 17, forbids 1, level 1000
+low, for everybody, a mutant: 00000000, 1 entries, kind 17, forbids 1, level 1000
+low, for everybody, a semaphore: 00000000, 1 entries, kind 17, forbids 1, level 1000
+low, for everybody, a timer: 00000000, 1 entries, kind 17, forbids 1, level 1000
+low, for everybody, a section: 00000000, 1 entries, kind 17, forbids 1, level 1000
+low, for everybody, a port for completions: 00000000, 1 entries, kind 17, forbids 1, level 1000
+low, for everybody, a job: 00000000, 1 entries, kind 17, forbids 1, level 1000
+low, for everybody, a folder: 00000000, 1 entries, kind 17, forbids 1, level 1000
+low, opening its own pipe to write: 00000000
+low, somebody below it, to write: c0000022
+low, a pipe: 00000000, 1 entries, kind 17, forbids 1, level 1000
+back: 00000000
+== untrusted: 00000000
+untrusted, an event: 00000000, no label
+untrusted, a mutant: 00000000, no label
+untrusted, a semaphore: 00000000, no label
+untrusted, a timer: 00000000, no label
+untrusted, a section: 00000000, no label
+untrusted, a port for completions: 00000000, no label
+untrusted, a job: 00000000, 1 entries, kind 17, forbids 1, level 0
+untrusted, a folder: 00000000, 1 entries, kind 17, forbids 1, level 0
+untrusted, for everybody, an event: 00000000, 1 entries, kind 17, forbids 1, level 0
+untrusted, for everybody, a mutant: 00000000, 1 entries, kind 17, forbids 1, level 0
+untrusted, for everybody, a semaphore: 00000000, 1 entries, kind 17, forbids 1, level 0
+untrusted, for everybody, a timer: 00000000, 1 entries, kind 17, forbids 1, level 0
+untrusted, for everybody, a section: 00000000, 1 entries, kind 17, forbids 1, level 0
+untrusted, for everybody, a port for completions: 00000000, 1 entries, kind 17, forbids 1, level 0
+untrusted, for everybody, a job: 00000000, 1 entries, kind 17, forbids 1, level 0
+untrusted, for everybody, a folder: 00000000, 1 entries, kind 17, forbids 1, level 0
+untrusted, a pipe: c0000022
+back: 00000000

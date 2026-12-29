@@ -4496,7 +4496,7 @@ int gb_ps_types_init(void)
 
 	memset(&init, 0, sizeof(init));
 	init.Length = sizeof(init);
-	init.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE | GB_OBTYPE_MAINTAIN_HANDLES;
+	init.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE | GB_OBTYPE_SECURITY_REQUIRED | GB_OBTYPE_MAINTAIN_HANDLES;
 	init.GenericMapping[0] = 0x00020004U; /* STANDARD_RIGHTS_READ | JOB_OBJECT_QUERY */
 	init.GenericMapping[1] = 0x0002001BU; /* STANDARD_RIGHTS_WRITE | ASSIGN/SET/TERMINATE/SEC */
 	init.GenericMapping[2] = 0x00120000U; /* STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE */

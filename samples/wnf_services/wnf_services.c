@@ -424,22 +424,24 @@ static void check_labels(int32_t create, int32_t query, int32_t update, int32_t 
 	_Static_assert(sizeof(obj) == 76, "SD with one DACL ACE and one mandatory label");
 	obj.sd.flags |= 0x10;
 	obj.sd.sacl = sizeof(obj.sd);
-	obj.label.kind = 2;
-	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&obj)) == (int32_t)0xc00000bb && !name,
-	      "An audit ACE cannot stand in for a mandatory label");
-	obj.label.kind = 0x11;
+	/* What Windows 11 takes: only an entry that is cut off is wrong. */
 	obj.label.ace_size = 16;
 	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&obj)) == (int32_t)0xc0000077 && !name,
 	      "A truncated label ACE is invalid");
 	obj.label.ace_size = 20;
+	obj.label.kind = 2;
+	CHECK(!svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&obj)) && !svc_call7(remove, PTR(&name), 0, 0, 0, 0, 0, 0),
+	      "An audit ACE is allowed");
+	obj.label.kind = 0x11;
 	obj.label.mask = 8;
-	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&obj)) == (int32_t)0xc0000077 && !name,
-	      "Unknown mandatory policy bits are rejected");
+	CHECK(!svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&obj)) && !svc_call7(remove, PTR(&name), 0, 0, 0, 0, 0, 0),
+	      "Unknown mandatory policy bits are allowed");
 	obj.label.mask = 3;
 	obj.label.sid[7] = 5;
-	CHECK(svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&obj)) == (int32_t)0xc0000078 && !name,
-	      "Mandatory labels require the integrity authority");
+	CHECK(!svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&obj)) && !svc_call7(remove, PTR(&name), 0, 0, 0, 0, 0, 0),
+	      "A label of another authority is allowed");
 	obj.label.sid[7] = 16;
+	name = 0;
 	CHECK(!svc_call7(create, PTR(&name), 3, 0, 0, 0, 4, PTR(&obj)) && name,
 	      "Capture a medium integrity label alongside an Everyone DACL");
 	CHECK(!svc_call7(update, PTR(&name), PTR(&value), 4, 0, 0, 0, 0),

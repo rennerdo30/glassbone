@@ -257,6 +257,12 @@ static ACCESS_MASK gb_ob_map_generic(const struct gb_object_type_initializer *in
 }
 
 /* The generic mapping of the object's type; false when the type defines none. */
+/* Every object of this type has a security descriptor, also without a name. */
+bool gb_ob_needs_security(PVOID object)
+{
+	return gb_ob_init_of(gb_ob_rec(gb_ob_of(object)))->ObjectTypeFlags & GB_OBTYPE_SECURITY_REQUIRED;
+}
+
 bool gb_ob_generic_mapping(PVOID object, struct gb_generic_mapping *map)
 {
 	struct gb_ob_type_rec *rec = gb_ob_rec(gb_ob_of(object));
@@ -2844,7 +2850,7 @@ static const struct gb_object_type_initializer gb_ob_kernel_type_init = {
 
 static const struct gb_object_type_initializer gb_ob_directory_init = {
 	.Length = sizeof(struct gb_object_type_initializer),
-	.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE,
+	.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE | GB_OBTYPE_SECURITY_REQUIRED,
 	/* READ_CONTROL plus query, create object/subdirectory, or traverse. */
 	.GenericMapping = { 0x20001, 0x2000c, 0x20002, 0xf000f },
 	.ValidAccessMask = 0xf000f,

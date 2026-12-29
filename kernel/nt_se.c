@@ -111,6 +111,9 @@
 #define GB_SE_DACL_AUTO_INHERITED   0x0400U
 #define GB_SE_SACL_AUTO_INHERITED   0x0800U
 #define GB_SE_DACL_PROTECTED        0x1000U
+#define GB_SE_LOW                   0x1000U
+#define GB_SE_MEDIUM                0x2000U /* the level of an ordinary program */
+#define GB_LABEL_ACE_LEN            (8U + 12U) /* head and rights, then the SID of a level */
 #define GB_SE_SACL_PROTECTED        0x2000U
 
 /* SECURITY_INFORMATION bitmask */
@@ -2408,35 +2411,36 @@ static NTSTATUS gb_se_validate_state_acl(const struct gb_se_captured_sd *sd)
 	return STATUS_SUCCESS;
 }
 
-/* Only one direct SYSTEM_MANDATORY_LABEL_ACE is understood here. Additional
- * audit, policy and conditional entries require their own implementation.
+/* The level of an object is in the first label of its list. What else is there, such as audits, is for others.
  * https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-system_mandatory_label_ace
  * https://learn.microsoft.com/windows/win32/secauthz/mandatory-integrity-control */
 static NTSTATUS gb_se_state_label(struct gb_se_captured_sd *sd, const u8 *data, size_t size)
 {
 	const ACL *acl = (const ACL *)data;
-	const ACCESS_ALLOWED_ACE *ace;
-	const u8 *sid;
+	u32 off = sizeof(*acl);
+	u16 i;
 
 	if (size < sizeof(*acl) || acl->AclSize > size || acl->AclSize < sizeof(*acl) ||
 	    acl->AclRevision < ACL_REVISION || acl->AclRevision > 4)
 		return STATUS_INVALID_ACL;
-	if (acl->AceCount != 1)
-		return STATUS_NOT_SUPPORTED;
-	if (acl->AclSize < sizeof(*acl) + 20)
-		return STATUS_INVALID_ACL;
-	ace = (const ACCESS_ALLOWED_ACE *)(data + sizeof(*acl));
-	if (ace->Header.AceType != 0x11 || ace->Header.AceFlags)
-		return STATUS_NOT_SUPPORTED;
-	if (ace->Header.AceSize != 20 || (ace->Mask & ~7U))
-		return STATUS_INVALID_ACL;
-	sid = data + sizeof(*acl) + 8;
-	if (memcmp(sid, gb_sid_label_medium, 8))
-		return STATUS_INVALID_SID;
-	memcpy(&sd->integrity, sid + 8, sizeof(sd->integrity));
-	if (sd->integrity > 0x4000 || ((sd->integrity & 0xfff) && sd->integrity != 0x2100U))
-		return STATUS_NOT_SUPPORTED;
-	sd->policy = ace->Mask;
+	for (i = 0; i < acl->AceCount; i++) {
+		const ACCESS_ALLOWED_ACE *ace = (const ACCESS_ALLOWED_ACE *)(data + off);
+		const u8 *sid = data + off + 8;
+
+		if (off + sizeof(ace->Header) > acl->AclSize || ace->Header.AceSize < sizeof(ace->Header) ||
+		    ace->Header.AceSize > acl->AclSize - off)
+			return STATUS_INVALID_ACL;
+		off += ace->Header.AceSize;
+		if (ace->Header.AceType != GB_SYSTEM_MANDATORY_LABEL_ACE_TYPE || (ace->Header.AceFlags & GB_INHERIT_ONLY_ACE))
+			continue;
+		if (ace->Header.AceSize < GB_LABEL_ACE_LEN)
+			return STATUS_INVALID_ACL;
+		if (memcmp(sid, gb_sid_label_medium, 8)) /* no level: Windows takes the list all the same */
+			continue;
+		memcpy(&sd->integrity, sid + 8, sizeof(sd->integrity));
+		sd->policy = ace->Mask;
+		break;
+	}
 	return STATUS_SUCCESS;
 }
 
@@ -8847,11 +8851,57 @@ out_deref:
 }
 
 /*
+ * Whoever has less trust than an ordinary program marks what it creates: the object gets the level of the creator, or else the
+ * creator could not write to it. A list that has a label already stays as it is. @always: also for an ordinary creator
+ */
+static NTSTATUS gb_se_label_as_creator(const struct gb_se_sid *integrity, bool always, u8 **sacl, u32 *sacl_len)
+{
+	const ACL *old = *sacl && *sacl_len >= sizeof(ACL) ? (const ACL *)*sacl : NULL;
+	const u32 used = old ? *sacl_len : (u32)sizeof(ACL);
+	const u32 forbids = GB_SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
+	u32 level, off = sizeof(ACL);
+	ACE_HEADER *ace;
+	ACL *list;
+	u16 n;
+
+	if (integrity->len != GB_LABEL_ACE_LEN - 8U)
+		return STATUS_SUCCESS;
+	memcpy(&level, integrity->bytes + 8, sizeof(level));
+	if (level >= GB_SE_MEDIUM && !always)
+		return STATUS_SUCCESS;
+	for (n = 0; old && n < old->AceCount && off + sizeof(*ace) <= used; n++) {
+		const ACE_HEADER *had = (const ACE_HEADER *)(*sacl + off);
+
+		if (had->AceType == GB_SYSTEM_MANDATORY_LABEL_ACE_TYPE)
+			return STATUS_SUCCESS;
+		off += max_t(u32, had->AceSize, sizeof(*had));
+	}
+	list = kzalloc(used + GB_LABEL_ACE_LEN, GFP_KERNEL);
+	if (!list)
+		return STATUS_NO_MEMORY;
+	if (old)
+		memcpy(list, old, used);
+	else
+		list->AclRevision = ACL_REVISION;
+	ace = (ACE_HEADER *)((u8 *)list + used);
+	ace->AceType = GB_SYSTEM_MANDATORY_LABEL_ACE_TYPE;
+	ace->AceSize = GB_LABEL_ACE_LEN;
+	memcpy((u8 *)ace + sizeof(*ace), &forbids, sizeof(forbids));
+	memcpy((u8 *)ace + 8, integrity->bytes, integrity->len);
+	list->AclSize = used + GB_LABEL_ACE_LEN;
+	list->AceCount++;
+	kfree(*sacl);
+	*sacl = (u8 *)list;
+	*sacl_len = used + GB_LABEL_ACE_LEN;
+	return STATUS_SUCCESS;
+}
+
+/*
  * The descriptor in a caller's OBJECT_ATTRIBUTES becomes the new object's own. An owner, group or
  * access list it leaves out comes from the caller's token. Without a descriptor the object keeps
- * the default one.
+ * the default one. @label: the object gets the level of any creator, as a job does.
  */
-NTSTATUS gb_se_make_creator_sd(u64 address, const struct gb_generic_mapping *map, u8 **sd, u32 *length)
+NTSTATUS gb_se_make_creator_sd(u64 address, const struct gb_generic_mapping *map, bool label, u8 **sd, u32 *length)
 {
 	struct gb_se_token *tok = NULL;
 	struct gb_se_sid owner = { 0 }, group = { 0 };
@@ -8875,28 +8925,28 @@ NTSTATUS gb_se_make_creator_sd(u64 address, const struct gb_generic_mapping *map
 		goto out;
 	}
 
-	if (!has_owner || !has_group || !has_dacl) {
-		st = gb_se_ref_token_handle(GB_CURRENT_EFFECTIVE_TOKEN_HANDLE, &tok, NULL);
-		if (!NT_SUCCESS(st))
-			goto out;
-		down_read(&tok->lock);
-		if (!has_owner)
-			owner = tok->owner;
-		if (!has_group)
-			group = tok->primary_group;
-		if (!has_dacl && tok->default_dacl && tok->default_dacl_len) {
-			dacl = kmemdup(tok->default_dacl, tok->default_dacl_len, GFP_KERNEL);
-			dacl_len = dacl ? tok->default_dacl_len : 0;
-			st = dacl ? STATUS_SUCCESS : STATUS_NO_MEMORY;
-		}
-		up_read(&tok->lock);
-		gb_ob_dereference(tok);
-		if (!NT_SUCCESS(st))
-			goto out;
+	st = gb_se_ref_token_handle(GB_CURRENT_EFFECTIVE_TOKEN_HANDLE, &tok, NULL);
+	if (!NT_SUCCESS(st))
+		goto out;
+	down_read(&tok->lock);
+	if (!has_owner)
+		owner = tok->owner;
+	if (!has_group)
+		group = tok->primary_group;
+	if (!has_dacl && tok->default_dacl && tok->default_dacl_len) {
+		dacl = kmemdup(tok->default_dacl, tok->default_dacl_len, GFP_KERNEL);
+		dacl_len = dacl ? tok->default_dacl_len : 0;
+		st = dacl ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 	}
+	if (NT_SUCCESS(st))
+		st = gb_se_label_as_creator(&tok->integrity, label, &sacl, &sacl_len);
+	up_read(&tok->lock);
+	gb_ob_dereference(tok);
+	if (!NT_SUCCESS(st))
+		goto out;
 	if (has_dacl)
 		ctrl |= given & GB_SE_DACL_PROTECTED;
-	if (has_sacl)
+	if (has_sacl || sacl)
 		ctrl |= GB_SE_SACL_PRESENT | GB_SE_SACL_AUTO_INHERITED |
 			(given & GB_SE_SACL_PROTECTED);
 	if (dacl && map)
@@ -8909,21 +8959,56 @@ out:
 	return st;
 }
 
+/* The level of who acts now */
+static u32 gb_se_own_level(void)
+{
+	struct gb_se_token *tok;
+	u32 level = GB_SE_MEDIUM;
+
+	if (!NT_SUCCESS(gb_se_ref_token_handle(GB_CURRENT_EFFECTIVE_TOKEN_HANDLE, &tok, NULL)))
+		return level;
+	down_read(&tok->lock);
+	if (!gb_se_state_integrity(tok, &level))
+		level = GB_SE_MEDIUM;
+	up_read(&tok->lock);
+	gb_ob_dereference(tok);
+	return level;
+}
+
+/* Nobody below "low" gets a pipe, whatever the security of the pipe would be. */
+bool gb_se_may_create_pipe(void)
+{
+	return gb_se_own_level() >= GB_SE_LOW;
+}
+
+/* Whether an object without a descriptor needs one: it has a name or is of a type with security. Others get it when they need it. */
+static bool gb_se_wants_own_sd(PVOID object, const OBJECT_ATTRIBUTES *oa, bool job)
+{
+	UNICODE_STRING name;
+
+	if (job)
+		return true;
+	if (gb_ob_needs_security(object))
+		return gb_se_own_level() < GB_SE_MEDIUM;
+	return oa->ObjectName && !copy_from_user(&name, (const void __user *)oa->ObjectName, sizeof(name)) && name.Length &&
+	       gb_se_own_level() < GB_SE_MEDIUM;
+}
+
 NTSTATUS gb_se_set_creator_sd(PVOID object, u64 oa_ptr)
 {
+	const bool job = gb_ob_type_of(object) == gb_ps_job_type;
 	struct gb_generic_mapping map;
-	OBJECT_ATTRIBUTES oa;
+	OBJECT_ATTRIBUTES oa = { };
 	NTSTATUS st;
 	u32 length;
 	u8 *sd;
 
-	if (!oa_ptr)
-		return STATUS_SUCCESS;
-	if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+	if (oa_ptr && copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
 		return STATUS_ACCESS_VIOLATION;
-	if (!oa.SecurityDescriptor)
+	if (!oa.SecurityDescriptor && !gb_se_wants_own_sd(object, &oa, job))
 		return STATUS_SUCCESS;
-	st = gb_se_make_creator_sd((u64)(uintptr_t)oa.SecurityDescriptor, gb_ob_generic_mapping(object, &map) ? &map : NULL, &sd, &length);
+	st = gb_se_make_creator_sd((u64)(uintptr_t)oa.SecurityDescriptor, gb_ob_generic_mapping(object, &map) ? &map : NULL, job, &sd,
+				   &length);
 	if (!NT_SUCCESS(st))
 		return st;
 	st = gb_se_store_packed(object, sd, length);
@@ -8937,6 +9022,7 @@ struct gb_se_creator {
 	bool             has_sd, has_owner, has_group, has_dacl, has_sacl;
 	u16              control;
 	struct gb_se_sid owner, group; /* the descriptor's, or the token's defaults */
+	struct gb_se_sid integrity;
 	u8              *dacl, *sacl;
 	u32              dacl_len, sacl_len;
 	u8              *default_dacl;
@@ -8981,6 +9067,7 @@ static NTSTATUS gb_se_capture_creator_token(struct gb_se_token *tok, u64 sd_ptr,
 	}
 	if (NT_SUCCESS(st)) {
 		down_read(&tok->lock);
+		c->integrity = tok->integrity;
 		if (!c->has_owner)
 			c->owner = tok->owner;
 		if (!c->has_group)
@@ -9200,9 +9287,13 @@ static u8 *gb_se_new_object_sd(const u8 *parent, u32 parent_len, const struct gb
 		ctrl |= GB_SE_SACL_PRESENT | (c->control & GB_SE_SACL_PROTECTED);
 	} else {
 		own_sacl = gb_se_inherit_acl(v.sacl, v.sacl_len, c, container, map, &sacl_len);
+	}
+	if (c->has_sacl && c->sacl)
+		own_sacl = kmemdup(c->sacl, c->sacl_len, GFP_KERNEL);
+	gb_se_label_as_creator(&c->integrity, false, &own_sacl, &sacl_len);
+	if (own_sacl) {
 		sacl = own_sacl;
-		if (sacl)
-			ctrl |= GB_SE_SACL_PRESENT;
+		ctrl |= GB_SE_SACL_PRESENT;
 	}
 	sd = gb_se_pack_sd(ctrl, &c->owner, &c->group, dacl, dacl_len, sacl, sacl_len, len);
 	kfree(own_dacl);
