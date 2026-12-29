@@ -458,16 +458,14 @@ static int32_t create_sid_token(uint32_t token_type, const uint8_t *user_sid, ui
 
 static int32_t set_proc_primary_sid(const uint8_t *user_sid)
 {
-	struct gb_handle_op op;
-	uint64_t tok = 0;
+	uint64_t tok = 0, access[2] = { 0 };
 	int32_t st = create_sid_token(1U, user_sid, &tok);
 
 	if (st != STATUS_SUCCESS || !tok)
 		return st ? st : (int32_t)0xC0000001;
-	memset(&op, 0, sizeof(op));
-	op.op = GB_HANDLE_OP_SET_PROCESS_TOKEN;
-	op.handle = tok;
-	st = (ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) == 0) ? op.nt_status : (int32_t)0xC0000001;
+	access[0] = tok;
+	st = svc_call_n(svc_lookup("NtSetInformationProcess"),
+			(uint64_t[]){ (uint64_t)-1, 9 /* ProcessAccessToken */, PTR(access), sizeof(access) }, 4);
 	close_handle(tok);
 	return st;
 }

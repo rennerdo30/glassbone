@@ -309,11 +309,13 @@ static void become(const void *service_sid)
 	const struct sid_and_attributes user = { PTR(system), 0, 0 };
 	const struct { uint32_t count, pad; struct sid_and_attributes one; } groups = { 1, 0, { PTR(service_sid), 7, 0 } };
 	const struct { uint32_t count, luid[2], attributes; } privileges = { 1, { 23, 0 }, 3 };
-	uint64_t token = 0;
+	uint64_t token = 0, access[2] = { 0 };
 
 	check(CALL("NtCreateToken", PTR(&token), 0xf01ff, 0, 1, PTR(&logon), PTR(&never), PTR(&user), PTR(&groups),
 		   PTR(&privileges), PTR(&owner), PTR(&owner), 0, PTR(source)) == SUCCESS, "a token");
-	handle_op(GB_HANDLE_OP_SET_PROCESS_TOKEN, token, "the program gets it");
+	access[0] = token;
+	check(CALL("NtSetInformationProcess", (uint64_t)-1, 9 /* ProcessAccessToken */, PTR(access), sizeof(access)) == SUCCESS,
+	      "the program gets it");
 	handle_op(GB_HANDLE_OP_CLOSE, token, "close the token");
 }
 

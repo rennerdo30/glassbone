@@ -8,7 +8,6 @@
  *   - NtAdjustPrivilegesToken / NtAdjustGroupsToken / NtPrivilegeCheck / NtCompareTokens
  *   - NtSetInformationThread(ThreadImpersonationToken) / NtSetInformationProcess(ProcessAccessToken)
  *   - NtAccessCheck / NtAccessCheckAndAuditAlarm (ALLOW/DENY ACEs, GENERIC_MAPPING, MAXIMUM_ALLOWED)
- *   - GB_HANDLE_OP_OPEN_PROCESS_TOKEN / GB_HANDLE_OP_SET_PROCESS_TOKEN
  *
  * Build: cc -O2 -Wall -Wextra -I../../include -o se_services se_services.c
  */
@@ -1345,12 +1344,11 @@ static void test_access_check(void)
 	close_handle(tok);
 }
 
-static void test_process_token_replace_and_handle_ioctl(void)
+static void test_process_token_replace(void)
 {
 	uint64_t custom = make_custom_token(TOKEN_PRIMARY, 0xCAFEBABEULL, 0);
 	uint64_t pat[2] = { custom, 0 };
-	uint64_t a[5];
-	struct gb_handle_op op;
+	uint64_t a[5], opened = 0;
 	uint8_t stats[56];
 	uint32_t ret = 0;
 	int32_t st;
@@ -1363,19 +1361,15 @@ static void test_process_token_replace_and_handle_ioctl(void)
 	st = svc_call("NtSetInformationProcess", a, 4);
 	CHECK(st == STATUS_SUCCESS, "NtSetInformationProcess(ProcessAccessToken): 0x%x", st);
 
-	/* Open via GB_HANDLE_OP_OPEN_PROCESS_TOKEN (self pid) and verify auth_id == 0xCAFEBABE */
-	memset(&op, 0, sizeof(op));
-	op.op = GB_HANDLE_OP_OPEN_PROCESS_TOKEN;
-	op.source_pid = (uint32_t)getpid() << 2;
-	op.access = 0x000F01FF;
-	CHECK(ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) == 0 &&
-	      op.nt_status == STATUS_SUCCESS && op.handle != 0 &&
-	      op.kind == GB_HANDLE_KIND_KERNEL,
-	      "GB_HANDLE_OP_OPEN_PROCESS_TOKEN: st=0x%x h=0x%llx kind=%u",
-	      op.nt_status, (unsigned long long)op.handle, op.kind);
+	/* Open it again and verify auth_id == 0xCAFEBABE */
+	a[0] = CURRENT_PROCESS;
+	a[1] = 0x000F01FF;
+	a[2] = (uint64_t)(uintptr_t)&opened;
+	st = svc_call("NtOpenProcessToken", a, 3);
+	CHECK(st == STATUS_SUCCESS && opened, "NtOpenProcessToken: st=0x%x h=0x%llx", st, (unsigned long long)opened);
 
 	memset(stats, 0, sizeof(stats));
-	a[0] = op.handle;
+	a[0] = opened;
 	a[1] = 10;
 	a[2] = (uint64_t)(uintptr_t)stats;
 	a[3] = sizeof(stats);
@@ -1385,7 +1379,7 @@ static void test_process_token_replace_and_handle_ioctl(void)
 	      "Replaced process token auth_id=0x%llx",
 	      (unsigned long long)*(uint64_t *)(stats + 8));
 
-	close_handle(op.handle);
+	close_handle(opened);
 	close_handle(custom);
 }
 
@@ -2754,7 +2748,7 @@ int main(void)
 	test_privileges_groups_filter_compare();
 	test_filtered_owner();
 	test_access_check();
-	test_process_token_replace_and_handle_ioctl();
+	test_process_token_replace();
 	test_lowbox_anonymous_and_security_object();
 	test_lowbox_handle_pinning();
 	test_access_check_wants_impersonation();

@@ -197,6 +197,16 @@ struct gb_sysinfo_cpu_set {
 	ULONGLONG AllocationTag;         /* 0x18 */
 };
 
+/* SystemBootEnvironmentInformation */
+struct gb_boot_environment {
+	u8 boot_id[16];
+	u32 firmware;
+	u32 reserved;
+	u64 flags;
+};
+extern struct gb_boot_environment gb_boot_env;
+void gb_sysinfo_init(void);
+
 /* Returns true iff info_class is implemented by this module. */
 bool gb_sysinfo_handles_class(u32 info_class);
 bool gb_sysinfo_handles_set_class(u32 info_class);

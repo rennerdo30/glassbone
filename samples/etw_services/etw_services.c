@@ -121,13 +121,6 @@ static int32_t trace_control(uint32_t fn, void *in, uint32_t in_len, void *out, 
 		       (uint64_t)(uintptr_t)out, out_len, (uint64_t)(uintptr_t)ret);
 }
 
-static uint32_t handle_kind(uint64_t h)
-{
-	struct gb_handle_op op = { .op = GB_HANDLE_OP_QUERY, .handle = h };
-
-	return ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) == 0 ? op.kind : GB_HANDLE_KIND_NONE;
-}
-
 static int close_handle(uint64_t h)
 {
 	struct gb_handle_op op = { .op = GB_HANDLE_OP_CLOSE, .handle = h };
@@ -410,8 +403,7 @@ int main(void)
 	static const uint8_t guid[16] = { 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe,
 					  0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef };
 	uint8_t buf[REG_BUFFER], zero[REG_BUFFER - REG_ENABLE_INFO] = { 0 };
-	struct gb_handle_op event = { .op = GB_HANDLE_OP_RESERVE };
-	uint64_t reg, dir = 0;
+	uint64_t event = 0, reg, dir = 0;
 	uint32_t ret = 0, handle32;
 	uint8_t id1[16], id2[16];
 	int32_t st;
@@ -422,9 +414,9 @@ int main(void)
 		return 2;
 	}
 
-	/* The notification event: a handle of this process (events are gbexec's before K2) */
-	ioctl(g_fd, GLASSBONE_IOC_HANDLE, &event);
-	handle32 = (uint32_t)event.handle;
+	/* The notification event */
+	service("NtCreateEvent", (uint64_t)(uintptr_t)&event, 0x1f0003, 0, 1, 0, 0);
+	handle32 = (uint32_t)event;
 	st = trace_control(ETW_ADD_NOTIFICATION_EVENT, &handle32, sizeof(handle32), NULL, 0, &ret);
 	check(st == STATUS_SUCCESS, "EtwAddNotificationEvent takes the process's event");
 	st = trace_control(ETW_ADD_NOTIFICATION_EVENT, &handle32, sizeof(handle32), NULL, 0, &ret);
@@ -453,8 +445,7 @@ int main(void)
 	memset(buf + REG_ENABLE_INFO, 0xcc, sizeof(buf) - REG_ENABLE_INFO);
 	st = trace_control(ETW_REGISTER_GUIDS, buf, sizeof(buf), buf, sizeof(buf), &ret);
 	memcpy(&reg, buf + REG_HANDLE, sizeof(reg));
-	check(st == STATUS_SUCCESS && ret == REG_BUFFER && reg >= 0x20000 &&
-	      handle_kind(reg) == GB_HANDLE_KIND_KERNEL,
+	check(st == STATUS_SUCCESS && ret == REG_BUFFER && reg,
 	      "EtwRegisterGuids returns an EtwRegistration handle");
 	zero[4] = REG_BUFFER; /* its size is there in any case */
 	check(!memcmp(buf + REG_ENABLE_INFO, zero, sizeof(zero)),
@@ -469,10 +460,10 @@ int main(void)
 		again[0x10] = REG_TYPE_EVENT;
 		st = trace_control(ETW_REGISTER_GUIDS | ETW_NARROW_CALL, again, sizeof(again), again, sizeof(again), &ret);
 		memcpy(&second, again + REG_HANDLE, sizeof(second));
-		check(st == STATUS_SUCCESS && ret == REG_BUFFER && second >= 0x20000 && second != reg,
+		check(st == STATUS_SUCCESS && ret == REG_BUFFER && second && second != reg,
 		      "a 32-bit program registers a provider");
 		close_handle(second);
-		handle32 = (uint32_t)event.handle;
+		handle32 = (uint32_t)event;
 		st = trace_control(ETW_ADD_NOTIFICATION_EVENT | ETW_NARROW_CALL, &handle32, sizeof(handle32), NULL, 0, &ret);
 		check(st == STATUS_SUCCESS, "its ntdll.dll has an event of its own for notifications");
 		st = trace_control(ETW_ADD_NOTIFICATION_EVENT | ETW_NARROW_CALL, &handle32, sizeof(handle32), NULL, 0, &ret);
@@ -505,7 +496,7 @@ int main(void)
 		check(st == STATUS_SUCCESS && ret == 0, "traits are set, nothing gets enabled");
 		st = trace_control(ETW_SET_PROVIDER_TRAITS, req, sizeof(req), out, sizeof(out), &ret);
 		check(st == STATUS_UNSUCCESSFUL, "traits are set once per registration");
-		memcpy(req, &event.handle, sizeof(event.handle));
+		memcpy(req, &event, sizeof(event));
 		st = trace_control(ETW_SET_PROVIDER_TRAITS, req, sizeof(req), out, sizeof(out), &ret);
 		check(st == STATUS_OBJECT_TYPE_MISMATCH, "traits need a registration handle");
 	}
@@ -527,7 +518,7 @@ int main(void)
 		st = trace_control(ETW_USE_DESCRIPTOR_TYPE, dt_req, sizeof(dt_req), &ret, 4, &ret);
 		check(st == STATUS_INVALID_PARAMETER,
 		      "EtwUseDescriptorTypeCode rejects non-zero output buffer");
-		memcpy(dt_req, &event.handle, sizeof(event.handle));
+		memcpy(dt_req, &event, sizeof(event));
 		st = trace_control(ETW_USE_DESCRIPTOR_TYPE, dt_req, sizeof(dt_req), NULL, 0, &ret);
 		check(st == STATUS_OBJECT_TYPE_MISMATCH,
 		      "EtwUseDescriptorTypeCode requires an EtwRegistration handle");
@@ -541,7 +532,7 @@ int main(void)
 		st = trace_control(ETW_UNREGISTER_REG, &zero_h, sizeof(zero_h), NULL, 0, &ret);
 		check(st == STATUS_INVALID_HANDLE,
 		      "NtTraceControl(47) rejects zero handle");
-		st = trace_control(ETW_UNREGISTER_REG, &event.handle, sizeof(event.handle), NULL, 0, &ret);
+		st = trace_control(ETW_UNREGISTER_REG, &event, sizeof(event), NULL, 0, &ret);
 		check(st == STATUS_OBJECT_TYPE_MISMATCH,
 		      "NtTraceControl(47) requires an EtwRegistration handle");
 	}
@@ -658,7 +649,7 @@ int main(void)
 		/* Register target_guid, send notification, verify 72B reply, then unregister */
 		memset(rbuf, 0, sizeof(rbuf));
 		memcpy(rbuf, target_guid, 16);
-		*(uint32_t *)(rbuf + 0x10) = REG_TYPE_EVENT;
+		*(uint32_t *)(rbuf + 0x10) = 1; /* providers of events only hear what sessions want */
 		st = trace_control(ETW_REGISTER_GUIDS, rbuf, sizeof(rbuf),
 				   rbuf, sizeof(rbuf), &ret);
 		reg_h = *(uint64_t *)(rbuf + REG_HANDLE);
@@ -708,7 +699,7 @@ int main(void)
 
 		ret = 0x55U;
 		check(trace_control(ETW_RECEIVE_NOTIFICATIONS, NULL, 0, out_buf, sizeof(out_buf),
-				    &ret) == STATUS_NO_MORE_ENTRIES && ret == 0U,
+				    &ret) == STATUS_NO_MORE_ENTRIES && ret == 0x55U,
 		      "ReceiveNotifications(16) returns STATUS_NO_MORE_ENTRIES when idle");
 		check(trace_control(ETW_RECEIVE_NOTIFICATIONS, &dummy, 4, out_buf, sizeof(out_buf),
 				    &ret) == STATUS_INVALID_PARAMETER,
@@ -980,7 +971,7 @@ int main(void)
 	check_wishes();
 	check_driver();
 	check_boot_sessions();
-	close_handle(event.handle);
+	close_handle(event);
 	printf("%d failures\n", g_failures);
 	return g_failures ? 1 : 0;
 }

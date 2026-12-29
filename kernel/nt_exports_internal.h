@@ -57,7 +57,6 @@
 #include "nt_devfile.h"
 #include "nt_worker.h"
 #include "nt_abi.h"
-#include "nt_syscall.h"
 #include "nt_exports.h"
 #include "nt_driver_load.h"
 #include "nt_net_exports.h"

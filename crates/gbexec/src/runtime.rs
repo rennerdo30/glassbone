@@ -677,25 +677,13 @@ fn kernel_handle_op(op: &mut GbHandleOp) -> Option<()> {
     (rc == 0 && nt_success(op.nt_status)).then_some(())
 }
 
-/// Closes an entry of the kernel handle table; returns the entry's kind (`GB_HANDLE_KIND_*`),
-/// `None` when the kernel holds no such handle.
-pub fn kernel_close_handle(h: u64) -> Option<u32> {
-    try_close_kernel_handle(h).ok()
-}
-
-pub fn try_close_kernel_handle(h: u64) -> Result<u32, i32> {
-    let mut op = GbHandleOp {
+/// NtClose
+pub fn kernel_close_handle(h: u64) {
+    let _ = kernel_handle_op(&mut GbHandleOp {
         op: GB_HANDLE_OP_CLOSE,
         handle: h,
         ..Default::default()
-    };
-    kernel_handle_op(&mut op).map(|()| op.kind).ok_or({
-        if op.nt_status == 0 {
-            crate::nt_syscalls::STATUS_INVALID_HANDLE
-        } else {
-            op.nt_status
-        }
-    })
+    });
 }
 
 /* ---- System services of the kernel (docs/KERNEL.md) ---- */

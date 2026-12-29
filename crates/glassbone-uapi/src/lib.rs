@@ -50,13 +50,8 @@ pub const NT_SSN_QUERY_SYSTEM_INFORMATION: u32 = 0x0036;
 pub const NT_SSN_PROTECT_VIRTUAL_MEMORY: u32 = 0x0050;
 pub const NT_SSN_CREATE_FILE: u32 = 0x0055;
 
-/* Standard Win32 / NT console pseudo-handles */
 /// Byte offset and guest address of the executive's read-only shared data.
 pub const GB_MMAP_KUSER_SHARED_DATA: u64 = 0x7FFE_0000;
-
-pub const GB_STD_INPUT_HANDLE: u64 = 0xFFFF_FFF6;
-pub const GB_STD_OUTPUT_HANDLE: u64 = 0xFFFF_FFF5;
-pub const GB_STD_ERROR_HANDLE: u64 = 0xFFFF_FFF4;
 
 /* Common NTSTATUS codes */
 pub const STATUS_SUCCESS: i32 = 0x0000_0000;
@@ -98,12 +93,6 @@ pub const GLASSBONE_IOC_DEVICE_IOCTL: u64 = ioc(
     4,
     core::mem::size_of::<GbDeviceIoctl>(),
 );
-pub const GLASSBONE_IOC_NT_SYSCALL: u64 = ioc(
-    IOC_READ | IOC_WRITE,
-    b'G',
-    5,
-    core::mem::size_of::<GbNtSyscall>(),
-);
 pub const GLASSBONE_IOC_REGISTER_PROCESS: u64 = ioc(
     IOC_WRITE,
     b'G',
@@ -125,24 +114,9 @@ pub const GLASSBONE_IOC_HANDLE: u64 = ioc(
     core::mem::size_of::<GbHandleOp>(),
 );
 
-/* Handle table operations: the kernel owns every handle value of a Windows process */
-/// Reserve an entry for an object gbexec still implements (at `handle`, or a free value).
-pub const GB_HANDLE_OP_RESERVE: u32 = 1;
-/// Close an entry; `kind` tells whether gbexec owned the object.
+/* What the loader asks for a program or a thread of it. Everything else is a system service. */
+/// NtClose, also for programs of Linux that have a handle.
 pub const GB_HANDLE_OP_CLOSE: u32 = 2;
-/// Reserve an entry in the process `target_pid` (cross-process duplication).
-pub const GB_HANDLE_OP_RESERVE_IN: u32 = 3;
-/// Report the kind of an entry.
-pub const GB_HANDLE_OP_QUERY: u32 = 4;
-/// Duplicate a kernel object's handle of process `source_pid` into process `target_pid`
-/// (0: this process, for either); `kind` returns the kind of the source entry.
-pub const GB_HANDLE_OP_DUPLICATE: u32 = 5;
-/// Open the primary Token of process `source_pid` (0: this process) into the caller's table.
-pub const GB_HANDLE_OP_OPEN_PROCESS_TOKEN: u32 = 6;
-/// Set the primary Token of process `target_pid` (0: this process) from caller token `handle`.
-pub const GB_HANDLE_OP_SET_PROCESS_TOKEN: u32 = 7;
-/// Inherit from the descriptor opener into its child, before exec.
-pub const GB_HANDLE_OP_INHERIT: u32 = 8;
 /* Prepare returns a single-use descriptor for a direct child. 'handle' is
  * the primary token (0 inherits), 'options' carries PROCESS_CREATE_FLAGS and
  * 'access' the child's PS_PROTECTION, 0 for a normal process.
@@ -204,17 +178,6 @@ pub struct GbChildInheritance {
     pub reserved: u32,
 }
 
-/// GB_HANDLE_OP_DUPLICATE: close the source handle.
-pub const GB_DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
-/// GB_HANDLE_OP_DUPLICATE: keep the source's granted access.
-pub const GB_DUPLICATE_SAME_ACCESS: u32 = 0x2;
-/// The entry is free.
-pub const GB_HANDLE_KIND_NONE: u32 = 0;
-/// The entry refers to an object gbexec implements.
-pub const GB_HANDLE_KIND_GBEXEC: u32 = 1;
-/// The entry refers to a kernel object.
-pub const GB_HANDLE_KIND_KERNEL: u32 = 2;
-
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct GbHandleOp {
@@ -224,10 +187,10 @@ pub struct GbHandleOp {
     pub target_pid: u32,
     pub access: u32,
     pub nt_status: i32,
+    /// See each operation.
     pub kind: u32,
-    /// GB_HANDLE_OP_DUPLICATE: the process of `handle` (0: this process).
+    /// 0
     pub source_pid: u32,
-    /// GB_HANDLE_OP_DUPLICATE: `GB_DUPLICATE_*`.
     pub options: u32,
     /// GB_HANDLE_OP_PREPARE_CHILD and _INHERIT: the process the child belongs to (0: this process).
     pub parent: u64,
@@ -283,8 +246,6 @@ pub struct GbServiceCall {
 
 /// Take the next user APC that is due: `STATUS_USER_APC`, or 0 when none is.
 pub const GB_USER_APC_TAKE: u32 = 1;
-/// Queue the completion routine of a request gbexec served.
-pub const GB_USER_APC_COMPLETE_IO: u32 = 2;
 /// `GbUserApc::flags` (out): test for the next APC when this one returns.
 pub const GB_USER_APC_TEST_ALERT: u32 = 1;
 
@@ -293,8 +254,7 @@ pub const GB_USER_APC_TEST_ALERT: u32 = 1;
 pub struct GbUserApc {
     pub op: u32,
     pub nt_status: i32,
-    /// `GB_USER_APC_COMPLETE_IO`: a thread of the calling process.
-    pub thread_id: u32,
+    pub reserved: u32,
     pub flags: u32,
     pub routine: u64,
     /// NormalContext, SystemArgument1, SystemArgument2
@@ -660,14 +620,6 @@ pub struct GbDeviceIoctl {
     pub reserved: u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GbNtSyscall {
-    pub ssn: u32,
-    pub nt_status: i32,
-    pub args: [u64; 11],
-}
-
 pub const GB_PROC_FLAG_WOW64: u32 = 0x0000_0001;
 pub const GB_PROC_FLAG_HAS_SESSION: u32 = 0x0000_0002;
 pub const GB_PROC_FLAG_START_SUSPENDED: u32 = 0x04;
@@ -920,7 +872,6 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbLoadDriver>(), 280);
         assert_eq!(core::mem::size_of::<GbUnloadDriver>(), 128);
         assert_eq!(core::mem::size_of::<GbDeviceIoctl>(), 168);
-        assert_eq!(core::mem::size_of::<GbNtSyscall>(), 96);
         assert_eq!(core::mem::size_of::<GbRegisterProcess>(), 1056);
         assert_eq!(core::mem::size_of::<GbRegisterImage>(), 528);
         assert_eq!(core::mem::offset_of!(GbRegisterImage, image_path), 16);

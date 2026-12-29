@@ -20,6 +20,7 @@
 #include <linux/build_bug.h>
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
+#include <linux/efi.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kernel_stat.h>
@@ -34,6 +35,7 @@
 #include <linux/tick.h>
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
+#include <linux/uuid.h>
 #include <linux/vmstat.h>
 
 #ifdef CONFIG_X86
@@ -48,8 +50,10 @@
 #include "nt_cm.h"
 #include "nt_ke.h"
 #include "nt_ob.h"
+#include "nt_pagefile.h"
 #include "nt_ps.h"
 #include "nt_se.h"
+#include "nt_topology.h"
 
 #ifndef STATUS_PRIVILEGE_NOT_HELD
 #define STATUS_PRIVILEGE_NOT_HELD ((NTSTATUS)0xC0000061L)
@@ -1629,4 +1633,116 @@ NTSTATUS gb_svc_NtQuerySystemTime(const u64 *a)
 	u64 now = 116444736000000000ULL + div_u64(ktime_get_real_ns(), 100U);
 
 	return put_user(now, (u64 __user *)(uintptr_t)a[0]) ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
+struct gb_boot_environment gb_boot_env __ro_after_init;
+
+void gb_sysinfo_init(void)
+{
+	generate_random_guid(gb_boot_env.boot_id);
+	gb_boot_env.firmware = efi_enabled(EFI_BOOT) ? 2 : 1;
+}
+
+/* Never report data for a class that the kernel does not implement. */
+NTSTATUS gb_svc_NtQuerySystemInformation(const u64 *a)
+{
+	u32 info_class = (u32)a[0], len = (u32)a[2], need;
+	void __user *out = (void __user *)(uintptr_t)a[1];
+	u32 __user *ret = (u32 __user *)(uintptr_t)a[3];
+	u64 numa[3] = { 0 }; /* HighestNodeNumber and padding, group 0 mask or bytes, group and padding */
+	const u32 global_flags = 0; /* Same as RtlGetNtGlobalFlags. */
+	const u32 write_policy[2] = { 0, 0 };
+	const u64 manufacturing[3] = { 0 }; /* options 0 and an empty UNICODE_STRING */
+	const u8 debugger[2] = { 0, 1 };
+	const u32 integrity[2] = { 8, 0 }; /* NT code integrity is not enforced. */
+	const void *data;
+
+	if (info_class == GB_SYSINFO_LOGICAL_PROCESSOR_INFO)
+		return gb_topology_query(false, false, NULL, 0, (void *)(uintptr_t)a[1],
+					 len, (u32 *)(uintptr_t)a[3]);
+	if (gb_sysinfo_handles_class(info_class))
+		return gb_sysinfo_query_user(a);
+	if (info_class == GB_SYSINFO_PAGEFILE || info_class == GB_SYSINFO_PAGEFILE_EX)
+		return gb_pagefile_query(a[1], len, a[3], info_class == GB_SYSINFO_PAGEFILE_EX);
+	switch (info_class) {
+	case 5: /* SystemProcessInformation */
+		return gb_ps_query_system_process_info(a, false);
+	case 0x39: /* SystemExtendedProcessInformation */
+		return gb_ps_query_system_process_info(a, true);
+	case 0xfc: /* SystemBasicProcessInformation */
+		return gb_ps_query_basic_processes(a);
+	case 0x94: /* SystemFullProcessInformation: with tokens, for administrators. Nobody gets it here. */
+		return STATUS_ACCESS_DENIED;
+	case 9: /* SystemFlagsInformation */
+		data = &global_flags;
+		need = sizeof(global_flags);
+		break;
+	case 0x23: /* SystemKernelDebuggerInformation */
+		data = debugger;
+		need = sizeof(debugger);
+		break;
+	case 0x37: /* SystemNumaProcessorMap */
+	case 0x3c: /* SystemNumaAvailableMemory */
+		/* The executive exposes one processor group in a single NUMA node.
+		 * A caller may request just the highest node number (four bytes).
+		 */
+		data = numa;
+		need = sizeof(u32);
+		if (info_class == 0x37 && len >= sizeof(numa)) {
+			numa[1] = gb_sysinfo_online_cpu_mask(NULL);
+			need = sizeof(numa);
+		} else if (info_class == 0x3c && len >= 2 * sizeof(u64)) {
+			numa[1] = (u64)si_mem_available() << PAGE_SHIFT;
+			need = 2 * sizeof(u64);
+		}
+		break;
+	case 0x58: /* SystemProcessIdInformation */
+		return gb_ps_query_name_by_id(a);
+	case 0x5a: /* SystemBootEnvironmentInformation */
+		data = &gb_boot_env;
+		need = sizeof(gb_boot_env);
+		break;
+	case 0x9d: /* SystemManufacturingInformation: no factory profile */
+		data = manufacturing;
+		need = sizeof(manufacturing);
+		break;
+	case 0xc3: /* SystemWriteConstraintInformation: no write filter */
+		data = write_policy;
+		need = sizeof(write_policy);
+		break;
+	case 0x67: /* SystemCodeIntegrityInformation */
+		data = integrity;
+		need = sizeof(integrity);
+		break;
+	case 0xac: /* one code integrity policy */
+	case 0xbd: /* all active code integrity policies */
+	case 0xf1:
+		/* None is active. ci.dll answers that with success and length 0, not
+		 * with an empty list. The app package service asks before it registers
+		 * a package and takes an error for a failed registration.
+		 */
+		data = integrity;
+		need = 0;
+		break;
+	default:
+		return STATUS_INVALID_INFO_CLASS;
+	}
+	if (ret && put_user(need, ret))
+		return STATUS_ACCESS_VIOLATION;
+	if (len < need)
+		return STATUS_INFO_LENGTH_MISMATCH;
+	return copy_to_user(out, data, need) ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
+NTSTATUS gb_svc_NtQuerySystemInformationEx(const u64 *a)
+{
+	const u64 basic[] = { a[0], a[3], a[4], a[5] };
+
+	if (gb_topology_class_ex((u32)a[0]))
+		return gb_topology_query_ex((u32)a[0], false, (const void *)(uintptr_t)a[1],
+					    (u32)a[2], (void *)(uintptr_t)a[3], (u32)a[4],
+					    (u32 *)(uintptr_t)a[5]);
+	if ((u32)a[0] == GB_SYSINFO_CPU_SET)
+		return gb_sysinfo_query_cpu_set_ex(a);
+	return gb_svc_NtQuerySystemInformation(basic);
 }

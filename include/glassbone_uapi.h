@@ -36,14 +36,9 @@
 #define NT_SSN_PROTECT_VIRTUAL_MEMORY    0x0050U
 #define NT_SSN_CREATE_FILE               0x0055U
 
-/* Standard Win32 / NT console pseudo-handles */
 /* mmap offset in bytes. The executive shares this one read-only page with
  * every native process at the x64 NT address. Offset zero remains the GOP. */
 #define GB_MMAP_KUSER_SHARED_DATA        0x7FFE0000ULL
-
-#define GB_STD_INPUT_HANDLE              0xFFFFFFF6ULL
-#define GB_STD_OUTPUT_HANDLE             0xFFFFFFF5ULL
-#define GB_STD_ERROR_HANDLE              0xFFFFFFF4ULL
 
 struct gb_load_driver {
 	char name[GLASSBONE_MAX_NAME];
@@ -105,16 +100,6 @@ struct gb_device_ioctl {
 	__u64 out_ptr;                        /* userspace output buffer */
 	__s32 nt_status;                      /* out: IoStatus.Status / return */
 	__u32 reserved;                       /* in: (file_id << 8) | GB_IRP_OP_* */
-};
-
-/*
- * Direct NT 10.0 syscall dispatch packet sent from the PR_SET_SYSCALL_USER_DISPATCH
- * trap into glassbone.ko's in-kernel NT executive.
- */
-struct gb_nt_syscall {
-	__u32 ssn;       /* in: x64 Windows 10/11 syscall service number (RAX) */
-	__s32 nt_status; /* out: NTSTATUS return value (written back to RAX) */
-	__u64 args[11];  /* in: r10, rdx, r8, r9, stack[0..6] */
 };
 
 #define GLASSBONE_MAX_WIN_PATH 512
@@ -258,22 +243,10 @@ struct gb_load_image_set {
 };
 
 /*
- * Handle table operations. The kernel owns every handle value of a Windows
- * process; objects gbexec still implements occupy entries of kind GBEXEC
- * until their migration stage (docs/KERNEL.md) moves them into the kernel.
+ * What the loader asks for a program or a thread of it (GLASSBONE_IOC_HANDLE). Everything else is a system service.
  */
-#define GB_HANDLE_OP_RESERVE    1 /* entry for a gbexec object, at `handle` or a free value */
-#define GB_HANDLE_OP_CLOSE      2 /* close; `kind` tells who owned the object */
-#define GB_HANDLE_OP_RESERVE_IN 3 /* entry in process `target_pid` (duplication) */
-#define GB_HANDLE_OP_QUERY      4 /* kind of an entry */
-#define GB_HANDLE_OP_DUPLICATE  5 /* a kernel object's handle of source_pid into target_pid */
-#define GB_HANDLE_OP_OPEN_PROCESS_TOKEN 6 /* open source_pid's primary Token into caller */
-#define GB_HANDLE_OP_SET_PROCESS_TOKEN  7 /* set target_pid's primary Token from caller handle */
+#define GB_HANDLE_OP_CLOSE      2 /* NtClose, also for programs of Linux that have a handle */
 
-/* Pre-exec child on the parent's descriptor. handle points at an optional
- * array of options handle values. An absent array selects all inheritable entries.
- */
-#define GB_HANDLE_OP_INHERIT 8
 /* Prepare returns a single-use descriptor for a direct child. 'handle' is
  * the primary token (0 inherits), 'options' carries PROCESS_CREATE_FLAGS and
  * 'access' the child's PS_PROTECTION, 0 for a normal process. 'parent' is a
@@ -351,24 +324,16 @@ struct gb_child_inheritance {
 	__u32 reserved;
 };
 
-/* GB_HANDLE_OP_DUPLICATE options */
-#define GB_DUPLICATE_CLOSE_SOURCE 0x1
-#define GB_DUPLICATE_SAME_ACCESS  0x2
-
-#define GB_HANDLE_KIND_NONE   0
-#define GB_HANDLE_KIND_GBEXEC 1
-#define GB_HANDLE_KIND_KERNEL 2
-
 struct gb_handle_op {
 	__u32 op;
-	__u32 attributes; /* OBJ_INHERIT */
+	__u32 attributes; /* 0 */
 	__u64 handle;     /* in/out */
 	__u32 target_pid;
 	__u32 access;
 	__s32 nt_status;  /* out */
-	__u32 kind;       /* out: kind of the entry (DUPLICATE: of the source) */
-	__u32 source_pid; /* DUPLICATE: process of `handle`, 0: the caller (target_pid alike) */
-	__u32 options;    /* DUPLICATE: GB_DUPLICATE_* */
+	__u32 kind;       /* see each operation */
+	__u32 source_pid; /* 0 */
+	__u32 options;
 	__u64 parent;     /* PREPARE_CHILD and PREPARE_INHERIT */
 };
 
@@ -434,15 +399,14 @@ struct gb_system_data {
  * `user_apc` has gbexec take the APC and enter ntdll!KiUserApcDispatcher.
  */
 #define GB_USER_APC_TAKE        1U /* the next APC that is due: STATUS_USER_APC, or 0 when none is */
-#define GB_USER_APC_COMPLETE_IO 2U /* queue the completion routine of a request gbexec served */
 
 #define GB_USER_APC_TEST_ALERT  1U /* flags (out): test for the next APC when this one returns */
 
 struct gb_user_apc {
 	__u32 op;        /* in: GB_USER_APC_* */
 	__s32 nt_status; /* out */
-	__u32 thread_id; /* COMPLETE_IO: a thread of the calling process */
-	__u32 flags;     /* TAKE (out) */
+	__u32 reserved;
+	__u32 flags;     /* out */
 	__u64 routine;
 	__u64 args[3];   /* NormalContext, SystemArgument1, SystemArgument2 */
 };
@@ -587,7 +551,6 @@ struct gb_image_layout {
 #define GLASSBONE_IOC_UNLOAD_DRIVER       _IOW(GLASSBONE_IOC_MAGIC,  2, struct gb_unload_driver)
 #define GLASSBONE_IOC_LIST_DRIVERS        _IOWR(GLASSBONE_IOC_MAGIC, 3, struct gb_list_drivers)
 #define GLASSBONE_IOC_DEVICE_IOCTL        _IOWR(GLASSBONE_IOC_MAGIC, 4, struct gb_device_ioctl)
-#define GLASSBONE_IOC_NT_SYSCALL          _IOWR(GLASSBONE_IOC_MAGIC, 5, struct gb_nt_syscall)
 #define GLASSBONE_IOC_REGISTER_PROCESS    _IOW(GLASSBONE_IOC_MAGIC,  6, struct gb_register_process)
 #define GLASSBONE_IOC_LOAD_IMAGE_SET      _IOWR(GLASSBONE_IOC_MAGIC, 7, struct gb_load_image_set)
 #define GLASSBONE_IOC_HANDLE              _IOWR(GLASSBONE_IOC_MAGIC, 8, struct gb_handle_op)

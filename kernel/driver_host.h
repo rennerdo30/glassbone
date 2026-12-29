@@ -17,7 +17,6 @@
 #include "nt_abi.h"
 
 struct gb_loaded_driver;
-struct gb_nt_process;
 struct gb_driver_activity;
 
 /* One stack frame per synchronous transition into a driver. An explicit
@@ -118,9 +117,9 @@ int gb_host_unload_driver(const char *name);
 bool gb_host_can_unload(const char *name);
 int gb_host_list_drivers(struct gb_list_drivers *out);
 /* `direct`: the driver has written its answer to the caller's own buffer, out_buf is unused. */
-int gb_host_device_ioctl(struct gb_nt_process *opener, struct gb_device_ioctl *req,
+int gb_host_device_ioctl(const struct file *opener, struct gb_device_ioctl *req,
 			 const void *in_buf, void *out_buf, bool *direct);
-void gb_host_release_files(struct gb_nt_process *opener);
+void gb_host_release_files(const struct file *opener);
 bool gb_host_device_exists(const char *name);
 
 /* Hooks called by nt_exports.c (Io* / ZwQuerySystemInformation) */

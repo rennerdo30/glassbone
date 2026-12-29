@@ -66,7 +66,7 @@ static uint64_t duplicate(uint64_t h, pid_t target, uint32_t access, int32_t exp
 	struct gb_service_lookup lk = { .name = "NtDuplicateObject" };
 	struct gb_service_call call = { .args = {
 		UINT64_MAX, h, proc, (uintptr_t)&out, access, 0,
-		access ? 0 : GB_DUPLICATE_SAME_ACCESS
+		access ? 0 : 2 /* DUPLICATE_SAME_ACCESS */
 	} };
 
 	CHECK(ioctl(fd, GLASSBONE_IOC_SERVICE_LOOKUP, &lk) == 0 && lk.service >= 0);

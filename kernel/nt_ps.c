@@ -43,6 +43,7 @@
 #include "../include/glassbone_uapi.h"
 #include "nt_net_exports.h"
 #include "nt_ps.h"
+#include "nt_etw_notify.h"
 #include "nt_pause.h"
 #include "nt_thread.h"
 #include "nt_scheduler.h"
@@ -245,7 +246,7 @@ struct gb_ps_object {
 	bool                 ended_with_job; /* processes: a job of theirs was terminated */
 	struct list_head     job_links; /* processes: links into gb_ps_job.members */
 	u32                  frozen_by; /* processes: how many of these jobs are frozen */
-	u64                  etw_notification[2]; /* processes: ETW notification event handle, [1]: of the 32-bit part */
+	void                *etw_queue[2]; /* processes: struct gb_etw_queue, [1]: of the 32-bit part */
 	u32                  most_threads; /* processes: at one time */
 	struct gb_ps_job_usage used; /* once it has ended; threads: the times only */
 	u64                  most_resident, most_committed; /* processes: once it has ended */
@@ -444,6 +445,8 @@ static void gb_ps_free_rcu(struct rcu_head *head)
 	kfree(obj->thread_name);
 	kfree(obj->sd);
 	gb_pause_free(&obj->pause);
+	gb_etw_queue_put(obj->etw_queue[0]);
+	gb_etw_queue_put(obj->etw_queue[1]);
 	kfree(obj->tls);
 	/* Process exit closed the handles (only module unload leaves entries) */
 	gb_ob_free_handle_table_memory(obj->handle_table);
@@ -2719,6 +2722,8 @@ static void gb_ps_teardown_handles(struct work_struct *work)
 		gb_ob_destroy_handle_table(obj->body, READ_ONCE(obj->handle_table));
 	/* A file object that another process shares stays open, but not with these locks. */
 	gb_unlock_all(NULL, (PEPROCESS)obj->body);
+	gb_etw_queue_end(READ_ONCE(obj->etw_queue[0]));
+	gb_etw_queue_end(READ_ONCE(obj->etw_queue[1]));
 	if (READ_ONCE(obj->has_job))
 		gb_ps_job_on_process_exit(obj);
 	gb_alpc_process_exit(obj->pid, obj->exec_id);
@@ -2901,17 +2906,14 @@ void gb_ps_reap(void)
 	}
 }
 
-bool gb_ps_set_etw_notification(PEPROCESS process, bool narrow, u64 event_handle)
+void **gb_ps_etw_queue(PEPROCESS process, bool narrow)
 {
 	struct gb_ps_object *obj;
-	bool set = false;
 
 	rcu_read_lock();
 	obj = gb_ps_from_body(process);
-	if (obj && obj->is_process)
-		set = !cmpxchg(&obj->etw_notification[narrow], 0, event_handle);
 	rcu_read_unlock();
-	return set;
+	return obj && obj->is_process ? &obj->etw_queue[narrow] : NULL;
 }
 
 u32 gb_ps_process_session_id(PEPROCESS process)

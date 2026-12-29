@@ -876,6 +876,8 @@ static void test_malformed_and_invalid_views(int secure)
 				close_handle(cfd, ph);
 
 			/* Closed SectionHandle */
+			CHECK(ctx, create_anon_section(cfd, SECTION_ALL_ACCESS, 4096, PAGE_READWRITE, &sec_closed) == STATUS_SUCCESS &&
+			      close_handle(cfd, sec_closed) == STATUS_SUCCESS, "one more section, closed at once");
 			cv.section_handle = sec_closed;
 			ph = HANDLE_SENTINEL;
 			st = legacy_connect(cfd, secure, PTR(&ph), PTR(&u_name), PTR(&qos),
@@ -2164,17 +2166,15 @@ static int32_t create_test_token_with_sid(int fd, uint32_t token_type, const uin
 
 static int32_t set_self_primary_sid(int fd, const uint8_t *user_sid)
 {
-	struct gb_handle_op op;
-	uint64_t tok = 0;
+	uint64_t tok = 0, access[2] = { 0 };
 	int32_t st;
 
 	st = create_test_token_with_sid(fd, 1U /* TokenPrimary */, user_sid, &tok);
 	if (st != STATUS_SUCCESS || !tok)
 		return st ? st : STATUS_UNSUCCESSFUL;
-	memset(&op, 0, sizeof(op));
-	op.op = GB_HANDLE_OP_SET_PROCESS_TOKEN;
-	op.handle = tok;
-	st = (ioctl(fd, GLASSBONE_IOC_HANDLE, &op) == 0) ? op.nt_status : STATUS_UNSUCCESSFUL;
+	access[0] = tok;
+	st = svc_call_n(fd, svc_lookup(fd, "NtSetInformationProcess"),
+			(uint64_t[]){ (uint64_t)-1, 9 /* ProcessAccessToken */, (uintptr_t)access, sizeof(access) }, 4);
 	(void)close_handle(fd, tok);
 	return st;
 }

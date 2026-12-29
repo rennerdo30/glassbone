@@ -412,8 +412,8 @@ PVOID gb_ps_get_impersonation_token(PETHREAD thread, BOOLEAN *copy_on_open,
 void  gb_ps_set_impersonation_token(PETHREAD thread, PVOID token, BOOLEAN copy_on_open,
 				    BOOLEAN effective_only, u32 level);
 
-/* EtwpAddDataSource's notification event: one per process; false when one is set already */
-bool gb_ps_set_etw_notification(PEPROCESS process, bool narrow, u64 event_handle);
+/* Where the queue of the program's ETW notifications is (nt_etw_notify.c), for a caller that holds the process. NULL: no process */
+void **gb_ps_etw_queue(PEPROCESS process, bool narrow);
 
 /* PsTls slots: indices GB_PS_TLS_FIRST_SLOT .. GB_PS_TLS_SLOTS - 1 */
 #define GB_PS_TLS_FIRST_SLOT 1

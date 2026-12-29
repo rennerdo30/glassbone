@@ -36,8 +36,6 @@
 #include "nt_caller.h"
 
 /* Pseudo token handles introduced in Windows 8+ */
-#define GB_CURRENT_PROCESS_HANDLE         ((HANDLE)(uintptr_t)-1LL)
-#define GB_CURRENT_THREAD_HANDLE          ((HANDLE)(uintptr_t)-2LL)
 #define GB_CURRENT_PROCESS_TOKEN_HANDLE   ((HANDLE)(uintptr_t)-4LL)
 #define GB_CURRENT_THREAD_TOKEN_HANDLE    ((HANDLE)(uintptr_t)-5LL)
 #define GB_CURRENT_EFFECTIVE_TOKEN_HANDLE ((HANDLE)(uintptr_t)-6LL)
@@ -3842,41 +3840,7 @@ void gb_se_set_process_trust(PEPROCESS process, u8 protection)
 	gb_se_dereference_token(tok);
 }
 
-/* ---- Handle ioctl helpers ---- */
-
-NTSTATUS gb_se_open_process_token_pid(u32 pid, ACCESS_MASK access, ULONG handle_attrs,
-				      HANDLE *out_handle)
-{
-	PEPROCESS proc = NULL;
-	PVOID tok;
-	NTSTATUS st;
-
-	if (!out_handle)
-		return STATUS_INVALID_PARAMETER;
-	if (pid == 0) {
-		proc = gb_ps_current_process();
-		if (!proc)
-			return STATUS_INVALID_CID;
-		tok = gb_se_reference_primary_token(proc);
-	} else {
-		proc = gb_ps_lookup_process((HANDLE)(uintptr_t)pid);
-		if (!proc)
-			return STATUS_INVALID_CID;
-		tok = gb_se_reference_primary_token(proc);
-		gb_ps_dereference(proc);
-	}
-	if (!tok)
-		return STATUS_NO_MEMORY;
-
-	st = gb_ob_create_handle(tok, access, handle_attrs & GB_OBJ_INHERIT, out_handle);
-	gb_ob_dereference(tok);
-	return st;
-}
-
-/* ProcessAccessToken and the existing handle ioctl have the same token
- * contract. The local loader installs its initial identity on itself. A
- * remote replacement additionally requires SeAssignPrimaryTokenPrivilege.
- */
+/* ProcessAccessToken. For another process this requires SeAssignPrimaryTokenPrivilege. */
 static NTSTATUS gb_se_assign_primary_handle(PEPROCESS proc, HANDLE h)
 {
 	struct gb_se_token *src = NULL, *copy = NULL;
@@ -3901,17 +3865,6 @@ static NTSTATUS gb_se_assign_primary_handle(PEPROCESS proc, HANDLE h)
 	st = copy->session_id == U32_MAX ? STATUS_INVALID_PARAMETER :
 		gb_ps_set_primary_token_session(proc, copy, copy->session_id);
 	gb_ob_dereference(copy);
-	return st;
-}
-
-NTSTATUS gb_se_set_process_token_pid(u32 pid, HANDLE token_handle)
-{
-	PEPROCESS proc = pid ? gb_ps_lookup_process((HANDLE)(uintptr_t)pid) :
-			       gb_ps_current_process();
-	NTSTATUS st = gb_se_assign_primary_handle(proc, token_handle);
-
-	if (pid && proc)
-		gb_ps_dereference(proc);
 	return st;
 }
 

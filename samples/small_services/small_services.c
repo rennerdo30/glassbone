@@ -125,9 +125,8 @@ static void test_debugging(void)
 	expect("errors are shown", CALL("NtQueryDebugFilterState", 0x65, 0), 1);
 	expect("information is not", CALL("NtQueryDebugFilterState", 0x65, 3), 0);
 	expect("a component that is not there", CALL("NtQueryDebugFilterState", 0x7FFFFFFF, 0), 0);
-	expect("show it", CALL("NtSetDebugFilterState", 0x65, 3, 1), 0);
-	expect("  now it is", CALL("NtQueryDebugFilterState", 0x65, 3), 1);
-	CALL("NtSetDebugFilterState", 0x65, 3, 0);
+	expect("only debuggers change that", CALL("NtSetDebugFilterState", 0x65, 3, 1), 0xC0000022U);
+	expect("  nothing has changed", CALL("NtQueryDebugFilterState", 0x65, 3), 0);
 
 	expect("make a debug object", CALL("NtCreateDebugObject", PTR(&h), 0x1F000F, 0, 1), 0);
 	expect("with unknown flags", CALL("NtCreateDebugObject", PTR(&other), 0x1F000F, 0, 2), INVALID_PARAMETER);

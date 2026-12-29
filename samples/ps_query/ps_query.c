@@ -83,13 +83,7 @@ static void register_test_image(const char *name, uint32_t session)
 
 static int32_t query(void *buf, uint32_t size, uint32_t *length)
 {
-	struct gb_nt_syscall req = {
-		.ssn = NT_SSN_QUERY_SYSTEM_INFORMATION,
-		.args = {5, (uintptr_t)buf, size, (uintptr_t)length},
-	};
-
-	CHECK(ioctl(fd, GLASSBONE_IOC_NT_SYSCALL, &req) == 0);
-	return req.nt_status;
+	return call_status("NtQuerySystemInformation", 5, (uintptr_t)buf, size, (uintptr_t)length);
 }
 
 static uint64_t u64_at(const uint8_t *p)

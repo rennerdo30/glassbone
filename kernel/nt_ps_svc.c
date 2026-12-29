@@ -47,8 +47,6 @@
 #include "nt_volume.h"
 #include "nt_caller.h"
 
-#define GB_CURRENT_PROCESS_HANDLE ((HANDLE)(uintptr_t)(~(u64)0))
-#define GB_CURRENT_THREAD_HANDLE  ((HANDLE)(uintptr_t)(~(u64)1))
 
 /* Process & thread access masks */
 #define GB_PROCESS_TERMINATE      0x00000001U
@@ -3507,44 +3505,22 @@ NTSTATUS gb_svc_NtTestAlert(const u64 *a)
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS gb_ps_complete_user_io(const struct gb_user_apc *req)
-{
-	PEPROCESS self = gb_ps_reference_process_of_task(current);
-	PETHREAD thread = gb_ps_lookup_thread((HANDLE)(uintptr_t)req->thread_id);
-	NTSTATUS st = STATUS_INVALID_PARAMETER;
-
-	if (self && thread && gb_ps_thread_process(thread) == self)
-		st = gb_ke_queue_user_apc(thread, req->routine, req->args[0], req->args[1],
-					  req->args[2], false);
-	if (thread)
-		gb_ps_dereference(thread);
-	if (self)
-		gb_ps_dereference(self);
-	return st;
-}
-
 int gb_user_apc_ioctl(struct gb_user_apc *req)
 {
 	struct gb_ke_user_apc apc;
 
-	switch (req->op) {
-	case GB_USER_APC_TAKE:
-		req->nt_status = STATUS_SUCCESS;
-		if (!gb_ke_take_user_apc(&apc))
-			return 0;
-		req->nt_status = STATUS_USER_APC;
-		req->flags = apc.special ? 0 : GB_USER_APC_TEST_ALERT;
-		req->routine = apc.routine;
-		req->args[0] = apc.context;
-		req->args[1] = apc.args[0];
-		req->args[2] = apc.args[1];
-		return 0;
-	case GB_USER_APC_COMPLETE_IO:
-		req->nt_status = gb_ps_complete_user_io(req);
-		return 0;
-	default:
+	if (req->op != GB_USER_APC_TAKE)
 		return -EINVAL;
-	}
+	req->nt_status = STATUS_SUCCESS;
+	if (!gb_ke_take_user_apc(&apc))
+		return 0;
+	req->nt_status = STATUS_USER_APC;
+	req->flags = apc.special ? 0 : GB_USER_APC_TEST_ALERT;
+	req->routine = apc.routine;
+	req->args[0] = apc.context;
+	req->args[1] = apc.args[0];
+	req->args[2] = apc.args[1];
+	return 0;
 }
 
 /* ---- NtQueryInformationThread / NtSetInformationThread ---- */

@@ -286,7 +286,7 @@ the real drivers of the set.
     `win32kbase.sys` passes `AlpcInitializeMessageAttribute` and `CoreMessagingRegistrar` accepts
     the kernel MIT ALPC connection); implemented Ring-0 `NtCreateTimer2` / `NtSetTimer2` /
     `NtCancelTimer2` / `NtCreateIRTimer` / `NtSetIRTimer` (`kernel/nt_ke_obj.c`,
-    `kernel/nt_services.c`, `crates/gbexec/src/nt_syscalls/kernel_sync.rs`) and fixed
+    `kernel/nt_services.c`) and fixed
     `KUSER_SHARED_DATA+0x03B0` (`InterruptTimeBias = 0`) in `crates/gbexec/src/main.rs`; and made
     `rt_ExAcquireFastResourceExclusive` / `Shared` unwind- and unload-safe in `kernel/nt_win32k_rt.c`.
     Verified live on Linux 7.3.8: 0 kmod/modpost/objtool/BTF warnings, `cargo fmt --all -- --check`,
@@ -316,8 +316,7 @@ the real drivers of the set.
     `kernel/nt_exports.h`) eliminating the `UserCrit` deadlock during `NtMITSetInputCallbacks`;
     enabled `ALPC_MSGFLG_SYNC_REQUEST` on connection ports (`kernel/nt_alpc.c`) so `dwm.exe`
     passes `NtUserDwmKernelStartup`; implemented Ring-0 `\Device\DeviceApi\{CMApi,CMNotify}` +
-    `gb_svc_NtDeviceIoControlFile` (`kernel/nt_file.c`, `kernel/nt_services.c`,
-    `crates/gbexec/src/nt_syscalls/kernel_file.rs`) backed by Ring-0 `gb_dev_ifaces`
+    `gb_svc_NtDeviceIoControlFile` (`kernel/nt_file.c`, `kernel/nt_services.c`) backed by Ring-0 `gb_dev_ifaces`
     (`gb_pnp_query_device_interfaces_utf16`) and waitable `KEVENT` notification handles; set
     authentic `KUSER_SHARED_DATA` `SharedDataFlags` (`DbgMultiSessionSku` bit 8 at `+0x2F0 = 0x100`)
     and Windows 11 version/product fields (`kernel/driver_host.c`, `kernel/nt_win32k_exports.c`,

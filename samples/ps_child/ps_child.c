@@ -47,6 +47,7 @@
 #define SAME_ACCESS        2U
 #define MAXIMUM_ALLOWED    0x02000000U
 #define PROCESS_ENDS       ((int32_t)0xc000010a)
+#define NOT_CLOSABLE       ((int32_t)0xc0000235)
 #define CLASS_BELOW_NORMAL 5U /* PROCESS_PRIORITY_CLASS_BELOW_NORMAL */
 
 static int fd;
@@ -97,6 +98,15 @@ static struct gb_handle_op operation(uint32_t kind, uint64_t handle,
 static void close_token(uint64_t token)
 {
 	operation(GB_HANDLE_OP_CLOSE, token, 0, 0);
+}
+
+/* The program gets the token, whose handle is closed. */
+static void become(uint64_t token)
+{
+	const uint64_t access[2] = { token };
+
+	CHECK(CALL("NtSetInformationProcess", (uint64_t)-1, 9 /* ProcessAccessToken */, PTR(access), sizeof(access)) == 0);
+	close_token(token);
 }
 
 /* Disposable primary or impersonation token with one enabled privilege. */
@@ -247,6 +257,7 @@ static uint64_t launch(int ticket, uint32_t session, uint64_t auth,
 static void check_snapshot(void)
 {
 	int32_t info[2] = { 0 };
+	uint8_t flags[2] = { 0 };
 
 	/* This is still the parent's signaled event and its query-only grant,
 	 * even though the creator has already reused the numeric slot.
@@ -255,6 +266,11 @@ static void check_snapshot(void)
 	CHECK(info[0] == 0 && info[1] == 1);
 	CHECK(CALL("NtResetEvent", snapshot_event, 0) == ACCESS_DENIED);
 	CHECK(CALL("NtQueryEvent", unselected_event, 0, PTR(info), sizeof(info), 0) == INVALID_HANDLE);
+	/* Flags belong to the handle and come along. */
+	CHECK(CALL("NtQueryObject", snapshot_event, 4, PTR(flags), sizeof(flags), 0) == 0 && flags[0] && flags[1]);
+	operation(GB_HANDLE_OP_CLOSE, snapshot_event, 0, NOT_CLOSABLE);
+	flags[1] = 0;
+	CHECK(CALL("NtSetInformationObject", snapshot_event, 4, PTR(flags), sizeof(flags)) == 0);
 	operation(GB_HANDLE_OP_CLOSE, snapshot_event, 0, 0);
 }
 
@@ -262,9 +278,11 @@ static void test_snapshot(uint64_t parent_id)
 {
 	/* NT x64 OBJECT_ATTRIBUTES with OBJ_INHERIT. */
 	uint64_t oa[6] = { sizeof(oa), 0, 0, 2, 0, 0 };
-	uint64_t private = 0, selection[2];
+	uint64_t private = 0, reused = 0, selection[3];
 	struct gb_child_inheritance request = { .handles = PTR(selection), .count = 2 };
 	struct gb_handle_op op;
+	uint8_t both[2] = { 1, 1 }, neither[2] = { 0 };
+	unsigned int i;
 	int ticket;
 
 	CHECK(CALL("NtCreateEvent", PTR(&snapshot_event), 1, PTR(oa), 0, 1) == 0);
@@ -273,6 +291,14 @@ static void test_snapshot(uint64_t parent_id)
 	selection[0] = snapshot_event;
 	selection[1] = private;
 	operation(GB_HANDLE_OP_PREPARE_INHERIT, PTR(&request), CREATE_SESSION, INVALID_HANDLE);
+	{
+		const uint64_t bad[] = { private + 0x40000, 0x300000, 0, UINT64_MAX, 0xffffffff80000004ULL };
+
+		for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+			selection[1] = bad[i];
+			operation(GB_HANDLE_OP_PREPARE_INHERIT, PTR(&request), 0, INVALID_HANDLE);
+		}
+	}
 	request.count = 1;
 	request.reserved = 1;
 	operation(GB_HANDLE_OP_PREPARE_INHERIT, PTR(&request), 0, (int32_t)0xc000000d);
@@ -281,14 +307,19 @@ static void test_snapshot(uint64_t parent_id)
 	/* Closing an unused ticket must cancel all pending reservations. */
 	op = operation(GB_HANDLE_OP_PREPARE_INHERIT, PTR(&request), CREATE_SESSION, 0);
 	CHECK(op.handle <= INT_MAX && close((int)op.handle) == 0);
+	/* The low bits of a handle do not count, and the same one twice is once. */
+	selection[1] = snapshot_event | 2;
+	selection[2] = snapshot_event;
+	request.count = 3;
+	CHECK(CALL("NtSetInformationObject", snapshot_event, 4, PTR(both), sizeof(both)) == 0);
 	op = operation(GB_HANDLE_OP_PREPARE_INHERIT, PTR(&request), 0, 0);
 	CHECK(op.handle <= INT_MAX);
 	ticket = (int)op.handle;
 	CHECK((fcntl(ticket, F_GETFD) & FD_CLOEXEC) != 0);
+	CHECK(CALL("NtSetInformationObject", snapshot_event, 4, PTR(neither), sizeof(neither)) == 0);
 	selection[0] = unselected_event;
 	operation(GB_HANDLE_OP_CLOSE, snapshot_event, 0, 0);
-	op = operation(GB_HANDLE_OP_RESERVE, snapshot_event, 0, 0);
-	CHECK(op.handle == snapshot_event);
+	CHECK(CALL("NtCreateEvent", PTR(&reused), 1, 0, 0, 0) == 0 && reused == snapshot_event);
 	launch(ticket, 0, AUTH_PARENT, parent_id, NULL, 0);
 	CHECK(reap_last());
 	operation(GB_HANDLE_OP_CLOSE, snapshot_event, 0, 0);
@@ -326,8 +357,7 @@ static void test_child_and_impersonation_tokens(void)
 	priv_tok = make_token(1, 0x1247U, 3 /* SeAssignPrimaryTokenPrivilege */);
 	CHECK(CALL("NtAdjustPrivilegesToken", priv_tok, 1 /* DisableAllPrivileges */,
 		   0, 0, 0, 0) == 0);
-	operation(GB_HANDLE_OP_SET_PROCESS_TOKEN, priv_tok, 0, 0);
-	close_token(priv_tok);
+	become(priv_tok);
 	foreign = make_token(1, 0x1248U, 23 /* SeChangeNotifyPrivilege only */);
 	imp = make_token(2, 0x1248U, 23 /* impersonation token without assign-primary */);
 	CHECK(CALL("NtSetInformationThread", (uint64_t)-2, 5 /* ThreadImpersonationToken */,
@@ -677,8 +707,7 @@ int main(void)
 	operation(GB_HANDLE_OP_PREPARE_CHILD, 0, 0, ACCESS_DENIED);
 	register_image();
 	token = make_token(1, AUTH_FIRST, 23); /* SeChangeNotifyPrivilege only */
-	operation(GB_HANDLE_OP_SET_PROCESS_TOKEN, token, 0, 0);
-	close_token(token);
+	become(token);
 	first_id = check_identity(0, AUTH_FIRST);
 	operation(GB_HANDLE_OP_PREPARE_CHILD, 0, CREATE_SESSION, PRIVILEGE_MISSING);
 	operation(GB_HANDLE_OP_ADOPT_CHILD, fd, 0, INVALID_HANDLE);
@@ -698,8 +727,7 @@ int main(void)
 	close_token(token);
 	token = make_token(1, AUTH_PARENT, 10); /* SeLoadDriverPrivilege */
 	operation(GB_HANDLE_OP_PREPARE_CHILD, token, 0, PRIVILEGE_MISSING);
-	operation(GB_HANDLE_OP_SET_PROCESS_TOKEN, token, 0, 0);
-	close_token(token);
+	become(token);
 	parent_id = check_identity(0, AUTH_PARENT);
 	launch(ticket, 0, AUTH_FIRST, first_id, NULL, 0);
 	CHECK(reap_last());

@@ -18,7 +18,6 @@
 #include "driver_host.h"
 #include "nt_pcw.h"
 #include "nt_exports.h"
-#include "nt_syscall.h"
 #include "win_fpu.h"
 #include "nt_ob.h"
 #include "nt_child.h"
@@ -32,6 +31,7 @@
 #include "nt_image.h"
 #include "nt_codepage.h"
 #include "nt_system_data.h"
+#include "nt_system_info.h"
 #include "nt_locale.h"
 #include "nt_secure.h"
 #include "nt_time_zone.h"
@@ -272,7 +272,7 @@ static long gb_ioctl_device(struct file *filp, unsigned long arg)
 		}
 	}
 
-	rc = gb_host_device_ioctl(filp->private_data, &req, in_buf, out_buf, &direct);
+	rc = gb_host_device_ioctl(filp, &req, in_buf, out_buf, &direct);
 	if (!rc && out_buf && !direct && req.bytes_returned > 0) {
 		if (req.bytes_returned > req.out_len)
 			req.bytes_returned = req.out_len;
@@ -325,14 +325,9 @@ static void gb_boot_configured(void)
 
 static int gb_dev_open(struct inode *inode, struct file *filp)
 {
-	struct gb_nt_process *proc;
-
 	(void)inode;
+	(void)filp;
 	gb_boot_configured();
-	proc = gb_nt_process_create();
-	if (!proc)
-		return -ENOMEM;
-	filp->private_data = proc;
 	return 0;
 }
 
@@ -340,8 +335,7 @@ static int gb_dev_release(struct inode *inode, struct file *filp)
 {
 	(void)inode;
 	gb_nt_unregister_process(filp, 0);
-	gb_nt_process_destroy(filp->private_data);
-	filp->private_data = NULL;
+	gb_host_release_files(filp);
 	return 0;
 }
 
@@ -462,25 +456,7 @@ out:
 	return rc;
 }
 
-static long gb_ioctl_nt_syscall(struct file *filp, unsigned long arg)
-{
-	struct gb_nt_syscall req;
-	int rc;
-
-	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
-		return -EFAULT;
-
-	rc = gb_nt_dispatch_syscall(filp->private_data, &req);
-	if (rc)
-		return rc;
-
-	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
-		return -EFAULT;
-
-	return 0;
-}
-
-static long gb_ioctl_handle(struct file *filp, unsigned long arg)
+static long gb_ioctl_handle(unsigned long arg)
 {
 	struct gb_handle_op op;
 	int rc;
@@ -551,15 +527,11 @@ static long gb_ioctl_handle(struct file *filp, unsigned long arg)
 	} else if (op.op == GB_HANDLE_OP_FINISH_CHILD) {
 		gb_child_finish(&op);
 		rc = 0;
-	} else if (op.op == GB_HANDLE_OP_INHERIT) {
-		struct task_struct *parent = gb_nt_inherit_parent(filp->private_data);
-
-		op.nt_status = parent ? gb_ob_inherit_handles(parent, &op) : STATUS_ACCESS_DENIED;
-		if (parent)
-			put_task_struct(parent);
+	} else if (op.op == GB_HANDLE_OP_CLOSE) {
+		op.nt_status = gb_svc_NtClose(&op.handle);
 		rc = 0;
 	} else {
-		rc = gb_ob_handle_ioctl(&op);
+		rc = -EINVAL;
 	}
 	if (rc)
 		return rc;
@@ -716,8 +688,6 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_list(arg);
 	case GLASSBONE_IOC_DEVICE_IOCTL:
 		return gb_ioctl_device(filp, arg);
-	case GLASSBONE_IOC_NT_SYSCALL:
-		return gb_ioctl_nt_syscall(filp, arg);
 	case GLASSBONE_IOC_REGISTER_PROCESS:
 		return gb_ioctl_register_process(filp, arg, false);
 	case GLASSBONE_IOC_REGISTER_START:
@@ -739,7 +709,7 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case GLASSBONE_IOC_PRIVATE_VM:
 		return gb_section_private_update(arg);
 	case GLASSBONE_IOC_HANDLE:
-		return gb_ioctl_handle(filp, arg);
+		return gb_ioctl_handle(arg);
 	case GLASSBONE_IOC_SERVICE_LOOKUP:
 		return gb_ioctl_service_lookup(arg);
 	case GLASSBONE_IOC_SERVICE_CALL:
@@ -785,7 +755,7 @@ static int __init glassbone_init(void)
 	int rc;
 
 	/* Before any Windows code runs */
-	gb_nt_init_boot_environment();
+	gb_sysinfo_init();
 	rc = gb_wfpu_init();
 	if (rc)
 		return rc;

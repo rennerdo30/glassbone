@@ -57,7 +57,10 @@ objects with `ObCreateObjectType`, `ObCreateObject`, `ObInsertObject`; the kerne
 types (Process, Thread, Event, Key, Token, ALPC Port, Desktop, ...) use the same code.
 Handles are entries of the owning process's handle table (System's table for kernel
 handles), so a handle win32k creates in a GUI process is an ordinary handle of that
-process and `NtClose`, `NtDuplicateObject` and `NtQueryObject` work on it.
+process and `NtClose`, `NtDuplicateObject` and `NtQueryObject` work on it. Their values are
+small, and the one that was closed last is the next new one, as on Windows. Whoever closes
+a handle twice hits another object, so the kernel must never give a program a number for a
+handle that is none.
 
 A driver that inserts an object without asking for a handle keeps its reference when the object has
 a name or its type requires security, as in ntoskrnl; for any other object the reference is gone
@@ -332,6 +335,8 @@ files offer the same function. What these files share is in `nt_exports_internal
 - There is one handle table for each process and one for the kernel, for drivers as well. What a program passes to a driver has to be
   its own handle, with the rights that the driver asks for.
 - `ZwCreateFile` looks for a file first and then for a device of a driver, and its status is final.
+- What opening a file says about a name that leads to none comes from the object namespace (`gb_ob_path_status`): no backslash in
+  front, no such name, no such folder on the way, an object of another kind. "." and ".." are no names, `kernel32.dll` resolves them.
 - A kernel thread has an empty root since Linux 7. Whoever looks up a path where Windows code can lead asks for the real one
   (`nt_root.h`).
 - With the module's parameter `trace_session` the log has every service that refused a driver (`glassbone[zw]`) and every file that a
@@ -423,8 +428,6 @@ others. `gbexec` gets a descriptor and maps it, also for `NtGetNlsSectionPtr` an
   changes it. Descriptors are journaled, logged and saved like values. `registry_files` compares
   them with those of Windows 11. They are not enforced yet: opening a key is not checked against
   them.
-- Kernel handles of any type duplicate through the kernel's object manager
-  (`GB_HANDLE_OP_DUPLICATE`), out of the calling process or another one.
 
 ### Transactions
 
@@ -915,7 +918,7 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
   - `\Device\Nsi` names the size of the 64-bit structure as used, even to a 32-bit program, and does not find the
     wait that such a program wants to cancel.
   - Event tracing (`NtTraceControl`): the structures are the same, but the program has two `ntdll.dll`. Each one has
-    its own event and its own queue for notifications (`gb_etw_cur_queue`).
+    its own event and its own queue for notifications (`gb_etw_queue_of_caller`).
   - Messages of ports (`samples/alpc_attributes`): the receiver's buffer only gets the attributes that a message
     has. The 32-bit `rpcrt4.dll` asks for more of them than its buffer has room for. Whoever accepts a connection
     gets only 4 bytes of the handle: `wow64.dll` passes the program's own pointer on, and behind it `rpcrt4.dll`
@@ -1070,6 +1073,18 @@ A reader gives the kernel memory for the buffers and a bit map of it. One bit is
 buffer: a buffer takes, and the reader returns, as many bits as its data needs pages. The reader
 links the buffers it holds inside of their headers, so a page in use must never be written again.
 
+- Notifications (`nt_etw_notify.c`, `samples/etw_notices`): a program sends a block of up to 64 kB to all who registered for a GUID.
+  Sessions tell the providers what they want this way, but programs also use it to talk to each other (`EtwSendNotification`), for
+  example about sound and performance counters. Registrations for sessions (types 2 and 3) only hear about sessions, all others
+  only the rest.
+  - `EtwReceiveNotification` fetches one after the other from the program's queue, the newest registration first. The status is
+    `STATUS_MORE_ENTRIES` while others wait. Its header has the number that the program gave its registration, by which `ntdll.dll`
+    finds the function to call, and how many receivers have yet to fetch it.
+  - A question gives the sender a handle of the type `EtwRegistration`, at which it waits for the answers. The receivers hear the
+    number of the question, 0 to 3, instead of the timeout. More than four open questions do not fit into a registration: when no
+    receiver has room, the sender gets `STATUS_UNSUCCESSFUL`.
+  - An answer names the registration and the number of the question. `STATUS_WMI_GUID_DISCONNECTED`: the sender does not wait any
+    more. When a registration goes, what it has not fetched goes too, and each open question gets a header of the type 1.
 - Drivers are providers as well (`nt_etw_drivers.c`). A session switches them on like programs, a worker tells the driver in its
   callback, and `EtwEventEnabled` knows which events are wanted. An event may be written at any IRQL: it is put together on the
   spot, and a worker hands it to the sessions. `samples/etw_services` does this with `samples/hello_drv`. Related activities and the

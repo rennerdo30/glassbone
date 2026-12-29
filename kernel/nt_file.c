@@ -2165,60 +2165,64 @@ static bool gb_file_names_directory(const char *nt_path)
 	return n && nt_path[n - 1] == '\\';
 }
 
-/*
- * Uninstalled \Device\* paths (e.g. \Device\SrpDevice, \Device\KsecDD,
- * \Device\CNG, \Device\AppID) must return STATUS_OBJECT_NAME_NOT_FOUND rather
- * than STATUS_NOT_IMPLEMENTED. Keep \Device\Null and \Device\NamedPipe* on
- * STATUS_NOT_IMPLEMENTED so the loader's legacy Null/NamedPipe paths still
- * handle them.
- */
-static bool gb_file_is_uninstalled_device_path(HANDLE root_h, const char *nt_path)
+/* What is at a path without a place in Linux. STATUS_SUCCESS: a device, or something behind one */
+static NTSTATUS gb_file_look_elsewhere(HANDLE root_h, const char *nt_path)
 {
-	const char *dev, *slash;
-	char dev_root[GLASSBONE_MAX_NAME];
-	size_t root_len;
+	const size_t bytes = nt_path ? strlen(nt_path) : 0;
+	size_t chars;
+	WCHAR *wide;
+	NTSTATUS st;
 
-	if (root_h != NULL || !nt_path || strncasecmp(nt_path, "\\Device\\", 8) != 0)
-		return false;
-	dev = nt_path + 8;
-	if (!strcasecmp(dev, "Null"))
-		return false;
-	if (!strncasecmp(dev, "NamedPipe", 9) &&
-	    (dev[9] == '\0' || dev[9] == '\\'))
-		return false;
-	if (!strncasecmp(dev, "Mailslot", 8) &&
-	    (dev[8] == '\0' || dev[8] == '\\'))
-		return false;
-	slash = strchr(dev, '\\');
-	root_len = slash ? (size_t)(slash - nt_path) : strlen(nt_path);
-	if (root_len > 8 && root_len < sizeof(dev_root)) {
-		memcpy(dev_root, nt_path, root_len);
-		dev_root[root_len] = '\0';
-		if (gb_host_find_device_object(dev_root) != NULL)
-			return false;
+	if (root_h) {
+		PVOID root;
+
+		st = gb_ob_reference_by_handle(root_h, gb_io_file_object_type, &root, NULL);
+		if (NT_SUCCESS(st))
+			gb_ob_dereference(root);
+		return st;
 	}
-	return true;
+	wide = kmalloc_array(bytes + 1, sizeof(*wide), GFP_KERNEL);
+	if (!wide)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	chars = gb_name_to_wide(nt_path ?: "", bytes, wide, bytes + 1);
+	st = gb_ob_path_status(wide, chars);
+	kfree(wide);
+	return st;
 }
 
-/*
- * The answer for a path without a place in Linux: a drive letter or device that does not exist, or
- * something that gbexec still handles.
- */
+/* The answer for such a path */
 static NTSTATUS gb_file_unmapped_status(HANDLE root_h, const char *nt_path)
 {
-	static const char * const prefixes[] = { "\\??\\", "\\\\?\\", "\\DosDevices\\", "\\GLOBAL??\\" };
-	size_t i;
+	const NTSTATUS st = gb_file_look_elsewhere(root_h, nt_path);
 
-	if (gb_file_is_uninstalled_device_path(root_h, nt_path))
-		return STATUS_OBJECT_NAME_NOT_FOUND;
-	for (i = 0; !root_h && nt_path && i < ARRAY_SIZE(prefixes); i++) {
-		const char *p = nt_path + strlen(prefixes[i]);
+	return NT_SUCCESS(st) ? STATUS_OBJECT_NAME_NOT_FOUND : st;
+}
 
-		if (!strncasecmp(nt_path, prefixes[i], strlen(prefixes[i])) &&
-		    isalpha((unsigned char)p[0]) && p[1] == ':')
-			return p[2] ? GB_STATUS_OBJECT_PATH_NOT_FND : STATUS_OBJECT_NAME_NOT_FOUND;
+/* Whether the path can be one at all, as NTFS sees it: without "." and "..", which DOS programs do not pass on. */
+static NTSTATUS gb_file_check_path(HANDLE root_h, const char *nt_path)
+{
+	const char *p = nt_path ?: "", *name;
+
+	if (!root_h) {
+		if (p[0] != '\\')
+			return STATUS_OBJECT_PATH_SYNTAX_BAD;
+		p = gb_file_strip_globalroot(p);
+		if (!gb_volume_of_path(p, &name))
+			return STATUS_SUCCESS; /* not on a volume */
+		if (*name == '/')
+			return STATUS_OBJECT_NAME_NOT_FOUND; /* that is no volume */
+		p = name;
 	}
-	return STATUS_NOT_IMPLEMENTED;
+	while (*p) {
+		size_t n = strcspn(p, "\\");
+
+		if ((n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.') || strcspn(p, "\\/*?<>\"|") < n ||
+		    (n && p[n - 1] == ':'))
+			return STATUS_OBJECT_NAME_INVALID;
+		p += n;
+		p += *p == '\\';
+	}
+	return STATUS_SUCCESS;
 }
 
 bool gb_file_resolve_nt_path(HANDLE root_h, const char *nt_path, char *out, size_t out_sz)
@@ -4088,10 +4092,9 @@ static NTSTATUS gb_file_find(HANDLE root, const char *name, char *out)
 	struct gb_way way = { };
 	NTSTATUS st;
 
-	if (!raw || !path) {
-		st = STATUS_NO_MEMORY;
+	st = raw && path ? gb_file_check_path(root, name) : STATUS_NO_MEMORY;
+	if (!NT_SUCCESS(st))
 		goto out;
-	}
 	for (;;) {
 		struct path p;
 
@@ -4144,6 +4147,9 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 	struct gb_way way = { };
 	u32 had_attrs = 0;
 
+	st = gb_file_check_path(root_h, nt_raw);
+	if (!NT_SUCCESS(st))
+		return st;
 	raw_linux = kmalloc(PATH_MAX, GFP_KERNEL);
 	resolved = kmalloc(PATH_MAX, GFP_KERNEL);
 	nt_full = kmalloc(PATH_MAX, GFP_KERNEL);
@@ -4176,7 +4182,9 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 					dev_info = want_dir ? GB_FILE_CREATED : GB_FILE_OPENED;
 					dk = GB_FILE_DEV_NPFS_DIR;
 				} else {
-					st = STATUS_OBJECT_NAME_INVALID;
+					/* Only services may use the names behind this one. */
+					st = strncasecmp(nt_raw + 17, "ProtectedPrefix", 15) ? STATUS_OBJECT_NAME_NOT_FOUND :
+											       STATUS_OBJECT_NAME_INVALID;
 					goto out_free;
 				}
 			}
@@ -5288,11 +5296,8 @@ static NTSTATUS gb_rename_read_name(const struct gb_file *f, HANDLE root, const 
 		if (strchr(name, '/'))
 			return STATUS_OBJECT_NAME_INVALID;
 		if (!gb_file_nt_to_linux(root, name, false, false, n->linux_path, PATH_MAX, n->nt_path, PATH_MAX)) {
-			st = gb_file_unmapped_status(root, name);
-			if (st != STATUS_NOT_IMPLEMENTED)
-				return st;
-			return strncasecmp(name, "\\Device\\", 8) && strncasecmp(name, "\\??\\", 4) ? STATUS_OBJECT_NAME_NOT_FOUND :
-												     GB_STATUS_NOT_SAME_DEVICE;
+			st = gb_file_look_elsewhere(root, name);
+			return NT_SUCCESS(st) ? GB_STATUS_NOT_SAME_DEVICE : st;
 		}
 		st = gb_rename_through_links(root, name, n);
 		if (!NT_SUCCESS(st))
@@ -7627,8 +7632,6 @@ NTSTATUS gb_file_query_attributes_kernel(POBJECT_ATTRIBUTES oa, PVOID info, bool
 
 	st = gb_file_stat_common(oa->RootDirectory, nt_name, full, info);
 	kfree(nt_name);
-	if (st == STATUS_NOT_IMPLEMENTED)
-		st = STATUS_OBJECT_NAME_NOT_FOUND;
 	return st;
 }
 
@@ -9591,7 +9594,7 @@ static NTSTATUS gb_file_close_change(struct gb_file *f, u64 out, u32 out_len, u6
  *                 InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength)
  * for files, folders and volumes, as measured on Windows 11: a refused request leaves the status
  * block alone. Links of the Linux file system are followed when a path is opened, they are no reparse
- * points here. STATUS_NOT_IMPLEMENTED leaves the handles of devices to gbexec.
+ * points here.
  */
 NTSTATUS gb_svc_NtFsControlFile(const u64 *a)
 {
@@ -9617,7 +9620,7 @@ NTSTATUS gb_svc_NtFsControlFile(const u64 *a)
 	if (f->dev_kind == GB_FILE_DEV_NULL)
 		st = GB_STATUS_INVALID_DEV_REQ;
 	else if (f->dev_kind != GB_FILE_DEV_NONE || (!f->filp && !f->is_volume))
-		st = STATUS_NOT_IMPLEMENTED;
+		st = GB_STATUS_INVALID_DEV_REQ;
 	else if (!a[4])
 		st = STATUS_ACCESS_VIOLATION;
 	else if (f->is_volume)
@@ -11131,10 +11134,7 @@ static NTSTATUS gb_pipe_file_set(struct gb_file *f, ACCESS_MASK granted, u32 inf
 #define GB_NULL_DEVICE_TYPE    0x15U    /* FILE_DEVICE_NULL */
 #define GB_NULL_DEVICE_FLAGS   0x100U   /* FILE_DEVICE_SECURE_OPEN */
 
-/*
- * NtQueryVolumeInformationFile(FileHandle, IoStatusBlock, FsInformation, Length, FsInformationClass): of the
- * pipes and the null device. STATUS_NOT_IMPLEMENTED leaves the volumes to gbexec.
- */
+/* The kind of device behind a descriptor that Linux gave the program */
 static u32 gb_file_host_device(const struct gb_file *f)
 {
 	const umode_t mode = file_inode(f->filp)->i_mode;

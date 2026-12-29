@@ -66,7 +66,7 @@ struct gb_shutdown_entry {
 struct gb_nt_file_object {
 	struct list_head          list;
 	refcount_t                refs; /* file table and callers with an in-flight IRP */
-	struct gb_nt_process     *opener; /* exact /dev/glassbone open, only while listed */
+	const struct file        *opener; /* exact /dev/glassbone open, only while listed */
 	struct gb_loaded_driver  *owner;
 	struct gb_nt_device      *ndev;
 	u32                       file_id;
@@ -4202,7 +4202,7 @@ int gb_host_list_drivers(struct gb_list_drivers *out)
 }
 
 static struct gb_nt_file_object *gb_alloc_file_obj(struct gb_nt_device *ndev,
-						    struct gb_nt_process *opener)
+						    const struct file *opener)
 {
 	struct gb_nt_file_object *fobj, *iter;
 	unsigned long flags;
@@ -4250,7 +4250,7 @@ static struct gb_nt_file_object *gb_alloc_file_obj(struct gb_nt_device *ndev,
 	return fobj;
 }
 
-static struct gb_nt_file_object *gb_find_file_obj(struct gb_nt_process *opener,
+static struct gb_nt_file_object *gb_find_file_obj(const struct file *opener,
 						  struct gb_nt_device *ndev,
 						  u32 file_id, u32 irp_op)
 {
@@ -4443,14 +4443,12 @@ release:
  * retires the remaining file IDs. Detach under the registry lock, then call
  * drivers outside both host locks while pinning each live image.
  */
-void gb_host_release_files(struct gb_nt_process *opener)
+void gb_host_release_files(const struct file *opener)
 {
 	struct gb_nt_file_object *file, *tmp;
 	unsigned long flags;
 	LIST_HEAD(dead);
 
-	if (!opener)
-		return;
 	spin_lock_irqsave(&gb_registry_lock, flags);
 	list_for_each_entry_safe(file, tmp, &gb_file_objs, list) {
 		if (file->opener != opener)
@@ -4521,7 +4519,7 @@ bool gb_host_fast_control(PDEVICE_OBJECT device, PVOID file, const struct gb_dev
 	}
 }
 
-int gb_host_device_ioctl(struct gb_nt_process *opener, struct gb_device_ioctl *req,
+int gb_host_device_ioctl(const struct file *opener, struct gb_device_ioctl *req,
 			 const void *in_buf, void *out_buf, bool *direct)
 {
 	struct gb_nt_device *ndev;
@@ -4538,8 +4536,6 @@ int gb_host_device_ioctl(struct gb_nt_process *opener, struct gb_device_ioctl *r
 	NTSTATUS st;
 
 	*direct = false;
-	if (!opener)
-		return -EINVAL;
 	switch (irp_op) {
 	case GB_IRP_OP_IOCTL:
 		major_fn = IRP_MJ_DEVICE_CONTROL;

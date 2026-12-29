@@ -160,21 +160,16 @@ static int grant_tcb_privilege(void)
 		(uintptr_t)&user, (uintptr_t)&groups, (uintptr_t)&privs, (uintptr_t)&owner,
 		(uintptr_t)&group, 0, (uintptr_t)source
 	};
-	struct gb_handle_op set_op = { .op = GB_HANDLE_OP_SET_PROCESS_TOKEN };
+	uint64_t access[2] = { 0 }; /* PROCESS_ACCESS_TOKEN */
+	struct gb_handle_op close_op = { .op = GB_HANDLE_OP_CLOSE };
+	int32_t st;
 
 	if (svc_args("NtCreateToken", args, 13) != STATUS_SUCCESS || !token)
 		return 0;
-	set_op.handle = token;
-	if (ioctl(g_fd, GLASSBONE_IOC_HANDLE, &set_op) || set_op.nt_status) {
-		struct gb_handle_op close_op = { .op = GB_HANDLE_OP_CLOSE, .handle = token };
-		(void)ioctl(g_fd, GLASSBONE_IOC_HANDLE, &close_op);
-		return 0;
-	}
-	{
-		struct gb_handle_op close_op = { .op = GB_HANDLE_OP_CLOSE, .handle = token };
-		(void)ioctl(g_fd, GLASSBONE_IOC_HANDLE, &close_op);
-	}
-	return 1;
+	access[0] = close_op.handle = token;
+	st = svc("NtSetInformationProcess", (uint64_t)-1, 9, (uintptr_t)access, sizeof(access), 0, 0, 0);
+	(void)ioctl(g_fd, GLASSBONE_IOC_HANDLE, &close_op);
+	return st == STATUS_SUCCESS;
 }
 
 static int close_handle(uint64_t h)
@@ -368,7 +363,7 @@ int main(void)
 
 		st = svc("NtCreateEvent", (uint64_t)(uintptr_t)&ev_n, GENERIC_ALL, 0,
 			 NotificationEvent, 0, 0, 0);
-		check(st == STATUS_SUCCESS && ev_n >= 0x20000, "NtCreateEvent (Notification, unsignaled)");
+		check(st == STATUS_SUCCESS && ev_n, "NtCreateEvent (Notification, unsignaled)");
 
 		st = svc("NtWaitForSingleObject", ev_n, 0, (uint64_t)(uintptr_t)&zero_to, 0, 0, 0, 0);
 		check(st == STATUS_TIMEOUT, "unsignaled NotificationEvent times out immediately");

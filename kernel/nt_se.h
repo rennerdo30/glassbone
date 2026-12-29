@@ -246,12 +246,7 @@ u8 *gb_se_new_container_sd(const u8 *parent, u32 parent_len, const struct gb_se_
 NTSTATUS gb_se_bootstrap_system_process(u32 session_id, bool initial);
 NTSTATUS gb_se_prepare_child_token(PEPROCESS parent, HANDLE token_handle,
 				    u32 *session_id, PVOID *out_token);
-
-/* Handle ioctl helpers (for GB_HANDLE_OP_OPEN_PROCESS_TOKEN / SET_PROCESS_TOKEN) */
 void gb_se_set_process_trust(PEPROCESS process, u8 protection);
-NTSTATUS gb_se_open_process_token_pid(u32 pid, ACCESS_MASK access, ULONG handle_attrs,
-				      HANDLE *out_handle);
-NTSTATUS gb_se_set_process_token_pid(u32 pid, HANDLE token_handle);
 
 /* Thread impersonation / Process primary token setters (invoked by nt_ps_svc.c) */
 NTSTATUS gb_se_impersonate_handle(PETHREAD thread, u64 token);

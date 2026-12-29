@@ -102,6 +102,10 @@ NTSTATUS gb_ob_duplicate_object(PEPROCESS src_proc, HANDLE src_h,
 				PEPROCESS dst_proc, PHANDLE dst_h,
 				ACCESS_MASK access, ULONG attrs,
 				ULONG options, KPROCESSOR_MODE prev_mode);
+/* Handles without an entry in any table */
+#define GB_CURRENT_PROCESS_HANDLE ((HANDLE)(uintptr_t)-1LL)
+#define GB_CURRENT_THREAD_HANDLE  ((HANDLE)(uintptr_t)-2LL)
+
 bool     gb_ob_find_handle_for_object(PEPROCESS process, PVOID object, POBJECT_TYPE type,
 				      ULONG match_attrs, ACCESS_MASK match_access,
 				      PHANDLE out_handle);
@@ -134,8 +138,6 @@ static inline NTSTATUS gb_ob_reference_user_granted(HANDLE h, POBJECT_TYPE type,
 	return gb_ob_reference_granted(h, type, required, object);
 }
 
-/* The object of the entries gbexec owns (objects it still implements, docs/KERNEL.md) */
-bool     gb_ob_is_gbexec_object(PVOID object);
 
 /* Closes every handle of a process whose task is gone; may run Windows procedures. */
 void gb_ob_destroy_handle_table(PEPROCESS process, void *table);
@@ -154,15 +156,12 @@ NTSTATUS gb_ob_capture_inheritance(PEPROCESS source, u64 handles, u32 count,
 NTSTATUS gb_ob_apply_inheritance(PEPROCESS target, struct gb_ob_inheritance *table,
 				  u32 *copied);
 void gb_ob_cancel_inheritance(struct gb_ob_inheritance *table);
-/* Parent must be the descriptor opener pinned by gb_nt_inherit_parent().
- * Explicit lists are atomic. op->kind counts only kernel-owned entries.
- */
-NTSTATUS gb_ob_inherit_handles(struct task_struct *parent, struct gb_handle_op *op);
-int gb_ob_handle_ioctl(struct gb_handle_op *op);
 
 /* Namespace */
 NTSTATUS gb_ob_reference_by_name(const UNICODE_STRING *path, ULONG attributes,
 				 POBJECT_TYPE type, PVOID *object);
+/* What opening a file has to say about a path that is no file: STATUS_SUCCESS when it leads to a device or behind one */
+NTSTATUS gb_ob_path_status(const WCHAR *path, size_t chars);
 NTSTATUS gb_ob_query_name(PVOID object, UNICODE_STRING *name_out, WCHAR *buf, size_t buf_chars);
 NTSTATUS gb_ob_create_directory_kernel(PHANDLE dir_h, ACCESS_MASK access,
 				       POBJECT_ATTRIBUTES oa);

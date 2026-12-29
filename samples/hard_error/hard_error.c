@@ -63,13 +63,14 @@ static void test_identity(uint64_t privilege)
 		{ 1, 0, { { PTR(b), 7, 0 } } };
 	struct __attribute__((packed)) { uint32_t count; uint64_t luid; uint32_t attrs; }
 		privs = { 1, privilege, 3 };
-	uint64_t token = 0, auth_id = 0x1245, expires = INT64_MAX, owner = PTR(a), group = PTR(b);
+	uint64_t token = 0, auth_id = 0x1245, expires = INT64_MAX, owner = PTR(a), group = PTR(b), access[2] = { 0 };
 	uint8_t source[16] = "GBTEST";
 
 	CHECK(CALL("NtCreateToken", PTR(&token), 0x000f01ff, 0, 1, PTR(&auth_id), PTR(&expires),
 		   PTR(&user), PTR(&groups), PTR(&privs), PTR(&owner), PTR(&group), 0,
 		   PTR(source)) == 0 && token);
-	handle_op(GB_HANDLE_OP_SET_PROCESS_TOKEN, token);
+	access[0] = token;
+	CHECK(CALL("NtSetInformationProcess", (uint64_t)-1, 9 /* ProcessAccessToken */, PTR(access), sizeof(access)) == 0);
 	handle_op(GB_HANDLE_OP_CLOSE, token);
 }
 
