@@ -4,6 +4,7 @@
  * each with a table of its own.
  */
 #include "nt_exports_internal.h"
+#include "nt_small_svc.h"
 
 /* Consume only the matching loader registration. No vm_munmap here: it
  * takes a new mmap write lock and could remove a later occupant. The loader
@@ -238,6 +239,7 @@ static const struct {
 	{ gb_ob_init, gb_ob_exit },
 	{ gb_ps_types_init, gb_ps_types_exit },
 	{ gb_ke_obj_init, gb_ke_obj_exit },
+	{ gb_small_services_init, NULL },
 	{ gb_se_init, gb_se_exit },
 	{ gb_iocp_init, gb_iocp_exit },
 	{ gb_alpc_init, gb_alpc_exit },

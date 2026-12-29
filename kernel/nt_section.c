@@ -132,6 +132,7 @@ struct file *gb_sec_shmem_setup(const char *name, loff_t size)
 
 #define GB_STATUS_OBJECT_NAME_EXISTS ((NTSTATUS)0x40000000L)
 #define GB_STATUS_NOT_MAPPED_VIEW    ((NTSTATUS)0xC0000019L)
+#define GB_STATUS_NOT_MAPPED_DATA    ((NTSTATUS)0xC0000088L)
 #define GB_STATUS_MAPPED_ALIGNMENT   ((NTSTATUS)0xC0000220L)
 #define GB_STATUS_INVALID_VIEW_SIZE  ((NTSTATUS)0xC000001FL)
 #define GB_STATUS_SECTION_TOO_BIG    ((NTSTATUS)0xC0000040L)
@@ -164,6 +165,7 @@ struct gb_section {
 	u64 preferred_base;
 	u64 data_hint; /* randomized per data section, never derived from a caller pointer */
 	struct gb_sec_image_info image;
+	u64 told_size; /* of an image: what its maker has called its size, 0 for nothing */
 	u64 max_size;
 	u32 page_prot;
 	u32 alloc_attrs;
@@ -1016,8 +1018,10 @@ static NTSTATUS gb_sec_alloc_object(const UNICODE_STRING *name, ULONG oa_attrs, 
 			return GB_STATUS_INVALID_FILE_SEC;
 		if (!is_power_of_2(page_prot) || page_prot > GB_PAGE_EXECUTE_WRITECOPY)
 			return GB_STATUS_INVALID_PAGE_PROT;
-		if (max_size || (alloc_attrs & ~(GB_SEC_IMAGE | GB_SEC_NOCACHE | GB_SEC_LOW)))
+		if (alloc_attrs & ~(GB_SEC_IMAGE | GB_SEC_NOCACHE | GB_SEC_LOW))
 			return STATUS_NOT_SUPPORTED;
+		if (max_size > (u64)i_size_read(file_inode(backing_file)))
+			return GB_STATUS_SECTION_TOO_BIG;
 		f = NULL;
 		sz = 0;
 	} else if (backing_file) {
@@ -1061,6 +1065,8 @@ static NTSTATUS gb_sec_alloc_object(const UNICODE_STRING *name, ULONG oa_attrs, 
 		sec->data_hint = gb_sec_data_hint();
 	if (alloc_attrs & GB_SEC_IMAGE) {
 		st = gb_sec_build_image(sec, backing_file, alloc_attrs & GB_SEC_LOW);
+		if (max_size)
+			sec->told_size = max_size;
 		if (!NT_SUCCESS(st)) {
 			gb_ob_dereference(obj);
 			return st;
@@ -1077,6 +1083,18 @@ NTSTATUS gb_section_create_kernel(PVOID *out_obj, u64 max_size, u32 page_prot,
 {
 	return gb_sec_alloc_object(NULL, 0, NULL, max_size, page_prot, alloc_attrs,
 				   backing_file, out_obj);
+}
+
+/* wow64cpu.dll holds the far jump that 32-bit code reaches through a 32-bit pointer. */
+static bool gb_sec_needs_low_address(PVOID file)
+{
+	static const char name[] = "\\wow64cpu.dll";
+	char *path = kmalloc(GLASSBONE_MAX_WIN_PATH, GFP_KERNEL);
+	size_t n = path && gb_file_query_object_name(file, path, GLASSBONE_MAX_WIN_PATH) ? strlen(path) : 0;
+	const bool low = n >= strlen(name) && !strcasecmp(path + n - strlen(name), name);
+
+	kfree(path);
+	return low;
 }
 
 /* Capture the File object exactly once so a handle close/reuse cannot separate its
@@ -1118,6 +1136,8 @@ static NTSTATUS gb_sec_create_user_image(u64 out_ptr, ACCESS_MASK desired, u64 o
 	st = gb_sec_check_image_rights(prot, granted, &gb_sec_file_rights);
 	if (NT_SUCCESS(st)) {
 		source = gb_file_ref_object_filp(file_obj, NULL);
+		if (gb_sec_needs_low_address(file_obj))
+			attrs |= GB_SEC_LOW;
 		st = gb_sec_alloc_object(has_name ? &name : NULL, oa_attrs, root, req_sz, prot, attrs, source, &obj);
 		if (source)
 			fput(source);
@@ -3188,6 +3208,53 @@ static NTSTATUS gb_sec_resolve_process_target(HANDLE h, ACCESS_MASK access,
 	return st;
 }
 
+/* NtFlushVirtualMemory(HANDLE Process, PVOID *Base, PSIZE_T Size, PIO_STATUS_BLOCK): FlushViewOfFile. Size 0: to the end */
+NTSTATUS gb_svc_NtFlushVirtualMemory(const u64 *a)
+{
+	struct task_struct *task = NULL;
+	struct mm_struct *mm = NULL;
+	struct gb_sec_view *v;
+	struct file *file = NULL;
+	u64 base, size, at = 0;
+	NTSTATUS st;
+	u32 tgid;
+
+	st = gb_sec_resolve_process_target((HANDLE)(uintptr_t)a[0], 0x0008U /* PROCESS_VM_OPERATION */, &mm, &task, &tgid);
+	if (st)
+		return st;
+	st = STATUS_ACCESS_VIOLATION;
+	if (get_user(base, (u64 __user *)a[1]) || get_user(size, (u64 __user *)a[2]))
+		goto out;
+	base = PAGE_ALIGN_DOWN(base);
+	mutex_lock(&gb_sec_lock);
+	v = gb_sec_section_view_at(mm, tgid, base);
+	if (!v) {
+		st = GB_STATUS_NOT_MAPPED_VIEW;
+	} else if (!v->sec->is_file_backed) {
+		st = GB_STATUS_NOT_MAPPED_DATA;
+	} else {
+		const u64 left = v->base + v->size - base;
+
+		size = size && size < left ? PAGE_ALIGN(size) : left;
+		at = v->offset + (base - v->base);
+		file = get_file(v->sec->file);
+		st = STATUS_SUCCESS;
+	}
+	mutex_unlock(&gb_sec_lock);
+	if (st)
+		goto out;
+	if (vfs_fsync_range(file, at, at + size - 1, 1))
+		st = STATUS_UNSUCCESSFUL;
+	fput(file);
+	if (put_user(base, (u64 __user *)a[1]) || put_user(size, (u64 __user *)a[2]) || !gb_file_write_iosb_user(a[3], st, 0))
+		st = STATUS_ACCESS_VIOLATION;
+out:
+	if (task)
+		put_task_struct(task);
+	mmput(mm);
+	return st;
+}
+
 static NTSTATUS gb_sec_write_map_outputs(u64 base_ptr, u64 size_ptr, u64 off_ptr,
 					 u64 base, u64 size, u64 offset)
 {
@@ -3529,7 +3596,7 @@ NTSTATUS gb_svc_NtQuerySection(const u64 *a)
 		if (sec->alloc_attrs & GB_SEC_BASED)
 			basic.base_address = sec->data_hint;
 		basic.allocation_attributes = sec->alloc_attrs;
-		basic.maximum_size = sec->max_size;
+		basic.maximum_size = sec->told_size ?: sec->max_size;
 		mutex_unlock(&gb_sec_lock);
 		need = sizeof(basic);
 		data = &basic;

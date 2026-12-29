@@ -7,10 +7,35 @@
 #ifndef _GLASSBONE_NT_SERVICES_H
 #define _GLASSBONE_NT_SERVICES_H
 
+#include <linux/ktime.h>
 #include <linux/types.h>
 #include "nt_abi.h"
 
 struct gb_service_lookup;
+
+/*
+ * Linux takes a thread out of a wait to handle a signal, or to stop it before the computer sleeps, and makes the call
+ * again after that. The program must not notice, so the thread keeps what the service had done until then. Services
+ * return STATUS_KERNEL_APC for such an end of a wait. All of this does nothing for callers in the kernel.
+ */
+struct gb_service_memory {
+	u32 service;
+	bool interrupted; /* the call will come again */
+	bool again;       /* this is it */
+	bool step_over;
+	ktime_t until;    /* the end of a relative timeout */
+	void *held;
+	void (*drop)(void *held);
+};
+/* Makes a relative timeout from before the interruption what is left of it */
+void gb_service_time_left(s64 *timeout);
+/* For the part of a service that must not happen twice: whether it has happened, and that it has now */
+bool gb_service_step_is_over(void);
+void gb_service_step_over(void);
+/* Keeps @held for the next call, false when none will come. @drop is for a thread that does not come back for it. */
+bool gb_service_hold(void *held, void (*drop)(void *held));
+void *gb_service_held(void);
+
 struct gb_service_call;
 struct gb_user_apc;
 
@@ -25,6 +50,13 @@ int gb_service_index(const char *name);
 NTSTATUS gb_service_run(int index, const u64 *args);
 
 /* Object manager (nt_ob.c) */
+NTSTATUS gb_svc_NtClose(const u64 *a);
+NTSTATUS gb_svc_NtWaitForMultipleObjects32(const u64 *a);
+NTSTATUS gb_svc_NtSetTimerEx(const u64 *a);
+NTSTATUS gb_svc_NtQueryMultipleValueKey(const u64 *a);
+NTSTATUS gb_svc_NtSetInformationKey(const u64 *a);
+NTSTATUS gb_svc_NtFlushVirtualMemory(const u64 *a);
+NTSTATUS gb_svc_NtQueryInformationByName(const u64 *a);
 NTSTATUS gb_svc_NtCreateDirectoryObject(const u64 *a);
 NTSTATUS gb_svc_NtCreateDirectoryObjectEx(const u64 *a);
 NTSTATUS gb_svc_NtOpenDirectoryObject(const u64 *a);

@@ -7,6 +7,8 @@
 
 /* The language of the user interface in the caller's session */
 USHORT gb_locale_ui_language(void);
+/* The one Windows was installed in */
+USHORT gb_locale_install_language(void);
 void gb_locale_exit(void);
 
 extern const struct gb_export_table gb_locale_export_table;

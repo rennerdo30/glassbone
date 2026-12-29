@@ -13,7 +13,6 @@ mod d3dkmt;
 mod dxbc;
 mod image_layout;
 mod nt_syscalls;
-mod regf;
 mod runtime;
 mod stacks;
 mod startup;
@@ -33,19 +32,17 @@ use glassbone_pe::{
     parse_ntdll_syscall_stub, parse_tls_directory, resolve_imports, validate, validate_any,
 };
 use glassbone_uapi::{
-    GB_STD_ERROR_HANDLE, GB_STD_INPUT_HANDLE, GB_STD_OUTPUT_HANDLE, GLASSBONE_DEVICE_PATH,
-    NT_SSN_ALLOCATE_VIRTUAL_MEMORY, NT_SSN_CLOSE, NT_SSN_CREATE_FILE, NT_SSN_DELAY_EXECUTION,
-    NT_SSN_DEVICE_IO_CONTROL_FILE, NT_SSN_FREE_VIRTUAL_MEMORY, NT_SSN_PROTECT_VIRTUAL_MEMORY,
-    NT_SSN_QUERY_PERFORMANCE_COUNTER, NT_SSN_QUERY_SYSTEM_INFORMATION, NT_SSN_READ_FILE,
-    NT_SSN_TERMINATE_PROCESS, NT_SSN_WRITE_FILE,
+    GLASSBONE_DEVICE_PATH, NT_SSN_ALLOCATE_VIRTUAL_MEMORY, NT_SSN_CLOSE, NT_SSN_CREATE_FILE,
+    NT_SSN_DELAY_EXECUTION, NT_SSN_DEVICE_IO_CONTROL_FILE, NT_SSN_FREE_VIRTUAL_MEMORY,
+    NT_SSN_PROTECT_VIRTUAL_MEMORY, NT_SSN_QUERY_PERFORMANCE_COUNTER,
+    NT_SSN_QUERY_SYSTEM_INFORMATION, NT_SSN_READ_FILE, NT_SSN_TERMINATE_PROCESS, NT_SSN_WRITE_FILE,
 };
 use image_layout::ImageLayout;
 use runtime::{
     _exit, GB_FD, MAIN_EXE_PATH, MAIN_IMAGE_BASE, MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED_NOREPLACE,
     MAP_PRIVATE, PROCESS_ARGS, PROT_EXEC, PROT_READ, PROT_WRITE, SUD_ALLOW, SUD_BLOCK,
     SUD_SELECTOR, TEB64_BRIDGE_RSP_OFF, TEB64_LINUX_FS_OFF, TEB64_WOW32_FS_SEL_OFF, TRACE_SYSCALLS,
-    WOW64_MODE, alloc_low32_pages, alloc_teb32_ldt, handle_nt_alloc_vm, handle_nt_free_vm,
-    handle_nt_protect_vm, invoke_kernel_nt_syscall, mark_sud_active_on_current_thread, mmap,
+    WOW64_MODE, alloc_low32_pages, alloc_teb32_ldt, mark_sud_active_on_current_thread, mmap,
     mprotect, prctl, rdfsbase_raw, register_thread_spawner, set_thread_sud_ptr, sud_set, sud_swap,
     syscall, write_fs_sel,
 };
@@ -58,8 +55,9 @@ use std::process::ExitCode;
 use std::sync::Mutex;
 
 const KUSER_SHARED_DATA_ADDR: usize = 0x7FFE_0000;
+/// There is no system call with this number.
+const STATUS_INVALID_SYSTEM_SERVICE: i32 = 0xC000_001Cu32 as i32;
 const SSN_TABLE_SIZE: usize = 8192;
-const SSN_UNMAPPED: u32 = u32::MAX;
 
 const SIGILL: i32 = 4;
 const SIGBUS: i32 = 7;
@@ -384,8 +382,6 @@ fn install_lifetime_signals() -> std::io::Result<()> {
     Ok(())
 }
 
-static SSN_MAP: [AtomicU32; SSN_TABLE_SIZE] =
-    [const { AtomicU32::new(SSN_UNMAPPED) }; SSN_TABLE_SIZE];
 static SSN_NAME_PTR: [AtomicPtr<u8>; SSN_TABLE_SIZE] =
     [const { AtomicPtr::new(ptr::null_mut()) }; SSN_TABLE_SIZE];
 static SSN_NAME_LEN: [AtomicUsize; SSN_TABLE_SIZE] =
@@ -408,50 +404,49 @@ static LOADER: Mutex<LoaderState> = Mutex::new(LoaderState {
     modules: Vec::new(),
 });
 
-fn canonical_ssn_for_name(name: &str) -> Option<u32> {
-    match name {
-        "NtReadFile" => Some(NT_SSN_READ_FILE),
-        "NtDeviceIoControlFile" => Some(NT_SSN_DEVICE_IO_CONTROL_FILE),
-        "NtWriteFile" => Some(NT_SSN_WRITE_FILE),
-        "NtClose" => Some(NT_SSN_CLOSE),
-        "NtAllocateVirtualMemory" => Some(NT_SSN_ALLOCATE_VIRTUAL_MEMORY),
-        "NtFreeVirtualMemory" => Some(NT_SSN_FREE_VIRTUAL_MEMORY),
-        "NtTerminateProcess" => Some(NT_SSN_TERMINATE_PROCESS),
-        "NtQueryPerformanceCounter" => Some(NT_SSN_QUERY_PERFORMANCE_COUNTER),
-        "NtDelayExecution" => Some(NT_SSN_DELAY_EXECUTION),
-        "NtQuerySystemInformation" => Some(NT_SSN_QUERY_SYSTEM_INFORMATION),
-        "NtProtectVirtualMemory" => Some(NT_SSN_PROTECT_VIRTUAL_MEMORY),
-        "NtCreateFile" => Some(NT_SSN_CREATE_FILE),
-        _ => None,
+/// The numbers that programs without `ntdll.dll` use
+const CALLS_WITHOUT_NTDLL: [(&str, u32); 12] = [
+    ("NtReadFile", NT_SSN_READ_FILE),
+    ("NtDeviceIoControlFile", NT_SSN_DEVICE_IO_CONTROL_FILE),
+    ("NtWriteFile", NT_SSN_WRITE_FILE),
+    ("NtClose", NT_SSN_CLOSE),
+    ("NtAllocateVirtualMemory", NT_SSN_ALLOCATE_VIRTUAL_MEMORY),
+    ("NtFreeVirtualMemory", NT_SSN_FREE_VIRTUAL_MEMORY),
+    ("NtTerminateProcess", NT_SSN_TERMINATE_PROCESS),
+    (
+        "NtQueryPerformanceCounter",
+        NT_SSN_QUERY_PERFORMANCE_COUNTER,
+    ),
+    ("NtDelayExecution", NT_SSN_DELAY_EXECUTION),
+    ("NtQuerySystemInformation", NT_SSN_QUERY_SYSTEM_INFORMATION),
+    ("NtProtectVirtualMemory", NT_SSN_PROTECT_VIRTUAL_MEMORY),
+    ("NtCreateFile", NT_SSN_CREATE_FILE),
+];
+
+fn name_system_call(number: u32, name: &'static str) {
+    let at = number as usize;
+    if at < SSN_TABLE_SIZE {
+        SSN_NAME_PTR[at].store(name.as_ptr() as *mut u8, Ordering::Release);
+        SSN_NAME_LEN[at].store(name.len(), Ordering::Release);
     }
 }
 
 pub fn scan_syscall_stubs(dll_label: &str, img: &[u8], meta: &PeMeta) {
     let mut total_stubs = 0usize;
-    let mut mapped_known = 0usize;
     let _ = for_each_export(img, meta, |name, rva| {
         if !name.starts_with("Nt") {
             return;
         }
         if let Some(runtime_ssn) = parse_ntdll_syscall_stub(img, rva) {
             total_stubs += 1;
-            if (runtime_ssn as usize) < SSN_TABLE_SIZE {
-                let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
-                SSN_NAME_PTR[runtime_ssn as usize]
-                    .store(leaked.as_ptr() as *mut u8, Ordering::Release);
-                SSN_NAME_LEN[runtime_ssn as usize].store(leaked.len(), Ordering::Release);
-                if let Some(canonical) = canonical_ssn_for_name(name) {
-                    SSN_MAP[runtime_ssn as usize].store(canonical, Ordering::Release);
-                    mapped_known += 1;
-                }
-            }
+            name_system_call(runtime_ssn, Box::leak(name.to_string().into_boxed_str()));
         }
     });
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || FULL_WINDOWS_MODE.load(Ordering::Relaxed) != 0
     {
         let _ = writeln!(
             std::io::stderr(),
-            "[gbexec] scanned real {dll_label}: {total_stubs} syscall stubs discovered ({mapped_known} mapped to glassbone.ko)"
+            "[gbexec] scanned real {dll_label}: {total_stubs} system calls"
         );
     }
 }
@@ -474,36 +469,12 @@ fn resolve_ssn_name(raw_ssn: u32) -> Option<&'static str> {
     core::str::from_utf8(slice).ok()
 }
 
-#[inline]
-fn resolve_canonical_ssn(raw_ssn: u32) -> u32 {
-    if (raw_ssn as usize) < SSN_TABLE_SIZE {
-        let mapped = SSN_MAP[raw_ssn as usize].load(Ordering::Acquire);
-        if mapped != SSN_UNMAPPED {
-            return mapped;
-        }
-    }
-    raw_ssn
-}
-
 thread_local! {
     static TL_IN_SYSCALL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     static TL_SYSCALL_SSN: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
     static TL_SYSCALL_RIP: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
     static TL_SYSCALL_RSP: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
     static TL_SYSCALL_A0: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
-}
-
-/// Argument `index` (0-based) of the NT syscall being handled on this thread, for syscalls
-/// with more parameters than the dispatcher's register/stack copy holds. x64 passes the
-/// first four in registers and the rest at [rsp+0x28 + 8*(index-4)] (rsp at the syscall).
-pub(crate) fn nt_syscall_stack_arg(index: usize) -> u64 {
-    const FIRST_STACK_ARG: usize = 4;
-    const STACK_ARG_SLOT: usize = 5; // return address + 32-byte home area
-    let rsp = TL_SYSCALL_RSP.get() as *const u64;
-    if rsp.is_null() || index < FIRST_STACK_ARG {
-        return 0;
-    }
-    unsafe { *rsp.add(STACK_ARG_SLOT + index - FIRST_STACK_ARG) }
 }
 
 struct SyscallTraceGuard;
@@ -1104,8 +1075,7 @@ unsafe extern "C" fn gb_crash_handler(
             if sp32 > 0x1_0000 {
                 let er32_va = sp32 + 8;
                 let ctx32_va = sp32 + 8 + 80;
-                let tid = runtime::current_win_tid();
-                let drs = nt_syscalls::get_thread_dr(tid);
+                let drs = nt_syscalls::debug_registers();
                 let wow_fs_sel: u64;
                 unsafe {
                     core::arch::asm!(
@@ -1444,8 +1414,7 @@ unsafe extern "C" fn gb_crash_handler(
                 // in TrapFrame->EFlags before building CONTEXT for KiUserExceptionDispatcher.
                 let ctx_efl = if sig == 5 { efl & !0x100 } else { efl };
                 w32(ctx, 0x44, ctx_efl as u32);
-                let tid = runtime::current_win_tid();
-                let drs = nt_syscalls::get_thread_dr(tid);
+                let drs = nt_syscalls::debug_registers();
                 w64(ctx, 0x48, drs[0]);
                 w64(ctx, 0x50, drs[1]);
                 w64(ctx, 0x58, drs[2]);
@@ -1604,42 +1573,38 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
     uc.uc_sigmask &= !runtime::PAUSE_MASK;
     // Windows KiSystemCall64 masks EAX to 14 bits (stripping wow64cpu turbo-thunk high bits e.g. 0x7000e -> 0x000e).
     let raw_ssn = (uc.uc_mcontext.gregs[REG_RAX] as u32) & 0x3FFF;
-    let ssn = resolve_canonical_ssn(raw_ssn);
     TL_SYSCALL_SSN.set(raw_ssn);
     TL_SYSCALL_RIP.set(uc.uc_mcontext.gregs[REG_RIP] as u64);
     TL_SYSCALL_RSP.set(uc.uc_mcontext.gregs[REG_RSP] as u64);
     TL_SYSCALL_A0.set(uc.uc_mcontext.gregs[REG_R10] as u64);
     TL_IN_SYSCALL.set(true);
     let _sys_guard = SyscallTraceGuard;
-    let mut args = [0u64; 11];
+    let mut args: nt_syscalls::Args = [0; glassbone_uapi::GB_SERVICE_MAX_ARGS];
     args[0] = uc.uc_mcontext.gregs[REG_R10] as u64;
     args[1] = uc.uc_mcontext.gregs[REG_RDX] as u64;
     args[2] = uc.uc_mcontext.gregs[REG_R8] as u64;
     args[3] = uc.uc_mcontext.gregs[REG_R9] as u64;
-
+    // The others are behind the return address and the room for the first four. How many the call has, only its service
+    // knows; the stack ends somewhere.
+    const FIRST_ON_STACK: usize = 5;
     let rsp = uc.uc_mcontext.gregs[REG_RSP] as *const u64;
-    for i in 0..7 {
-        args[4 + i] = unsafe { *rsp.add(5 + i) };
+    let teb: u64;
+    unsafe {
+        core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly));
+    }
+    let stack_base = if teb > 0x10000 {
+        unsafe { *((teb + 0x08) as *const u64) as usize }
+    } else {
+        0
+    };
+    for (i, arg) in args[4..].iter_mut().enumerate() {
+        let slot = rsp.wrapping_add(FIRST_ON_STACK + i);
+        if stack_base == 0 || slot as usize + 8 <= stack_base {
+            *arg = unsafe { *slot };
+        }
     }
 
     if raw_ssn >= 0x1000 {
-        let mut w32_args = [0u64; glassbone_uapi::GB_SERVICE_MAX_ARGS];
-        w32_args[..11].copy_from_slice(&args);
-        let teb: u64;
-        unsafe {
-            core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly));
-        }
-        let stack_base = if teb > 0x10000 {
-            unsafe { *((teb + 0x08) as *const u64) as usize }
-        } else {
-            0
-        };
-        for i in 7..(glassbone_uapi::GB_SERVICE_MAX_ARGS - 4) {
-            let slot = unsafe { rsp.add(5 + i) } as usize;
-            if stack_base == 0 || slot + 8 <= stack_base {
-                w32_args[4 + i] = unsafe { *(slot as *const u64) };
-            }
-        }
         let ki_cb = KI_USER_CALLBACK_DISP_ADDR.load(Ordering::Acquire);
         let has_kcb = ki_cb != 0
             && teb > 0x10000
@@ -1652,7 +1617,7 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
         } else {
             (0, 0)
         };
-        if let Some(res) = runtime::invoke_kernel_w32_syscall(raw_ssn, w32_args, cb_ptr, cb_cap) {
+        if let Some(res) = runtime::invoke_kernel_w32_syscall(raw_ssn, args, cb_ptr, cb_cap) {
             match res {
                 runtime::W32SyscallResult::Done(w32_ret) => {
                     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
@@ -1662,12 +1627,12 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                             let count = W32_ESCAPE_COUNT.get().saturating_add(1);
                             W32_ESCAPE_COUNT.set(count);
                             if count <= 8 || count.is_power_of_two() {
-                                let small = |i: usize| u16::try_from(w32_args[i] as u32).ok();
+                                let small = |i: usize| u16::try_from(args[i] as u32).ok();
                                 let _ = writeln!(
                                     std::io::stderr(),
                                     "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, call={count}, dc={}, driver={}, length={:?}, escape={:?}, in={:?}, out={:?}) -> {w32_ret:#x}",
-                                    w32_args[0] != 0,
-                                    w32_args[1] != 0,
+                                    args[0] != 0,
+                                    args[1] != 0,
                                     small(2),
                                     small(3),
                                     small(4),
@@ -1697,47 +1662,47 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                             let _ = writeln!(
                                 std::io::stderr(),
                                 "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, cls='{}', ver='{}', flags={:#x}, gle={gle}) -> 0x0",
-                                read_ustr(w32_args[1]),
-                                read_ustr(w32_args[2]),
-                                w32_args[5]
+                                read_ustr(args[1]),
+                                read_ustr(args[2]),
+                                args[5]
                             );
                         } else if nm == "NtUserSystemParametersInfo"
-                            && w32_args[0] == 0x42
-                            && w32_args[2] > 0x10000
+                            && args[0] == 0x42
+                            && args[2] > 0x10000
                         {
                             let (cb, flg) = unsafe {
                                 (
-                                    ptr::read_unaligned(w32_args[2] as *const u32),
-                                    ptr::read_unaligned((w32_args[2] + 4) as *const u32),
+                                    ptr::read_unaligned(args[2] as *const u32),
+                                    ptr::read_unaligned((args[2] + 4) as *const u32),
                                 )
                             };
                             let _ = writeln!(
                                 std::io::stderr(),
                                 "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={:#x}, hc_cb={cb:#x}, hc_flags={flg:#x}) -> {w32_ret:#x}",
-                                w32_args[0],
-                                w32_args[1]
+                                args[0],
+                                args[1]
                             );
                         } else if nm == "NtUserEnumDisplayDevices"
                             && w32_ret == 0
-                            && w32_args[2] > 0x10000
+                            && args[2] > 0x10000
                         {
                             let (cb, sf) = unsafe {
                                 (
-                                    ptr::read_unaligned(w32_args[2] as *const u32),
-                                    ptr::read_unaligned((w32_args[2] + 324) as *const u32),
+                                    ptr::read_unaligned(args[2] as *const u32),
+                                    ptr::read_unaligned((args[2] + 324) as *const u32),
                                 )
                             };
                             let _ = writeln!(
                                 std::io::stderr(),
                                 "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={:#x}, dd_cb={cb:#x}, state={sf:#x}) -> {w32_ret:#x}",
-                                w32_args[0],
-                                w32_args[1]
+                                args[0],
+                                args[1]
                             );
-                        } else if nm == "NtGdiDdDDIQueryAdapterInfo" && w32_args[0] > 0x10000 {
+                        } else if nm == "NtGdiDdDDIQueryAdapterInfo" && args[0] > 0x10000 {
                             let (qtype, qsz) = unsafe {
                                 (
-                                    ptr::read_unaligned((w32_args[0] + 4) as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 16) as *const u32),
+                                    ptr::read_unaligned((args[0] + 4) as *const u32),
+                                    ptr::read_unaligned((args[0] + 16) as *const u32),
                                 )
                             };
                             let _ = writeln!(
@@ -1747,34 +1712,34 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                         } else if (nm == "NtUserDisplayConfigGetDeviceInfo"
                             || nm == "NtGdiDdDDIGetMultiPlaneOverlayCaps"
                             || nm == "NtGdiDdDDIGetPostCompositionCaps")
-                            && w32_args[0] > 0x10000
+                            && args[0] > 0x10000
                         {
                             let (d0, d1, d2, d3, d4, d5, d6, d7) = unsafe {
                                 (
-                                    ptr::read_unaligned(w32_args[0] as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 4) as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 8) as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 12) as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 16) as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 20) as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 24) as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 28) as *const u32),
+                                    ptr::read_unaligned(args[0] as *const u32),
+                                    ptr::read_unaligned((args[0] + 4) as *const u32),
+                                    ptr::read_unaligned((args[0] + 8) as *const u32),
+                                    ptr::read_unaligned((args[0] + 12) as *const u32),
+                                    ptr::read_unaligned((args[0] + 16) as *const u32),
+                                    ptr::read_unaligned((args[0] + 20) as *const u32),
+                                    ptr::read_unaligned((args[0] + 24) as *const u32),
+                                    ptr::read_unaligned((args[0] + 28) as *const u32),
                                 )
                             };
                             let _ = writeln!(
                                 std::io::stderr(),
                                 "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, d=[{d0:#x},{d1:#x},{d2:#x},{d3:#x},{d4:#x},{d5:#x},{d6:#x},{d7:#x}]) -> {w32_ret:#x}"
                             );
-                        } else if nm == "NtGdiDdDDILock" && w32_args[0] > 0x10000 {
+                        } else if nm == "NtGdiDdDDILock" && args[0] > 0x10000 {
                             let (hdev, halloc, privd, npages, ppages, pdata, flags) = unsafe {
                                 (
-                                    ptr::read_unaligned(w32_args[0] as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 4) as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 8) as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 12) as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 16) as *const u64),
-                                    ptr::read_unaligned((w32_args[0] + 24) as *const u64),
-                                    ptr::read_unaligned((w32_args[0] + 32) as *const u32),
+                                    ptr::read_unaligned(args[0] as *const u32),
+                                    ptr::read_unaligned((args[0] + 4) as *const u32),
+                                    ptr::read_unaligned((args[0] + 8) as *const u32),
+                                    ptr::read_unaligned((args[0] + 12) as *const u32),
+                                    ptr::read_unaligned((args[0] + 16) as *const u64),
+                                    ptr::read_unaligned((args[0] + 24) as *const u64),
+                                    ptr::read_unaligned((args[0] + 32) as *const u32),
                                 )
                             };
                             let _ = writeln!(
@@ -1795,20 +1760,20 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                                     })
                                     .collect()
                             };
-                            let a1w = read_u32s(w32_args[1], 6);
+                            let a1w = read_u32s(args[1], 6);
                             let a2w = if nm == "NtDCompositionBeginFrame" {
-                                read_u32s(w32_args[2], 4)
+                                read_u32s(args[2], 4)
                             } else {
                                 Vec::new()
                             };
                             let _ = writeln!(
                                 std::io::stderr(),
                                 "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={a1w:x?}, a2={a2w:x?}) -> {w32_ret:#x}",
-                                w32_args[0]
+                                args[0]
                             );
                         } else if nm == "NtGdiDdDDISetVidPnSourceOwner"
-                            && w32_args[0] > 0x10000
-                            && w32_args[0] < 0x0000_7fff_ffff_0000
+                            && args[0] > 0x10000
+                            && args[0] < 0x0000_7fff_ffff_0000
                         {
                             let is_user_ptr = |p: u64| p > 0x10000 && p < 0x0000_7fff_ffff_0000;
                             // D3DKMT_SETVIDPNSOURCEOWNER (x64):
@@ -1816,10 +1781,10 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                             // +0x10 pVidPnSourceId(*const u32), +0x18 VidPnSourceCount(u32).
                             let (h_dev, p_type, p_vidpn, count) = unsafe {
                                 (
-                                    ptr::read_unaligned(w32_args[0] as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 8) as *const u64),
-                                    ptr::read_unaligned((w32_args[0] + 16) as *const u64),
-                                    ptr::read_unaligned((w32_args[0] + 24) as *const u32),
+                                    ptr::read_unaligned(args[0] as *const u32),
+                                    ptr::read_unaligned((args[0] + 8) as *const u64),
+                                    ptr::read_unaligned((args[0] + 16) as *const u64),
+                                    ptr::read_unaligned((args[0] + 24) as *const u32),
                                 )
                             };
                             let owner_type = if count > 0 && count <= 16 && is_user_ptr(p_type) {
@@ -1838,36 +1803,34 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                             );
                         } else if (nm == "NtGdiDdDDICheckMonitorPowerState"
                             || nm == "NtGdiDdDDICheckVidPnExclusiveOwnership")
-                            && w32_args[0] > 0x10000
-                            && w32_args[0] < 0x0000_7fff_ffff_0000
+                            && args[0] > 0x10000
+                            && args[0] < 0x0000_7fff_ffff_0000
                         {
                             let (d0, d1, d2, d3) = unsafe {
                                 (
-                                    ptr::read_unaligned(w32_args[0] as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 4) as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 8) as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 12) as *const u32),
+                                    ptr::read_unaligned(args[0] as *const u32),
+                                    ptr::read_unaligned((args[0] + 4) as *const u32),
+                                    ptr::read_unaligned((args[0] + 8) as *const u32),
+                                    ptr::read_unaligned((args[0] + 12) as *const u32),
                                 )
                             };
                             let _ = writeln!(
                                 std::io::stderr(),
                                 "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0=[{d0:#x},{d1:#x},{d2:#x},{d3:#x}]) -> {w32_ret:#x}"
                             );
-                        } else if nm == "NtGdiDdDDIGetDeviceState" && w32_args[0] > 0x10000 {
+                        } else if nm == "NtGdiDdDDIGetDeviceState" && args[0] > 0x10000 {
                             let (stype, v0, v1) = unsafe {
                                 (
-                                    ptr::read_unaligned((w32_args[0] + 4) as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 8) as *const u32),
-                                    ptr::read_unaligned((w32_args[0] + 12) as *const u32),
+                                    ptr::read_unaligned((args[0] + 4) as *const u32),
+                                    ptr::read_unaligned((args[0] + 8) as *const u32),
+                                    ptr::read_unaligned((args[0] + 12) as *const u32),
                                 )
                             };
                             let _ = writeln!(
                                 std::io::stderr(),
                                 "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, stype={stype}, v0={v0:#x}, v1={v1:#x}) -> {w32_ret:#x}"
                             );
-                        } else if nm == "NtUserCreateWindowEx"
-                            && w32_ret == 0
-                            && w32_args[1] > 0x10000
+                        } else if nm == "NtUserCreateWindowEx" && w32_ret == 0 && args[1] > 0x10000
                         {
                             let read_lstr = |ptr: u64| -> String {
                                 if ptr <= 0x10000 {
@@ -1885,38 +1848,38 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                                     format!("len={len},buf={buf:#x}")
                                 }
                             };
-                            let cls1 = read_lstr(w32_args[1]);
-                            let cls2 = read_lstr(w32_args[2]);
-                            let title = read_lstr(w32_args[3]);
+                            let cls1 = read_lstr(args[1]);
+                            let cls2 = read_lstr(args[2]);
+                            let title = read_lstr(args[3]);
                             let _ = writeln!(
                                 std::io::stderr(),
                                 "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, cls1='{cls1}', cls2='{cls2}', title='{title}', all={:x?}) -> 0x0, error {}",
-                                &w32_args[..w32_args.len().min(17)],
+                                &args[..args.len().min(17)],
                                 teb_last_error()
                             );
                         } else if nm == "NtUserEnumDisplaySettings"
                             && w32_ret == 0
-                            && w32_args[2] > 0x10000
+                            && args[2] > 0x10000
                         {
                             let (w, h, hz) = unsafe {
                                 (
-                                    ptr::read_unaligned((w32_args[2] + 172) as *const u32),
-                                    ptr::read_unaligned((w32_args[2] + 176) as *const u32),
-                                    ptr::read_unaligned((w32_args[2] + 184) as *const u32),
+                                    ptr::read_unaligned((args[2] + 172) as *const u32),
+                                    ptr::read_unaligned((args[2] + 176) as *const u32),
+                                    ptr::read_unaligned((args[2] + 184) as *const u32),
                                 )
                             };
                             let _ = writeln!(
                                 std::io::stderr(),
                                 "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={:#x}, mode={w}x{h}@{hz}) -> {w32_ret:#x}",
-                                w32_args[0],
-                                w32_args[1]
+                                args[0],
+                                args[1]
                             );
                         } else {
                             let _ = writeln!(
                                 std::io::stderr(),
                                 "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={:#x}) -> {w32_ret:#x}",
-                                w32_args[0],
-                                w32_args[1]
+                                args[0],
+                                args[1]
                             );
                         }
                     }
@@ -1951,8 +1914,8 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                         st.borrow_mut().push(W32CallbackFrame {
                             token,
                             raw_ssn,
-                            a0: w32_args[0],
-                            a1: w32_args[1],
+                            a0: args[0],
+                            a1: args[1],
                             saved_gregs: uc.uc_mcontext.gregs,
                             saved_fpregs,
                         });
@@ -2244,19 +2207,18 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
             return;
         }
         if matches!(nt_name, "NtGetContextThread" | "NtSetContextThread")
-            && let Some(status) = nt_syscalls::registers_of_running_thread(nt_name, &args)
+            && let Some(status) = nt_syscalls::context_of_another_thread(nt_name, &args)
         {
             uc.uc_mcontext.gregs[REG_RAX] = (status as u32) as i64;
             sud_set(SUD_BLOCK);
             return;
         }
         if nt_name == "NtGetContextThread" && args[1] != 0 {
-            let h = args[0];
             let dst = args[1] as *mut u8;
-            let status = if let Some((tid, is_cur)) = nt_syscalls::resolve_thread_handle_tid(h) {
+            {
                 let req_flags = unsafe { ptr::read_unaligned(dst.add(0x30) as *const u32) };
-                if is_cur {
-                    let drs = nt_syscalls::get_thread_dr(tid);
+                {
+                    let drs = nt_syscalls::debug_registers();
                     let g = &uc.uc_mcontext.gregs;
                     unsafe {
                         let w16 = |off: usize, v: u16| {
@@ -2330,29 +2292,23 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                             w64(0x70, drs[5]);
                         }
                     }
-                    nt_syscalls::STATUS_SUCCESS
-                } else {
-                    nt_syscalls::STATUS_INVALID_HANDLE
                 }
-            } else {
-                nt_syscalls::STATUS_INVALID_HANDLE
-            };
-            uc.uc_mcontext.gregs[REG_RAX] = (status as u32) as i64;
+            }
+            uc.uc_mcontext.gregs[REG_RAX] = i64::from(nt_syscalls::STATUS_SUCCESS);
             sud_set(SUD_BLOCK);
             return;
         }
         if nt_name == "NtSetContextThread" && args[1] != 0 {
-            let h = args[0];
             let src = args[1] as *const u8;
             let mut rip_redirected = false;
-            let status = if let Some((tid, is_cur)) = nt_syscalls::resolve_thread_handle_tid(h) {
+            {
                 let req_flags = unsafe { ptr::read_unaligned(src.add(0x30) as *const u32) };
                 if (req_flags & 0x10) != 0 {
                     // CONTEXT_DEBUG_REGISTERS
                     let drs = unsafe { ptr::read_unaligned(src.add(0x48) as *const [u64; 6]) };
-                    nt_syscalls::set_thread_dr(tid, drs);
+                    nt_syscalls::set_debug_registers(drs);
                 }
-                if is_cur {
+                {
                     let r64 = |off: usize| -> i64 {
                         unsafe { ptr::read_unaligned(src.add(off) as *const i64) }
                     };
@@ -2406,12 +2362,9 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                         }
                     }
                 }
-                nt_syscalls::STATUS_SUCCESS
-            } else {
-                nt_syscalls::STATUS_INVALID_HANDLE
-            };
+            }
             if !rip_redirected {
-                uc.uc_mcontext.gregs[REG_RAX] = (status as u32) as i64;
+                uc.uc_mcontext.gregs[REG_RAX] = i64::from(nt_syscalls::STATUS_SUCCESS);
             }
             sud_set(SUD_BLOCK);
             return;
@@ -2483,25 +2436,9 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                 }
             }
         }
-        nt_syscalls::dispatch_nt_syscall(nt_name, raw_ssn, &args)
+        nt_syscalls::answer(raw_ssn, nt_name, &args)
     } else {
-        if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
-            let _ = writeln!(
-                std::io::stderr(),
-                "[gbexec] trapped NT syscall raw=0x{raw_ssn:04x} canon=0x{ssn:04x} (a0=0x{:x}, a1=0x{:x})",
-                args[0],
-                args[1]
-            );
-        }
-        match ssn {
-            NT_SSN_TERMINATE_PROCESS => {
-                nt_syscalls::dispatch_nt_syscall("NtTerminateProcess", raw_ssn, &args)
-            }
-            NT_SSN_ALLOCATE_VIRTUAL_MEMORY => unsafe { handle_nt_alloc_vm(&args) },
-            NT_SSN_FREE_VIRTUAL_MEMORY => unsafe { handle_nt_free_vm(&args) },
-            NT_SSN_PROTECT_VIRTUAL_MEMORY => unsafe { handle_nt_protect_vm(&args) },
-            _ => invoke_kernel_nt_syscall(ssn, args),
-        }
+        STATUS_INVALID_SYSTEM_SERVICE
     };
 
     // Include informational statuses such as STATUS_NOT_ALL_ASSIGNED.
@@ -3095,7 +3032,7 @@ fn shared_u32(offset: usize) -> u32 {
     unsafe { ptr::read_volatile((KUSER_SHARED_DATA_ADDR + offset) as *const u32) }
 }
 
-fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters, bool), String> {
+fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters), String> {
     let alloc_pages = |bytes: usize| -> Result<*mut u8, String> {
         let aligned = (bytes + 4095) & !4095;
         let p = unsafe {
@@ -3122,7 +3059,6 @@ fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters, 
     let ldr = alloc_pages(4096)?;
     let params = alloc_pages(startup::CAPACITY)?;
     let inherited_params = nt_syscalls::creation::parameters()?;
-    let supplied = inherited_params.is_some();
     let launch;
     let env_blk = alloc_pages(65536)?;
     let heaps_arr = alloc_pages(4096)?;
@@ -3215,11 +3151,7 @@ fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters, 
                 desktop_info.as_deref().unwrap_or_default(),
                 detached,
             );
-            p.set_stdio([
-                GB_STD_INPUT_HANDLE,
-                GB_STD_OUTPUT_HANDLE,
-                GB_STD_ERROR_HANDLE,
-            ]);
+            p.set_stdio(nt_syscalls::standard_handles());
             p
         });
         launch.populate(
@@ -3355,7 +3287,6 @@ fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters, 
         MAIN_TEB_ADDR.store(teb as u64, Ordering::Release);
         MAIN_PEB_ADDR.store(peb as u64, Ordering::Release);
         nt_syscalls::set_peb_address(peb as u64);
-        nt_syscalls::register_thread_teb(main_tid, teb as u64);
 
         if syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, teb as u64) != 0 {
             return Err(format!(
@@ -3366,11 +3297,10 @@ fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters, 
     }
     runtime::kernel_register_thread(teb as u64)
         .map_err(|st| format!("main thread registration failed ({st:#x})"))?;
-    Ok((peb, launch, supplied))
+    Ok((peb, launch))
 }
 
 fn spawn_win32_thread_cb(start: runtime::ThreadStart) -> Option<u32> {
-    use std::sync::{Arc, Condvar};
     let runtime::ThreadStart {
         routine: start_addr,
         argument: param,
@@ -3383,8 +3313,6 @@ fn spawn_win32_thread_cb(start: runtime::ThreadStart) -> Option<u32> {
     }
     // A setup error or a closed kernel admission gate drops the sender.
     let (tid_ready, tid_receiver) = std::sync::mpsc::sync_channel(1);
-    let done = Arc::new((Mutex::new(None::<u32>), Condvar::new()));
-    let done_c = Arc::clone(&done);
     let peb_addr = MAIN_PEB_ADDR.load(Ordering::Acquire);
     let tls_tmpls = TLS_TEMPLATES
         .lock()
@@ -3556,8 +3484,6 @@ fn spawn_win32_thread_cb(start: runtime::ThreadStart) -> Option<u32> {
                     }
                     held = true;
                 }
-                nt_syscalls::register_thread_teb(tid, teb as u64);
-                nt_syscalls::register_thread_done(tid, Arc::clone(&done_c));
                 // Its creator goes on once its first registers are there: it may look at them at once.
                 let ready = move || tid_ready.send(tid).is_ok();
                 if full_win {
@@ -3685,9 +3611,7 @@ fn spawn_win32_thread_cb(start: runtime::ThreadStart) -> Option<u32> {
                                 }
                             }
                             runtime::register_first_context(ctx_mem as u64);
-                            if !ready() || held && !nt_syscalls::wait_for_creator() {
-                                nt_syscalls::unregister_thread_teb(tid);
-                            } else {
+                            if ready() && (!held || nt_syscalls::wait_for_creator()) {
                                 sud_set(SUD_BLOCK);
                                 unsafe {
                                     stacks::run(
@@ -3723,7 +3647,6 @@ fn spawn_win32_thread_cb(start: runtime::ThreadStart) -> Option<u32> {
                     }
                 }
                 if !ready() || held && !nt_syscalls::wait_for_creator() {
-                    nt_syscalls::unregister_thread_teb(tid);
                     return;
                 }
                 if full_win {
@@ -3733,16 +3656,7 @@ fn spawn_win32_thread_cb(start: runtime::ThreadStart) -> Option<u32> {
                     unsafe { core::mem::transmute(start_addr) };
                 let exit_code = entry(param);
                 sud_guard.disarm();
-                let mut args = [0; 11];
-                args[0] = u64::MAX - 1;
-                args[1] = u64::from(exit_code);
-                let _ = nt_syscalls::dispatch_nt_syscall("NtTerminateThread", 0, &args);
-                nt_syscalls::unregister_thread_teb(tid);
-                let (lock, cvar) = &*done_c;
-                if let Ok(mut g) = lock.lock() {
-                    *g = Some(exit_code);
-                    cvar.notify_all();
-                }
+                nt_syscalls::end_this_thread(exit_code);
             }
         })
         .ok()?;
@@ -3953,10 +3867,6 @@ fn main() -> ExitCode {
         eprintln!("gbexec: {e}");
         return ExitCode::FAILURE;
     }
-    if let Err(st) = nt_syscalls::creation::init_inherited_handles() {
-        eprintln!("gbexec: handle inheritance failed ({st:#x})");
-        return ExitCode::FAILURE;
-    }
 
     // Install crash handler and TEB/PEB/TLS BEFORE loading PE modules so
     // static DLL dependencies (`tier0_s64.dll`, `vstdlib_s64.dll`, `libcef.dll`)
@@ -4032,7 +3942,7 @@ fn main() -> ExitCode {
         }
     }
 
-    let (peb, mut launch, supplied) = match setup_early_teb_peb(detached) {
+    let (peb, launch) = match setup_early_teb_peb(detached) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("gbexec: {e}");
@@ -4252,25 +4162,6 @@ fn main() -> ExitCode {
                 unsafe {
                     first_stack.describe(teb_ptr, false);
                     ptr::copy_nonoverlapping(0u64.to_le_bytes().as_ptr(), teb_ptr.add(0x58), 8);
-                }
-            }
-            // The bootstrap has raw NT handles. A direct full-mode launch
-            // supplies the loader's redirected streams. An NT child keeps the
-            // process parameters passed by its creator, including NULL handles.
-            if !supplied {
-                launch.redirected_stdio();
-                unsafe {
-                    let params = ptr::read_unaligned(peb.add(0x20).cast::<*mut u8>());
-                    for (i, value) in [
-                        nt_syscalls::NT_STDIN_HANDLE,
-                        nt_syscalls::NT_STDOUT_HANDLE,
-                        nt_syscalls::NT_STDERR_HANDLE,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        ptr::write_unaligned(params.add(0x20 + 8 * i).cast::<u64>(), value);
-                    }
                 }
             }
             let exe_entry = exe_base as u64 + exe_meta.entry_rva as u64;
@@ -4663,6 +4554,9 @@ fn main() -> ExitCode {
 
     let entry_addr = unsafe { base.add(meta.entry_rva as usize) };
     let entry: extern "win64" fn() -> u32 = unsafe { core::mem::transmute(entry_addr) };
+    for (name, number) in CALLS_WITHOUT_NTDLL {
+        name_system_call(number, name);
+    }
 
     SUD_SELECTOR.store(SUD_BLOCK, Ordering::Release);
     for cb in tls_callbacks {
@@ -4673,11 +4567,5 @@ fn main() -> ExitCode {
     SUD_SELECTOR.store(SUD_ALLOW, Ordering::Release);
     mark_sud_active_on_current_thread(false);
 
-    let mut args = [0; 11];
-    args[0] = u64::MAX;
-    args[1] = u64::from(code);
-    let st =
-        nt_syscalls::dispatch_nt_syscall("NtTerminateProcess", NT_SSN_TERMINATE_PROCESS, &args);
-    eprintln!("gbexec: entry point returned and kernel termination failed ({st:#x})");
-    ExitCode::FAILURE
+    nt_syscalls::end_this_process(code)
 }

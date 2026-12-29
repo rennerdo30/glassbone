@@ -32,6 +32,7 @@
 #include <linux/string.h>
 #include <linux/atomic.h>
 #include <linux/bitmap.h>
+#include <linux/delay.h>
 #include <linux/workqueue.h>
 #include <linux/version.h>
 #include <linux/tracepoint.h>
@@ -1474,6 +1475,8 @@ void gb_ps_set_current_process_image(u64 peb, u64 wow64_peb, u64 image_base, u32
 	if (wow64_peb)
 		*(u64 *)gb_ps_field(process, L.eprocess_wow64_process) = wow64_peb;
 	*(u64 *)gb_ps_field(process, L.eprocess_section_base_address) = image_base;
+	if (valid && thread_group_leader(current))
+		WRITE_ONCE(*(u64 *)gb_ps_field(gb_ps_current_thread(), L.ethread_win32_start_address), gb_ps_entry_point(info));
 	if (image_path && image_path[0])
 		dup_path = kstrdup(image_path, GFP_KERNEL);
 
@@ -2675,6 +2678,17 @@ u16 gb_ps_copy_thread_name(PETHREAD thread, WCHAR *buf, u16 cap_bytes)
 }
 
 /* Unhash one object whose task is gone; called with gb_ps_lock held. */
+/* Clean-ups of ended processes and threads that are not done. They call drivers. */
+static atomic_t gb_ps_cleanups = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(gb_ps_cleanups_done);
+
+static void gb_ps_cleanup_over(struct gb_ps_object *obj)
+{
+	gb_ps_put(obj);
+	if (atomic_dec_and_test(&gb_ps_cleanups))
+		wake_up_all(&gb_ps_cleanups_done);
+}
+
 static void gb_ps_teardown_handles(struct work_struct *work)
 {
 	struct gb_ps_object *obj = container_of(work, struct gb_ps_object, teardown);
@@ -2712,7 +2726,7 @@ static void gb_ps_teardown_handles(struct work_struct *work)
 	if (READ_ONCE(obj->wnf_active))
 		gb_wnf_process_exit(obj->pid, obj->exec_id);
 	gb_ps_signal_process(obj);
-	gb_ps_put(obj);
+	gb_ps_cleanup_over(obj);
 }
 
 /* Caller holds the WNF mutex through publication. Serialize this mark with
@@ -2813,7 +2827,7 @@ static void gb_ps_teardown_thread_ports(struct work_struct *work)
 	for (at = ports; at; at = at->next)
 		gb_alpc_send_client_died(at->port, (PETHREAD)obj->body);
 	gb_ps_free_term_ports(ports);
-	gb_ps_put(obj);
+	gb_ps_cleanup_over(obj);
 }
 
 /* A thread that nobody has registered for is reported to the exception port of its process. */
@@ -2831,6 +2845,14 @@ static void gb_ps_report_to_exception_port_locked(struct gb_ps_object *thread)
 
 static struct workqueue_struct *gb_ps_wq;
 
+static void gb_ps_clean_up_locked(struct gb_ps_object *obj, work_func_t how)
+{
+	refcount_inc(&obj->refs);
+	atomic_inc(&gb_ps_cleanups);
+	INIT_WORK(&obj->teardown, how);
+	queue_work(gb_ps_wq ? gb_ps_wq : system_wq, &obj->teardown);
+}
+
 static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **victims)
 {
 	WRITE_ONCE(obj->pid_hashed, false);
@@ -2838,20 +2860,15 @@ static void gb_ps_unhash_locked(struct gb_ps_object *obj, struct gb_ps_object **
 	if (obj->is_process) {
 		gb_ps_mark_process_exited(obj);
 		/* Closing handles runs type procedures: in a worker, holding the object */
-		refcount_inc(&obj->refs);
-		INIT_WORK(&obj->teardown, gb_ps_teardown_handles);
-		queue_work(gb_ps_wq ? gb_ps_wq : system_wq, &obj->teardown);
+		gb_ps_clean_up_locked(obj, gb_ps_teardown_handles);
 	} else {
 		gb_scheduler_thread_exit((PETHREAD)obj->body);
 		gb_ps_finish_thread_locked(obj);
 		gb_ps_list_remove(gb_ps_at(obj, L.ethread_thread_list_entry));
 		(*(u32 *)gb_ps_at(obj->process, L.eprocess_active_threads))--;
 		gb_ps_report_to_exception_port_locked(obj);
-		if (obj->term_ports) {
-			refcount_inc(&obj->refs);
-			INIT_WORK(&obj->teardown, gb_ps_teardown_thread_ports);
-			queue_work(gb_ps_wq ? gb_ps_wq : system_wq, &obj->teardown);
-		}
+		if (obj->term_ports)
+			gb_ps_clean_up_locked(obj, gb_ps_teardown_thread_ports);
 	}
 	obj->reap_next = *victims;
 	*victims = obj;
@@ -4412,6 +4429,48 @@ int gb_ps_init(void)
 	    tracepoint_probe_register(gb_ps_exit_tp, (void *)gb_ps_exit_probe, NULL))
 		gb_ps_exit_tp = NULL;
 	return 0;
+}
+
+static bool gb_ps_tasks_remain(void)
+{
+	struct gb_ps_object *obj;
+	unsigned long flags;
+	bool found = false;
+	int bkt;
+
+	gb_ps_reap();
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	hash_for_each(gb_ps_by_tgid, bkt, obj, by_pid) {
+		struct task_struct *task;
+
+		rcu_read_lock();
+		task = pid_task(obj->pid, PIDTYPE_TGID);
+		found = found || (task && !(task->flags & PF_KTHREAD) && !same_thread_group(task, current));
+		rcu_read_unlock();
+	}
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
+	return found;
+}
+
+/*
+ * The module is about to go: nobody has the device open. A program closes it before it is reported as
+ * ended, and its handles are closed after that. Until then the drivers must stay.
+ */
+void gb_ps_await_cleanups(void)
+{
+	enum { TASKS_MS = 1000, CLEANUPS_MS = 30000 };
+
+	for (int waited = 0; waited < TASKS_MS && gb_ps_tasks_remain(); waited++)
+		msleep(1);
+	if (!wait_event_timeout(gb_ps_cleanups_done, !atomic_read(&gb_ps_cleanups), msecs_to_jiffies(CLEANUPS_MS)))
+		pr_warn("glassbone: %d ended programs and threads are not cleaned up yet\n", atomic_read(&gb_ps_cleanups));
+}
+
+/* With their waits ended, those that were late */
+void gb_ps_flush_cleanups(void)
+{
+	if (gb_ps_wq)
+		flush_workqueue(gb_ps_wq);
 }
 
 void gb_ps_exit(void)

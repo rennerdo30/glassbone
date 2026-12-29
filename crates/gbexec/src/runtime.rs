@@ -5,13 +5,11 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use glassbone_uapi::{
-    GB_HANDLE_KIND_NONE, GB_HANDLE_OP_CLOSE, GB_HANDLE_OP_QUERY, GB_HANDLE_OP_RESERVE,
-    GB_HANDLE_OP_RESERVE_IN, GB_SERVICE_MAX_ARGS, GB_SERVICE_NAME_MAX, GB_W32_STATUS_CALLBACK,
+    GB_HANDLE_OP_CLOSE, GB_SERVICE_MAX_ARGS, GB_SERVICE_NAME_MAX, GB_W32_STATUS_CALLBACK,
     GLASSBONE_DEVICE_PATH, GLASSBONE_IOC_BOOT, GLASSBONE_IOC_HANDLE, GLASSBONE_IOC_LIST_DRIVERS,
-    GLASSBONE_IOC_NT_SYSCALL, GLASSBONE_IOC_SERVICE_CALL, GLASSBONE_IOC_SERVICE_LOOKUP,
-    GLASSBONE_IOC_W32_CALLBACK_RETURN, GLASSBONE_IOC_W32_SYSCALL, GLASSBONE_MAX_DRIVERS,
-    GLASSBONE_MAX_WIN_PATH, GbBoot, GbDriverInfo, GbHandleOp, GbListDrivers, GbNtSyscall,
-    GbServiceCall, GbServiceLookup, GbW32CallbackReturn, GbW32Syscall,
+    GLASSBONE_IOC_SERVICE_CALL, GLASSBONE_IOC_SERVICE_LOOKUP, GLASSBONE_IOC_W32_CALLBACK_RETURN,
+    GLASSBONE_IOC_W32_SYSCALL, GLASSBONE_MAX_DRIVERS, GLASSBONE_MAX_WIN_PATH, GbBoot, GbDriverInfo,
+    GbHandleOp, GbListDrivers, GbServiceCall, GbServiceLookup, GbW32CallbackReturn, GbW32Syscall,
     STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
     fixed_bytes_to_str, nt_success,
 };
@@ -20,9 +18,7 @@ use glassbone_uapi::{
     GB_PRIVATE_PLACEHOLDER, GB_PRIVATE_PROTECT, GB_PRIVATE_RELEASE, GB_PRIVATE_RESERVE,
     GLASSBONE_IOC_PRIVATE_VM, GbPrivateVm,
 };
-use glassbone_uapi::{
-    GB_USER_APC_COMPLETE_IO, GB_USER_APC_TAKE, GLASSBONE_IOC_USER_APC, GbUserApc,
-};
+use glassbone_uapi::{GB_USER_APC_TAKE, GLASSBONE_IOC_USER_APC, GbUserApc};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
@@ -518,24 +514,6 @@ impl Drop for SudGuard {
     }
 }
 
-pub fn invoke_kernel_nt_syscall(ssn: u32, args: [u64; 11]) -> i32 {
-    let fd = GB_FD.load(Ordering::Relaxed);
-    if fd < 0 {
-        return STATUS_UNSUCCESSFUL;
-    }
-    let mut req = GbNtSyscall {
-        ssn,
-        nt_status: 0,
-        args,
-    };
-    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_NT_SYSCALL, &mut req) };
-    if rc < 0 {
-        STATUS_UNSUCCESSFUL
-    } else {
-        req.nt_status
-    }
-}
-
 /// Active only after win32k registered its kernel dispatch table.
 pub fn kernel_win32k_active() -> bool {
     static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -684,9 +662,6 @@ pub fn invoke_kernel_w32_callback_return(
 
 /* ---- The kernel's handle table (docs/KERNEL.md, K1) ---- */
 
-/// OBJ_INHERIT
-const OBJ_INHERIT: u32 = 0x2;
-
 fn kernel_handle_op(op: &mut GbHandleOp) -> Option<()> {
     let fd = GB_FD.load(Ordering::Acquire);
     if fd < 0 {
@@ -700,29 +675,6 @@ fn kernel_handle_op(op: &mut GbHandleOp) -> Option<()> {
         );
     }
     (rc == 0 && nt_success(op.nt_status)).then_some(())
-}
-
-/// Reserves an entry of this process's kernel handle table for an object gbexec implements,
-/// at `at` (0: any free value). `None` when the kernel is not attached (unit tests) or the
-/// value is taken.
-pub fn kernel_reserve_handle(at: u64, inherit: bool) -> Option<u64> {
-    let mut op = GbHandleOp {
-        op: GB_HANDLE_OP_RESERVE,
-        handle: at,
-        attributes: if inherit { OBJ_INHERIT } else { 0 },
-        ..Default::default()
-    };
-    kernel_handle_op(&mut op).map(|()| op.handle)
-}
-
-/// Reserves an entry in another process's handle table (handle duplication into it).
-pub fn kernel_reserve_handle_in(pid: u32) -> Option<u64> {
-    let mut op = GbHandleOp {
-        op: GB_HANDLE_OP_RESERVE_IN,
-        target_pid: pid,
-        ..Default::default()
-    };
-    kernel_handle_op(&mut op).map(|()| op.handle)
 }
 
 /// Closes an entry of the kernel handle table; returns the entry's kind (`GB_HANDLE_KIND_*`),
@@ -744,26 +696,6 @@ pub fn try_close_kernel_handle(h: u64) -> Result<u32, i32> {
             op.nt_status
         }
     })
-}
-
-/// The kind of an entry of this process's kernel handle table (`GB_HANDLE_KIND_*`);
-/// `GB_HANDLE_KIND_NONE` when the kernel is not attached.
-pub fn kernel_handle_kind(h: u64) -> u32 {
-    let fd = GB_FD.load(Ordering::Acquire);
-    if fd < 0 {
-        return GB_HANDLE_KIND_NONE;
-    }
-    let mut op = GbHandleOp {
-        op: GB_HANDLE_OP_QUERY,
-        handle: h,
-        ..Default::default()
-    };
-    let rc = unsafe { ioctl(fd, GLASSBONE_IOC_HANDLE, &mut op) };
-    if rc == 0 {
-        op.kind
-    } else {
-        GB_HANDLE_KIND_NONE
-    }
 }
 
 /* ---- System services of the kernel (docs/KERNEL.md) ---- */
@@ -796,7 +728,7 @@ pub fn kernel_service(name: &str) -> Option<u32> {
 }
 
 /// Calls a system service of the kernel in this thread with up to 17 arguments.
-pub fn kernel_service_call_slice(id: u32, args: &[u64]) -> i32 {
+pub fn kernel_service_call(id: u32, args: &[u64]) -> i32 {
     kernel_service_reply(id, args).nt_status
 }
 
@@ -815,7 +747,7 @@ pub fn kernel_service_reply(id: u32, args: &[u64]) -> GbServiceCall {
         req.nt_status = STATUS_UNSUCCESSFUL;
     } else {
         note_user_apc(req.user_apc);
-        // The wait ended early, perhaps because somebody ends this thread.
+        // Somebody ends this thread. It does not come back from here.
         if req.nt_status == STATUS_KERNEL_APC {
             stand_still(0);
         }
@@ -878,17 +810,6 @@ pub fn take_user_apc() -> Option<GbUserApc> {
         ..Default::default()
     })
     .filter(|apc| apc.nt_status == STATUS_USER_APC)
-}
-
-/// Queues `PIO_APC_ROUTINE(context, iosb, 0)` for the thread that issued a request.
-pub fn complete_io_apc(thread_id: u32, routine: u64, context: u64, iosb: u64) {
-    let _ = user_apc_operation(GbUserApc {
-        op: GB_USER_APC_COMPLETE_IO,
-        thread_id,
-        routine,
-        args: [context, iosb, 0],
-        ..Default::default()
-    });
 }
 
 fn thread_operation(kind: u32, teb: u64) -> i32 {
@@ -973,11 +894,6 @@ pub fn kernel_take_teb() -> Option<*mut u8> {
 
 pub fn kernel_wait_rundown() -> i32 {
     thread_operation(glassbone_uapi::GB_HANDLE_OP_WAIT_RUNDOWN, 0)
-}
-
-/// Calls a system service of the kernel in this thread with the system call's arguments.
-pub fn kernel_service_call(id: u32, args: &[u64; 11]) -> i32 {
-    kernel_service_call_slice(id, args)
 }
 
 /// The Linux path of the installation the kernel booted on, `None` when it did not boot.
@@ -1206,7 +1122,7 @@ pub fn alloc_vm_in_range(
 
 /// The pseudo handle, or an opened process handle that names this process.
 fn is_current_process_handle(h: u64) -> bool {
-    h == u64::MAX || h == 0xFFFF_FFFF || h == 0 || crate::nt_syscalls::process_handle_is_current(h)
+    h == u64::MAX || crate::nt_syscalls::is_this_program(h)
 }
 
 // The kernel resolves a real process handle, verifies its grant and maps

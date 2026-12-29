@@ -2,8 +2,6 @@
 //! Construct the process parameter blocks before ntdll starts. Only values
 //! travel between processes. All string pointers refer to the child's memory.
 
-use crate::nt_syscalls::{NT_STDERR_HANDLE, NT_STDIN_HANDLE, NT_STDOUT_HANDLE};
-
 /// `CurrentDirectory`, `DllPath`, `ImagePathName`, `CommandLine`, `WindowTitle`, `DesktopInfo`, `ShellInfo`
 pub const STRINGS64: [usize; 7] = [0x38, 0x50, 0x60, 0x70, 0xb0, 0xc0, 0xd0];
 const STRINGS32: [usize; 7] = [0x24, 0x30, 0x38, 0x40, 0x70, 0x78, 0x80];
@@ -152,10 +150,6 @@ impl Parameters {
         {
             dst.copy_from_slice(&h.to_le_bytes());
         }
-    }
-
-    pub fn redirected_stdio(&mut self) {
-        self.set_stdio([NT_STDIN_HANDLE, NT_STDOUT_HANDLE, NT_STDERR_HANDLE]);
     }
 
     pub fn populate(&self, out: &mut [u8], wow: bool) -> Result<(), &'static str> {

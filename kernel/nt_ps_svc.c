@@ -347,7 +347,6 @@ static_assert(sizeof(struct gb_ps_extension) == 0x170 && offsetof(struct gb_ps_e
 #define GB_WAIT_EXECUTIVE      0U
 #define GB_WAIT_SUSPENDED      5U
 #define GB_WAIT_USER_REQUEST   6U
-#define GB_NS_PER_100NS        100U
 #define GB_PS_SPARE_THREADS    16U
 #define GB_IDLE_PRIORITY       1
 
@@ -1505,6 +1504,11 @@ NTSTATUS gb_ps_query_name_by_id(const u64 *a)
 		st = STATUS_ACCESS_VIOLATION;
 	kfree(name);
 	return st;
+}
+
+u64 gb_ps_entry_point(const void *image_info)
+{
+	return ((const struct gb_section_image_info_u *)image_info)->transfer_address;
 }
 
 /* Read once in the registering image's own mm. Use checked user copies

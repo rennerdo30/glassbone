@@ -2386,6 +2386,19 @@ out:
 	return st;
 }
 
+/* NtClose(HANDLE). The handles of the program itself, of its thread and of their tokens may be closed as often as one likes. */
+NTSTATUS gb_svc_NtClose(const u64 *a)
+{
+	const s64 first_pseudo = -6; /* NtCurrentThreadEffectiveToken() */
+	const HANDLE h = (HANDLE)(uintptr_t)(a[0] & ~3ULL);
+
+	if ((s64)a[0] < 0)
+		return (s64)a[0] >= first_pseudo ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+	if (gb_ob_entry_kind(gb_ob_table_for(h), h) == GB_HANDLE_KIND_NONE)
+		return STATUS_INVALID_HANDLE;
+	return gb_ob_close_handle(h);
+}
+
 /* GLASSBONE_IOC_HANDLE: gbexec's view of its process's handle table. */
 int gb_ob_handle_ioctl(struct gb_handle_op *op)
 {

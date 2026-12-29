@@ -13,6 +13,7 @@
 #include <linux/types.h>
 #include <linux/mutex.h>
 #include "nt_abi.h"
+#include "nt_services.h"
 
 struct task_struct;
 struct gb_child_session;
@@ -332,6 +333,7 @@ void gb_ps_put_vm_target(struct gb_ps_vm_target *target);
 u32       gb_ps_process_cookie(PEPROCESS process);
 size_t    gb_ps_copy_process_image_path(PEPROCESS process, char *buf, size_t cap);
 bool      gb_ps_capture_image_info(u64 image_base, u32 image_size, void *out_64);
+u64 gb_ps_entry_point(const void *image_info); /* as gb_ps_capture_image_info() fills it */
 NTSTATUS  gb_ps_fill_image_info(PEPROCESS proc, void *out_64);
 PEPROCESS gb_ps_next_process(PEPROCESS prev);
 PETHREAD  gb_ps_next_thread(PEPROCESS process, PETHREAD prev);
@@ -457,7 +459,7 @@ struct gb_ps_proc_attrs {
 	bool console_host_set;
 	bool subsystem_process;
 	bool window_server; /* csrss: its NtUserInitialize set the session's windows up */
-	PETHREAD input_thread; /* csrss: only for comparisons */
+	bool threads_left; /* csrss: win32k still has threads of it for itself, see gb_w32_leave_system_thread() */
 	u8 win32k_cleanup; /* enum gb_w32_cleanup, set with gb_w32_exit_lock held */
 	u32 debug_flags;
 	u32 handle_checking;
@@ -473,7 +475,9 @@ struct gb_ps_proc_attrs {
 	u32 power_throttling_control;
 	u32 power_throttling_state;
 	u32 leap_second_flags;
-	u64 policy_paid_until; /* see gb_sysinfo_refuse_policy() */
+	u32 timer_resolution; /* NtSetTimerResolution, 0: no wish */
+	u64 policy_start; /* see gb_sysinfo_refuse_policy() */
+	s64 policy_paid_until;
 	u64 maker; /* process ID of the creator until NtCreateUserProcess is done, then 0 */
 	u64 affinity; /* 0: every processor */
 	bool affinity_used; /* also by one of its threads: a new thread does not keep that of its creator */
@@ -489,6 +493,9 @@ struct gb_ps_thread_attrs {
 	u32 io_priority, page_priority;
 	bool io_priority_set, page_priority_set; /* else those of the process count */
 	bool no_boost, critical, case_sensitive, reports_error, stronger_badge;
+	bool asked_policy;
+	u32 execution_state; /* NtSetThreadExecutionState */
+	struct gb_service_memory service;
 	u8 ideal_processor;
 	u32 throttling_control, throttling_state;
 	u32 network_scope; /* which networks its questions are about (nt_nsi.c) */
@@ -515,6 +522,8 @@ NTSTATUS gb_ps_set_thread_priority_delta(PETHREAD thread, s32 delta, s32 *previo
 
 /* Drops the table references of objects whose tasks are gone. */
 void gb_ps_reap(void);
+void gb_ps_await_cleanups(void);
+void gb_ps_flush_cleanups(void);
 
 /* Kernel Job object operations (nt_ps.c / nt_ps_svc.c). */
 void     gb_ps_job_init_body(PVOID body, const void *ctx);

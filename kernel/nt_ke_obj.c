@@ -30,6 +30,7 @@
 #include "nt_se.h"
 #include "nt_exports.h"
 #include "nt_services.h"
+#include "nt_small_svc.h"
 #include "nt_tm.h"
 #include "nt_win32k_exports.h"
 #include "nt_wmi.h"
@@ -72,7 +73,6 @@ static inline void gb_hrtimer_setup(struct hrtimer *t,
 #define GB_TIMER_MODIFY_STATE       0x0002U
 #define GB_TIMER_ALL_ACCESS         (GB_STANDARD_RIGHTS_REQUIRED | GB_SYNCHRONIZE | 0x3U)
 
-#define GB_NS_PER_100NS             100ULL
 
 #ifndef STATUS_INVALID_PARAMETER_1
 #define STATUS_INVALID_PARAMETER_1  ((NTSTATUS)0xC00000EF)
@@ -348,6 +348,7 @@ static bool ke_obj_is_waitable(PVOID object)
 	       gb_ps_is_process(object) ||
 	       gb_ps_is_thread(object) ||
 	       gb_tm_is_transaction(object) ||
+	       gb_is_debug_object(object) ||
 	       gb_wmi_is_event(object);
 }
 
@@ -927,6 +928,28 @@ NTSTATUS gb_svc_NtSetTimer(const u64 *a)
 	return ke_put_bool_opt(a[6], prev_state);
 }
 
+/* NtSetTimerEx(HANDLE, TIMER_SET_INFORMATION_CLASS, PVOID, ULONG): a timer that may come a little late */
+NTSTATUS gb_svc_NtSetTimerEx(const u64 *a)
+{
+	struct {
+		s64 due;
+		u64 routine, context, wake_context;
+		u32 period, tolerable_delay;
+		u64 previous; /* PBOOLEAN */
+	} info;
+	bool was_signaled = false;
+	NTSTATUS st;
+
+	if ((u32)a[1]) /* TimerSetCoalescableTimer */
+		return STATUS_INVALID_INFO_CLASS;
+	if ((u32)a[3] != sizeof(info))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (copy_from_user(&info, u64_to_user_ptr(a[2]), sizeof(info)))
+		return STATUS_ACCESS_VIOLATION;
+	st = ke_timer_set_impl(a[0], info.due, (LONG)info.period, info.routine, info.context, &was_signaled);
+	return st ? st : ke_put_bool_opt(info.previous, was_signaled);
+}
+
 /*
  * Timer2 / IRTimer positive DueTime is absolute InterruptTime (100ns since boot,
  * matching KUSER_SHARED_DATA.InterruptTime) unless it is a 1601 FILETIME.
@@ -1169,13 +1192,9 @@ static NTSTATUS ke_ref_waitable(u64 handle_val, PVOID *out)
 	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)handle_val, NULL, &obj, &granted);
 	if (st)
 		return st;
-	if (!ke_obj_is_waitable(obj)) {
+	if (!(granted & GB_SYNCHRONIZE) || !ke_obj_is_waitable(obj)) {
 		gb_ob_dereference(obj);
-		return STATUS_INVALID_HANDLE;
-	}
-	if (!(granted & GB_SYNCHRONIZE)) {
-		gb_ob_dereference(obj);
-		return STATUS_ACCESS_DENIED;
+		return granted & GB_SYNCHRONIZE ? STATUS_INVALID_HANDLE : STATUS_ACCESS_DENIED;
 	}
 	if (gb_ps_is_process(obj) || gb_ps_is_thread(obj))
 		(void)gb_ps_has_ended(obj);
@@ -1196,6 +1215,7 @@ NTSTATUS gb_svc_NtWaitForSingleObject(const u64 *a)
 		if (copy_from_user(&timeout_val, (const void __user *)(uintptr_t)a[2],
 				   sizeof(timeout_val)))
 			return STATUS_ACCESS_VIOLATION;
+		gb_service_time_left(&timeout_val);
 		timeout = &timeout_val;
 	}
 	st = ke_ref_waitable(a[0], &obj);
@@ -1214,8 +1234,9 @@ NTSTATUS gb_svc_NtWaitForSingleObject(const u64 *a)
 /*
  * NtWaitForMultipleObjects(ULONG Count, PHANDLE Handles, WAIT_TYPE WaitType,
  *                          BOOLEAN Alertable, PLARGE_INTEGER Timeout)
+ * @narrow: the handles are ULONGs
  */
-NTSTATUS gb_svc_NtWaitForMultipleObjects(const u64 *a)
+static NTSTATUS ke_wait_for_multiple(const u64 *a, bool narrow)
 {
 	u32 count = (u32)a[0];
 	u32 wait_type = (u32)a[2];
@@ -1224,20 +1245,21 @@ NTSTATUS gb_svc_NtWaitForMultipleObjects(const u64 *a)
 	const s64 *timeout = NULL;
 	u64 handles[GB_KE_MAXIMUM_WAIT_OBJECTS];
 	PVOID objects[GB_KE_MAXIMUM_WAIT_OBJECTS], signals[GB_KE_MAXIMUM_WAIT_OBJECTS];
-	u32 i, refd = 0;
+	u32 i, j, refd = 0;
 	NTSTATUS st;
 
 	if (count == 0 || count > GB_KE_MAXIMUM_WAIT_OBJECTS)
 		return STATUS_INVALID_PARAMETER_1;
 	if (wait_type != WaitAll && wait_type != WaitAny)
 		return STATUS_INVALID_PARAMETER_3;
-	if (!a[1] || copy_from_user(handles, (const void __user *)(uintptr_t)a[1],
-				    count * sizeof(u64)))
-		return STATUS_ACCESS_VIOLATION;
+	for (i = 0; i < count; i++)
+		if (narrow ? get_user(handles[i], (u32 __user *)a[1] + i) : get_user(handles[i], (u64 __user *)a[1] + i))
+			return STATUS_ACCESS_VIOLATION;
 	if (a[4]) {
 		if (copy_from_user(&timeout_val, (const void __user *)(uintptr_t)a[4],
 				   sizeof(timeout_val)))
 			return STATUS_ACCESS_VIOLATION;
+		gb_service_time_left(&timeout_val);
 		timeout = &timeout_val;
 	}
 
@@ -1247,6 +1269,12 @@ NTSTATUS gb_svc_NtWaitForMultipleObjects(const u64 *a)
 			goto out_deref;
 		signals[i] = ke_signal_of(objects[i]);
 		refd++;
+		for (j = 0; wait_type == WaitAll && j < i; j++) {
+			if (objects[i] == objects[j]) {
+				st = STATUS_INVALID_PARAMETER_MIX;
+				goto out_deref;
+			}
+		}
 	}
 
 	if (gb_call_must_end()) {
@@ -1259,6 +1287,16 @@ out_deref:
 	for (i = 0; i < refd; i++)
 		gb_ob_dereference(objects[i]);
 	return st;
+}
+
+NTSTATUS gb_svc_NtWaitForMultipleObjects(const u64 *a)
+{
+	return ke_wait_for_multiple(a, false);
+}
+
+NTSTATUS gb_svc_NtWaitForMultipleObjects32(const u64 *a)
+{
+	return ke_wait_for_multiple(a, true);
 }
 
 /*
@@ -1279,6 +1317,7 @@ NTSTATUS gb_svc_NtSignalAndWaitForSingleObject(const u64 *a)
 		if (copy_from_user(&timeout_val, (const void __user *)(uintptr_t)a[3],
 				   sizeof(timeout_val)))
 			return STATUS_ACCESS_VIOLATION;
+		gb_service_time_left(&timeout_val);
 		timeout = &timeout_val;
 	}
 
@@ -1308,12 +1347,15 @@ NTSTATUS gb_svc_NtSignalAndWaitForSingleObject(const u64 *a)
 		goto out_sig;
 	signal = ke_signal_of(wait_obj);
 
-	if (sig_type == gb_ke_event_type)
+	if (gb_service_step_is_over())
+		st = STATUS_SUCCESS;
+	else if (sig_type == gb_ke_event_type)
 		(void)gb_ke_set_event((PKEVENT)sig_obj);
 	else if (sig_type == gb_ke_semaphore_type)
 		st = gb_ke_release_semaphore((PKSEMAPHORE)sig_obj, 1, NULL);
 	else
 		st = gb_ke_release_mutant((PKMUTANT)sig_obj, false, NULL);
+	gb_service_step_over();
 
 	if (!st)
 		st = gb_call_must_end() ? STATUS_ALERTED :
@@ -1332,6 +1374,8 @@ NTSTATUS gb_svc_NtWaitForAlertByThreadId(const u64 *a)
 
 	if (a[1] && copy_from_user(&timeout, (const void __user *)(uintptr_t)a[1], sizeof(timeout)))
 		return STATUS_ACCESS_VIOLATION;
+	if (a[1])
+		gb_service_time_left(&timeout);
 	return gb_ke_wait_alert_by_id(a[1] ? &timeout : NULL);
 }
 
@@ -1413,5 +1457,6 @@ NTSTATUS gb_svc_NtDelayExecution(const u64 *a)
 		return STATUS_ACCESS_VIOLATION;
 	if (gb_call_must_end())
 		return STATUS_ALERTED;
+	gb_service_time_left(&interval);
 	return gb_ke_delay(UserMode, alertable, interval);
 }

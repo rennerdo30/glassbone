@@ -6,14 +6,18 @@
  * caller's user-mode pointers.
  */
 #include <linux/kernel.h>
+#include <linux/ktime.h>
+#include <linux/sched/signal.h>
 #include <linux/string.h>
 
 #include "nt_driver_load.h"
 #include "nt_services.h"
 #include "nt_cm.h"
 #include "nt_file.h"
+#include "nt_ke.h"
 #include "nt_pause.h"
 #include "nt_ps.h"
+#include "nt_small_svc.h"
 #include "nt_system_info.h"
 #include "../include/glassbone_uapi.h"
 
@@ -311,6 +315,40 @@ static const struct gb_service gb_services[] = {
 	{ "NtFreeVirtualMemory",         gb_svc_NtFreeVirtualMemory },
 	{ "NtAllocateLocallyUniqueId",   gb_svc_NtAllocateLocallyUniqueId },
 	{ "NtTerminateThread",           .terminate = gb_svc_NtTerminateThread },
+	{ "NtQueryTimerResolution", gb_svc_NtQueryTimerResolution },
+	{ "NtSetTimerResolution", gb_svc_NtSetTimerResolution },
+	{ "NtQueryPerformanceCounter", gb_svc_NtQueryPerformanceCounter },
+	{ "NtYieldExecution", gb_svc_NtYieldExecution },
+	{ "NtSetThreadExecutionState", gb_svc_NtSetThreadExecutionState },
+	{ "NtIsUILanguageComitted", gb_svc_NtIsUILanguageComitted },
+	{ "NtFlushInstallUILanguage", gb_svc_NtFlushInstallUILanguage },
+	{ "NtGetMUIRegistryInfo", gb_svc_NtGetMUIRegistryInfo },
+	{ "NtQueryDebugFilterState", gb_svc_NtQueryDebugFilterState },
+	{ "NtSetDebugFilterState", gb_svc_NtSetDebugFilterState },
+	{ "NtLockVirtualMemory", gb_svc_NtLockVirtualMemory },
+	{ "NtUnlockVirtualMemory", gb_svc_NtUnlockVirtualMemory },
+	{ "NtFlushInstructionCache", gb_svc_NtFlushInstructionCache },
+	{ "NtSetInformationVirtualMemory", gb_svc_NtSetInformationVirtualMemory },
+	{ "NtQuerySecurityPolicy", gb_svc_NtQuerySecurityPolicy },
+	{ "NtManageHotPatch", gb_svc_NtManageHotPatch },
+	{ "NtCloseObjectAuditAlarm", gb_svc_NtCloseObjectAuditAlarm },
+	{ "NtOpenObjectAuditAlarm", gb_svc_NtOpenObjectAuditAlarm },
+	{ "NtCreateKeyedEvent", gb_svc_NtCreateKeyedEvent },
+	{ "NtOpenKeyedEvent", gb_svc_NtOpenKeyedEvent },
+	{ "NtWaitForKeyedEvent", gb_svc_NtWaitForKeyedEvent },
+	{ "NtReleaseKeyedEvent", gb_svc_NtReleaseKeyedEvent },
+	{ "NtCreateDebugObject", gb_svc_NtCreateDebugObject },
+	{ "NtSetInformationDebugObject", gb_svc_NtSetInformationDebugObject },
+	{ "NtWaitForDebugEvent", gb_svc_NtWaitForDebugEvent },
+	{ "NtRemoveProcessDebug", gb_svc_NtRemoveProcessDebug },
+	{ "NtClose", gb_svc_NtClose },
+	{ "NtWaitForMultipleObjects32", gb_svc_NtWaitForMultipleObjects32 },
+	{ "NtSetTimerEx", gb_svc_NtSetTimerEx },
+	{ "NtQueryMultipleValueKey", gb_svc_NtQueryMultipleValueKey },
+	{ "NtSetInformationKey", gb_svc_NtSetInformationKey },
+	{ "NtFlushVirtualMemory", gb_svc_NtFlushVirtualMemory },
+	{ "NtQueryInformationByName", gb_svc_NtQueryInformationByName },
+	{ "NtDeleteObjectAuditAlarm", gb_svc_NtCloseObjectAuditAlarm },
 };
 
 int gb_service_index(const char *name)
@@ -347,7 +385,105 @@ NTSTATUS gb_service_run(int index, const u64 *args)
 		       st : gb_ps_terminate_process(gb_ps_current_process(), (NTSTATUS)(u32)args[1]);
 }
 
+/* ---- What a thread remembers of an interrupted call ---- */
+
+static struct gb_service_memory *service_memory(void)
+{
+	struct gb_ps_thread_attrs *thread = current->flags & PF_KTHREAD ? NULL : gb_ps_thread_attrs(gb_ps_current_thread());
+
+	return thread ? &thread->service : NULL;
+}
+
+static void begin_service(struct gb_service_memory *m, const struct gb_service_call *req)
+{
+	m->again = req->again && m->interrupted && m->service == req->service;
+	m->interrupted = false;
+	if (m->again)
+		return;
+	if (m->held)
+		m->drop(m->held);
+	*m = (struct gb_service_memory){ .service = req->service };
+}
+
+void gb_service_time_left(s64 *timeout)
+{
+	struct gb_service_memory *m = service_memory();
+
+	if (!m || *timeout >= 0)
+		return;
+	if (!m->again || !m->until) {
+		m->until = ktime_add_safe(ktime_get(), *timeout < -KTIME_MAX / GB_NS_PER_100NS ?
+							       KTIME_MAX : -*timeout * GB_NS_PER_100NS);
+		return;
+	}
+	*timeout = min_t(s64, ktime_sub(ktime_get(), m->until) / GB_NS_PER_100NS, 0);
+}
+
+bool gb_service_step_is_over(void)
+{
+	const struct gb_service_memory *m = service_memory();
+
+	return m && m->again && m->step_over;
+}
+
+void gb_service_step_over(void)
+{
+	struct gb_service_memory *m = service_memory();
+
+	if (m)
+		m->step_over = true;
+}
+
+bool gb_service_hold(void *held, void (*drop)(void *held))
+{
+	struct gb_service_memory *m = service_memory();
+
+	if (!m || gb_pause_is_ending() || fatal_signal_pending(current))
+		return false;
+	m->held = held;
+	m->drop = drop;
+	return true;
+}
+
+void *gb_service_held(void)
+{
+	struct gb_service_memory *m = service_memory();
+	void *held;
+
+	if (!m || !m->again)
+		return NULL;
+	held = m->held;
+	m->held = NULL;
+	return held;
+}
+
+static int call_service(struct gb_service_call *req);
+
+/* @req->again on return: Linux shall make the call again. */
 int gb_service_call_ioctl(struct gb_service_call *req)
+{
+	struct gb_service_memory *m = service_memory();
+	const struct gb_service_call first = *req;
+	int rc;
+
+	for (;;) {
+		if (m)
+			begin_service(m, req);
+		req->again = 0;
+		rc = call_service(req);
+		/* A thread that somebody ends leaves with this status, and the loader asks why. */
+		if (rc || req->nt_status != STATUS_KERNEL_APC || !m || gb_pause_is_ending())
+			return rc;
+		m->interrupted = true;
+		*req = first;
+		req->again = 1;
+		if (signal_pending(current))
+			return 0;
+		cond_resched(); /* another thread has handled the signal */
+	}
+}
+
+static int call_service(struct gb_service_call *req)
 {
 	const struct gb_service *svc;
 

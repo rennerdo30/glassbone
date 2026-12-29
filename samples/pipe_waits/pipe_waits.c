@@ -15,16 +15,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "glassbone_uapi.h"
 
 #define PTR(p)          ((uint64_t)(uintptr_t)(p))
-#define CALL(name, ...) call(name, (uint64_t[14]){ __VA_ARGS__ })
+#define CALL(name, ...) service(name, (uint64_t[14]){ __VA_ARGS__ })
 
 #define ST_SUCCESS      0U
-#define ST_KERNEL_APC   0x100U
 #define ST_TIMEOUT      0x102U
 #define ST_PENDING      0x103U
 #define ST_CLOSING      0xC00000B1U
@@ -62,17 +62,6 @@ static uint32_t service(const char *name, const uint64_t *a)
 	request.service = (uint32_t)lookup.service;
 	memcpy(request.args, a, 14 * sizeof(*a));
 	return ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &request) ? FAILED_CALL : (uint32_t)request.nt_status;
-}
-
-/* As the loader does it: a call that a signal took out of its wait is made again. */
-static uint32_t call(const char *name, const uint64_t *a)
-{
-	uint32_t st;
-
-	do {
-		st = service(name, a);
-	} while (st == ST_KERNEL_APC);
-	return st;
 }
 
 static void check(int good, const char *what, uint32_t got)
@@ -182,11 +171,15 @@ struct reader {
 };
 
 static volatile int g_signals;
+static __thread int t_leaves;
 
+/* Linux handles the signal in the middle of the wait, and makes the call again after that. */
 static void on_signal(int s)
 {
 	(void)s;
 	__atomic_fetch_add(&g_signals, 1, __ATOMIC_RELAXED);
+	if (t_leaves)
+		syscall(SYS_exit, 0);
 }
 
 static void *read_thread(void *arg)
@@ -194,8 +187,10 @@ static void *read_thread(void *arg)
 	struct reader *r = arg;
 	uint64_t a[14] = { r->h, 0, 0, 0, PTR(&r->io), PTR(r->data), sizeof(r->data) };
 
+	r->status = ST_PENDING;
+	t_leaves = r->leaves;
 	r->tid = gettid();
-	r->status = r->leaves ? service("NtReadFile", a) : call("NtReadFile", a);
+	r->status = service("NtReadFile", a);
 	return NULL;
 }
 
@@ -225,7 +220,7 @@ static void test_signals(void)
 	rest(20);
 	tgkill(getpid(), gone.tid, SIGUSR1);
 	pthread_join(t, NULL);
-	check(gone.status == ST_KERNEL_APC, "the thread leaves its wait", gone.status);
+	check(gone.status == ST_PENDING, "the thread ends in the middle of its wait", gone.status);
 	rest(20);
 	put(c, "next", 4, &io);
 	pthread_join(t2, NULL);

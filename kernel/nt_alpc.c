@@ -518,6 +518,10 @@ struct gb_alpc_sync_waiter {
 	bool done;
 	NTSTATUS err;
 	struct gb_alpc_msg *reply;
+	/* While Linux handles a signal of the thread that waits, see gb_service_hold() */
+	struct list_head held_node;
+	struct pid *owner;
+	u64 message_context;
 };
 
 struct gb_alpc_awaiting {
@@ -703,6 +707,7 @@ static DEFINE_MUTEX(gb_alpc_lock);
 static LIST_HEAD(gb_alpc_ports);
 static LIST_HEAD(gb_alpc_pending_conns);
 static LIST_HEAD(gb_alpc_sync_waiters);
+static LIST_HEAD(gb_alpc_held_waiters);
 static LIST_HEAD(gb_alpc_awaiting_list);
 
 /* A hard error listener belongs to a Windows session. A reference protects
@@ -827,10 +832,23 @@ static void gb_alpc_drain(struct gb_alpc_port *port, struct pid *pid,
 	}
 }
 
+static void gb_alpc_drop_waiter(void *held);
+
 void gb_alpc_process_exit(struct pid *owner, u64 exec_id)
 {
-	if (owner)
-		gb_alpc_drain(NULL, owner, exec_id, 0);
+	struct gb_alpc_sync_waiter *sw, *next;
+	LIST_HEAD(left);
+
+	if (!owner)
+		return;
+	mutex_lock(&gb_alpc_lock);
+	list_for_each_entry_safe(sw, next, &gb_alpc_held_waiters, held_node)
+		if (sw->owner == owner)
+			list_move(&sw->held_node, &left);
+	mutex_unlock(&gb_alpc_lock);
+	list_for_each_entry_safe(sw, next, &left, held_node)
+		gb_alpc_drop_waiter(sw);
+	gb_alpc_drain(NULL, owner, exec_id, 0);
 }
 
 static atomic64_t gb_alpc_next_conn_id = ATOMIC64_INIT(1);
@@ -1775,7 +1793,7 @@ static void gb_alpc_cancel_locked(struct gb_alpc_awaiting *aw, struct list_head 
 		sw->err = GB_STATUS_MESSAGE_LOST;
 		aw->waited = true;
 		WRITE_ONCE(sw->done, true);
-		wake_up_interruptible(&sw->wq);
+		wake_up(&sw->wq);
 		break;
 	}
 	if (!remember || !aw->sender.delivered)
@@ -4709,6 +4727,88 @@ static void gb_alpc_push_known(struct gb_alpc_inbox *in, struct gb_alpc_msg *msg
 		gb_alpc_cancel_queued(in, id, true);
 }
 
+/* ---- Waiting for the answer to a request ---- */
+
+static struct gb_alpc_sync_waiter *gb_alpc_new_waiter(u32 msg_id, u64 conn_id, struct gb_alpc_inbox *dst,
+						      struct gb_alpc_inbox *replies)
+{
+	struct gb_alpc_sync_waiter *sw = kzalloc(sizeof(*sw), GFP_KERNEL);
+
+	if (!sw)
+		return NULL;
+	INIT_LIST_HEAD(&sw->node);
+	INIT_LIST_HEAD(&sw->held_node);
+	init_waitqueue_head(&sw->wq);
+	sw->msg_id = msg_id;
+	sw->conn_id = conn_id;
+	sw->request_inbox = dst;
+	sw->reply_inbox = replies;
+	gb_alpc_inbox_get(dst);
+	gb_alpc_inbox_get(replies);
+	return sw;
+}
+
+static void gb_alpc_free_waiter(struct gb_alpc_sync_waiter *sw)
+{
+	if (sw->reply)
+		gb_alpc_msg_free(sw->reply);
+	gb_alpc_inbox_put(sw->request_inbox);
+	gb_alpc_inbox_put(sw->reply_inbox);
+	kfree(sw);
+}
+
+/* Nobody waits any more. */
+static void gb_alpc_unlist_waiter(struct gb_alpc_sync_waiter *sw)
+{
+	mutex_lock(&gb_alpc_lock);
+	list_del_init(&sw->node);
+	list_del_init(&sw->held_node);
+	mutex_unlock(&gb_alpc_lock);
+	if (!sw->reply)
+		gb_alpc_cancel_request(sw->request_inbox, sw->msg_id);
+}
+
+static void gb_alpc_drop_waiter(void *held)
+{
+	gb_alpc_unlist_waiter(held);
+	gb_alpc_free_waiter(held);
+}
+
+/* A signal of Linux may take the thread away in between: the request stays, and the thread comes back here for its answer. */
+static NTSTATUS gb_alpc_await_reply(const struct gb_alpc_receiver *to, struct gb_alpc_port *port,
+				    struct gb_alpc_sync_waiter *sw, const s64 *timeout)
+{
+	ktime_t deadline = 0;
+	NTSTATUS st;
+	int rc;
+
+	if (timeout && !gb_ke_compute_deadline(*timeout, &deadline))
+		rc = READ_ONCE(sw->done) ? 0 : -ETIME;
+	else
+		rc = wait_event_interruptible_hrtimeout(sw->wq, READ_ONCE(sw->done) || gb_alpc_kthread_stopping(),
+							timeout ? ktime_sub(deadline, ktime_get()) : KTIME_MAX);
+	if (rc == -ERESTARTSYS && !to->from_kernel) {
+		mutex_lock(&gb_alpc_lock);
+		sw->owner = task_tgid(current);
+		list_move(&sw->held_node, &gb_alpc_held_waiters);
+		mutex_unlock(&gb_alpc_lock);
+		if (gb_service_hold(sw, gb_alpc_drop_waiter))
+			return GB_STATUS_KERNEL_APC;
+	}
+	gb_alpc_unlist_waiter(sw);
+	if (sw->reply) {
+		sw->reply->message_context = sw->message_context;
+		st = gb_alpc_deliver_msg(to->from_kernel, to->wow, to->header, port, sw->reply, to->message, to->length,
+					 to->attributes, to->most);
+		if (st == GB_ALPC_SENDER_IS_GONE)
+			st = GB_STATUS_PORT_DISCONNECTED;
+	} else {
+		st = sw->err ? sw->err : rc == -ETIME ? STATUS_TIMEOUT : GB_STATUS_KERNEL_APC;
+	}
+	gb_alpc_free_waiter(sw);
+	return st;
+}
+
 static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_out_ptr)
 {
 	HANDLE port_h = (HANDLE)(uintptr_t)a[0];
@@ -4726,29 +4826,46 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 	size_t max_total = GB_MAX_PORT_MESSAGE_TOTAL;
 	PVOID port_obj = NULL;
 	struct gb_alpc_port *port;
+	struct gb_alpc_sync_waiter *sw;
+	struct gb_alpc_receiver to = {
+		.from_kernel = from_kernel, .wow = wow, .header = hdr_len, .message = recv_msg_ptr,
+		.length = buf_len_ptr, .attributes = recv_attr_ptr, .port_context = port_ctx_out_ptr,
+	};
 	NTSTATUS st = STATUS_SUCCESS;
 
 	if (to_ptr) {
 		if (gb_alpc_copy_in(from_kernel, &to_val, to_ptr, sizeof(to_val)))
 			return STATUS_ACCESS_VIOLATION;
+		if (!from_kernel)
+			gb_service_time_left(&to_val);
 		timeout = &to_val;
 	}
 	if (buf_len_ptr) {
 		if (gb_alpc_copy_in(from_kernel, &max_total, buf_len_ptr, sizeof(max_total)))
 			return STATUS_ACCESS_VIOLATION;
 	}
+	to.most = max_total;
+	sw = from_kernel ? NULL : gb_service_held();
 
 	st = gb_ob_reference_by_handle(port_h, gb_alpc_port_type, &port_obj, NULL);
-	if (!NT_SUCCESS(st))
+	if (!NT_SUCCESS(st)) {
+		if (sw)
+			gb_alpc_drop_waiter(sw);
 		return st;
+	}
 	port = port_obj;
+	if (sw) {
+		st = gb_alpc_await_reply(&to, port, sw, timeout);
+		gb_ob_dereference(port_obj);
+		return st;
+	}
 	if (!from_kernel && port->kind == GB_ALPC_CONNECTION &&
 	    port->owner_proc && gb_ps_current_process() != port->owner_proc) {
 		gb_ob_dereference(port_obj);
 		return STATUS_ACCESS_DENIED;
 	}
 
-	if (send_msg_ptr) {
+	if (send_msg_ptr && (from_kernel || !gb_service_step_is_over())) {
 		struct gb_port_message_u pm;
 		u8 *payload = NULL;
 		struct gb_alpc_send_attrs sa = { };
@@ -4820,7 +4937,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 		}
 		if (aw) {
 			struct gb_alpc_msg *rep = kzalloc(sizeof(*rep), GFP_KERNEL);
-			struct gb_alpc_sync_waiter *sw, *found_sw = NULL;
+			struct gb_alpc_sync_waiter *found_sw = NULL;
 
 			u32 rep_w[8] = { };
 			u64 rep_pctx = 0;
@@ -4892,7 +5009,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 						gb_alpc_counter(aw->reply_inbox, aw->conn, rep->msg_type));
 				found_sw->reply = rep;
 				WRITE_ONCE(found_sw->done, true);
-				wake_up_interruptible(&found_sw->wq);
+				wake_up(&found_sw->wq);
 			}
 			mutex_unlock(&gb_alpc_lock);
 
@@ -5183,35 +5300,28 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 				new_aw->message_context = sa.msg_ctx;
 
 				if (sync) {
-					struct gb_alpc_sync_waiter sw;
-					int wait_rc = 0;
-
-					if (!recv_msg_ptr) {
+					sw = recv_msg_ptr ? gb_alpc_new_waiter(new_id, conn ? conn->id : 0, dst_inbox, reply_inbox) : NULL;
+					if (!sw) {
 						gb_alpc_msg_free(msg);
 						gb_alpc_awaiting_put(new_aw);
 						gb_ob_dereference(port_obj);
-						return STATUS_INVALID_PARAMETER;
+						return recv_msg_ptr ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
 					}
+					sw->message_context = sa.msg_ctx;
 					new_aw->waited = true;
-					memset(&sw, 0, sizeof(sw));
-					INIT_LIST_HEAD(&sw.node);
-					sw.msg_id = new_id;
-					sw.conn_id = conn ? conn->id : 0;
-					sw.request_inbox = dst_inbox;
-					sw.reply_inbox = reply_inbox;
-					init_waitqueue_head(&sw.wq);
 
 					mutex_lock(&gb_alpc_lock);
 					if (gb_alpc_exiting || READ_ONCE(dst_inbox->closed) ||
 					    (conn && READ_ONCE(conn->disconnected))) {
 						mutex_unlock(&gb_alpc_lock);
+						gb_alpc_free_waiter(sw);
 						gb_alpc_msg_free(msg);
 						gb_alpc_awaiting_put(new_aw);
 						gb_ob_dereference(port_obj);
 						return GB_STATUS_PORT_DISCONNECTED;
 					}
 					list_add_tail(&new_aw->node, &gb_alpc_awaiting_list);
-					list_add_tail(&sw.node, &gb_alpc_sync_waiters);
+					list_add_tail(&sw->node, &gb_alpc_sync_waiters);
 					mutex_unlock(&gb_alpc_lock);
 
 					gb_alpc_return_context(from_kernel, wow, &sa, port, new_id,
@@ -5220,72 +5330,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 						gb_alpc_push_known(dst_inbox, msg, new_id);
 					else
 						gb_alpc_inbox_push(dst_inbox, msg);
-
-					if (!timeout) {
-						wait_rc = wait_event_interruptible(
-							sw.wq, READ_ONCE(sw.done) ||
-							gb_alpc_kthread_stopping());
-						if (gb_alpc_kthread_stopping())
-							wait_rc = -EINTR;
-					} else {
-						ktime_t deadline = 0;
-
-						if (!gb_ke_compute_deadline(*timeout, &deadline)) {
-							wait_rc = -ETIME;
-						} else {
-							for (;;) {
-								ktime_t now, rem;
-
-								if (gb_alpc_kthread_stopping()) {
-									wait_rc = -EINTR;
-									break;
-								}
-								if (READ_ONCE(sw.done)) {
-									wait_rc = 0;
-									break;
-								}
-								now = ktime_get();
-								if (ktime_compare(now, deadline) >= 0) {
-									wait_rc = -ETIME;
-									break;
-								}
-								rem = ktime_sub(deadline, now);
-								wait_rc = wait_event_interruptible_hrtimeout(
-									sw.wq, READ_ONCE(sw.done) ||
-									gb_alpc_kthread_stopping(), rem);
-								if (gb_alpc_kthread_stopping()) {
-									wait_rc = -EINTR;
-									break;
-								}
-								if (wait_rc == 0 ||
-								    wait_rc == -ETIME ||
-								    wait_rc < 0)
-									break;
-							}
-						}
-					}
-
-					mutex_lock(&gb_alpc_lock);
-					list_del_init(&sw.node);
-					mutex_unlock(&gb_alpc_lock);
-
-					if (!sw.reply)
-						gb_alpc_cancel_request(dst_inbox, new_id);
-					if (sw.reply) {
-						sw.reply->message_context = sa.msg_ctx;
-						st = gb_alpc_deliver_msg(from_kernel, wow, hdr_len, port, sw.reply,
-									 recv_msg_ptr, buf_len_ptr,
-									 recv_attr_ptr, max_total);
-						if (st == GB_ALPC_SENDER_IS_GONE)
-							st = GB_STATUS_PORT_DISCONNECTED;
-						gb_alpc_msg_free(sw.reply);
-					} else if (sw.err) {
-						st = sw.err;
-					} else if (wait_rc == -ETIME) {
-						st = STATUS_TIMEOUT;
-					} else {
-						st = GB_STATUS_KERNEL_APC;
-					}
+					st = gb_alpc_await_reply(&to, port, sw, timeout);
 					gb_ob_dereference(port_obj);
 					return st;
 				}
@@ -5312,6 +5357,8 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 	}
 
 after_send:
+	if (!from_kernel)
+		gb_service_step_over();
 	if (!recv_msg_ptr) {
 		gb_ob_dereference(port_obj);
 		return STATUS_SUCCESS;
@@ -5321,10 +5368,6 @@ after_send:
 	{
 		u64 only_conn = (port->kind == GB_ALPC_SERVER_COMM && port->conn) ?
 				port->conn->id : 0;
-		const struct gb_alpc_receiver to = {
-			.from_kernel = from_kernel, .wow = wow, .header = hdr_len, .most = max_total, .message = recv_msg_ptr,
-			.length = buf_len_ptr, .attributes = recv_attr_ptr, .port_context = port_ctx_out_ptr,
-		};
 		ktime_t deadline = 0;
 		bool has_deadline = false;
 
@@ -7174,10 +7217,7 @@ NTSTATUS gb_alpc_kernel_send_wait_reply(PVOID port_obj, const void *send_msg,
 	else
 		gb_alpc_inbox_push(dst, msg);
 
-	wait_rc = wait_event_interruptible_timeout(sw.wq,
-						   READ_ONCE(sw.done) ||
-						   gb_alpc_kthread_stopping(),
-						   wait_jiffies);
+	wait_rc = wait_event_killable_timeout(sw.wq, READ_ONCE(sw.done) || gb_alpc_kthread_stopping(), wait_jiffies);
 	mutex_lock(&gb_alpc_lock);
 	list_del_init(&sw.node);
 	mutex_unlock(&gb_alpc_lock);

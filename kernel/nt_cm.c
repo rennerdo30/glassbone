@@ -200,6 +200,7 @@ struct gb_cm_key {
 	/* Of an object: */
 	u64             generation; /* when this was found out */
 	bool            is_dead;    /* the key was deleted. A new one of the same name is another key. */
+	u32             handle_tags; /* a program's own marks, for all handles of the object */
 	struct list_head objects;   /* in gb_cm_key_objects */
 	struct hlist_node by_path;  /* in gb_cm_objects */
 	/* Who wants to hear of changes (under gb_cm_watch_lock). The first request says of which, for good. */
@@ -1825,10 +1826,12 @@ static NTSTATUS gb_cm_key_record(const struct gb_cm_key *k, u32 klass, u8 *buf, 
 		/* Wow64Flags, KeyFlags, ControlFlags: no redirection, no flags */
 		hdr = size = GB_KEY_FLAGS_SIZE;
 		break;
-	case GB_KEY_VIRTUALIZATION:
-	case GB_KEY_HANDLE_TAGS:
-		/* not virtualized, no handle tags */
+	case GB_KEY_VIRTUALIZATION: /* it is not */
 		hdr = size = sizeof(u32);
+		break;
+	case GB_KEY_HANDLE_TAGS:
+		hdr = size = sizeof(u32);
+		gb_put32(buf, cap, 0, READ_ONCE(k->handle_tags));
 		break;
 	case GB_KEY_LAYER:
 		/* Non-layered keys return STATUS_INVALID_PARAMETER on Windows 10/11. */
@@ -3727,6 +3730,119 @@ NTSTATUS gb_svc_NtEnumerateValueKey(const u64 *a)
 	return gb_cm_ask(gb_cm_ask_value_at, a, NULL, (u32)a[4], a[3], a[5]);
 }
 
+/* KEY_VALUE_ENTRY */
+struct gb_cm_asked_value {
+	u64 name; /* PUNICODE_STRING */
+	u32 length, offset, type, pad;
+};
+#define GB_CM_MOST_ASKED_VALUES 0x10000U
+
+/* One of several values: as KEY_VALUE_PARTIAL_INFORMATION in memory that the caller frees */
+static NTSTATUS gb_cm_one_of_many(HANDLE h, u64 name, u8 **record)
+{
+	WCHAR room[GB_CM_MAX_NAME];
+	struct gb_cm_op op = {};
+	u32 size = 256, needed = 0;
+	NTSTATUS st = gb_cm_user_value_name(name, room, &op);
+
+	while (!st) {
+		*record = kvmalloc(size, GFP_KERNEL);
+		if (!*record) {
+			st = STATUS_INSUFFICIENT_RESOURCES;
+			break;
+		}
+		st = gb_cm_query_value(h, op.name, op.chars, GB_KEY_VALUE_PARTIAL, *record, size, &needed);
+		if (!st)
+			break;
+		kvfree(*record);
+		if ((st == STATUS_BUFFER_OVERFLOW || st == STATUS_BUFFER_TOO_SMALL) && needed > size) {
+			size = needed;
+			st = STATUS_SUCCESS;
+		}
+	}
+	gb_cm_free_name(&op, room);
+	return st;
+}
+
+/*
+ * NtQueryMultipleValueKey(HANDLE, PKEY_VALUE_ENTRY Values, ULONG Count, PVOID Data, PULONG Length, PULONG Needed)
+ * All of the data, or as much of it as fits. Without one of the values there is no answer.
+ */
+NTSTATUS gb_svc_NtQueryMultipleValueKey(const u64 *a)
+{
+	struct gb_cm_asked_value __user *values = u64_to_user_ptr(a[1]);
+	const u32 count = (u32)a[2];
+	u32 room, used = 0, all = 0, i;
+	bool fits = true;
+
+	if (count > GB_CM_MOST_ASKED_VALUES)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	if (get_user(room, (u32 __user *)a[4]) || (a[5] && put_user(0, (u32 __user *)a[5])))
+		return STATUS_ACCESS_VIOLATION;
+	for (i = 0; i < count; i++) {
+		struct gb_cm_asked_value value;
+		u8 *record;
+		NTSTATUS st;
+		u32 head[3]; /* title, type, length */
+
+		if (copy_from_user(&value, &values[i], sizeof(value)))
+			return STATUS_ACCESS_VIOLATION;
+		st = gb_cm_one_of_many((HANDLE)(uintptr_t)a[0], value.name, &record);
+		if (st)
+			return st;
+		memcpy(head, record, sizeof(head));
+		all = ALIGN(all, sizeof(u32));
+		value.type = head[1];
+		value.length = head[2];
+		value.offset = all;
+		all += value.length;
+		fits = fits && all <= room;
+		if (fits && (copy_to_user(u64_to_user_ptr(a[3] + value.offset), record + sizeof(head), value.length) ||
+			     copy_to_user(&values[i], &value, sizeof(value))))
+			st = STATUS_ACCESS_VIOLATION;
+		kvfree(record);
+		if (st)
+			return st;
+		if (fits)
+			used = all;
+	}
+	if (count && (put_user(used, (u32 __user *)a[4]) || (a[5] && put_user(all, (u32 __user *)a[5]))))
+		return STATUS_ACCESS_VIOLATION;
+	return fits ? STATUS_SUCCESS : STATUS_BUFFER_OVERFLOW;
+}
+
+static NTSTATUS gb_cm_do_not_set(struct gb_cm_key *k, void *p)
+{
+	return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS gb_cm_do_set_tags(struct gb_cm_key *k, void *p)
+{
+	WRITE_ONCE(k->handle_tags, *(const u32 *)p);
+	return STATUS_SUCCESS;
+}
+
+/*
+ * NtSetInformationKey(HANDLE, KEY_SET_INFORMATION_CLASS, PVOID, ULONG). kernelbase.dll marks its handles of the classes
+ * and of 32-bit keys with tags. The time and the flags of a key belong to the hive, and cannot be changed here yet.
+ */
+NTSTATUS gb_svc_NtSetInformationKey(const u64 *a)
+{
+	enum { WRITE_TIME, WOW64_FLAGS, CONTROL_FLAGS, VIRTUALIZATION, DEBUG, HANDLE_TAGS };
+	const u32 klass = (u32)a[1];
+	u64 value = 0;
+
+	if (klass > HANDLE_TAGS)
+		return STATUS_INVALID_INFO_CLASS;
+	if ((u32)a[3] != (klass == WRITE_TIME ? sizeof(u64) : sizeof(u32)))
+		return STATUS_INFO_LENGTH_MISMATCH;
+	if (copy_from_user(&value, u64_to_user_ptr(a[2]), (u32)a[3]))
+		return STATUS_ACCESS_VIOLATION;
+	if (klass == HANDLE_TAGS)
+		return gb_cm_with_key((HANDLE)(uintptr_t)a[0], 0, gb_cm_do_set_tags, &(u32){ (u32)value });
+	return gb_cm_with_key((HANDLE)(uintptr_t)a[0], GB_KEY_SET_VALUE, gb_cm_do_not_set, NULL);
+}
+
 /* NtSetValueKey(HANDLE, PUNICODE_STRING, ULONG TitleIndex, ULONG Type, PVOID, ULONG) */
 NTSTATUS gb_svc_NtSetValueKey(const u64 *a)
 {
@@ -3851,9 +3967,9 @@ static NTSTATUS gb_cm_wait_for_change(struct gb_cm_key *k, struct gb_cm_watch *w
 		taken = !list_empty(&w->node);
 		list_del_init(&w->node);
 		spin_unlock_irqrestore(&gb_cm_watch_lock, flags);
-		if (taken) {
+		if (taken) { /* a change from now on is kept with the key */
 			gb_cm_free_watch(w);
-			return STATUS_ALERTED;
+			return STATUS_KERNEL_APC;
 		}
 		wait_for_completion(&over);
 	}

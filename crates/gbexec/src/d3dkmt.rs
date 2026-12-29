@@ -1,9 +1,5 @@
 //! Glassbone user-mode display drivers. Windows handles D3DKMT through win32k.
 use core::ptr;
-use std::fs::File;
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::{Mutex, atomic::Ordering};
 
 const E_NOTIMPL: u32 = 0x8000_4001;
@@ -720,108 +716,58 @@ pub unsafe fn umd_adapter_cb_32(
     }
 }
 
-// Hold sealed PE files for the lifetime of this loader. The kernel File
-// implementation delegates these two driver names to the PE loader.
-struct DriverImage {
-    name: &'static str,
-    build: fn() -> Vec<u8>,
-    file: OnceLock<Option<File>>,
-}
-
-static DRIVER_IMAGES: [DriverImage; 2] = [
-    DriverImage {
-        name: "glassbone_umd32.dll",
-        build: build_glassbone_umd_pe32,
-        file: OnceLock::new(),
-    },
-    DriverImage {
-        name: "glassbone_umd64.dll",
-        build: build_glassbone_umd_pe64,
-        file: OnceLock::new(),
-    },
-];
-
-impl DriverImage {
-    fn create(&self) -> Option<File> {
-        use std::io::Write;
-        unsafe extern "C" {
-            fn memfd_create(name: *const core::ffi::c_char, flags: u32) -> i32;
-            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-        }
-        const MFD_CLOEXEC: u32 = 1;
-        const MFD_ALLOW_SEALING: u32 = 2;
-        const F_ADD_SEALS: i32 = 1033;
-        const SEAL_WRITE_GROW_SHRINK_AND_SEAL: i32 = 0x0f;
-        let fd =
-            unsafe { memfd_create(c"glassbone-umd".as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
-        if fd < 0 {
-            return None;
-        }
-        let mut file = unsafe { File::from_raw_fd(fd) };
-        file.write_all(&(self.build)()).ok()?;
-        if unsafe { fcntl(fd, F_ADD_SEALS, SEAL_WRITE_GROW_SHRINK_AND_SEAL) } != 0 {
-            return None;
-        }
-        Some(file)
-    }
-
-    fn path(&self) -> Option<PathBuf> {
-        let fd = self.file.get()?.as_ref()?.as_raw_fd();
-        Some(PathBuf::from(format!("/proc/thread-self/fd/{fd}")))
-    }
-}
-
-pub fn driver_path(leaf: &str) -> Option<PathBuf> {
-    let driver = DRIVER_IMAGES
-        .iter()
-        .find(|d| d.name.eq_ignore_ascii_case(leaf))?;
-    driver.file.get_or_init(|| driver.create());
-    // A failed creation must not resolve a filesystem image under this name.
-    Some(
-        driver
-            .path()
-            .unwrap_or_else(|| PathBuf::from("/proc/thread-self/fd/-1")),
-    )
-}
-
-pub fn driver_name(path: &Path) -> Option<&'static str> {
-    DRIVER_IMAGES
-        .iter()
-        .find(|d| d.path().as_deref() == Some(path))
-        .map(|d| d.name)
-}
-
-/// Whether an image is one of the display drivers this loader generates. Each program gets its
-/// own copy of them, because bind_generated_driver() writes this program's addresses into it.
+/// Whether an image is one of the display drivers that Glassbone generates. The kernel has their files (nt_file.c). Each
+/// program needs its own copy of the image, because bind_generated_driver() writes this program's addresses into it.
 pub fn is_generated_driver(name: &str) -> bool {
-    DRIVER_IMAGES
+    ["glassbone_umd32.dll", "glassbone_umd64.dll"]
         .iter()
-        .any(|driver| name.eq_ignore_ascii_case(driver.name))
+        .any(|driver| name.eq_ignore_ascii_case(driver))
 }
 
-/// Only our reproducible WDDM templates may bind host entry points. Never
-/// interpret a third-party image's export names as a request for callbacks.
-pub fn bind_generated_driver(name: &str, raw: &[u8], mapped: &mut [u8]) -> Result<(), i32> {
+/// The image of a display driver as this loader makes it, laid out and relocated to the address in the header of `mapped`
+fn laid_out_like(raw: &[u8], mapped: &[u8]) -> Option<Vec<u8>> {
+    let meta = glassbone_pe::validate_any(raw).ok()?;
+    let there = glassbone_pe::validate_any(mapped).ok()?;
+    let mut image = vec![0u8; meta.size_of_image as usize];
+    glassbone_pe::map_sections(raw, &meta, &mut image).ok()?;
+    glassbone_pe::apply_relocations(&mut image, &meta, there.preferred_base).ok()?;
+    let header = u32::from_le_bytes(image.get(0x3C..0x40)?.try_into().ok()?) as usize;
+    let field = if meta.is_pe32 {
+        header + 0x34..header + 0x38
+    } else {
+        header + 0x30..header + 0x38
+    };
+    let base = there.preferred_base.to_le_bytes();
+    let length = field.len();
+    image.get_mut(field)?.copy_from_slice(&base[..length]);
+    Some(image)
+}
+
+/// Writes the addresses that the two generated display drivers call into the view of one of them. No other image gets
+/// any, whatever its name is.
+pub fn bind_generated_driver(name: &str, mapped: &mut [u8]) -> Result<(), i32> {
     const INVALID_IMAGE: i32 = 0xc000007b_u32 as i32;
-    match name {
-        "glassbone_umd64.dll" if raw == build_glassbone_umd_pe64() => {
-            let entries = [
-                crate::wddm_d3d11::umd_open_adapter_10 as *const () as usize,
-                crate::wddm_d3d11::umd_open_adapter_10_2 as *const () as usize,
-            ];
-            let slots = mapped.get_mut(0x1020..0x1060).ok_or(INVALID_IMAGE)?;
-            for (slot, entry) in slots.as_chunks_mut::<32>().0.iter_mut().zip(entries) {
-                slot[..2].copy_from_slice(&[0x48, 0xb8]);
-                slot[2..10].copy_from_slice(&entry.to_le_bytes());
-                slot[10..12].copy_from_slice(&[0xff, 0xe0]);
-            }
-        }
-        "glassbone_umd32.dll" if raw == build_glassbone_umd_pe32() => {
-            let slot = mapped.get_mut(0x1000..0x1010).ok_or(INVALID_IMAGE)?;
-            crate::wow64_bridge::bind_adapter(slot).ok_or(INVALID_IMAGE)?;
-        }
-        "glassbone_umd32.dll" | "glassbone_umd64.dll" => return Err(INVALID_IMAGE),
-        _ => {}
+    let raw = match name {
+        "glassbone_umd64.dll" => build_glassbone_umd_pe64(),
+        "glassbone_umd32.dll" => build_glassbone_umd_pe32(),
+        _ => return Ok(()),
+    };
+    if laid_out_like(&raw, mapped).as_deref() != Some(&*mapped) {
+        return Err(INVALID_IMAGE);
+    }
+    if name == "glassbone_umd32.dll" {
+        let slot = mapped.get_mut(0x1000..0x1010).ok_or(INVALID_IMAGE)?;
+        return crate::wow64_bridge::bind_adapter(slot).ok_or(INVALID_IMAGE);
+    }
+    let entries = [
+        crate::wddm_d3d11::umd_open_adapter_10 as *const () as usize,
+        crate::wddm_d3d11::umd_open_adapter_10_2 as *const () as usize,
+    ];
+    let slots = mapped.get_mut(0x1020..0x1060).ok_or(INVALID_IMAGE)?;
+    for (slot, entry) in slots.as_chunks_mut::<32>().0.iter_mut().zip(entries) {
+        slot[..2].copy_from_slice(&[0x48, 0xb8]);
+        slot[2..10].copy_from_slice(&entry.to_le_bytes());
+        slot[10..12].copy_from_slice(&[0xff, 0xe0]);
     }
     Ok(())
 }
@@ -829,30 +775,6 @@ pub fn bind_generated_driver(name: &str, raw: &[u8], mapped: &mut [u8]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn generated_driver_files_are_sealed_and_process_local() {
-        use std::io::Write;
-        for image in &DRIVER_IMAGES {
-            let path = driver_path(image.name).unwrap();
-            assert_eq!(
-                driver_path(&image.name.to_ascii_uppercase()),
-                Some(path.clone())
-            );
-            assert_eq!(driver_name(&path), Some(image.name));
-            assert_eq!(std::fs::read(&path).unwrap(), (image.build)());
-            assert!(
-                File::options()
-                    .write(true)
-                    .open(&path)
-                    .and_then(|mut f| f.write_all(b"x"))
-                    .is_err()
-            );
-            assert_eq!(driver_path(image.name).unwrap(), path);
-        }
-        assert!(driver_path("my_glassbone_umd64.dll").is_none());
-        assert!(driver_path("mmdevapi.dll").is_none());
-    }
 
     #[test]
     fn builds_valid_pe64_umd_with_open_adapter_exports() {
@@ -872,15 +794,15 @@ mod tests {
                 .is_some()
         );
         let original = mapped.clone();
-        bind_generated_driver("gdi32.dll", &pe, &mut mapped).unwrap();
+        bind_generated_driver("gdi32.dll", &mut mapped).unwrap();
         assert_eq!(mapped, original);
-        let mut other = pe.clone();
-        other[0x400] ^= 1;
-        assert!(bind_generated_driver("glassbone_umd64.dll", &other, &mut mapped).is_err());
-        assert!(bind_generated_driver("glassbone_umd32.dll", &pe, &mut mapped).is_err());
-        assert!(bind_generated_driver("glassbone_umd64.dll", &pe, &mut [0; 32]).is_err());
+        let mut other = mapped.clone();
+        other[0x1000] ^= 1;
+        assert!(bind_generated_driver("glassbone_umd64.dll", &mut other).is_err());
+        assert!(bind_generated_driver("glassbone_umd32.dll", &mut mapped).is_err());
+        assert!(bind_generated_driver("glassbone_umd64.dll", &mut [0; 32]).is_err());
         assert_eq!(mapped, original);
-        bind_generated_driver("glassbone_umd64.dll", &pe, &mut mapped).unwrap();
+        bind_generated_driver("glassbone_umd64.dll", &mut mapped).unwrap();
         assert_ne!(mapped[0x1020..0x1060], original[0x1020..0x1060]);
         assert_eq!(mapped[..0x1020], original[..0x1020]);
         assert_eq!(mapped[0x1060..], original[0x1060..]);

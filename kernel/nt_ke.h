@@ -147,6 +147,7 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 		    bool alertable, const s64 *timeout);
 
 /* Waits for nothing but the timeout or an alert (KeDelayExecutionThread). */
+#define GB_NS_PER_100NS 100 /* the unit of times in NT */
 NTSTATUS gb_ke_delay(KPROCESSOR_MODE mode, bool alertable, s64 interval);
 
 /*

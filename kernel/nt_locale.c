@@ -81,7 +81,7 @@ USHORT gb_locale_ui_language(void)
 	return (USHORT)(of_session(&session_ui_languages) ?: read_id(NLS_KEY "Language", "Default") ?: ENGLISH_US);
 }
 
-static USHORT install_language(void)
+USHORT gb_locale_install_language(void)
 {
 	return (USHORT)(read_id(NLS_KEY "Language", "InstallLanguage") ?: ENGLISH_US);
 }
@@ -108,7 +108,7 @@ NTSTATUS gb_svc_NtQueryDefaultUILanguage(const u64 *a)
 
 NTSTATUS gb_svc_NtQueryInstallUILanguage(const u64 *a)
 {
-	return put_user(install_language(), (USHORT __user *)a[0]) ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+	return put_user(gb_locale_install_language(), (USHORT __user *)a[0]) ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 }
 
 /* ---- For drivers ---- */

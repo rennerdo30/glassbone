@@ -10,11 +10,13 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <linux/types.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "glassbone_uapi.h"
@@ -1115,6 +1117,60 @@ static void test_clock_and_refusals(void)
 	}
 }
 
+/* A thread that starts at `start`, asks for a policy and ends: how long the answer took, in ms */
+static void *ask_policy(void *start)
+{
+	const uint64_t address = PTR(start);
+	uint8_t message[16] = { 0 }, answer[16];
+	struct {
+		uint64_t in_ptr, out_ptr;
+		uint32_t in_sz, out_sz, ver, res;
+	} pol = { PTR(message), PTR(answer), sizeof(message), sizeof(answer), 1U, 0U };
+	struct gb_service_call set = { .service = svc_lookup("NtSetInformationThread") };
+	struct timespec a, b;
+
+	set.args[0] = (uint64_t)-2;
+	set.args[1] = 9; /* ThreadQuerySetWin32StartAddress */
+	set.args[2] = PTR(&address);
+	set.args[3] = sizeof(address);
+	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &set) || set.nt_status)
+		return (void *)-1;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	if (qsi(0x86U, &pol, sizeof(pol), NULL) != STATUS_OBJECT_NAME_NOT_FOUND)
+		return (void *)-1;
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	return (void *)((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000);
+}
+
+static long policy_thread(uintptr_t start)
+{
+	pthread_t thread;
+	void *took = (void *)-1;
+
+	if (!pthread_create(&thread, NULL, ask_policy, (void *)start))
+		pthread_join(thread, &took);
+	return (long)took;
+}
+
+static void test_policy_loop(void)
+{
+	enum { FREE_STARTS = 64, SOME_MORE = 4, LOOP = 0x10000, OTHER = 0x20000 };
+	long longest = 0, took;
+
+	for (int i = 0; i < FREE_STARTS; i++) {
+		took = policy_thread(LOOP);
+		longest = took < 0 || took > longest ? took : longest;
+		if (took < 0)
+			break;
+	}
+	CHECK(longest >= 0 && longest < 200, "PolicyInfo(0x86): the first threads get their answer at once");
+	for (int i = 0; i < SOME_MORE && took >= 0 && took < 100; i++) /* the questions above count against them */
+		took = policy_thread(LOOP);
+	CHECK(took >= 100 && took < 3000, "PolicyInfo(0x86): a thread that is started over and over waits for it");
+	took = policy_thread(OTHER);
+	CHECK(took >= 0 && took < 200, "PolicyInfo(0x86): other threads of the program do not");
+}
+
 int main(void)
 {
 	struct abi_basic basic;
@@ -1149,6 +1205,7 @@ int main(void)
 	test_round11_sysinfo_classes();
 	test_round14_sysinfo_classes();
 	test_clock_and_refusals();
+	test_policy_loop();
 
 	close(g_fd);
 	printf("system_info: %d passed, %d failed\n", g_pass, g_fail);

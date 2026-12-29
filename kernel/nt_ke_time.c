@@ -3,6 +3,7 @@
  * Time and work items. Timers are in nt_ke_timer.c.
  */
 #include "nt_exports_internal.h"
+#include "nt_small_svc.h"
 
 struct workqueue_struct *gb_work_wq;
 
@@ -443,8 +444,9 @@ static NTSTATUS NTAPI nt_KeQueryDpcWatchdogInformation(PVOID info)
 
 static ULONG NTAPI nt_ExSetTimerResolution(ULONG desired, BOOLEAN set_res)
 {
+	(void)desired; /* timers are exact, whatever drivers ask for */
 	(void)set_res;
-	return desired ? desired : 156250U;
+	return gb_timer_resolution();
 }
 
 static void NTAPI nt_ExQueryTimerResolution(PULONG max_t, PULONG min_t_out, PULONG cur_t)
@@ -454,7 +456,7 @@ static void NTAPI nt_ExQueryTimerResolution(PULONG max_t, PULONG min_t_out, PULO
 	if (min_t_out)
 		*min_t_out = 5000U;
 	if (cur_t)
-		*cur_t = 156250U;
+		*cur_t = gb_timer_resolution();
 }
 
 static NTSTATUS NTAPI nt_ZwCreateTimer(PHANDLE h, ACCESS_MASK access, POBJECT_ATTRIBUTES oa,

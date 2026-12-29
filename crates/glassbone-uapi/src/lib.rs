@@ -169,6 +169,8 @@ pub const GB_HANDLE_OP_FIRST_CONTEXT: u32 = 18;
 /// [`GbChildHandles`].
 pub const GB_HANDLE_OP_FINISH_CHILD: u32 = 19;
 pub const GB_HANDLE_OP_AWAIT_START: u32 = 20;
+/// A handle for a file that this program has open in Linux: `options` is its descriptor
+pub const GB_HANDLE_OP_HOST_FILE: u32 = 21;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -275,7 +277,8 @@ pub struct GbServiceCall {
     pub args: [u64; GB_SERVICE_MAX_ARGS],
     /// Out: a user APC is due before the thread returns to its program.
     pub user_apc: u32,
-    pub reserved: u32,
+    /// 0. The kernel sets it when Linux makes the call again after a signal.
+    pub again: u32,
 }
 
 /// Take the next user APC that is due: `STATUS_USER_APC`, or 0 when none is.

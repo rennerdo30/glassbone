@@ -31,6 +31,7 @@
 #include <linux/timekeeping.h>
 #include <linux/version.h>
 #include <linux/uaccess.h>
+#include <linux/major.h>
 #include <linux/mm.h>
 #include <linux/shmem_fs.h>
 #include <linux/pagemap.h>
@@ -159,6 +160,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_FILE_DEV_PIPES             12U /* the device of all pipes or its folder */
 #define GB_FILE_DEV_NULL              13U
 #define GB_FILE_DEV_DRIVER            14U /* of a loaded driver, see nt_devfile.c */
+#define GB_FILE_DEV_HOST              15U /* that Linux gave the program: a pipe, a terminal or a file */
 /* FileIoCompletionNotificationInformation and its modes. The third, no event after fast I/O, is only kept. */
 #define GB_INFO_NOTIFICATION          41U
 #define GB_SKIP_PORT_ON_SUCCESS       1U /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS */
@@ -3057,7 +3059,7 @@ struct gb_condrv_handle *gb_file_ref_condrv(HANDLE h, PVOID *out_obj)
 	return f->condrv;
 }
 
-static bool gb_file_write_iosb_user(u64 iosb_ptr, NTSTATUS status, u64 info)
+bool gb_file_write_iosb_user(u64 iosb_ptr, NTSTATUS status, u64 info)
 {
 	return gb_iosb_put(iosb_ptr, status, info);
 }
@@ -3912,6 +3914,35 @@ static NTSTATUS gb_file_new_builtin(ULONG oa_attrs, u8 kind, const char *nt_name
 	f->fo.file_name.Buffer = f->nt_name_w;
 	*out = f;
 	return STATUS_SUCCESS;
+}
+
+/* A handle for what the calling program has open in Linux under this number. Its children inherit it. */
+NTSTATUS gb_file_of_host(int fd, HANDLE *out)
+{
+	const ACCESS_MASK standard = 0x00120000U; /* READ_CONTROL and SYNCHRONIZE */
+	struct file *filp = fget(fd);
+	ACCESS_MASK access = standard;
+	struct gb_file *f;
+	NTSTATUS st;
+
+	if (!filp)
+		return STATUS_INVALID_HANDLE;
+	st = gb_file_new_builtin(GB_OBJ_INHERIT, GB_FILE_DEV_HOST, "\\Device\\Linux", "", 0, &f);
+	if (st) {
+		fput(filp);
+		return st;
+	}
+	if (filp->f_mode & FMODE_READ)
+		access |= 0x0089U; /* FILE_GENERIC_READ */
+	if (filp->f_mode & FMODE_WRITE)
+		access |= 0x0196U;
+	f->filp = filp;
+	f->sync_io = true;
+	f->fo.flags = 2; /* FO_SYNCHRONOUS_IO */
+	f->granted_access = access;
+	st = gb_ob_create_handle(f, access, GB_OBJ_INHERIT, out);
+	gb_ob_dereference(f);
+	return st;
 }
 
 static bool gb_afd_is_path(const char *path)
@@ -6667,7 +6698,10 @@ NTSTATUS gb_svc_NtReadFile(const u64 *a)
 		st = GB_STATUS_FILE_LOCK_CONFLICT;
 	else if (nr == -EACCES || nr == -EBADF)
 		st = STATUS_ACCESS_DENIED;
-	else if (nr < 0)
+	else if (nr == -ERESTARTSYS || nr == -EINTR) {
+		gb_ob_dereference(obj);
+		return STATUS_KERNEL_APC;
+	} else if (nr < 0)
 		st = STATUS_UNSUCCESSFUL;
 	else if (nr == 0 && len > 0)
 		st = GB_STATUS_END_OF_FILE;
@@ -7173,6 +7207,44 @@ NTSTATUS gb_svc_NtQueryInformationFile(const u64 *a)
 	if (!untouched)
 		gb_file_write_iosb_user(iosb_ptr, st, written);
 	return st;
+}
+
+/* NtQueryInformationByName(POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS), without a handle */
+NTSTATUS gb_svc_NtQueryInformationByName(const u64 *a)
+{
+	const u32 klass = (u32)a[4], stat = 68, stat_lx = 70, case_sensitive = 71, stat_basic = 77;
+	u8 answer[256] = { };
+	const u32 len = min_t(u32, (u32)a[3], sizeof(answer));
+	HANDLE root = NULL, h = NULL;
+	char *name;
+	u32 written = 0;
+	u64 how;
+	PVOID obj;
+	NTSTATUS st;
+
+	if (klass != stat && klass != stat_lx && klass != case_sensitive && klass != stat_basic)
+		return STATUS_INVALID_INFO_CLASS;
+	st = gb_file_read_oa_user(a[0], &root, &name);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_file_open_common(root, name, GB_OBJ_KERNEL_HANDLE, 0x00100080U /* attributes */, 7, GB_FILE_OPEN,
+				 GB_FILE_SYNCHRONOUS_IO_NONALT, 0, 0, 0, NULL, 0, &h, &how);
+	kfree(name);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ob_reference_by_handle(h, gb_io_file_object_type, &obj, NULL);
+	if (NT_SUCCESS(st)) {
+		struct gb_file *f = obj;
+
+		mutex_lock(&f->io_lock);
+		st = gb_file_query_info_buf(f, klass, answer, len, &written);
+		mutex_unlock(&f->io_lock);
+		gb_ob_dereference(obj);
+	}
+	gb_ob_close_handle(h);
+	if (written && copy_to_user(u64_to_user_ptr(a[2]), answer, written))
+		return STATUS_ACCESS_VIOLATION;
+	return gb_file_write_iosb_user(a[1], st, written) ? st : STATUS_ACCESS_VIOLATION;
 }
 
 /* NtSetInformationFile(File, Iosb, Info, Len, Class) */
@@ -10932,6 +11004,8 @@ static NTSTATUS gb_pipes_folder_control(struct gb_file *f, const u64 *a)
 	st = STATUS_ACCESS_VIOLATION;
 	if (copy_from_user(&w, u64_to_user_ptr(a[6]), sizeof(w)))
 		goto out;
+	if (w.given)
+		gb_service_time_left(&w.timeout);
 	st = STATUS_INVALID_PARAMETER;
 	if (!w.length || w.length > most || w.length > room - sizeof(w))
 		goto out;
@@ -11061,6 +11135,17 @@ static NTSTATUS gb_pipe_file_set(struct gb_file *f, ACCESS_MASK granted, u32 inf
  * NtQueryVolumeInformationFile(FileHandle, IoStatusBlock, FsInformation, Length, FsInformationClass): of the
  * pipes and the null device. STATUS_NOT_IMPLEMENTED leaves the volumes to gbexec.
  */
+static u32 gb_file_host_device(const struct gb_file *f)
+{
+	const umode_t mode = file_inode(f->filp)->i_mode;
+
+	if (S_ISFIFO(mode) || S_ISSOCK(mode))
+		return GB_PIPE_DEVICE_TYPE;
+	if (!S_ISCHR(mode))
+		return 7; /* FILE_DEVICE_DISK */
+	return imajor(file_inode(f->filp)) == MEM_MAJOR ? GB_NULL_DEVICE_TYPE : GB_CONDRV_DEVICE_TYPE;
+}
+
 /* About the devices that the kernel serves itself and those of drivers */
 static NTSTATUS gb_file_device_volume(struct gb_file *f, PDEVICE_OBJECT device, u32 kind, struct gb_volume_answer *answer)
 {
@@ -11070,6 +11155,11 @@ static NTSTATUS gb_file_device_volume(struct gb_file *f, PDEVICE_OBJECT device, 
 	u32 *v = answer->v;
 
 	memset(answer, 0, sizeof(*answer));
+	if (f->dev_kind == GB_FILE_DEV_HOST && kind == GB_VOLUME_DEVICE) {
+		v[0] = gb_file_host_device(f);
+		answer->least = answer->size = 8;
+		return STATUS_SUCCESS;
+	}
 	if (console && kind == GB_VOLUME_SET_LABEL)
 		return STATUS_INVALID_INFO_CLASS;
 	if (!pipes && kind != GB_VOLUME_DEVICE)
@@ -11134,7 +11224,8 @@ NTSTATUS gb_file_volume_information(PVOID object, u32 kind, void *buf, u32 len, 
 	NTSTATUS st;
 
 	*written = 0;
-	if (device || f->condrv || f->dev_kind == GB_FILE_DEV_PIPE || f->dev_kind == GB_FILE_DEV_PIPES || f->dev_kind == GB_FILE_DEV_NULL)
+	if (device || f->condrv || f->dev_kind == GB_FILE_DEV_PIPE || f->dev_kind == GB_FILE_DEV_PIPES || f->dev_kind == GB_FILE_DEV_NULL ||
+	    f->dev_kind == GB_FILE_DEV_HOST)
 		st = gb_file_device_volume(f, device, kind, &answer);
 	else if (f->dev_kind != GB_FILE_DEV_NONE)
 		return GB_STATUS_INVALID_DEV_REQ;

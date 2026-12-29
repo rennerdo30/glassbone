@@ -33,6 +33,8 @@ NTSTATUS gb_pause_register(u64 slot);
 NTSTATUS gb_pause_here(u64 frame, u32 *exit_status);
 NTSTATUS gb_pause_first_context(u64 address);
 void gb_pause_in_service(bool yes);
+/* Whether somebody ends the calling thread */
+bool gb_pause_is_ending(void);
 
 /* NtSuspendThread and NtResumeThread for a thread that has started. Nothing changes if @previous cannot be written. */
 NTSTATUS gb_pause_change(PETHREAD thread, bool pause, u32 __user *previous);

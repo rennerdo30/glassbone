@@ -28,6 +28,7 @@
 #include "nt_ke.h"
 #include "nt_services.h"
 #include "nt_section.h"
+#include "nt_file.h"
 #include "nt_image.h"
 #include "nt_codepage.h"
 #include "nt_system_data.h"
@@ -526,6 +527,12 @@ static long gb_ioctl_handle(struct file *filp, unsigned long arg)
 	} else if (op.op == GB_HANDLE_OP_AWAIT_START) {
 		op.nt_status = gb_ps_await_start((HANDLE)(uintptr_t)op.handle);
 		rc = 0;
+	} else if (op.op == GB_HANDLE_OP_HOST_FILE) {
+		HANDLE h = NULL;
+
+		op.nt_status = gb_file_of_host((int)op.options, &h);
+		op.handle = (u64)(uintptr_t)h;
+		rc = 0;
 	} else if (op.op == GB_HANDLE_OP_TAKE_TEB) {
 		op.handle = gb_ps_take_teb();
 		op.nt_status = STATUS_SUCCESS;
@@ -606,6 +613,8 @@ static long gb_ioctl_service_call(unsigned long arg)
 	gb_pause_in_service(false);
 	if (rc)
 		return rc;
+	if (req.again) /* Linux handles the signal and comes back */
+		return put_user(1, &((struct gb_service_call __user *)arg)->again) ? -EFAULT : -ERESTARTNOINTR;
 	req.user_apc = gb_ke_user_apc_due();
 	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
 		return -EFAULT;

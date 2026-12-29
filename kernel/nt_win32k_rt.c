@@ -703,14 +703,6 @@ static bool gb_w32_is_window_server(PEPROCESS process)
 	return attrs && READ_ONCE(attrs->window_server);
 }
 
-/* csrss lends win32k its system threads through this call. The first one is the input thread. */
-static void gb_w32_note_system_thread(PETHREAD thread)
-{
-	struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(gb_ps_thread_process(thread));
-
-	if (attrs)
-		cmpxchg(&attrs->input_thread, NULL, thread);
-}
 
 static void gb_w32_user_init_leave(PEPROCESS proc, NTSTATUS st)
 {
@@ -1219,8 +1211,6 @@ static void gb_w32_run_frame(struct gb_call *call)
 				gb_w32_user_init_enter(process);
 			}
 			gb_w32_prefault_rw_args(call->mm, frame->args, frame->nargs);
-			if (frame->ssn == GB_W32_SSN_NT_USER_CREATE_SYSTEM_THREADS)
-				gb_w32_note_system_thread(call->thread);
 			frame->ret = gb_win64_call_varargs_uac(frame->fn, frame->args, frame->nargs);
 			if (is_user_init)
 				gb_w32_user_init_leave(process, (NTSTATUS)(u32)frame->ret);
@@ -1790,24 +1780,34 @@ static bool gb_w32_session_has_others(PEPROCESS server)
  * When a program leaves something behind that is in use, a cursor for example, win32k gives it to
  * the input thread of csrss and reads that thread's data for it. In Windows csrss outlives every
  * other program of its session. When all of them are ended at once, the order is made here: csrss
- * waits for the others, and its input thread also for the other threads of csrss.
+ * waits for the others.
  */
 static void gb_w32_wait_turn(const struct gb_w32_exit *x)
 {
-	struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(x->process);
-	const bool last = attrs && x->thread && READ_ONCE(attrs->input_thread) == x->thread;
 	u32 waited;
 
 	for (waited = 0; waited < 2U * GB_W32_EXIT_LIMIT_MS && !gb_ke_is_unloading();
 	     waited += GB_W32_EXIT_STEP_MS) {
-		if (!gb_w32_session_has_others(x->process) &&
-		    !(last && gb_ps_window_threads(x->process) > 1))
+		if (!gb_w32_session_has_others(x->process))
 			return;
 		wait_event_timeout(gb_call_ended, gb_ke_is_unloading(),
 				   msecs_to_jiffies(GB_W32_EXIT_STEP_MS));
 	}
 	pr_warn("glassbone: csrss (%u) ended before the other programs of its session\n",
 		(u32)(uintptr_t)gb_ps_process_id(x->process));
+}
+
+/*
+ * The threads that win32k runs its input and its desktops on belong to csrss, but win32k knows them by heart: when csrss
+ * is cleaned up it still looks at an input thread. It has two in session 0, and which one is chance, so there is no order
+ * in which they can go. When a session dies, Windows does not take it apart like a program either: the memory of the
+ * session is thrown away as a whole. So the data of these threads and of their csrss stays, until the drivers are gone.
+ */
+static void gb_w32_leave_system_thread(PETHREAD thread, PEPROCESS process)
+{
+	WRITE_ONCE(gb_ps_process_attrs(process)->threads_left, true);
+	gb_ps_reference(thread);
+	gb_ps_reference(process);
 }
 
 static void gb_w32_exit_fn(struct work_struct *work)
@@ -1828,8 +1828,10 @@ static void gb_w32_exit_fn(struct work_struct *work)
 		if (x->session_ends && !given_away)
 			gb_w32_wait_turn(x);
 		if (gb_ps_is_window_thread(x->thread)) {
-			gb_w32_exit_callout(x->thread, x->mm, GB_W32_CALLOUT_THREAD, x->thread,
-					    GB_W32_THREAD_EXIT);
+			if (given_away)
+				gb_w32_leave_system_thread(x->thread, process);
+			else
+				gb_w32_exit_callout(x->thread, x->mm, GB_W32_CALLOUT_THREAD, x->thread, GB_W32_THREAD_EXIT);
 			gb_ps_window_thread_ended(x->thread);
 		}
 		gb_w32_release_parked(x->thread);
@@ -1844,7 +1846,7 @@ static void gb_w32_exit_fn(struct work_struct *work)
 			thread = y->thread ? y->thread : thread;
 			mm = y->mm ? y->mm : mm;
 		}
-		if (READ_ONCE(*gb_w32_process_slot(process)))
+		if (READ_ONCE(*gb_w32_process_slot(process)) && !READ_ONCE(gb_ps_process_attrs(process)->threads_left))
 			gb_w32_exit_callout(thread, mm, GB_W32_CALLOUT_PROCESS, process,
 					    GB_W32_PROCESS_EXIT);
 		gb_w32_end_cleanup(process);

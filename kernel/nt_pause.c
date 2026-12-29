@@ -172,6 +172,13 @@ void gb_pause_in_service(bool yes)
 		set_thread_flag(TIF_NOTIFY_SIGNAL);
 }
 
+bool gb_pause_is_ending(void)
+{
+	const struct gb_ps_pause *p = gb_ps_pause_of(gb_ps_current_thread());
+
+	return p && READ_ONCE(p->ending);
+}
+
 static NTSTATUS call_for_attention(PETHREAD thread, struct gb_ps_pause *p)
 {
 	struct task_struct *task = gb_ps_get_task(thread);

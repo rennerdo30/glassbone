@@ -46,6 +46,7 @@
 #include "nt_info_classes.h"
 #include "nt_time_zone.h"
 #include "nt_cm.h"
+#include "nt_ke.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
 #include "nt_se.h"
@@ -454,32 +455,43 @@ bool gb_sysinfo_handles_class(u32 info_class)
 }
 
 /*
- * Some programs have a thread that asks for a policy and start it anew whenever it ends, Explorer
- * for example. With an answer that takes no time this went on two hundred times a second. A program
- * has a number of questions free; from then on each one takes its time, and the answer is the same.
- * That holds for young threads only: a thread that lives on may have windows, and Windows ends a
- * program whose windows do not answer.
+ * Explorer has a thread that asks for a policy, ends when there is none, and is started again at
+ * once: 1500 times a second, more than one processor's work. Such a thread waits before it gets the
+ * answer, which stays the same. Every thread start with one start address costs a second, 64 are
+ * free. Threads that start elsewhere never wait: they count against that address, so that it is the
+ * one most threads start at.
  */
-#define GB_POLICY_FREE_QUESTIONS 64ULL
-#define GB_POLICY_PRICE_NS       NSEC_PER_SEC
-#define GB_POLICY_LONGEST_NS     (5ULL * NSEC_PER_SEC)
-#define GB_POLICY_YOUNG_NS       (2ULL * NSEC_PER_SEC)
+#define GB_POLICY_FREE_STARTS 64LL
+#define GB_POLICY_PRICE_NS    ((s64)NSEC_PER_SEC)
+#define GB_POLICY_LONGEST_NS  (5LL * NSEC_PER_SEC)
 
 static void gb_sysinfo_refuse_policy(void)
 {
 	static DEFINE_SPINLOCK(lock);
-	struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(gb_ps_current_process());
-	const u64 now = ktime_get_ns(), credit = GB_POLICY_FREE_QUESTIONS * GB_POLICY_PRICE_NS;
-	u64 until;
+	struct gb_ps_proc_attrs *process = gb_ps_process_attrs(gb_ps_current_process());
+	struct gb_ps_thread_attrs *thread = gb_ps_thread_attrs(gb_ps_current_thread());
+	const s64 now = ktime_get_ns(), free = now - GB_POLICY_FREE_STARTS * GB_POLICY_PRICE_NS;
+	s64 wait = 0;
+	u64 start;
 
-	if (!attrs || now - current->start_time > GB_POLICY_YOUNG_NS)
+	if (!process || !thread || thread->asked_policy)
 		return;
+	thread->asked_policy = true;
+	start = READ_ONCE(*(u64 *)gb_ps_field(gb_ps_current_thread(), gb_ps_layout.ethread_win32_start_address));
 	spin_lock(&lock);
-	until = max(attrs->policy_paid_until, now > credit ? now - credit : 0U) + GB_POLICY_PRICE_NS;
-	attrs->policy_paid_until = min(until, now + GB_POLICY_LONGEST_NS);
+	if (!process->policy_paid_until || process->policy_paid_until <= free) {
+		process->policy_start = start;
+		process->policy_paid_until = free;
+	}
+	if (process->policy_start == start) {
+		wait = min(process->policy_paid_until + GB_POLICY_PRICE_NS - now, GB_POLICY_LONGEST_NS);
+		process->policy_paid_until = now + wait;
+	} else {
+		process->policy_paid_until -= GB_POLICY_PRICE_NS;
+	}
 	spin_unlock(&lock);
-	if (until > now)
-		schedule_timeout_killable(nsecs_to_jiffies(min(until - now, GB_POLICY_LONGEST_NS)));
+	if (wait > 0)
+		gb_ke_delay(UserMode, false, -(wait / GB_NS_PER_100NS));
 }
 
 u64 gb_sysinfo_online_cpu_mask(u32 *out_count)

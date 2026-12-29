@@ -4787,6 +4787,7 @@ void gb_driver_host_exit(void)
 	LIST_HEAD(unloading);
 	unsigned long flags;
 
+	gb_ps_await_cleanups();
 	/*
 	 * Wake any driver system threads or DPC work items blocked in
 	 * KeWaitFor* / KeDelayExecutionThread before flushing workqueues and
@@ -4809,6 +4810,7 @@ void gb_driver_host_exit(void)
 	}
 	mutex_unlock(&gb_pnp_child_lock);
 	gb_nt_exports_quiesce_all();
+	gb_ps_flush_cleanups();
 	WRITE_ONCE(gb_w32_main_drv, NULL);
 	WRITE_ONCE(gb_w32_inited_sessions, 0);
 

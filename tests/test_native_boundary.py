@@ -6,6 +6,36 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 EXEC = ROOT / "crates/gbexec/src"
 
+# The only system calls that the loader has a part in: something has to happen inside of the program itself.
+LOADER_CALLS = {
+    # its memory
+    "NtAllocateVirtualMemory", "NtAllocateVirtualMemoryEx", "NtFreeVirtualMemory", "NtProtectVirtualMemory",
+    "NtGetWriteWatch", "NtResetWriteWatch", "NtMapViewOfSection", "NtMapViewOfSectionEx", "NtUnmapViewOfSection",
+    "NtUnmapViewOfSectionEx", "NtLockVirtualMemory", "NtUnlockVirtualMemory", "NtInitializeNlsFiles",
+    "NtGetNlsSectionPtr", "NtFlushProcessWriteBuffers",
+    # its threads
+    "NtCreateThreadEx", "NtTerminateThread", "NtCreateWorkerFactory", "NtSetInformationProcess",
+    "NtGetContextThread", "NtSetContextThread",
+    # its end, and other programs
+    "NtTerminateProcess", "NtRaiseException", "NtRaiseHardError", "NtCreateUserProcess", "NtDeviceIoControlFile",
+    # its debug output
+    "NtQueryDebugFilterState",
+}
+# They have no service in the kernel, the loader does all of the work.
+WITHOUT_SERVICE = {"NtAllocateVirtualMemoryEx", "NtGetWriteWatch", "NtResetWriteWatch", "NtInitializeNlsFiles",
+                   "NtGetNlsSectionPtr", "NtFlushProcessWriteBuffers", "NtRaiseException", "NtCreateUserProcess"}
+
+
+def loader_calls():
+    services = (EXEC / "nt_syscalls/services.rs").read_text(encoding="utf-8")
+    table = services.split("fn own_part(", 1)[1].split("\n}\n", 1)[0]
+    return set(re.findall(r'"(Nt\w+)"(?=[^\n]*(?:=>|\|)|\s*(?:=>|\|))', table))
+
+
+def kernel_services():
+    table = (ROOT / "kernel/nt_services.c").read_text(encoding="utf-8")
+    return set(re.findall(r'\{ "(Nt\w+)",', table))
+
 # Reject known substitution mechanisms in production, including alternate loaders.
 # The checks are a regression net. Behavioral tests exercise the actual call sites.
 RULES = {
@@ -81,6 +111,18 @@ class Architecture(unittest.TestCase):
                 problems.append(f"{name}:{failure}")
         self.assertFalse(bool(problems), f"{len(problems)} forbidden sites\n" + "\n".join(problems[:25]))
 
+    def test_the_kernel_answers_all_but_a_few_system_calls(self):
+        self.assertEqual(loader_calls(), LOADER_CALLS)
+        self.assertEqual(LOADER_CALLS - kernel_services(), WITHOUT_SERVICE)
+        services = (EXEC / "nt_syscalls/services.rs").read_text(encoding="utf-8")
+        self.assertIn("kernel_service(name).map_or(Answer::Nobody, Answer::Module)", services)
+        self.assertRegex(services, r"Answer::Nobody => \{\s*trace::unknown\(name, args\);\s*STATUS_NOT_IMPLEMENTED")
+        for file in EXEC.glob("**/*.rs"):
+            code = file.read_text(encoding="utf-8")
+            for relic in ("NtObject", "/dev/shm", "named_events", "RegfHive", "GLASSBONE_IOC_NT_SYSCALL"):
+                with self.subTest(source=file.name, relic=relic):
+                    self.assertFalse(relic in code, "the loader has objects of its own again")
+
     def test_presenter_only_observes_an_existing_session(self):
         code = (ROOT / "samples/seamless_host/seamless_host.c").read_text(encoding="utf-8")
         for forbidden in ("CreateWindowStation", "CreateDesktop", "RegisterLogonProcess",
@@ -92,7 +134,7 @@ class Architecture(unittest.TestCase):
         self.assertNotIn("GB_HANDLE_OP_INHERIT", code)
         self.assertNotIn("ioctl(", code.split("cmd.pre_exec(", 1)[1].split("cmd.spawn(", 1)[0])
         for route in ("GB_HANDLE_OP_PREPARE_CHILD", "GB_HANDLE_OP_ADOPT_CHILD", "GB_HANDLE_OP_PREPARE_INHERIT",
-                      "await_registration(", '"NtQueryInformationThread"', '"NtQueryInformationProcess"',
+                      "kernel_await_start(", '"NtQueryInformationProcess"',
                       '"NtResumeThread"', '"NtCreateSection"'):
             self.assertIn(route, code)
         for shortcut in ("alloc_handle(", "0x0001_4000_1000", "SIGCONT", "SIGSTOP", "token.to_spec("):
@@ -111,10 +153,6 @@ class Architecture(unittest.TestCase):
                 with self.subTest(source=name, shortcut=shortcut):
                     self.assertFalse(shortcut in code, f"Retired process path in {name}")
         ps = sources["kernel_ps.rs"]
-        for operation in ("NtOpenProcess", "NtQueryInformationProcess", "NtGetNextThread",
-                          "NtTerminateProcess", "NtTerminateThread", "NtReadVirtualMemory",
-                          "NtWriteVirtualMemory"):
-            self.assertIn(f'"{operation}"', ps)
         self.assertIn("kernel_service_reply", ps)
         self.assertIn("kernel_wait_rundown", ps)
         self.assertGreaterEqual(sources["main.rs"].count("kernel_register_thread("), 2)
@@ -123,21 +161,13 @@ class Architecture(unittest.TestCase):
         self.assertIn("gb_ps_terminate_self(", executive)
 
     def test_memory_queries_use_the_target_process(self):
-        nt = (EXEC / "nt_syscalls.rs").read_text(encoding="utf-8")
-        section = (EXEC / "nt_syscalls/kernel_section.rs").read_text(encoding="utf-8")
-        self.assertFalse("fn nt_query_virtual_memory(" in nt)
-        self.assertFalse('"NtQueryVirtualMemory" =>' in nt)
-        self.assertRegex(section, r'if name == "NtQueryVirtualMemory" \{\s*'
-                                  r'return Some\(call_kernel\(name, args\)\.unwrap_or\(STATUS_NOT_IMPLEMENTED\)\);')
-        self.assertIn("kernel_service_call(id, args)", section)
-        self.assertNotIn("reconcile_private", section)
-        self.assertFalse("/proc/self/maps" in section)
-        self.assertIn("GLASSBONE_IOC_REGISTER_IMAGE", nt)
+        self.assertIn("NtQueryVirtualMemory", kernel_services())
+        views = (EXEC / "nt_syscalls/views.rs").read_text(encoding="utf-8")
         main = (EXEC / "main.rs").read_text(encoding="utf-8")
         self.assertIn("GLASSBONE_IOC_REGISTER_START", main)
         self.assertLess(main.index("nt_syscalls::initial_dlls("), main.index("GLASSBONE_IOC_REGISTER_START"))
-        self.assertIn("GLASSBONE_IOC_REGISTER_IMAGE_GUARDED", nt)
-        self.assertIn("GLASSBONE_IOC_RELEASE_IMAGE", nt)
+        self.assertIn("GLASSBONE_IOC_REGISTER_IMAGE_GUARDED", views)
+        self.assertIn("GLASSBONE_IOC_RELEASE_IMAGE", views)
         entry = (ROOT / "kernel/glassbone_main.c").read_text(encoding="utf-8")
         self.assertLess(entry.index("gb_nt_register_image(filp, &images[i]"), entry.index("gb_ps_arm_start_suspended("))
         core = (ROOT / "kernel/nt_section.c").read_text(encoding="utf-8")
@@ -150,8 +180,6 @@ class Architecture(unittest.TestCase):
         self.assertIn("gb_private_query(mm, task_tgid_vnr(target->task)", core)
 
     def test_job_objects_belong_to_the_kernel(self):
-        nt = (EXEC / "nt_syscalls.rs").read_text(encoding="utf-8")
-        self.assertNotRegex(nt, r'"Nt\w*JobObject"\s*(?:\||=>)')
         services = (ROOT / "kernel/nt_services.c").read_text(encoding="utf-8")
         for name in ("NtCreateJobObject", "NtOpenJobObject", "NtAssignProcessToJobObject",
                      "NtTerminateJobObject", "NtIsProcessInJob", "NtQueryInformationJobObject",
@@ -162,19 +190,13 @@ class Architecture(unittest.TestCase):
 
     def test_kernel_queues_are_the_only_source_of_native_worker_starts(self):
         iocp = (EXEC / "nt_syscalls/kernel_iocp.rs").read_text(encoding="utf-8")
-        alpc = (EXEC / "nt_syscalls/kernel_alpc.rs").read_text(encoding="utf-8")
-        nt = (EXEC / "nt_syscalls.rs").read_text(encoding="utf-8")
-        for old in ("WfSpawnRegistry", "maybe_spawn_for_iocp", "maybe_spawn_for_wf",
-                    "LocalIocpQueue", "WorkerFactoryState", "maybe_spawn_wf_worker",
-                    "event_wait_packets", "run_worker_factory_deferred_work"):
-            self.assertNotIn(old, nt + iocp + alpc)
-        self.assertNotRegex(nt, r'"Nt\w*(?:IoCompletion|WaitCompletionPacket|WorkerFactory)\w*"\s*=>')
         kernel = (ROOT / "kernel/nt_iocp.c").read_text(encoding="utf-8")
         wait = kernel.split("NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(", 1)[1]
         self.assertLess(wait.index("gb_ob_reference_user_granted("), wait.index("gb_wf_defer(a[4])"))
         self.assertLess(wait.index("gb_wf_defer(a[4])"), wait.index("gb_iocp_pop_batch("))
         self.assertIn("gb_svc_NtAlpcSendWaitReceivePort(send)", kernel)
-        self.assertIn("wait[4] = 0", iocp)
+        # The deferred work goes out once, also when Linux makes the call again.
+        self.assertIn("gb_service_step_is_over() ? STATUS_SUCCESS : gb_wf_defer(a[4])", wait)
         self.assertIn("worker_start(GB_WORKER_WAIT, 0)", iocp)
         self.assertIn("worker_start(GB_WORKER_JOIN, ticket)", iocp)
         self.assertIn("worker_start(GB_WORKER_DROP, req.ticket)", iocp)
@@ -182,38 +204,25 @@ class Architecture(unittest.TestCase):
         self.assertLess(main.index("nt_syscalls::attach_worker(ticket)"), main.index("tid_ready.send(tid)"))
 
     def test_windows_notifications_have_no_local_shadow(self):
-        nt = (EXEC / "nt_syscalls.rs").read_text(encoding="utf-8")
-        route = (EXEC / "nt_syscalls/kernel_wnf.rs").read_text(encoding="utf-8")
-        services = (ROOT / "kernel/nt_services.c").read_text(encoding="utf-8")
-        self.assertIn("kernel_wnf::try_dispatch(name, args)", nt)
-        self.assertFalse("wnf_states" in nt or "WNF_STATE_KEY" in nt)
-        self.assertFalse("STATUS_SUCCESS" in route)
-        self.assertIn("kernel_service_call", route)
         for call in ("NtCreateWnfStateName", "NtQueryWnfStateData", "NtDeleteWnfStateName",
                      "NtUpdateWnfStateData", "NtDeleteWnfStateData", "NtSetWnfProcessNotificationEvent",
                      "NtSubscribeWnfStateChange", "NtUnsubscribeWnfStateChange",
                      "NtQueryWnfStateNameInformation", "NtGetCompleteWnfStateSubscription"):
             with self.subTest(call=call):
-                self.assertIn(f'"{call}"', services)
-                self.assertIn(f'"{call}"', route)
-                self.assertFalse(f'"{call}"' in nt, "unexpected user-mode notification handler")
+                self.assertIn(call, kernel_services())
 
     def test_kernel_routes_are_required(self):
-        nt = (EXEC / "nt_syscalls.rs").read_text(encoding="utf-8")
-        alpc = (EXEC / "nt_syscalls/kernel_alpc.rs").read_text(encoding="utf-8")
-        self.assertTrue("kernel_alpc::try_dispatch" in nt)
-        hard_error = nt.split('"NtRaiseHardError" => {', 1)[1].split('"NtCreateThreadEx" =>', 1)[0]
-        self.assertIn("kernel_service_call", hard_error)
+        errors = (EXEC / "nt_syscalls/errors.rs").read_text(encoding="utf-8")
+        hard_error = errors.split("pub fn raise_hard_error(", 1)[1]
+        self.assertIn('ask_kernel("NtRaiseHardError", args)', hard_error)
         self.assertNotIn("STATUS_SUCCESS", hard_error)
         self.assertNotIn("read_unicode_string", hard_error)
-        self.assertFalse("STATUS_OBJECT_NAME_NOT_FOUND" in alpc, "Propagate missing ALPC endpoints")
-        self.assertNotRegex(nt, r'"Nt(?:Secure)?ConnectPort"\s*=>\s*nt_')
         loader = (EXEC / "main.rs").read_text(encoding="utf-8")
         self.assertTrue('ImportSymbol::Name("LdrInitializeThunk")' in loader)
         # The generated display driver is written into the program's own copy, never into a shared layout.
-        self.assertTrue("bind_generated_driver(&lower_base, &raw, own_copy)" in nt)
-        self.assertTrue("crate::d3dkmt::is_generated_driver(name)" in nt)
-        self.assertTrue("kernel_registry::init(&root)?" in nt, "kernel_registry::init(&root)?")
+        views = (EXEC / "nt_syscalls/views.rs").read_text(encoding="utf-8")
+        self.assertRegex(views, r"is_generated_driver\(name\) \{\s*let image = view\.bytes_to_change\(")
+        self.assertIn("check_boot_root(&root)?", (EXEC / "nt_syscalls.rs").read_text(encoding="utf-8"))
         self.assertTrue("load_apiset_and_nls(peb)" in loader, "load_apiset_and_nls(peb)")
         self.assertTrue("req.hives_loaded != 5" in (EXEC / "runtime.rs").read_text(encoding="utf-8"), "req.hives_loaded != 5")
         for name in ("diag_break", "actctx", "advapi32", "bridge_pe", "msvcrt", "sspicli", "win32",

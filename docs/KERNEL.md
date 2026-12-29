@@ -3,12 +3,12 @@
 > See [Native Windows execution](NATIVE.md) for the current boundary and acceptance
 > criteria. Earlier milestones describe their original test configurations.
 
-Owner decision (2026-12-12): all NT kernel state lives in `glassbone.ko`. Until now the
-kernel was split in two. `gbexec` emulated the executive per process in user space (handle
-table, events, tokens, registry, ALPC, WNF, I/O completion, sections, processes), sharing
-state between processes through files and `/dev/shm`. `glassbone.ko` hosted real Windows
+Owner decision (2026-12-12): all NT kernel state lives in `glassbone.ko`. Before that the
+kernel was split in two. `gbexec` emulated the executive per process in user space and shared
+its state between processes through files and `/dev/shm`; `glassbone.ko` hosted real Windows
 drivers with its own, separate objects. Real drivers such as win32k call `Ob*`, `Zw*` and
-`Se*` on the very state user programs use, so the split cannot stay.
+`Se*` on the very state user programs use, so the split could not stay. The last of the old
+half left `gbexec` on 2026-12-29.
 
 ## Target
 
@@ -17,11 +17,37 @@ drivers with its own, separate objects. Real drivers such as win32k call `Ob*`, 
 | `glassbone.ko` | The NT kernel: object manager, per-process handle tables, object namespace, dispatcher objects and waits, processes and threads, tokens and access checks, registry, ALPC, WNF, I/O completion and worker factories, sections, the I/O manager with real and emulated drivers. |
 | `gbexec` | Process loader (maps the image and ntdll, builds PEB/TEB) and the system call trap (Syscall User Dispatch). It forwards every NT system call to the kernel and implements no kernel object of its own. Linux-specific services the kernel needs from user space (Wayland display, audio devices) stay where Linux puts them. |
 
-System calls reach the kernel through `GLASSBONE_IOC_NT_SYSCALL` in the calling thread's
-context, so `current` is the calling Windows thread, as on Windows. The kernel's service
-table is built per Windows build from the names of the image's `ntdll.dll` stubs (the
-service number of `NtClose` is the one ntdll uses), the way `KiServiceTable` belongs to
-one `ntoskrnl` build.
+System calls reach the kernel through `GLASSBONE_IOC_SERVICE_CALL` in the calling thread's
+context, so `current` is the calling Windows thread, as on Windows. The names of the calls and
+their numbers in this version of Windows are read from the stubs of the image's `ntdll.dll`.
+
+### The part of the loader
+
+`crates/gbexec/src/nt_syscalls/services.rs` decides once for every number who answers: a service of
+the kernel, one of the few functions of the loader, or nobody (`STATUS_NOT_IMPLEMENTED`, and a line
+in the log). The loader has a part where something has to happen inside of the program itself: its
+memory, the views of images, its threads, its end, and the start of other programs. The list is in
+`own_part`, and `tests/test_native_boundary.py` fails when it grows. Even there the kernel checks the
+request and has the object; no handle, name or state is the loader's.
+
+What a program gets from Linux as its input, output and errors are files of the kernel, too
+(`GB_HANDLE_OP_HOST_FILE`): a handle for the descriptor, which children inherit like any other.
+
+A program that runs without Windows, `gbexec program.exe` in a terminal, has no `smss.exe` that makes
+`\KnownDlls`. The loader asks the kernel for this folder and the link in it, for as long as such a
+program runs.
+
+### Calls that Linux interrupts
+
+Linux takes a thread out of its wait to handle a signal, for example when a child ends, or to stop it
+before the computer sleeps. A service returns `STATUS_KERNEL_APC` then, Linux handles the signal and
+makes the call again (`-ERESTARTNOINTR`). The program does not notice: `struct gb_service_memory`
+(`nt_services.h`) keeps with the thread what the call had done. A relative timeout goes on from where it
+was, `NtSignalAndWaitForSingleObject` does not signal twice, and a message is not sent again, its
+sender finds the answer that has come meanwhile. `samples/interrupted_calls` sends a signal every
+three milliseconds. An attempt to connect to a port is given up and begins anew.
+
+Only a thread that somebody ends leaves its call for good; the loader asks why and ends it.
 
 ## Kernel objects
 
@@ -39,24 +65,16 @@ afterwards. win32k's table of activation objects depends on it.
 
 ## Migration stages
 
-Each stage moves one area into the kernel and leaves lsass, services.exe and the svchost
-groups running.
+All of them are done. Each one moved one area into the kernel.
 
 1. **K1: object manager.** Object headers, types, reference counts, handle tables per
    process, the namespace (directories, symbolic links, `\??`, `\Sessions\<n>`),
-   `NtClose`/`NtDuplicateObject`/`NtQueryObject`, `Ob*` exports. gbexec's handles become
-   kernel handles; objects gbexec still implements are held in the kernel table as
-   references to gbexec-side objects until their stage moves them.
+   `NtClose`/`NtDuplicateObject`/`NtQueryObject`, `Ob*` exports.
 2. **K2: dispatcher objects and waits.** Events, mutants, semaphores, timers, keyed events,
-   `NtWaitFor*Object(s)`, `NtSignalAndWaitForSingleObject`, APC delivery. Named objects
-   no longer need `/dev/shm`. Until then gbexec's named objects are `/dev/shm/gb_*` files
-   that outlive their last handle (until the Linux machine reboots): a named event stays
-   signaled into the next run, and a service that insists on creating a fresh named object
-   fails on a leftover one (rpcss refuses an existing ROT hint table, and RpcSs stops with
-   access denied). A new system start needs those files removed first.
+   `NtWaitFor*Object(s)`, `NtSignalAndWaitForSingleObject`, APC delivery.
 3. **K3: processes and threads.** `NtCreateUserProcess`, `NtCreateThreadEx`, terminate,
    query/set information, the existing `_EPROCESS`/`_ETHREAD` objects become the only ones.
-4. **K4: security.** Token objects (today `nt_syscalls/token.rs`), privileges, access checks,
+4. **K4: security.** Token objects, privileges, access checks,
    impersonation; `Se*` exports work on the same tokens.
 5. **K5: registry.** The configuration manager with the image's hives; `Zw*Key` from drivers
    and `Nt*Key` from programs reach the same keys.
@@ -67,25 +85,19 @@ groups running.
 The win32k milestones (`docs/WIN32K.md`) continue on top: the `Ob*`, `Ps*`, `Se*` and `Zw*`
 routines win32k imports are the kernel's own.
 
-### Order
-
-The namespace has content only the boot creates: smss.exe makes `\Sessions\<n>`,
-`\KnownDlls` and the session links, csrss.exe `\Sessions\<n>\BaseNamedObjects`. gbexec
-answered those names itself (name-only directories). Switching the namespace system calls
-to the kernel therefore waits for the real boot (smss, csrss, wininit), which needs win32k
-for csrss. The stages without that dependency go first:
-
-1. K1 core (done): objects, types, handle tables (every handle value comes from the kernel),
-   namespace services in the kernel (`GLASSBONE_IOC_SERVICE_*`, not forwarded yet).
-2. K5 registry (done), K2 waits and unnamed dispatcher objects (done), K4 security and tokens (done), K3 process & thread objects and core services (done; `NtCreateUserProcess` and the threads a program starts in itself stay in `gbexec` until PE mapping moves or delegates cleanly), K6 WNF, I/O completion, worker factories, and ALPC (done), K7 kernel Section and File objects, mapped views, and file I/O (done).
-3. Real boot through smss.exe; then the namespace switch and named objects.
-
 ### The end of a session
 
-When a whole session ends, all its programs are killed at once. The input thread of win32k belongs to `csrss.exe` and never leaves
-its loop, because on a PC it runs until Windows ends. It stays until the other programs of the session are cleaned up and is thrown
-away then, without waiting. The same happens to a call that was told that its thread is gone and asks for the next event a
-thousand times.
+When a whole session ends, all its programs are killed at once. win32k runs its input and its desktops on threads that `csrss.exe`
+has given it, and these never leave their loop, because on a PC they run until Windows ends. They stay until the other programs of
+the session are cleaned up and are thrown away then, without waiting. The same happens to a call that was told that its thread is
+gone and asks for the next event a thousand times.
+
+What win32k knows about these threads and about their csrss is not cleaned up. It still looks at an input thread when it cleans up
+csrss, there are two of them in session 0, and which one it takes is chance: with any order it sometimes read memory that was free
+already. Windows does not take a session apart like a program either, it throws the memory of the session away. Here this memory is
+free when the drivers are unloaded.
+
+The module leaves only when every ended program is cleaned up, because closing the handles of a program calls the drivers.
 
 ### The end of a program with windows
 
@@ -368,11 +380,11 @@ others. `gbexec` gets a descriptor and maps it, also for `NtGetNlsSectionPtr` an
 - The kernel boots on the installation the module parameter `system_root` names (the
   boot loader's NtSystemRoot), at load or, when its filesystem is not mounted yet, at the
   next open of `/dev/glassbone`; the installer sets it for a Windows directory with hives.
-- State: the configuration manager runs on the booted installation; a gbexec process
-  running from the same installation sends the system calls for machine and user keys to the
-  kernel (`nt_syscalls/kernel_registry.rs`, by path and by the kernel's handle table). lsass,
-  services.exe and the svchost groups run on it. gbexec still serves the keys of the users that
-  programs without a Windows session run as.
+- The registry is that of the booted installation; a program from another one is refused. A program
+  without a Windows session has no hive of its user, and gets `\REGISTRY\USER\.DEFAULT` from
+  `ntdll.dll`, as on Windows.
+- `NtSetInformationKey` keeps the marks that `kernelbase.dll` puts on its handles. The time and the
+  flags of a key cannot be changed yet.
 - Renaming a key (`NtRenameKey`) copies everything below it to the new name and deletes the old one, because the hives
   are never written to. The log has both as one record. Open handles follow (`gb_cm_move_objects`), and so does who waits
   for changes. The setup program of Office gives its registry the final name this way. Not done: in a transaction.
@@ -449,11 +461,10 @@ on it. The rules are measured on Windows 11, and `samples/transactions` checks t
   `NtSet/Reset/Clear/PulseEvent`, `NtReleaseMutant`, `NtReleaseSemaphore`, `NtSet/CancelTimer`,
   `NtWaitForSingleObject`, `NtWaitForMultipleObjects`, `NtSignalAndWaitForSingleObject`,
   `NtDelayExecution`), alongside `NtQueryObject` (`Basic`, `Name`, `Type`) in `nt_ob.c`.
-- `gbexec` routes unnamed dispatcher objects, operations on `GB_HANDLE_KIND_KERNEL` handles,
-  and `NtDelayExecution` to `glassbone.ko` (`nt_syscalls/kernel_sync.rs`), restarting on
-  `STATUS_KERNEL_APC`. Named dispatcher objects under
-  gbexec's temporary namespace follow when the namespace directories switch to the kernel.
-  `lsass.exe`, `services.exe`, and the `svchost` groups run on it.
+- Keyed events and debug objects are in `nt_small_svc.c`, with the services that have little behind them: the resolution of timers,
+  `NtSetThreadExecutionState`, debug filters, locked memory, audits. `samples/small_services` has the answers of Windows 11. Not
+  done: debugging a program (a debug object never gets an event), and the piece with all languages of the registry that
+  `NtGetMUIRegistryInfo` gives; `ntdll.dll` reads the registry itself then.
 - User APCs: `nt_ke.c` owns each thread's queue (`NtQueueApcThread[Ex[2]]`, `NtTestAlert`, timer
   APCs, file completion routines), for threads of any process. A queued APC ends alertable waits,
   delays, completion port waits and win32k message waits with `STATUS_USER_APC`, before a ready
@@ -488,12 +499,6 @@ on it. The rules are measured on Windows 11, and `samples/transactions` checks t
   `ImpersonationToken`, `Win32StartAddress`, `IdealProcessor`, `HideFromDebugger`,
   `ThreadNameInformation`), `NtGetNextProcess`, `NtGetNextThread`, `NtReadVirtualMemory`, and
   `NtWriteVirtualMemory` (backed by `access_process_vm` with handle access-mask enforcement).
-- `gbexec` routes Stage K3 process/thread syscalls to `glassbone.ko`
-  (`nt_syscalls/kernel_ps.rs`), registers canonical `\Device\HarddiskVolume1\...` image paths
-  via `GLASSBONE_IOC_REGISTER_PROCESS`, and resolves `GB_HANDLE_KIND_KERNEL` Process/Thread
-  handles uniformly in `process_handle_pid`, `resolve_thread_handle_tid`, and
-  `NtDuplicateObject`. `lsass.exe`, `services.exe`, and all 7 running Windows 11 services run
-  on it.
 
 #### Kinds of information about processes and threads
 
@@ -638,10 +643,6 @@ apps from a package get a `CoreWindow` in the window bands of the shell.
   `NtPrivilegedServiceAuditAlarm`, `NtQuerySecurityAttributesToken`,
   `NtSetInformationThread(ThreadImpersonationToken)`, and
   `NtSetInformationProcess(ProcessAccessToken)`.
-- `gbexec` routes all token, impersonation, privilege, and access-check syscalls to
-  `glassbone.ko` (`nt_syscalls/kernel_security.rs`), including real client-token impersonation
-  in `NtAlpcImpersonateClientOfPort` and cross-process token open/set via `GB_HANDLE_OP_*`.
-  `lsass.exe`, `services.exe`, and the 7 running Windows 11 services run on kernel tokens.
 - Tokens keep security attributes (`nt_se_attr.c`): named numbers, strings, SIDs or bytes. The
   service manager marks the tokens of per-user services with one, packages put their identity
   there. Changing them needs `SeTcbPrivilege`; a change happens completely or not at all. Copies of
@@ -680,18 +681,14 @@ WRITE_OWNER to change, ACCESS_SYSTEM_SECURITY for the audit list.
   (`NtSetWnfProcessNotificationEvent` accepting K2 kernel `Event` handles), and
   `NtGetCompleteWnfStateSubscription` writing the exact 48-byte Windows 11 26100
   `_WNF_DELIVERY_DESCRIPTOR` with inline payload at `StateDataOffset = 0x30` and the fired
-  event mask (`WNF_STATE_DATA_CHANGED`). `gbexec` routes all `Nt*Wnf*` syscalls to
-  `glassbone.ko` (`nt_syscalls/kernel_wnf.rs`), carrying live cross-process `WNF_SCM_*`
-  notifications from `services.exe` to `RpcEpMap.dll`.
+  event mask (`WNF_STATE_DATA_CHANGED`).
 - **K6b — I/O completion, wait completion packets, and worker factories (`nt_iocp.c`):**
   Registers real Object Manager types `IoCompletion`, `WaitCompletionPacket`, and
   `TpWorkerFactory`. `WaitCompletionPacket` embeds an IRQ-safe inline wait block directly in
   `nt_ke.c` (`gb_iocp_on_object_signaled` + `gb_ke_try_consume`) so any kernel Event, Timer,
   Process, Thread, Mutant, or Semaphore signal posts directly to the target `IoCompletion`
   port. `TpWorkerFactory` coordinates thread-pool queues, `MinThreads` / `MaxThreads`, and
-  `NtWaitForWorkViaWorkerFactory` (including deferred ALPC sends). `gbexec` routes all
-  `Nt*IoCompletion*`, `Nt*WaitCompletionPacket`, and `Nt*WorkerFactory*` syscalls to
-  `glassbone.ko` (`nt_syscalls/kernel_iocp.rs`). A packet wakes one thread, the one that began to
+  `NtWaitForWorkViaWorkerFactory` (including deferred ALPC sends). A packet wakes one thread, the one that began to
   wait last, as in Windows. One that leaves without taking anything wakes the next if there is still
   a packet. When every packet woke all threads of a port, that was most of the time of a start.
 - **K6c — Advanced Local Procedure Call (`nt_alpc.c`):** Registers the real Object Manager
@@ -704,9 +701,7 @@ WRITE_OWNER to change, ACCESS_SYSTEM_SECURITY for the audit list.
   (`NtAlpcImpersonateClientOfPort`), `NtAlpcOpenSenderProcess`, `NtAlpcOpenSenderThread`,
   `NtAlpcQueryInformationMessage` (sender user SID), and the built-in kernel Security
   Reference Monitor (`\SeRmCommandPort` <-> `\SeLsaCommandPort`) and Power Manager
-  (`\PowerPort`) ports. `gbexec` routes all `NtAlpc*` syscalls and deferred worker-factory
-  ALPC sends to `glassbone.ko` (`nt_syscalls/kernel_alpc.rs`). `lsass.exe`, `services.exe`,
-  `sc.exe`, and all 7 running Windows 11 services communicate purely over Ring-0 kernel ALPC.
+  (`\PowerPort`) ports.
   Every message a port gets has a number and one completion packet, and `AlpcBasicInformation`
   tells the port's last number. `rpcrt4` frees a port's memory after that many completions, so
   the two must never differ: not for disconnects, closes, refused connections or canceled
@@ -981,11 +976,6 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
 - `NtCreateThreadEx` with another process (`nt_thread.c`): only a task of a process can give it another Linux
   thread. The one that starts the threads of worker factories does it, and the new thread waits in the kernel
   until its creator has a handle to it. csrss needs this for Ctrl+C, debuggers to break in.
-- `gbexec` routes regular filesystem file/directory syscalls (`nt_syscalls/kernel_file.rs`)
-  and pagefile/file-backed section syscalls (`nt_syscalls/kernel_section.rs`) to
-  `glassbone.ko`, keeping a few virtual devices and pre-csrss sections (`SharedSection`) on their
-  specialized handlers. `lsass.exe`, `services.exe`, `sc.exe`, and
-  all 7 running Windows 11 services run on it.
 
 - `\Device\DeviceApi\Dev\Query` (`nt_cmnotify.c`) answers `DevGetObjects`, `DevGetObjectProperties`
   and `DevCreateObjectQuery*` of `cfgmgr32.dll`. A request is about all objects of a type, one object
@@ -1093,7 +1083,8 @@ links the buffers it holds inside of their headers, so a page in use must never 
   answers from kernel providers (expiration date and similar) are not cached values and are
   not found here. The second route, `SystemPolicyInformation`, is an opaque message to the
   policy store of `clipsp.sys`; that driver does not run here, so nothing is found there
-  either and callers use their defaults.
+  either and callers use their defaults. Explorer has a thread that ends then and is started again
+  at once, 1500 times a second. Such a thread, and no other one, waits a second for the answer.
 - `NtSerializeBoot` (`driver_host.c`) returns at once: ntoskrnl waits until Plug and Play has
   enumerated the system devices, and the driver host has no enumeration in flight once user
   mode runs. Its SeTcbPrivilege check waits for K4.

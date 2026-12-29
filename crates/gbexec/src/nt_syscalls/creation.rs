@@ -14,12 +14,6 @@ use std::time::{Duration, Instant};
 unsafe extern "C" {
     fn memfd_create(name: *const core::ffi::c_char, flags: u32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-    fn getxattr(
-        path: *const core::ffi::c_char,
-        name: *const core::ffi::c_char,
-        value: *mut core::ffi::c_void,
-        size: usize,
-    ) -> isize;
 }
 
 const F_SETFD: i32 = 2;
@@ -71,7 +65,7 @@ fn sealed_file(data: &[u8]) -> Result<File, i32> {
     // of the filesystem and the launcher command line.
     let mut file = owned_file(unsafe { memfd_create(c"gb-parameters".as_ptr(), 3) })?;
     file.write_all(data)
-        .and_then(|_| file.rewind())
+        .and_then(|()| std::io::Seek::rewind(&mut file))
         .map_err(|_| STATUS_UNSUCCESSFUL)?;
     if unsafe { fcntl(file.as_raw_fd(), F_ADD_SEALS, ALL_SEALS) } != 0 {
         return Err(STATUS_UNSUCCESSFUL);
@@ -147,71 +141,32 @@ pub(crate) fn environment() -> Result<Option<Vec<u8>>, String> {
     Ok(Some(data))
 }
 
-pub(crate) fn init_inherited_handles() -> Result<(), i32> {
-    let Some(spec) = std::env::var_os("GLASSBONE_INHERIT_HANDLES") else {
+/// A program that is to run as the system itself, not as the child of another Windows program. The kernel decides whether
+/// it may.
+pub(super) fn become_system() -> Result<(), i32> {
+    if crate::is_created_child() {
         return Ok(());
-    };
-    if !crate::is_created_child() {
-        return Err(STATUS_INVALID_HANDLE);
     }
-    let mut fds = HashSet::new();
-    for entry in spec.to_str().ok_or(STATUS_INVALID_PARAMETER)?.split(',') {
-        let parts: Vec<_> = entry.split(':').collect();
-        let [handle, kind, raw, tail @ ..] = parts.as_slice() else {
-            return Err(STATUS_INVALID_PARAMETER);
-        };
-        let h = u64::from_str_radix(handle, 16).map_err(|_| STATUS_INVALID_HANDLE)?;
-        let fd = inherited_fd(raw)?;
-        if h & 3 != 0
-            || h > u32::MAX as u64
-            || !fds.insert(fd)
-            || crate::runtime::kernel_reserve_handle(h, true) != Some(h)
-        {
-            return Err(STATUS_INVALID_HANDLE);
-        }
-        let obj = match (*kind, tail) {
-            ("file", []) => {
-                let file = unsafe { File::from_raw_fd(fd) };
-                let path = std::fs::read_link(format!("/proc/thread-self/fd/{fd}"))
-                    .map_err(|_| STATUS_INVALID_HANDLE)?;
-                let is_dir = file.metadata().map_err(|_| STATUS_INVALID_HANDLE)?.is_dir();
-                NtObject::File {
-                    file: Some(file),
-                    path,
-                    is_dir,
-                    dir_entries: Vec::new(),
-                    dir_cursor: 0,
-                    dir_scanned: false,
-                }
-            }
-            ("sec", [size, ro @ ("0" | "1")]) => NtObject::Section {
-                fd: Some(fd),
-                size: usize::from_str_radix(size, 16).map_err(|_| STATUS_INVALID_PARAMETER)?,
-                readonly: *ro == "1",
-                fixed_base: 0,
-            },
-            _ => return Err(STATUS_INVALID_PARAMETER),
-        };
-        with_nt(|st| {
-            st.handles.insert(h, obj);
-            st.handle_flags.insert(h, HANDLE_FLAG_INHERIT);
-        });
-        NEXT_NT_HANDLE.fetch_max(h + 4, Ordering::AcqRel);
+    if std::env::var_os("GLASSBONE_TOKEN_SPEC").is_some() {
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    Ok(())
-}
-
-fn is_console_pseudo(h: u64) -> bool {
-    [
-        NT_STDIN_HANDLE,
-        NT_STDOUT_HANDLE,
-        NT_STDERR_HANDLE,
-        glassbone_uapi::GB_STD_INPUT_HANDLE,
-        glassbone_uapi::GB_STD_OUTPUT_HANDLE,
-        glassbone_uapi::GB_STD_ERROR_HANDLE,
-    ]
-    .into_iter()
-    .any(|s| matches_std_handle(h, s))
+    let initial = std::env::var("GLASSBONE_BOOT_PROCESS").as_deref() == Ok("1");
+    if std::env::var("GLASSBONE_TOKEN").is_ok_and(|v| v.eq_ignore_ascii_case("system")) {
+        let mut op = GbHandleOp {
+            op: glassbone_uapi::GB_HANDLE_OP_SYSTEM_PROCESS,
+            kind: crate::process_session_id(),
+            options: u32::from(initial),
+            ..Default::default()
+        };
+        handle_op(&mut op)?;
+        set_own_protection(&op);
+        return Ok(());
+    }
+    if initial {
+        Err(STATUS_INVALID_PARAMETER)
+    } else {
+        Ok(())
+    }
 }
 
 fn spawn(
@@ -224,33 +179,24 @@ fn spawn(
 ) -> Result<Child, i32> {
     let (token, parent, selected) = (attr.token, attr.parent, &attr.handles);
     let inherit = flags & 4 != 0 || !selected.is_empty();
-    // gbexec's console pseudo handles are not kernel-table entries. Every
-    // child resolves them itself, so they never enter the kernel's list. A
-    // list naming only those still inherits nothing else from the kernel.
-    let kernel_list: Vec<u64> = selected
-        .iter()
-        .copied()
-        .filter(|&h| !is_console_pseudo(h))
-        .collect();
-    let kernel_inherit = inherit && (selected.is_empty() || !kernel_list.is_empty());
     let prepare = || -> Result<File, i32> {
         let request = GbChildInheritance {
             token,
-            handles: if kernel_list.is_empty() {
+            handles: if selected.is_empty() {
                 0
             } else {
-                kernel_list.as_ptr() as u64
+                selected.as_ptr() as u64
             },
-            count: u32::try_from(kernel_list.len()).map_err(|_| STATUS_INVALID_PARAMETER)?,
+            count: u32::try_from(selected.len()).map_err(|_| STATUS_INVALID_PARAMETER)?,
             reserved: 0,
         };
         let mut op = GbHandleOp {
-            op: if kernel_inherit {
+            op: if inherit {
                 GB_HANDLE_OP_PREPARE_INHERIT
             } else {
                 GB_HANDLE_OP_PREPARE_CHILD
             },
-            handle: if kernel_inherit {
+            handle: if inherit {
                 &request as *const _ as u64
             } else {
                 token
@@ -275,7 +221,6 @@ fn spawn(
         .env_remove("GLASSBONE_TOKEN")
         .env_remove("GLASSBONE_BOOT_PROCESS")
         .env_remove("GLASSBONE_SESSION_ID")
-        .env_remove("GLASSBONE_INHERIT_HANDLES")
         .env_remove("GLASSBONE_PARAMETERS_FD")
         .env_remove("GLASSBONE_WIN_ENV_FD");
     let mut transfer = Vec::new();
@@ -289,66 +234,7 @@ fn spawn(
         cmd.env("GLASSBONE_WIN_ENV_FD", file.as_raw_fd().to_string());
         transfer.push(file);
     }
-    // The objects of this loader are not those of another parent.
-    let ticket = if inherit && parent == 0 {
-        let mut entries = Vec::new();
-        let allowed: HashSet<_> = selected.iter().map(|v| v & !3).collect();
-        let ticket = with_nt(|st| -> Result<File, i32> {
-            for &h in st.handles.keys() {
-                let obj = st.handles.get(&h).ok_or(STATUS_INVALID_HANDLE)?;
-                if !allowed.is_empty() && !allowed.contains(&h) {
-                    continue;
-                }
-                if st.handle_flags.get(&h).copied().unwrap_or(0) & HANDLE_FLAG_INHERIT == 0 {
-                    if !allowed.is_empty() && !kernel_sync::is_kernel_handle(h) {
-                        crate::runtime::log_process_event(&format!(
-                            "cannot pass on the {} {h:#x} ({})",
-                            obj.type_name(),
-                            obj.describe()
-                        ));
-                        return Err(STATUS_INVALID_HANDLE);
-                    }
-                    continue;
-                }
-                // Duplicate while the source still belongs to this slot.
-                let f = match obj {
-                    NtObject::File {
-                        file: Some(file), ..
-                    } => {
-                        let f = duplicate(file.as_raw_fd())?;
-                        entries.push(format!("{h:x}:file:{}", f.as_raw_fd()));
-                        f
-                    }
-                    NtObject::Section {
-                        fd: Some(fd),
-                        size,
-                        readonly,
-                        ..
-                    } => {
-                        let f = duplicate(*fd)?;
-                        entries.push(format!(
-                            "{h:x}:sec:{}:{size:x}:{}",
-                            f.as_raw_fd(),
-                            u8::from(*readonly)
-                        ));
-                        f
-                    }
-                    _ if kernel_sync::is_kernel_handle(h) => continue,
-                    _ => return Err(STATUS_NOT_IMPLEMENTED),
-                };
-                transfer.push(f);
-            }
-            // Snapshot the kernel objects while the local slots are locked.
-            // The child first acquires a process identity after exec.
-            prepare()
-        })?;
-        if !entries.is_empty() {
-            cmd.env("GLASSBONE_INHERIT_HANDLES", entries.join(","));
-        }
-        ticket
-    } else {
-        prepare()?
-    };
+    let ticket = prepare()?;
     cmd.env("GLASSBONE_CHILD_FD", ticket.as_raw_fd().to_string());
     transfer.push(ticket);
     // No allocation or locks after fork. Only this child may inherit our
@@ -492,7 +378,6 @@ const PS_CREATED_PROTECTED: u32 = 0x01;
 const PS_CREATED_MANIFEST: u32 = 0x08;
 const PS_CREATED_PROTECTED_LIGHT: u32 = 0x10;
 const STATUS_INVALID_IMAGE_HASH: i32 = 0xc000_0428u32 as i32;
-const STATUS_IO_REPARSE_TAG_NOT_HANDLED: i32 = 0xc000_0279u32 as i32;
 
 /// Programs in System32 that Windows always protects (ntoskrnl!SeMsMinTCBList).
 const PROTECTED_IMAGES: [(&str, u8); 12] = [
@@ -593,7 +478,7 @@ impl Attributes {
         if !(8..=4096).contains(&size) || !(size - 8).is_multiple_of(32) {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let mut seen = HashSet::new();
+        let mut seen = std::collections::HashSet::new();
         for offset in (8..size).step_by(32) {
             let slot = read::<32>(list.checked_add(offset).ok_or(ACCESS_VIOLATION)?)?;
             let id = word(&slot, 0) & 0xffff;
@@ -649,7 +534,7 @@ impl Attributes {
 
 fn call(name: &'static str, args: &[u64]) -> Result<(), i32> {
     let id = crate::runtime::kernel_service(name).ok_or(STATUS_NOT_IMPLEMENTED)?;
-    let status = crate::runtime::kernel_service_call_slice(id, args);
+    let status = crate::runtime::kernel_service_call(id, args);
     if status == STATUS_SUCCESS {
         return Ok(());
     }
@@ -744,16 +629,19 @@ impl Drop for PendingChild {
     }
 }
 
-/// The name of the file that is opened when a program asks for `path`
-fn file_name_behind_links(path: &str) -> Option<String> {
-    let file = open_image(path, 0x0012_0089).ok()?;
-    let name = super::kernel_file::name(file.0);
-    (!name.is_empty()).then_some(name)
+/// Where Linux has the file that is opened when a program wants to run `image`. All rules about names and links are the
+/// kernel's.
+fn linux_path(image: &str) -> Result<PathBuf, i32> {
+    let handle = open_image(image, SYNCHRONIZE_AND_EXECUTE)?;
+    let file = ImageLayout::file_of_handle(handle.0)?;
+    std::fs::read_link(format!("/proc/thread-self/fd/{}", file.as_raw_fd()))
+        .map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)
 }
+
+const SYNCHRONIZE_AND_EXECUTE: u32 = 0x0010_0020;
 
 /// The file has the rights to run it, and those that the creator asks for on top.
 fn image_handles(image: &str, more: u32) -> Result<(PendingHandle, PendingHandle), i32> {
-    const SYNCHRONIZE_AND_EXECUTE: u32 = 0x0010_0020;
     const READ: u32 = 0x0012_0089;
     let source = open_image(image, READ)?; // the kernel's own on Windows
     let section = PendingHandle::open(
@@ -761,6 +649,35 @@ fn image_handles(image: &str, more: u32) -> Result<(PendingHandle, PendingHandle
         &mut [0, 0x000f_001f, 0, 0, 2, 0x0100_0000, source.0],
     )?;
     Ok((open_image(image, SYNCHRONIZE_AND_EXECUTE | more)?, section))
+}
+
+fn parse_windows_cmdline(cmdline: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    for c in cmdline.chars() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            ' ' | '\t' if !in_quotes => {
+                if has_token {
+                    args.push(core::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            _ => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        args.push(cur);
+    }
+    args
 }
 
 fn open_image(image: &str, access: u32) -> Result<PendingHandle, i32> {
@@ -911,13 +828,7 @@ fn child_handles(
         .flatten()
         .unwrap_or(console);
     let [input, output, error] = match own {
-        Some(own) => own.map(|h| {
-            if is_console_pseudo(h) {
-                h
-            } else {
-                copy(h).unwrap_or(0)
-            }
-        }),
+        Some(own) => own.map(|h| copy(h).unwrap_or(0)),
         None => standard,
     };
     [console, input, output, error]
@@ -1019,19 +930,6 @@ fn output(attr: (u64, u64), data: &[u8]) -> Result<(), i32> {
     Ok(())
 }
 
-/// The kernel keeps reparse data in an extended attribute (`nt_file.c`).
-fn is_reparse_point(path: &std::path::Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| unsafe {
-        getxattr(
-            path.as_ptr(),
-            c"user.glassbone.reparse".as_ptr(),
-            std::ptr::null_mut(),
-            0,
-        ) > 0
-    })
-}
-
 /// Ends the making of the child: the kernel gives the creator the handles that it asked for, with the rights that the
 /// child's protection leaves it.
 fn finish(pid: u32, a: &[u64; 11]) -> Result<(PendingHandle, PendingHandle), i32> {
@@ -1062,7 +960,6 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     let flags = a[6] as u32;
     let mut attr = Attributes::capture(a[10])?;
     let mut cmdline = String::new();
-    let mut cwd = String::new();
     let mut captured = None;
     let mut env = None;
     if a[8] != 0 {
@@ -1070,7 +967,6 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
         if attr.image.is_empty() {
             attr.image = parameters_string(&params, 0x60)?;
         }
-        cwd = parameters_string(&params, 0x38)?;
         cmdline = parameters_string(&params, 0x70)?;
         // Rebase all strings in the child. Do not carry over any parent
         // addresses, including CurrentDirectory.Handle and environment data.
@@ -1107,13 +1003,7 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     if attr.image.is_empty() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let mut exe = nt_path_to_linux(0, &attr.image);
-    // Links are the kernel's: the file behind them has another name.
-    if (!exe.is_file() || is_reparse_point(&exe))
-        && let Some(name) = file_name_behind_links(&attr.image)
-    {
-        exe = nt_path_to_linux(0, &name);
-    }
+    let exe = linux_path(&attr.image)?;
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         eprintln!(
             "[gbexec-nt] NtCreateUserProcess('{}' -> '{}', flags={flags:#x}, selected={}, token={:#x})",
@@ -1122,13 +1012,6 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
             attr.handles.len(),
             attr.token
         );
-    }
-    if !exe.is_file() {
-        return Err(STATUS_OBJECT_NAME_NOT_FOUND);
-    }
-    // An app execution alias: CreateProcess looks up its target when it gets this answer.
-    if is_reparse_point(&exe) {
-        return Err(STATUS_IO_REPARSE_TAG_NOT_HANDLED);
     }
     let mut find_manifest = false;
     let handles = if a[9] != 0 {
@@ -1161,12 +1044,6 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
         .args(parse_windows_cmdline(&cmdline).into_iter().skip(1));
     cmd.env_remove("GLASSBONE_WIN_CMDLINE")
         .env_remove("GLASSBONE_WIN_DESKTOP");
-    if !cwd.is_empty() {
-        let path = nt_path_to_linux(0, &cwd);
-        if path.is_dir() {
-            cmd.current_dir(path);
-        }
-    }
     let level = protection(&exe, &root, flags, attr.protection)?;
     if level != 0 {
         eprintln!(

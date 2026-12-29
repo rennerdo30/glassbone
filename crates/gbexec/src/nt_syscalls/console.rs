@@ -6,9 +6,10 @@
 //! the same data: its own process parameters, the token it has, and a command
 //! line that names the handle of the server's file.
 
+use super::ask_kernel;
 use super::creation;
 use super::{STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
-use crate::runtime::{kernel_close_handle, kernel_service, kernel_service_call_slice};
+use crate::runtime::kernel_close_handle;
 use crate::startup;
 
 pub const LAUNCH_SERVER: u32 = 0x0050_0037;
@@ -37,9 +38,8 @@ impl Drop for Handle {
 /// A copy of the server's handle that the new program gets under the same number.
 fn inheritable(server: u64) -> Result<Handle, i32> {
     let mut copy = Handle(0);
-    let id = kernel_service("NtDuplicateObject").ok_or(super::STATUS_NOT_IMPLEMENTED)?;
-    let status = kernel_service_call_slice(
-        id,
+    let status = ask_kernel(
+        "NtDuplicateObject",
         &[
             CURRENT_PROCESS,
             server,

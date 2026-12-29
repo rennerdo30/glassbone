@@ -407,6 +407,7 @@ static int gb_wf_finish(u64 ticket, bool join)
 	struct gb_wf_obj *wf;
 	unsigned long flags;
 	s32 priority = 0;
+	u64 start = 0;
 	int rc = -ENOENT;
 
 	if (join) {
@@ -442,6 +443,7 @@ static int gb_wf_finish(u64 ticket, bool join)
 				wf->total_workers++;
 				atomic_inc(&gb_joined_workers);
 				priority = wf->priority;
+				start = wf->start_routine;
 			}
 		}
 		spin_unlock(&wf->lock);
@@ -449,6 +451,8 @@ static int gb_wf_finish(u64 ticket, bool join)
 	}
 	spin_unlock_irqrestore(&group->lock, flags);
 	kfree(worker);
+	if (start)
+		WRITE_ONCE(*(u64 *)gb_ps_field(gb_ps_current_thread(), gb_ps_layout.ethread_win32_start_address), start);
 	if (priority)
 		gb_ps_set_thread_priority_delta(gb_ps_current_thread(), priority, NULL);
 	if (!join || rc)
@@ -1227,6 +1231,7 @@ NTSTATUS gb_svc_NtRemoveIoCompletion(const u64 *a)
 	if (to_ptr) {
 		if (copy_from_user(&to_val, (const void __user *)(uintptr_t)to_ptr, sizeof(to_val)))
 			return STATUS_ACCESS_VIOLATION;
+		gb_service_time_left(&to_val);
 		timeout = &to_val;
 	}
 
@@ -1295,6 +1300,7 @@ NTSTATUS gb_svc_NtRemoveIoCompletionEx(const u64 *a)
 	if (to_ptr) {
 		if (copy_from_user(&to_val, (const void __user *)(uintptr_t)to_ptr, sizeof(to_val)))
 			return STATUS_ACCESS_VIOLATION;
+		gb_service_time_left(&to_val);
 		timeout = &to_val;
 	}
 
@@ -1937,9 +1943,10 @@ NTSTATUS gb_svc_NtWaitForWorkViaWorkerFactory(const u64 *a)
 		}
 	}
 
-	st = gb_wf_defer(a[4]);
+	st = gb_service_step_is_over() ? STATUS_SUCCESS : gb_wf_defer(a[4]);
 	if (st != STATUS_SUCCESS)
 		goto out;
+	gb_service_step_over();
 
 	spin_lock_irqsave(&wf->lock, flags);
 	wf->waiting_workers++;

@@ -1,12 +1,7 @@
-//! Native completion ports, wait packets and worker factories live in the
-//! Object Manager. The kernel sees every packet source, including deferred
-//! device completions. Its launch request is only a host-thread handoff.
-//! Windows itself supplies the thread entry point and processes the work.
+//! Threads that the kernel wants: worker factories need them, and other programs start threads here. A thread of the loader
+//! waits for that and starts them. Windows itself gives the entry point and does the work.
 
-use super::{
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_HANDLE, STATUS_NOT_IMPLEMENTED, kernel_sync,
-};
-use crate::runtime::{GB_FD, TRACE_SYSCALLS, ioctl, kernel_service, kernel_service_call};
+use crate::runtime::{GB_FD, TRACE_SYSCALLS, ioctl};
 use glassbone_uapi::{
     GB_WORKER_ARM, GB_WORKER_DROP, GB_WORKER_HELD, GB_WORKER_HOLD, GB_WORKER_JOIN, GB_WORKER_WAIT,
     GLASSBONE_IOC_WORKER_START, GbWorkerStart,
@@ -15,8 +10,6 @@ use std::io::{Error, ErrorKind, Write};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
-
-const STATUS_KERNEL_APC: i32 = 0x0000_0100;
 
 static STARTER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
@@ -109,60 +102,4 @@ pub(crate) fn ensure_starter() -> bool {
         .spawn(serve_starts)
         .ok();
     guard.is_some()
-}
-
-fn call_kernel(name: &str, args: &[u64; 11]) -> Option<i32> {
-    let id = kernel_service(name)?;
-    Some(kernel_service_call(id, args))
-}
-
-pub fn post_packet(iocp_h: u64, key_ctx: u64, apc_ctx: u64, status: i32, info: usize) -> i32 {
-    let mut args = [0u64; 11];
-    args[0] = iocp_h;
-    args[1] = key_ctx;
-    args[2] = apc_ctx;
-    args[3] = (status as u32) as u64;
-    args[4] = info as u64;
-    call_kernel("NtSetIoCompletion", &args).unwrap_or(STATUS_NOT_IMPLEMENTED)
-}
-
-/// Queue membership, grants and deferred sends belong to the kernel. A
-/// signal that interrupts a wait resumes the wait without replaying a send.
-pub fn try_dispatch(name: &str, args: &[u64; 11]) -> Option<i32> {
-    match name {
-        "NtCreateIoCompletion"
-        | "NtSetIoCompletion"
-        | "NtSetIoCompletionEx"
-        | "NtQueryIoCompletion"
-        | "NtCreateWaitCompletionPacket"
-        | "NtAssociateWaitCompletionPacket"
-        | "NtCancelWaitCompletionPacket"
-        | "NtReleaseWorkerFactoryWorker"
-        | "NtSetInformationWorkerFactory"
-        | "NtQueryInformationWorkerFactory"
-        | "NtWorkerFactoryWorkerReady"
-        | "NtShutdownWorkerFactory" => {}
-        "NtCreateWorkerFactory" => {
-            if !kernel_sync::is_kernel_handle(args[3]) {
-                return Some(STATUS_INVALID_HANDLE);
-            }
-            if !ensure_starter() {
-                return Some(STATUS_INSUFFICIENT_RESOURCES);
-            }
-        }
-        "NtRemoveIoCompletion" | "NtRemoveIoCompletionEx" | "NtWaitForWorkViaWorkerFactory" => {
-            let mut wait = *args;
-            loop {
-                let status = call_kernel(name, &wait).unwrap_or(STATUS_NOT_IMPLEMENTED);
-                if status != STATUS_KERNEL_APC {
-                    return Some(status);
-                }
-                if name == "NtWaitForWorkViaWorkerFactory" {
-                    wait[4] = 0;
-                }
-            }
-        }
-        _ => return None,
-    }
-    Some(call_kernel(name, args).unwrap_or(STATUS_NOT_IMPLEMENTED))
 }

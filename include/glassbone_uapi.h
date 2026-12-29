@@ -333,6 +333,8 @@ struct gb_load_image_set {
  * start. STATUS_THREAD_IS_TERMINATING if it ended before.
  */
 #define GB_HANDLE_OP_AWAIT_START 20
+/* In: options = a descriptor of the caller. Out: handle of a File object for what it has open there, which children inherit */
+#define GB_HANDLE_OP_HOST_FILE 21
 struct gb_child_handles {
 	__u32 process_access;
 	__u32 thread_access;
@@ -403,7 +405,7 @@ struct gb_service_call {
 	__s32 nt_status; /* out */
 	__u64 args[GB_SERVICE_MAX_ARGS];
 	__u32 user_apc;  /* out: a user APC is due before the thread returns to its program */
-	__u32 reserved;
+	__u32 again;     /* 0. The kernel sets it when Linux makes the call again after a signal. */
 };
 
 /*

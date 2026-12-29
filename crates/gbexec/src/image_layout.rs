@@ -25,19 +25,9 @@ pub struct ImageLayout {
     fd: OwnedFd,
     base: usize,
     size: usize,
-    pub file_size: u32,
 }
 
 impl ImageLayout {
-    /// The layout of a file that a program has open, at the address all programs use.
-    pub fn of_handle(file: u64) -> Option<Self> {
-        Self::request(glassbone_uapi::GbImageLayout {
-            file_handle: file,
-            ..Default::default()
-        })
-        .ok()
-    }
-
     /// The image file itself, to read. A program that starts another one may only have the right to execute it.
     pub fn file_of_handle(file: u64) -> Result<File, i32> {
         Self::request(glassbone_uapi::GbImageLayout {
@@ -102,7 +92,6 @@ impl ImageLayout {
             fd: unsafe { OwnedFd::from_raw_fd(layout.fd) },
             base: layout.base as usize,
             size: (layout.size as usize).next_multiple_of(PAGE),
-            file_size: layout.file_size,
         })
     }
 

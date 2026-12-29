@@ -321,9 +321,11 @@ static void test_alerts(void)
 
 	sigaction(SIGUSR1, &act, NULL);
 	pthread_create(&th, NULL, interrupt, &self);
-	st = wait_alert(-50000000LL, 0);
+	t0 = now_ms();
+	st = wait_alert(-5000000LL, 0);
 	pthread_join(th, NULL);
-	check(st == STATUS_KERNEL_APC, "a Linux signal interrupts the wait");
+	check(st == STATUS_TIMEOUT && now_ms() - t0 >= 499 && now_ms() - t0 < 1500,
+	      "a signal of Linux neither ends the wait nor makes it longer");
 
 	ids[1] = 0x7ffffff0;
 	check(svc("NtAlertMultipleThreadByThreadId", (uint64_t)(uintptr_t)ids, 2, 0, 0, 0, 0, 0) == STATUS_INVALID_CID &&
@@ -621,7 +623,7 @@ int main(void)
 
 			st = svc("NtWaitForMultipleObjects", 2, (uint64_t)(uintptr_t)dup, WaitAll, 0,
 				 (uint64_t)(uintptr_t)&zero_to, 0, 0);
-			check(st == STATUS_INVALID_PARAMETER, "WaitAll rejects duplicate objects");
+			check(st == (int32_t)0xC0000030, "WaitAll rejects duplicate objects"); /* STATUS_INVALID_PARAMETER_MIX */
 		}
 
 		/* WaitAll waits for BOTH e0 and e1 without prematurely consuming e0 */
