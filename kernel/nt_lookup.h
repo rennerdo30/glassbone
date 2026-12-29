@@ -13,6 +13,7 @@
 #include "nt_abi.h"
 #include "nt_volume.h"
 
+struct cred;
 struct file;
 
 /* What the last name has to be. A link there is followed, and then what it leads to has to be of the same kind as the link. */
@@ -43,6 +44,21 @@ struct gb_place_start {
 /* At boot: @windows is the Linux path of the Windows folder. */
 int gb_drives_open(const char *windows);
 void gb_drives_close(void);
+/*
+ * Drive C: belongs to Windows. Linux sees one user there, the one who started the kernel, and what a program may do is for the rules
+ * of Windows. On Z: a program is the user of Linux that started it. Whatever changes files is in a block of
+ *
+ *	gb_on_drive_of(&path)
+ *		err = vfs_truncate(&path, size);
+ *
+ * without return, break or goto out of it.
+ */
+const struct cred *gb_drive_enter(const struct path *file);
+void gb_drive_leave(const struct cred *before);
+#define gb_on_drive_of(file) \
+	for (struct { const struct cred *before; bool is_done; } _who = { gb_drive_enter(file), false }; !_who.is_done; \
+	     gb_drive_leave(_who.before), _who.is_done = true)
+
 /* Whether a file belongs to Windows, by where it is */
 bool gb_path_is_in_windows(const struct path *file);
 

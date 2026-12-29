@@ -11,6 +11,7 @@
  */
 #include <linux/hashtable.h>
 #include <linux/kernel.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
 #include <linux/mutex.h>
@@ -316,6 +317,18 @@ struct gb_file {
 
 static DEFINE_SPINLOCK(gb_file_port_lock); /* a file's completion port and its key */
 
+/* A thread that reads from or writes to a file of Linux which can make it wait, like a terminal */
+struct gb_host_wait {
+	struct hlist_node of_thread; /* gb_host_waits */
+	PETHREAD thread;
+	struct task_struct *task;
+	u64 iosb;
+	bool cancelled;
+};
+
+static DEFINE_HASHTABLE(gb_host_waits, 5);
+static DEFINE_SPINLOCK(gb_host_waits_lock);
+
 struct gb_file_network_open_info_u {
 	s64 creation_time;
 	s64 last_access_time;
@@ -343,7 +356,7 @@ static u32 gb_inode_links(const struct inode *inode)
 }
 
 /* Remove a name from its folder. It may have been renamed or removed since @p was looked up. */
-static int gb_vfs_remove(const struct path *p)
+static int gb_vfs_remove_now(const struct path *p)
 {
 	struct inode *inode = d_inode(p->dentry); /* only compared after the removal */
 	const bool is_dir = d_is_dir(p->dentry);
@@ -374,6 +387,24 @@ static int gb_vfs_remove(const struct path *p)
 	mnt_drop_write(p->mnt);
 	if (!err && is_dir)
 		gb_folder_removed(inode);
+	return err;
+}
+
+int gb_vfs_truncate(const struct path *file, loff_t size)
+{
+	int err = 0;
+
+	gb_on_drive_of(file)
+		err = vfs_truncate(file, size);
+	return err;
+}
+
+static int gb_vfs_remove(const struct path *p)
+{
+	int err = 0;
+
+	gb_on_drive_of(p)
+		err = gb_vfs_remove_now(p);
 	return err;
 }
 
@@ -1351,8 +1382,8 @@ NTSTATUS gb_file_store_security(PVOID object, const u8 *sd, u32 len)
 	err = mnt_want_write_file(filp);
 	if (!err) {
 		gb_folder_meaning_begin(&security, GB_CHANGE_SECURITY);
-		err = vfs_setxattr(mnt_idmap(filp->f_path.mnt), file_dentry(filp),
-				   GB_FILE_SD_XATTR, sd, len, 0);
+		gb_on_drive_of(&filp->f_path)
+			err = vfs_setxattr(mnt_idmap(filp->f_path.mnt), file_dentry(filp), GB_FILE_SD_XATTR, sd, len, 0);
 		gb_folder_meaning_end(&security);
 		mnt_drop_write_file(filp);
 	}
@@ -1590,9 +1621,11 @@ static int gb_file_set_times(struct gb_file *f, struct iattr *times)
 
 	if (err)
 		return err;
-	inode_lock(file_inode(f->filp));
-	err = notify_change(mnt_idmap(f->filp->f_path.mnt), file_dentry(f->filp), times, NULL);
-	inode_unlock(file_inode(f->filp));
+	gb_on_drive_of(&f->filp->f_path) {
+		inode_lock(file_inode(f->filp));
+		err = notify_change(mnt_idmap(f->filp->f_path.mnt), file_dentry(f->filp), times, NULL);
+		inode_unlock(file_inode(f->filp));
+	}
 	mnt_drop_write(f->filp->f_path.mnt);
 	return err;
 }
@@ -2240,7 +2273,7 @@ static NTSTATUS gb_open_finish(struct gb_file *f, const struct gb_open *o, bool 
 	if (!NT_SUCCESS(st))
 		return st; /* somebody else was faster: it is theirs */
 	if (replace) /* not before it is clear that this program may do it */
-		st = gb_file_errno(vfs_truncate(&f->filp->f_path, 0));
+		st = gb_file_errno(gb_vfs_truncate(&f->filp->f_path, 0));
 	if (!NT_SUCCESS(st))
 		return st;
 	if (!existed || replace)
@@ -3277,7 +3310,7 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, ACCESS_MASK granted, u32
 			return GB_STATUS_INVALID_DEV_REQ;
 		cur_sz = i_size_read(file_inode(f->filp));
 		if (alloc_sz < cur_sz) {
-			rc = vfs_truncate(&f->filp->f_path, alloc_sz);
+			rc = gb_vfs_truncate(&f->filp->f_path, alloc_sz);
 		} else if (alloc_sz > cur_sz && (f->filp->f_mode & FMODE_WRITE)) {
 			rc = vfs_fallocate(f->filp, FALLOC_FL_KEEP_SIZE, cur_sz, alloc_sz - cur_sz);
 			if (rc == -EOPNOTSUPP) /* then nobody can know before */
@@ -3298,7 +3331,7 @@ static NTSTATUS gb_file_set_info_buf(struct gb_file *f, ACCESS_MASK granted, u32
 			return STATUS_INVALID_PARAMETER;
 		if (!f->filp)
 			return GB_STATUS_INVALID_DEV_REQ;
-		rc = vfs_truncate(&f->filp->f_path, (loff_t)eof);
+		rc = gb_vfs_truncate(&f->filp->f_path, (loff_t)eof);
 		return gb_file_errno(rc);
 	}
 	case 30:   /* FileCompletionInformation */
@@ -4172,6 +4205,43 @@ static NTSTATUS gb_null_move(struct gb_file *f, ACCESS_MASK granted, const u64 *
 	return st;
 }
 
+/* What Linux gave the program. Only this can make it wait, and then another thread can end the wait. */
+static ssize_t gb_file_move_host(struct file *filp, u64 user, u32 len, loff_t *pos, bool write, u64 iosb, bool *cancelled)
+{
+	struct gb_host_wait wait = { .thread = gb_ps_current_thread(), .task = current, .iosb = iosb };
+	ssize_t moved;
+
+	spin_lock(&gb_host_waits_lock);
+	hash_add(gb_host_waits, &wait.of_thread, (unsigned long)wait.thread);
+	spin_unlock(&gb_host_waits_lock);
+	moved = gb_file_move_bytes(filp, user, len, pos, write, 0);
+	spin_lock(&gb_host_waits_lock);
+	hash_del(&wait.of_thread);
+	spin_unlock(&gb_host_waits_lock);
+	*cancelled = wait.cancelled && (moved == -ERESTARTSYS || moved == -EINTR);
+	return moved;
+}
+
+/* Nothing is delivered to the thread, it only looks up. */
+static bool gb_host_wait_cancel(PETHREAD thread, u64 iosb)
+{
+	struct gb_host_wait *w;
+	bool found = false;
+
+	spin_lock(&gb_host_waits_lock);
+	hash_for_each_possible(gb_host_waits, w, of_thread, (unsigned long)thread) {
+		if (w->thread != thread || (iosb && gb_iosb_address(w->iosb) != iosb))
+			continue;
+		w->cancelled = true;
+		/* set_notify_signal() of Linux, which modules cannot use */
+		if (!test_and_set_tsk_thread_flag(w->task, TIF_NOTIFY_SIGNAL) && (READ_ONCE(w->task->__state) & TASK_INTERRUPTIBLE))
+			wake_up_process(w->task);
+		found = true;
+	}
+	spin_unlock(&gb_host_waits_lock);
+	return found;
+}
+
 /* NtReadFile, NtWriteFile(File, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ByteOffset, Key) */
 static NTSTATUS gb_file_transfer(const u64 *a, bool write)
 {
@@ -4180,7 +4250,7 @@ static NTSTATUS gb_file_transfer(const u64 *a, bool write)
 	const u32 len = (u32)a[6];
 	struct gb_io_request *parked = gb_io_request_resumed(a);
 	s64 offset = GB_AT_THE_POSITION;
-	bool at_the_end, locked;
+	bool at_the_end, locked, cancelled = false;
 	ACCESS_MASK granted = 0;
 	ssize_t moved = 0;
 	struct gb_file *f;
@@ -4228,7 +4298,9 @@ static NTSTATUS gb_file_transfer(const u64 *a, bool write)
 	at_the_end = write && (gb_file_only_appends(granted) || offset == GB_AT_THE_END);
 	pos = gb_file_transfer_begins(f, offset, at_the_end);
 	locked = gb_file_io_is_locked(f, a[8], pos, len, write);
-	if (len && !locked)
+	if (len && !locked && f->dev_kind == GB_FILE_DEV_HOST)
+		moved = gb_file_move_host(f->filp, buffer, len, &pos, write, iosb, &cancelled);
+	else if (len && !locked)
 		moved = gb_file_move_user(f->filp, buffer, len, &pos, write, at_the_end);
 	if (write && moved > 0)
 		gb_file_was_written(f);
@@ -4238,12 +4310,14 @@ static NTSTATUS gb_file_transfer(const u64 *a, bool write)
 		st = STATUS_ACCESS_VIOLATION;
 		goto out;
 	}
-	if (moved == -ERESTARTSYS || moved == -EINTR) {
+	if (!cancelled && (moved == -ERESTARTSYS || moved == -EINTR)) {
 		st = STATUS_KERNEL_APC; /* once more, after what interrupted it */
 		goto out;
 	}
 	if (locked)
 		st = GB_STATUS_FILE_LOCK_CONFLICT;
+	else if (cancelled)
+		st = GB_STATUS_CANCELLED;
 	else if (moved < 0)
 		st = gb_file_errno((int)moved);
 	else if (!write && !moved && len)
@@ -6899,7 +6973,7 @@ struct gb_io_request {
 	u64 info;
 	u64 handle;
 	struct list_head parked; /* gb_parked_requests */
-	struct hlist_node of_thread; /* gb_thread_requests */
+	struct hlist_node of_thread; /* gb_thread_requests or gb_thread_waits */
 	bool thread_gone;
 	unsigned int (*cancel)(PVOID file, gb_lock_match_fn match, void *arg);
 	/* What the end of the wait has to tell, and to whom */
@@ -6924,8 +6998,9 @@ struct gb_io_request {
 static LIST_HEAD(gb_parked_requests);
 static DEFINE_SPINLOCK(gb_parked_lock);
 
-/* The requests that end with their thread, by its object */
+/* The requests that end with their thread, by its object, and those that the thread waits for */
 static DEFINE_HASHTABLE(gb_thread_requests, 8);
+static DEFINE_HASHTABLE(gb_thread_waits, 8);
 static DEFINE_SPINLOCK(gb_thread_requests_lock);
 
 static void gb_io_request_free(struct gb_io_request *r)
@@ -7092,6 +7167,52 @@ void gb_file_thread_ends(PETHREAD thread)
 	} while (file);
 }
 
+/*
+ * NtCancelSynchronousIoFile(Thread, IoStatusBlock of the request or 0, IoStatusBlock): ends the request that another thread waits
+ * for in its call. As measured on Windows 11, a wait for an object is no request.
+ */
+NTSTATUS gb_svc_NtCancelSynchronousIoFile(const u64 *a)
+{
+	const ACCESS_MASK terminate = 1U; /* THREAD_TERMINATE */
+	unsigned int (*cancel)(PVOID file, gb_lock_match_fn match, void *arg) = NULL;
+	struct gb_io_cancel_arg arg = { .iosb = a[1] };
+	struct gb_io_request *r;
+	bool need_deref = false, ended;
+	PVOID file = NULL;
+	ACCESS_MASK granted;
+	PETHREAD thread;
+	NTSTATUS st;
+
+	st = gb_ps_resolve_thread_handle((HANDLE)(uintptr_t)a[0], &thread, &granted, &need_deref);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (!(granted & terminate)) {
+		st = STATUS_ACCESS_DENIED;
+		goto out;
+	}
+	arg.thread = thread;
+	spin_lock(&gb_thread_requests_lock);
+	hash_for_each_possible(gb_thread_waits, r, of_thread, (unsigned long)thread) {
+		if (gb_io_request_matches(r, &arg)) {
+			cancel = r->cancel;
+			file = r->file;
+			gb_ob_reference(file);
+			break;
+		}
+	}
+	spin_unlock(&gb_thread_requests_lock);
+	ended = file ? cancel(file, gb_io_request_matches, &arg) : gb_host_wait_cancel(thread, a[1]);
+	if (file)
+		gb_ob_dereference(file);
+	st = ended ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+	if (!gb_file_write_iosb_user(a[2], st, 0))
+		st = STATUS_ACCESS_VIOLATION;
+out:
+	if (need_deref)
+		gb_ps_dereference(thread);
+	return st;
+}
+
 /* A thread that ended does not come back for its request. */
 static void gb_parked_requests_sweep(void)
 {
@@ -7209,9 +7330,12 @@ static NTSTATUS gb_waiting_request(struct gb_file *f, const u64 *a,
 	}
 	gb_ke_reset_event(&f->fo.event);
 	r->to_port = !r->synchronous && a[3] && !(a[1] & 1ULL);
-	if (r->thread && !r->synchronous && !(r->to_port && READ_ONCE(f->iocp_obj) && !r->event)) {
+	if (r->thread && (r->synchronous || !(r->to_port && READ_ONCE(f->iocp_obj) && !r->event))) {
 		spin_lock(&gb_thread_requests_lock);
-		hash_add(gb_thread_requests, &r->of_thread, (unsigned long)r->thread);
+		if (r->synchronous)
+			hash_add(gb_thread_waits, &r->of_thread, (unsigned long)r->thread);
+		else
+			hash_add(gb_thread_requests, &r->of_thread, (unsigned long)r->thread);
 		spin_unlock(&gb_thread_requests_lock);
 	}
 	*out = r;
@@ -8334,6 +8458,7 @@ static NTSTATUS gb_pipe_file_set(struct gb_file *f, ACCESS_MASK granted, u32 inf
 #define GB_PIPE_FS_FLAGS       2U       /* names keep upper and lower case */
 #define GB_NULL_DEVICE_TYPE    0x15U    /* FILE_DEVICE_NULL */
 #define GB_NULL_DEVICE_FLAGS   0x100U   /* FILE_DEVICE_SECURE_OPEN */
+#define GB_SERIAL_DEVICE_TYPE  0x1bU    /* FILE_DEVICE_SERIAL_PORT */
 
 /* The kind of device behind a descriptor that Linux gave the program */
 static u32 gb_file_host_device(const struct gb_file *f)
@@ -8344,7 +8469,8 @@ static u32 gb_file_host_device(const struct gb_file *f)
 		return GB_PIPE_DEVICE_TYPE;
 	if (!S_ISCHR(mode))
 		return 7; /* FILE_DEVICE_DISK */
-	return imajor(file_inode(f->filp)) == MEM_MAJOR ? GB_NULL_DEVICE_TYPE : GB_CONDRV_DEVICE_TYPE;
+	/* A terminal is a line to somewhere. It is no console: a program closes the handle of one that it is not connected to. */
+	return imajor(file_inode(f->filp)) == MEM_MAJOR ? GB_NULL_DEVICE_TYPE : GB_SERIAL_DEVICE_TYPE;
 }
 
 /* About the devices that the kernel serves itself and those of drivers */

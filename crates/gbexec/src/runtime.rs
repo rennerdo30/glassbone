@@ -753,6 +753,9 @@ pub fn program_name(pid: u32) -> String {
 
 /// Logs a rare event of this process: failed starts, error exits, ending another process.
 pub fn log_process_event(event: &str) {
+    if crate::terminal::is_quiet() {
+        return;
+    }
     let pid = std::process::id();
     let uptime = std::fs::read_to_string("/proc/uptime").unwrap_or_default();
     let seconds = uptime.split('.').next().unwrap_or("?");

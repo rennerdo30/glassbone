@@ -992,7 +992,7 @@ static NTSTATUS gb_sec_file_size(struct file *file, u64 max_size, u32 page_prot,
 	if (max_size > file_size) {
 		if (base_prot != GB_PAGE_READWRITE && base_prot != GB_PAGE_EXECUTE_READWRITE)
 			return GB_STATUS_SECTION_TOO_BIG;
-		if (vfs_truncate(&file->f_path, (loff_t)max_size))
+		if (gb_vfs_truncate(&file->f_path, (loff_t)max_size))
 			return STATUS_ACCESS_DENIED;
 	}
 	*size = max_size ? max_size : file_size;
@@ -3675,7 +3675,7 @@ NTSTATUS gb_svc_NtExtendSection(const u64 *a)
 
 	mutex_lock(&gb_sec_lock);
 	if (new_sz > sec->max_size && sec->file) {
-		rc = vfs_truncate(&sec->file->f_path, (loff_t)new_sz);
+		rc = gb_vfs_truncate(&sec->file->f_path, (loff_t)new_sz);
 		if (rc == 0) {
 			sec->max_size = new_sz;
 			if (sec->payer)

@@ -289,6 +289,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtUnlockFile",               gb_svc_NtUnlockFile },
 	{ "NtCancelIoFile",             gb_svc_NtCancelIoFile },
 	{ "NtCancelIoFileEx",           gb_svc_NtCancelIoFileEx },
+	{ "NtCancelSynchronousIoFile",  gb_svc_NtCancelSynchronousIoFile },
 	{ "NtSetInformationObject",      gb_svc_NtSetInformationObject },
 	{ "NtInitializeRegistry",        gb_svc_NtInitializeRegistry },
 	{ "NtSetSystemInformation",      gb_svc_NtSetSystemInformation },

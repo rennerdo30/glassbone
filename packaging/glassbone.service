@@ -1,0 +1,13 @@
+[Unit]
+Description=Windows on Glassbone
+After=local-fs.target network-online.target systemd-modules-load.service glassbone-module.service
+Wants=network-online.target
+ConditionPathExists=/dev/glassbone
+
+[Service]
+ExecStart=/usr/local/bin/gbctl start "@WINDOWS@" --user @USER@
+KillMode=control-group
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

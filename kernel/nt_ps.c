@@ -2518,6 +2518,29 @@ size_t gb_ps_copy_process_image_path(PEPROCESS process, char *buf, size_t cap)
 	return n;
 }
 
+u32 gb_ps_copy_environment(PEPROCESS process, u64 to, u32 room)
+{
+	/* PEB.ProcessParameters, and Environment and EnvironmentSize there */
+	const u32 parameters_at = 0x20, environment_at = 0x80, size_at = 0x3f0;
+	const u64 peb = *(u64 *)gb_ps_field(process, L.eprocess_peb);
+	struct task_struct *task = peb ? gb_ps_get_task(process) : NULL;
+	u64 parameters = 0, environment = 0, size = 0;
+	u32 done = 0;
+	void *copy = NULL;
+
+	if (!task)
+		return 0;
+	if (access_process_vm(task, peb + parameters_at, &parameters, 8, 0) == 8 && parameters &&
+	    access_process_vm(task, parameters + environment_at, &environment, 8, 0) == 8 && environment &&
+	    access_process_vm(task, parameters + size_at, &size, 8, 0) == 8 && size && size <= room)
+		copy = kvmalloc(size, GFP_KERNEL);
+	if (copy && access_process_vm(task, environment, copy, (int)size, 0) == size && !copy_to_user(u64_to_user_ptr(to), copy, size))
+		done = (u32)size;
+	kvfree(copy);
+	put_task_struct(task);
+	return done;
+}
+
 PEPROCESS gb_ps_next_process(PEPROCESS prev)
 {
 	struct gb_ps_object *obj, *best = NULL;

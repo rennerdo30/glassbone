@@ -933,8 +933,7 @@ NTSTATUS gb_ps_reference_parent(HANDLE parent, PEPROCESS *out)
 	return st;
 }
 
-static NTSTATUS gb_ps_resolve_thread_handle(HANDLE h, PETHREAD *out_thread,
-					    ACCESS_MASK *out_access, bool *need_deref)
+NTSTATUS gb_ps_resolve_thread_handle(HANDLE h, PETHREAD *out_thread, ACCESS_MASK *out_access, bool *need_deref)
 {
 	PVOID obj = NULL;
 	ACCESS_MASK granted = GB_THREAD_ALL_ACCESS;

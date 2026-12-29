@@ -21,7 +21,7 @@ readonly GB_SYSTEM_FILES=(
     /etc/environment.d/90-glassbone.conf
     /etc/systemd/system/gbscmd.service
     /etc/systemd/system/glassbone-module.service
-    /etc/systemd/system/glassbone-boot.service
+    /etc/systemd/system/glassbone.service
 )
 readonly GB_CHANGES_DIR="/var/lib/glassbone"
 
@@ -65,7 +65,7 @@ main() {
     echo "==> Removing Glassbone${version:+ $version}"
 
     local unit
-    for unit in gbscmd.service glassbone-boot.service glassbone-module.service; do
+    for unit in gbscmd.service glassbone.service glassbone-module.service; do
         if have systemctl && [ -f "/etc/systemd/system/$unit" ]; then
             as_root systemctl disable --now "$unit" >/dev/null 2>&1 || true
             info "disabled $unit"

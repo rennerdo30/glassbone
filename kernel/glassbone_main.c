@@ -479,6 +479,9 @@ static long gb_ioctl_handle(unsigned long arg)
 			op.access = GB_PS_PROTECTED_WINTCB_LIGHT;
 		}
 		rc = 0;
+	} else if (op.op == GB_HANDLE_OP_JOIN_USER) {
+		op.nt_status = gb_se_join_user(op.kind, op.handle, op.options, &op.access);
+		rc = 0;
 	} else if (op.op == GB_HANDLE_OP_ADOPT_CHILD) {
 		gb_child_adopt(&op);
 		rc = 0;

@@ -353,5 +353,6 @@ NTSTATUS gb_svc_NtNotifyChangeDirectoryFileEx(const u64 *a);
 NTSTATUS gb_svc_NtUnlockFile(const u64 *a);
 NTSTATUS gb_svc_NtCancelIoFile(const u64 *a);
 NTSTATUS gb_svc_NtCancelIoFileEx(const u64 *a);
+NTSTATUS gb_svc_NtCancelSynchronousIoFile(const u64 *a);
 
 #endif /* _GLASSBONE_NT_SERVICES_H */

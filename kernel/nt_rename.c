@@ -15,6 +15,7 @@
 #include <linux/version.h>
 
 #include "nt_folder_watch.h"
+#include "nt_lookup.h"
 #include "nt_rename.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
@@ -109,12 +110,13 @@ int gb_vfs_rename(const struct path *from, const struct path *folder, const char
 	err = mnt_want_write(folder->mnt);
 	if (err)
 		return err;
-	err = rename_dentry(from->dentry, folder, name, replace);
+	gb_on_drive_of(folder)
+		err = rename_dentry(from->dentry, folder, name, replace);
 	mnt_drop_write(folder->mnt);
 	return err;
 }
 
-int gb_vfs_link(const struct path *from, const struct path *folder, const char *name)
+static int link_file(const struct path *from, const struct path *folder, const char *name)
 {
 	struct mnt_idmap *idmap = mnt_idmap(folder->mnt);
 	struct dentry *entry;
@@ -145,5 +147,14 @@ int gb_vfs_link(const struct path *from, const struct path *folder, const char *
 	inode_unlock(d_inode(folder->dentry));
 #endif
 	mnt_drop_write(folder->mnt);
+	return err;
+}
+
+int gb_vfs_link(const struct path *from, const struct path *folder, const char *name)
+{
+	int err = 0;
+
+	gb_on_drive_of(folder)
+		err = link_file(from, folder, name);
 	return err;
 }

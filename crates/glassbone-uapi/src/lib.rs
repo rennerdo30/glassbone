@@ -145,6 +145,7 @@ pub const GB_HANDLE_OP_FINISH_CHILD: u32 = 19;
 pub const GB_HANDLE_OP_AWAIT_START: u32 = 20;
 /// A handle for a file that this program has open in Linux: `options` is its descriptor
 pub const GB_HANDLE_OP_HOST_FILE: u32 = 21;
+pub const GB_HANDLE_OP_JOIN_USER: u32 = 22;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]

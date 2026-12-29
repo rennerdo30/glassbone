@@ -20,6 +20,7 @@
 #include "nt_file_attrs.h"
 #include "nt_folder_watch.h"
 #include "nt_links.h"
+#include "nt_lookup.h"
 
 #define DOS_XATTR     "user.glassbone.attrs"
 #define REPARSE_XATTR "user.glassbone.reparse"  /* laid out as REPARSE_DATA_BUFFER */
@@ -211,8 +212,9 @@ static int keep(const struct path *file, const char *name, const void *data, siz
 		err = mnt_want_write(file->mnt);
 	if (err)
 		return err;
-	err = len ? vfs_setxattr(mnt_idmap(file->mnt), file->dentry, name, data, len, 0) :
-		    vfs_removexattr(mnt_idmap(file->mnt), file->dentry, name);
+	gb_on_drive_of(file)
+		err = len ? vfs_setxattr(mnt_idmap(file->mnt), file->dentry, name, data, len, 0) :
+			    vfs_removexattr(mnt_idmap(file->mnt), file->dentry, name);
 	mnt_drop_write(file->mnt);
 	return err;
 }

@@ -195,6 +195,8 @@ void gb_ps_types_exit(void);
 
 /* The calling task's objects, created on first use. NULL only when out of memory. */
 PETHREAD  gb_ps_current_thread(void);
+/* The thread of a user handle, or the calling one for the pseudo handle. With @need_deref the caller releases it. */
+NTSTATUS  gb_ps_resolve_thread_handle(HANDLE h, PETHREAD *out_thread, ACCESS_MASK *out_access, bool *need_deref);
 PEPROCESS gb_ps_current_process(void);
 PEPROCESS gb_ps_system_process(void);
 
@@ -336,6 +338,8 @@ bool      gb_ps_capture_image_info(u64 image_base, u32 image_size, void *out_64)
 u64 gb_ps_entry_point(const void *image_info); /* as gb_ps_capture_image_info() fills it */
 NTSTATUS  gb_ps_fill_image_info(PEPROCESS proc, void *out_64);
 PEPROCESS gb_ps_next_process(PEPROCESS prev);
+/* The environment that a program started with goes to @room bytes at @to in the caller. The bytes, 0 when there is none or no room */
+u32       gb_ps_copy_environment(PEPROCESS process, u64 to, u32 room);
 PETHREAD  gb_ps_next_thread(PEPROCESS process, PETHREAD prev);
 PETHREAD  gb_ps_after_thread(PEPROCESS process, PETHREAD prev);
 /* Each thread that has not ended. The loop holds a reference to it. Who leaves the loop early gives it back. */

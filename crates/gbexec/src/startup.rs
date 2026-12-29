@@ -7,7 +7,89 @@ pub const STRINGS64: [usize; 7] = [0x38, 0x50, 0x60, 0x70, 0xb0, 0xc0, 0xd0];
 const STRINGS32: [usize; 7] = [0x24, 0x30, 0x38, 0x40, 0x70, 0x78, 0x80];
 pub const RUNTIME_DATA64: usize = 0xe0;
 /// How much of `RTL_USER_PROCESS_PARAMETERS` says how a program starts, up to `RuntimeData`
+/// What only makes sense for programs of Linux. The rest of the variables goes to Windows programs, too: `NAME=value gbexec ...`
+const LINUX_ONLY: [&str; 22] = [
+    "_",
+    "path",
+    "home",
+    "pwd",
+    "oldpwd",
+    "shell",
+    "shlvl",
+    "user",
+    "logname",
+    "mail",
+    "term",
+    "colorterm",
+    "terminfo",
+    "ls_colors",
+    "lang",
+    "language",
+    "display",
+    "manpath",
+    "infopath",
+    "windowid",
+    "journal_stream",
+    "invocation_id",
+];
+const LINUX_ONLY_PREFIXES: [&str; 9] = [
+    "glassbone_",
+    "lc_",
+    "xdg_",
+    "dbus_",
+    "wayland_",
+    "systemd_",
+    "memory_pressure_",
+    "ssh_",
+    "sudo_",
+];
+
+fn is_for_windows(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    !name.is_empty()
+        && !LINUX_ONLY.contains(&name.as_str())
+        && !LINUX_ONLY_PREFIXES
+            .iter()
+            .any(|start| name.starts_with(start))
+}
+
+/// The environment of a Windows program with the variables of Linux that it does not have yet. Both are blocks of UTF-16 with a
+/// zero behind each entry and one more at the end; Windows wants the entries sorted without regard to upper and lower case.
+pub fn merge_environment(own: &[u16], linux: impl Iterator<Item = (String, String)>) -> Vec<u16> {
+    let name_of = |entry: &str| -> String {
+        let end = entry.char_indices().skip(1).find(|(_, c)| *c == '=');
+        entry[..end.map_or(entry.len(), |(at, _)| at)].to_uppercase()
+    };
+    let mut entries: Vec<(String, String)> = own
+        .split(|unit| *unit == 0)
+        .take_while(|entry| !entry.is_empty())
+        .map(String::from_utf16_lossy)
+        .map(|entry| (name_of(&entry), entry))
+        .collect();
+    for (name, value) in linux {
+        let key = name.to_uppercase();
+        if is_for_windows(&name) && entries.iter().all(|(there, _)| *there != key) {
+            entries.push((key, format!("{name}={value}")));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut block: Vec<u16> = Vec::new();
+    for (_, entry) in entries {
+        block.extend(entry.encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
 pub const SIZE64: usize = 0xf0;
+/// `RTL_USER_PROCESS_PARAMETERS.ConsoleHandle`: a console that nobody sees (`CONSOLE_CREATE_NO_WINDOW`)
+pub const CONSOLE_WITHOUT_WINDOW: u64 = -3i64 as u64;
+/// `RTL_USER_PROCESS_PARAMETERS.ConsoleFlags` of a program that a terminal starts: `ConsoleHandle` is a reference to a pseudo
+/// console, and the program takes its standard handles from there. As measured on Windows 11; bit 0 ignores Ctrl+C.
+pub const CONSOLE_OF_A_TERMINAL: u32 = 6;
+/// Where `WindowFlags` is in [`Parameters::window`]
+const WINDOW_FLAGS: std::ops::Range<usize> = 0xa4 - 0x88..0xa8 - 0x88;
 const RUNTIME_DATA32: usize = 0x88;
 const HEADER: usize = 0x1000;
 /// The current folder may change to any other of up to 260 characters without a new buffer.
@@ -57,13 +139,10 @@ impl Parameters {
     pub fn launcher(cwd: &str, image: &str, command: &str, desktop: &str, detached: bool) -> Self {
         let mut headers = [0u8; 0xac];
         put32(&mut headers, 8, 1);
-        let flags = if detached {
+        if detached {
             headers[0x10..0x18].copy_from_slice(&u64::MAX.to_le_bytes());
-            STARTF_USESTDHANDLES
-        } else {
-            0
-        };
-        put32(&mut headers, 0xa4, flags | 1);
+        }
+        put32(&mut headers, 0xa4, 1); // STARTF_USESHOWWINDOW
         put32(&mut headers, 0xa8, 1);
         Self::capture(
             &headers,
@@ -141,7 +220,15 @@ impl Parameters {
         })
     }
 
+    /// `RTL_USER_PROCESS_PARAMETERS.ConsoleHandle`
+    pub fn set_console(&mut self, console: u64) {
+        self.handles[8..0x10].copy_from_slice(&console.to_le_bytes());
+    }
+
+    /// The program takes these instead of those of its console.
     pub fn set_stdio(&mut self, handles: [u64; 3]) {
+        let flags = u32::from_le_bytes(self.window[WINDOW_FLAGS].try_into().unwrap());
+        self.window[WINDOW_FLAGS].copy_from_slice(&(flags | STARTF_USESTDHANDLES).to_le_bytes());
         for (dst, h) in self.handles[0x18..]
             .as_chunks_mut::<8>()
             .0
@@ -214,6 +301,30 @@ impl Parameters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_adds_its_variables_and_changes_none() {
+        let own: Vec<u16> = "=C:=C:\\\0Path=C:\\Windows\0TEMP=C:\\Temp\0\0"
+            .encode_utf16()
+            .collect();
+        let linux = [
+            ("temp", "/tmp"),
+            ("Answer", "42"),
+            ("HOME", "/home/x"),
+            ("XDG_RUNTIME_DIR", "/run"),
+            ("PATH", "/bin"),
+        ];
+        let merged = merge_environment(
+            &own,
+            linux
+                .into_iter()
+                .map(|(n, v)| (n.to_string(), v.to_string())),
+        );
+        assert_eq!(
+            String::from_utf16(&merged).unwrap(),
+            "=C:=C:\\\0Answer=42\0Path=C:\\Windows\0TEMP=C:\\Temp\0\0"
+        );
+    }
 
     #[test]
     fn captured_values_survive_relocation_and_long_unicode_arguments() {

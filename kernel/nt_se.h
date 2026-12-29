@@ -244,6 +244,12 @@ u8 *gb_se_new_container_sd(const u8 *parent, u32 parent_len, const struct gb_se_
  * on success. Drop it with gb_se_dereference_token after installation.
  */
 NTSTATUS gb_se_bootstrap_system_process(u32 session_id, bool initial);
+/* The calling process, which Linux started, runs from now on as the user who is signed in there. The environment of this user's
+ * programs goes to @room bytes at @environment in the caller; @bytes: how much that was, 0 if it does not fit. @environment 0:
+ * only asks whether that is possible */
+NTSTATUS gb_se_join_user(u32 session_id, u64 environment, u32 room, u32 *bytes);
+/* Whether the calling process belongs to somebody who is known to Windows */
+bool gb_se_caller_is_known(void);
 NTSTATUS gb_se_prepare_child_token(PEPROCESS parent, HANDLE token_handle,
 				    u32 *session_id, PVOID *out_token);
 void gb_se_set_process_trust(PEPROCESS process, u8 protection);

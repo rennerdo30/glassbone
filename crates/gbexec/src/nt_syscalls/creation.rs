@@ -26,6 +26,11 @@ const INVALID_IMAGE: i32 = 0xc000_007bu32 as i32;
 const THREAD_IS_TERMINATING: i32 = 0xC000_004Bu32 as i32;
 const ACCESS_VIOLATION: i32 = 0xc000_0005u32 as i32;
 
+/// Whether another Windows program made this process
+pub(crate) fn is_created() -> bool {
+    std::env::var_os("GLASSBONE_CHILD_FD").is_some()
+}
+
 pub(super) fn handle_op(op: &mut GbHandleOp) -> Result<(), i32> {
     let fd = GB_FD.load(Ordering::Acquire);
     if fd < 0 || unsafe { ioctl(fd, GLASSBONE_IOC_HANDLE, op as *mut _) } != 0 {
@@ -167,6 +172,54 @@ pub(super) fn become_system() -> Result<(), i32> {
     } else {
         Ok(())
     }
+}
+
+/// Waits until somebody is signed in to Windows. Before that the desktop belongs to the programs of the sign-in, and one that
+/// comes too early would be in their way.
+pub(crate) fn await_sign_in() -> Result<(), &'static str> {
+    const STATUS_NO_SUCH_LOGON_SESSION: i32 = 0xC000_005Fu32 as i32;
+    const PATIENCE: Duration = Duration::from_secs(120);
+    const PAUSE: Duration = Duration::from_millis(50);
+    let start = Instant::now();
+    let mut told = false;
+    loop {
+        let mut op = GbHandleOp {
+            op: glassbone_uapi::GB_HANDLE_OP_JOIN_USER,
+            kind: crate::process_session_id(),
+            ..Default::default()
+        };
+        match handle_op(&mut op) {
+            Ok(()) => return Ok(()),
+            Err(STATUS_NO_SUCH_LOGON_SESSION) if start.elapsed() < PATIENCE => {}
+            Err(STATUS_NO_SUCH_LOGON_SESSION) => return Err("nobody is signed in to Windows"),
+            Err(_) => {
+                return Err(
+                    "Windows runs for another user of Linux. Start it with: gbctl start --user <name>",
+                );
+            }
+        }
+        if !told && start.elapsed() > Duration::from_secs(1) {
+            eprintln!("gbexec: waiting until somebody is signed in to Windows");
+            told = true;
+        }
+        std::thread::sleep(PAUSE);
+    }
+}
+
+/// A program that Linux starts becomes one of the user who is signed in to Windows. The answer is the environment that this user's
+/// programs have. Without a sign-in, or for a user of Linux who has nothing to do with it, the program stays on its own.
+pub(crate) fn join_user() -> Option<Vec<u16>> {
+    let mut environment = vec![0u16; ENV_LIMIT / 2];
+    let mut op = GbHandleOp {
+        op: glassbone_uapi::GB_HANDLE_OP_JOIN_USER,
+        kind: crate::process_session_id(),
+        handle: environment.as_mut_ptr() as u64,
+        options: ENV_LIMIT as u32,
+        ..Default::default()
+    };
+    handle_op(&mut op).ok()?;
+    environment.truncate(op.access as usize / 2);
+    (!environment.is_empty()).then_some(environment)
 }
 
 fn spawn(
@@ -631,6 +684,13 @@ impl Drop for PendingChild {
 
 /// Where Linux has the file that is opened when a program wants to run `image`. All rules about names and links are the
 /// kernel's.
+/// Where Linux has the program that somebody names as in Windows
+pub(crate) fn path_of_program(name: &str) -> Option<String> {
+    let name = name.replace('/', "\\");
+    let path = linux_path(&format!(r"\??\{}", name.trim_start_matches(r"\??\"))).ok()?;
+    path.into_os_string().into_string().ok()
+}
+
 fn linux_path(image: &str) -> Result<PathBuf, i32> {
     let handle = open_image(image, SYNCHRONIZE_AND_EXECUTE)?;
     let file = ImageLayout::file_of_handle(handle.0)?;

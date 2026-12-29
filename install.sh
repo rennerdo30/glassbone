@@ -27,7 +27,7 @@ readonly GB_PROFILE_FILE="/etc/profile.d/glassbone.sh"
 readonly GB_ENVD_FILE="/etc/environment.d/90-glassbone.conf"
 readonly GB_SCMD_UNIT="/etc/systemd/system/gbscmd.service"
 readonly GB_MODULE_UNIT="/etc/systemd/system/glassbone-module.service"
-readonly GB_BOOT_UNIT="/etc/systemd/system/glassbone-boot.service"
+readonly GB_WINDOWS_UNIT="/etc/systemd/system/glassbone.service"
 readonly BINFMT_MNT="/proc/sys/fs/binfmt_misc"
 # Rust edition 2024 needs rustc 1.85; PR_SET_SYSCALL_USER_DISPATCH needs Linux 5.11.
 readonly MIN_RUST_MINOR=85
@@ -618,24 +618,21 @@ install_binfmt() {
 
 sysroot_dir() { echo "$PREFIX/share/glassbone/sysroot/Windows"; }
 
-# A Windows folder with registry hives is an installation: the kernel starts on it with every
-# start of the computer. gbctl puts drive C: together from it and from what programs change,
-# which is kept in /var/lib/glassbone/changes; the installation itself stays as it is.
-start_on_windows() {
-    local win="$1" unit
-    unit="$(basename "$GB_BOOT_UNIT")"
+# A Windows folder with registry hives is an installation. A service starts it: gbctl puts drive
+# C: together from it and from what programs change, which is kept in /var/lib/glassbone/changes,
+# and then runs the session manager of Windows. It is not enabled: Windows needs memory all the
+# time that it runs, so that is for the user to decide.
+install_windows_service() {
+    local win="$1"
     as_root rm -f "$GB_PROFILE_FILE" "$GB_ENVD_FILE" # programs ask the kernel where Windows is
     if have_systemd; then
-        sed -e "s#/usr/local/bin/gbctl#$PREFIX/bin/gbctl#" -e "s#@WINDOWS@#$win#" "$SRC/packaging/glassbone-boot.service" \
-            | as_root tee "$GB_BOOT_UNIT" >/dev/null
+        sed -e "s#/usr/local/bin/gbctl#$PREFIX/bin/gbctl#" -e "s#@WINDOWS@#$win#" -e "s#@USER@#${SUDO_USER:-$(id -un)}#" \
+            "$SRC/packaging/glassbone.service" \
+            | as_root tee "$GB_WINDOWS_UNIT" >/dev/null
         as_root systemctl daemon-reload
-        as_root systemctl enable "$unit" >/dev/null 2>&1 || warn "could not enable ${unit}"
-        info "Glassbone starts on $win with the computer (${unit})"
+        info "Start Windows:   sudo systemctl start glassbone   (enable it to have it always)"
     else
-        info "start Glassbone on Windows after each start of the computer: sudo gbctl boot \"$win\""
-    fi
-    if module_loaded; then
-        as_root "$PREFIX/bin/gbctl" boot "$win" >/dev/null || warn "gbctl boot $win failed"
+        info "Start Windows:   sudo gbctl start \"$win\""
     fi
 }
 
@@ -650,7 +647,7 @@ install_sysroot() {
         as_root "$PREFIX/bin/gbctl" import-iso "$ISO" "$root" ${extra[@]+"${extra[@]}"}
     fi
     if [ -f "$root/System32/config/SYSTEM" ]; then
-        start_on_windows "$root"
+        install_windows_service "$root"
     elif [ -d "$root/System32" ]; then
         # shellcheck disable=SC2016 # expanded later by the login shell, not here
         printf '[ -n "${GLASSBONE_SYSROOT:-}" ] || export GLASSBONE_SYSROOT="%s"\n' "$root/System32" \

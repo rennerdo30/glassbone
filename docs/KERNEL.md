@@ -382,9 +382,8 @@ others. `gbexec` gets a descriptor and maps it, also for `NtGetNlsSectionPtr` an
 - Changes are kept in the kernel and persisted; the journal gbexec kept so far
   (`user_reg.bin`) is imported once so existing state (e.g. lsass's policy database) is not
   lost.
-- The kernel boots on the installation the module parameter `system_root` names (the
-  boot loader's NtSystemRoot), at load or, when its filesystem is not mounted yet, at the
-  next open of `/dev/glassbone`; the installer sets it for a Windows directory with hives.
+- `gbctl boot` starts the kernel on an installation; `gbctl start` also starts Windows itself, by its first program
+  `smss.exe`. The installer makes a service of that.
 - The registry is that of the booted installation; a program from another one is refused. A program
   without a Windows session has no hive of its user, and gets `\REGISTRY\USER\.DEFAULT` from
   `ntdll.dll`, as on Windows.
@@ -627,6 +626,14 @@ apps from a package get a `CoreWindow` in the window bands of the shell.
   `TOKEN_GENERIC_MAPPING` and full NT token state (user/owner/primary group/integrity SIDs,
   group and privilege arrays, default DACL, logon session `AuthenticationId`, session id,
   elevation/restriction flags, token source, and per-token `rw_semaphore` locking).
+- **Programs that Linux starts** (`gb_se_join_user`): on Windows a program that somebody starts is a child of the desktop.
+  For one that comes from Linux the first process of the signed-in user takes that place: the program gets a copy of its
+  token, its session and its environment. That is for root and for the one user of Linux that the module parameter
+  `owner` names (`gbctl start --user`); everybody can open the device, and any other user gets a token without rights.
+  `gbexec` waits until somebody is signed in: a program on the desktop before that keeps the sign-in from making it.
+  To Linux, drive C: belongs to who started the kernel (`gb_on_drive_of`), and on Z: a program is the user of Linux that
+  started it. What Windows itself starts runs as root in Linux so far, with everything that follows from that: the owner
+  should be somebody who may use `sudo`.
 - `nt_ps.c` stores each process's referenced primary token (inherited across child process
   creation) and each thread's referenced impersonation token, level, and flags, releasing
   references cleanly on exit and module unload.
@@ -884,6 +891,9 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
   - A change of a file with several names gives it a copy; the other names keep the old content. Windows' own servicing
     does not write into such files, it replaces them.
   - A program that mapped a file of the installation to read it does not see what others write to it afterwards.
+  - It notes at each copy which file it was, by a handle of the file system below. Those of FUSE mean another file after
+    the next mount. For an installation on FUSE (a shared folder of a virtual machine, NTFS by ntfs-3g) `gbctl` puts a
+    read-only overlay in between, which has no handles.
 - **Named pipes (`nt_pipe.c`)** are File objects of the kernel, so a program can hand them to a child or
   another process, and they work between programs of any session. What every call answers was measured
   on Windows 11 and is in `samples/pipe_services`; `samples/pipe_waits` has the waits when threads and
@@ -993,6 +1003,11 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
     count, and nobody can connect to such a server again.
   - A new program gets a copy of its creator's console handle, and of the creator's standard handles if it does
     not inherit any (`child_handles` in `nt_syscalls/creation.rs`).
+  - In a terminal of Linux the console is a pseudo console, as Windows Terminal and the SSH server make one
+    (`crates/gbexec/src/terminal.rs`): the real `conhost.exe --headless` has the terminal as its input and output. Such
+    a program finds 6 in `ConsoleFlags`; without that it does not take its standard handles from the console. A
+    terminal is a serial port for Windows (`gb_file_host_device`). `kernelbase` closes the handle of a console device
+    that the program is not connected to.
 - `NtCreateThreadEx` with another process (`nt_thread.c`): only a task of a process can give it another Linux
   thread. The one that starts the threads of worker factories does it, and the new thread waits in the kernel
   until its creator has a handle to it. csrss needs this for Ctrl+C, debuggers to break in.

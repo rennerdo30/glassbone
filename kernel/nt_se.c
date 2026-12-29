@@ -11,6 +11,9 @@
 #include <linux/kernel.h>
 #include <linux/rwsem.h>
 #include <linux/spinlock.h>
+#include <linux/cred.h>
+#include <linux/moduleparam.h>
+#include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/capability.h>
 #include <linux/sched/signal.h>
@@ -191,6 +194,9 @@ static const u8 gb_sid_local_system[12] = {
 static const u8 gb_sid_administrators[16] = {
 	1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0
 };
+static const u8 gb_sid_users[16] = {
+	1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 2, 0, 0
+};
 static const u8 gb_sid_everyone[12] = {
 	1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0
 };
@@ -295,6 +301,10 @@ static const struct gb_priv_init gb_local_system_privs[] = {
 	{ 36, GB_PRIV_ON }, /* SeDelegateSessionUserImpersonatePrivilege */
 };
 
+static const struct gb_priv_init gb_user_privs[] = {
+	{ 23, GB_PRIV_ON }, /* SeChangeNotifyPrivilege */
+	{ 33, 0 },	    /* SeIncreaseWorkingSetPrivilege */
+};
 static const struct gb_priv_init gb_admin_privs[] = {
 	{ 5, 0 },
 	{ 8, 0 },
@@ -817,7 +827,16 @@ static void gb_se_derive_integrity(struct gb_se_token *tok)
 		gb_se_sid_set(&tok->integrity, gb_sid_label_high, sizeof(gb_sid_label_high));
 }
 
-static NTSTATUS gb_se_create_builtin_token(bool system, struct gb_se_token **out)
+/* Who starts Windows as a rule: this user of Linux can start programs as the one who is signed in. Root can, too. */
+static unsigned int gb_se_owner;
+module_param_named(owner, gb_se_owner, uint, 0644);
+MODULE_PARM_DESC(owner, "Number of the Linux user whose programs run as the signed-in user of Windows");
+
+/*
+ * LocalSystem, or somebody without an account: for tests, and for programs without a sign-in. Everybody can open the device, so
+ * @trusted decides whether this one is an administrator.
+ */
+static NTSTATUS gb_se_create_builtin_token(bool system, bool trusted, struct gb_se_token **out)
 {
 	struct gb_se_token *tok = NULL;
 	const struct gb_priv_init *pinits;
@@ -847,8 +866,8 @@ static NTSTATUS gb_se_create_builtin_token(bool system, struct gb_se_token **out
 		gb_se_sid_set(&tok->primary_group, gb_sid_default_user,
 			      sizeof(gb_sid_default_user));
 		tok->session_id = GB_PS_INTERACTIVE_SESSION;
-		pinits = gb_admin_privs;
-		pcount = ARRAY_SIZE(gb_admin_privs);
+		pinits = trusted ? gb_admin_privs : gb_user_privs;
+		pcount = trusted ? ARRAY_SIZE(gb_admin_privs) : ARRAY_SIZE(gb_user_privs);
 	}
 
 	tok->groups = kcalloc(4, sizeof(*tok->groups), GFP_KERNEL);
@@ -858,8 +877,13 @@ static NTSTATUS gb_se_create_builtin_token(bool system, struct gb_se_token **out
 		return STATUS_NO_MEMORY;
 	}
 	tok->group_count = 4;
-	gb_se_sid_set(&tok->groups[0].sid, gb_sid_administrators, sizeof(gb_sid_administrators));
-	tok->groups[0].attributes = GB_GROUP_ON | GB_SE_GROUP_OWNER;
+	if (trusted) {
+		gb_se_sid_set(&tok->groups[0].sid, gb_sid_administrators, sizeof(gb_sid_administrators));
+		tok->groups[0].attributes = GB_GROUP_ON | GB_SE_GROUP_OWNER;
+	} else {
+		gb_se_sid_set(&tok->groups[0].sid, gb_sid_users, sizeof(gb_sid_users));
+		tok->groups[0].attributes = GB_GROUP_ON;
+	}
 	gb_se_sid_set(&tok->groups[1].sid, gb_sid_everyone, sizeof(gb_sid_everyone));
 	tok->groups[1].attributes = GB_GROUP_ON;
 	gb_se_sid_set(&tok->groups[2].sid, gb_sid_authenticated_users,
@@ -868,8 +892,10 @@ static NTSTATUS gb_se_create_builtin_token(bool system, struct gb_se_token **out
 	if (system)
 		gb_se_sid_set(&tok->groups[3].sid, gb_sid_label_system,
 			      sizeof(gb_sid_label_system));
-	else
+	else if (trusted)
 		gb_se_sid_set(&tok->groups[3].sid, gb_sid_label_high, sizeof(gb_sid_label_high));
+	else
+		gb_se_sid_set(&tok->groups[3].sid, gb_sid_label_medium, sizeof(gb_sid_label_medium));
 	tok->groups[3].attributes = GB_LABEL_ON;
 
 	tok->privilege_count = pcount;
@@ -910,7 +936,7 @@ NTSTATUS gb_se_bootstrap_system_process(u32 session_id, bool initial)
 	proc = gb_ps_current_process();
 	if (!proc)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	st = gb_se_create_builtin_token(true, &tok);
+	st = gb_se_create_builtin_token(true, true, &tok);
 	if (!NT_SUCCESS(st))
 		return st;
 	tok->session_id = session_id;
@@ -1101,6 +1127,20 @@ static NTSTATUS gb_se_duplicate_token_obj(struct gb_se_token *src, u32 new_type,
 
 /* ---- Process & thread token reference helpers ---- */
 
+static bool gb_se_is_of_root(PEPROCESS process)
+{
+	struct task_struct *task = gb_ps_get_task(process);
+	bool root = false;
+
+	if (task) {
+		rcu_read_lock();
+		root = uid_eq(__task_cred(task)->euid, GLOBAL_ROOT_UID);
+		rcu_read_unlock();
+		put_task_struct(task);
+	}
+	return root;
+}
+
 PVOID gb_se_reference_primary_token(PEPROCESS process)
 {
 	PVOID tok;
@@ -1117,7 +1157,7 @@ PVOID gb_se_reference_primary_token(PEPROCESS process)
 		return tok;
 
 	is_sys = (process == gb_ps_system_process());
-	if (!NT_SUCCESS(gb_se_create_builtin_token(is_sys, &fresh)))
+	if (!NT_SUCCESS(gb_se_create_builtin_token(is_sys, is_sys || gb_se_is_of_root(process), &fresh)))
 		return NULL;
 	fresh->session_id = gb_ps_process_session_id(process);
 	if (!gb_ps_install_primary_token_if_null(process, fresh)) {
@@ -3796,6 +3836,70 @@ out:
 	gb_ob_dereference(src);
 	if (copy)
 		gb_ob_dereference(copy);
+	return st;
+}
+
+bool gb_se_caller_is_known(void)
+{
+	struct gb_se_token *tok = gb_se_reference_primary_token(NULL);
+	const bool known = tok && tok->auth_id != GB_DEFAULT_USER_LOGON_LUID;
+
+	if (tok)
+		gb_se_dereference_token(tok);
+	return known;
+}
+
+/* Somebody with an account, S-1-5-21-... or S-1-12-1-..., who has signed in */
+static bool gb_se_is_signed_in(const struct gb_se_token *tok)
+{
+	const u8 authority = tok->user.bytes[7];
+	u32 first;
+
+	if (tok->user.len < 28 || tok->auth_id == GB_DEFAULT_USER_LOGON_LUID || tok->token_type != GB_TOKEN_PRIMARY)
+		return false;
+	memcpy(&first, tok->user.bytes + 8, sizeof(first));
+	return (authority == 5 && first == 21) || (authority == 12 && first == 1);
+}
+
+/*
+ * On Windows a program that somebody starts is a child of the desktop's shell, or of what the shell started. For one that comes
+ * from Linux the first process of the signed-in user takes that place: it is one of the desktop, and not one that asked for more
+ * rights later.
+ */
+NTSTATUS gb_se_join_user(u32 session_id, u64 environment, u32 room, u32 *bytes)
+{
+	char image[GLASSBONE_MAX_WIN_PATH];
+	PEPROCESS proc = gb_ps_current_process(), p, next;
+	NTSTATUS st = STATUS_NO_SUCH_LOGON_SESSION;
+
+	if (current != current->group_leader || gb_nt_registered_image(current, image, sizeof(image)) ||
+	    !(capable(CAP_SYS_ADMIN) || __kuid_val(current_uid()) == READ_ONCE(gb_se_owner)))
+		return STATUS_ACCESS_DENIED;
+	if (!proc)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	for (p = gb_ps_next_process(NULL); p; p = next) {
+		struct gb_se_token *tok = NULL;
+		u32 session = session_id;
+		PVOID copy;
+
+		if (p != proc && gb_ps_process_session_id(p) == session_id)
+			tok = gb_ps_get_primary_token(p);
+		if (tok && gb_se_is_signed_in(tok)) {
+			st = environment ? gb_se_prepare_child_token(p, NULL, &session, &copy) : STATUS_SUCCESS;
+			if (environment && NT_SUCCESS(st)) {
+				st = gb_ps_set_primary_token_session(proc, copy, session);
+				gb_se_dereference_token(copy);
+			}
+			*bytes = environment && NT_SUCCESS(st) ? gb_ps_copy_environment(p, environment, room) : 0;
+			gb_se_dereference_token(tok);
+			gb_ps_dereference(p);
+			return st;
+		}
+		if (tok)
+			gb_se_dereference_token(tok);
+		next = gb_ps_next_process(p);
+		gb_ps_dereference(p);
+	}
 	return st;
 }
 

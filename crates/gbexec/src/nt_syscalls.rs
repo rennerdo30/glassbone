@@ -26,6 +26,7 @@ mod threads;
 mod trace;
 mod views;
 
+pub(crate) use console::{Handle, start_host};
 pub(crate) use kernel_iocp::{attach_worker, ensure_starter, hold_start, wait_for_creator};
 pub(crate) use kernel_ps::{end_this_process, end_this_thread, is_this_program};
 pub use services::{Args, answer, ask_kernel};
@@ -398,16 +399,52 @@ pub fn dbgprint_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("GLASSBONE_DBGPRINT").is_some())
 }
 
+/// `C:\...` or `C:/...`
+pub fn is_windows_path(name: &str) -> bool {
+    matches!(name.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic())
+}
+
+/// Whether `csrss.exe` of this program's session is there. No program for Windows starts without it.
+pub fn windows_runs() -> bool {
+    const SECTION_QUERY: u64 = 1;
+    const CASE_INSENSITIVE: u32 = 0x40;
+    let name = match crate::process_session_id() {
+        0 => r"\Windows\SharedSection".to_string(),
+        session => format!(r"\Sessions\{session}\Windows\SharedSection"),
+    };
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let text = unicode_string(&units);
+    let attributes = glassbone_uapi::ObjectAttributes {
+        length: 48,
+        object_name: &raw const text as u64,
+        attributes: CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let mut handle = Handle(0);
+    let status = ask_kernel(
+        "NtOpenSection",
+        &[
+            &raw mut handle.0 as u64,
+            SECTION_QUERY,
+            &raw const attributes as u64,
+        ],
+    );
+    status >= 0
+}
+
+/// A handle for what this process has open in Linux. Programs that it starts can inherit it.
+pub fn handle_of_host(fd: i32) -> Result<u64, i32> {
+    let mut op = glassbone_uapi::GbHandleOp {
+        op: glassbone_uapi::GB_HANDLE_OP_HOST_FILE,
+        options: fd as u32,
+        ..Default::default()
+    };
+    creation::handle_op(&mut op).map(|()| op.handle)
+}
+
 /// Handles for what Linux gave this program as its input, output and errors. 0 where there is nothing.
 pub fn standard_handles() -> [u64; 3] {
-    [0u32, 1, 2].map(|fd| {
-        let mut op = glassbone_uapi::GbHandleOp {
-            op: glassbone_uapi::GB_HANDLE_OP_HOST_FILE,
-            options: fd,
-            ..Default::default()
-        };
-        creation::handle_op(&mut op).map_or(0, |()| op.handle)
-    })
+    [0, 1, 2].map(|fd| handle_of_host(fd).unwrap_or(0))
 }
 
 #[cfg(test)]

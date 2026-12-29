@@ -8,6 +8,7 @@
 #include <linux/types.h>
 #include "nt_abi.h"
 
+struct path;
 struct file;
 struct timespec64;
 struct gb_file;
@@ -32,6 +33,8 @@ const u64 *gb_file_own_iosb(const struct gb_service_call *req, u64 *own);
 
 int gb_file_init(void);
 void gb_file_exit(void);
+/* vfs_truncate() for a file of a program, see gb_on_drive_of() */
+int gb_vfs_truncate(const struct path *file, loff_t size);
 /* Opens a file to read, or tells the error as a pointer. */
 struct file *gb_file_open_for_kernel(const char *nt_path);
 /* Ends the requests that belong to the calling thread, which is about to end. */
@@ -95,6 +98,7 @@ NTSTATUS gb_svc_NtQueryInformationFile(const u64 *a);
 NTSTATUS gb_svc_NtSetInformationFile(const u64 *a);
 NTSTATUS gb_svc_NtCancelIoFile(const u64 *a);
 NTSTATUS gb_svc_NtCancelIoFileEx(const u64 *a);
+NTSTATUS gb_svc_NtCancelSynchronousIoFile(const u64 *a);
 NTSTATUS gb_svc_NtFlushBuffersFile(const u64 *a);
 NTSTATUS gb_svc_NtFlushBuffersFileEx(const u64 *a);
 NTSTATUS gb_svc_NtQueryDirectoryFile(const u64 *a);

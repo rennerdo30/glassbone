@@ -7,6 +7,7 @@ mod hives;
 mod network;
 mod presenter;
 mod seamless;
+mod session;
 mod sysimage;
 
 use glassbone_uapi::{
@@ -32,6 +33,7 @@ fn usage(prog: &str) {
          \x20 {prog} load <driver.sys> [name]\n\
          \x20 {prog} unload <driver-or-device-name>\n\
          \x20 {prog} list\n\
+         \x20 {prog} start <Windows-dir> [--user <Linux-user>] [--changes <dir>]\n\
          \x20 {prog} boot <Windows-dir> [--changes <dir>] [--import-journal <user_reg.bin>] [--drivers]\n\
          \x20 {prog} mount <Windows-dir> [--changes <dir>]\n\
          \x20 {prog} unmount\n\
@@ -145,8 +147,25 @@ fn cmd_mount(windows_dir: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Starts Windows: the kernel with the drivers, and then the session manager. Comes back when that has ended.
+fn cmd_start(windows_dir: &str, args: &[String]) -> Result<(), String> {
+    let mut args = args.to_vec();
+    let user = match args.iter().position(|arg| arg == "--user") {
+        Some(at) if at + 1 < args.len() => args.drain(at..at + 2).next_back(),
+        Some(_) => return Err("--user needs a user of Linux".into()),
+        None => None,
+    };
+    if !args.iter().any(|arg| arg == "--drivers") {
+        args.push("--drivers".into());
+    }
+    let windows = cmd_boot(windows_dir, &args)?;
+    session::set_owner(user.as_deref())?;
+    session::run_session_manager(&windows)
+}
+
 /// Put drive C: together, load the installation's machine hives, then optionally start its native drivers.
-fn cmd_boot(windows_dir: &str, args: &[String]) -> Result<(), String> {
+/// The answer is the Windows folder on drive C:.
+fn cmd_boot(windows_dir: &str, args: &[String]) -> Result<PathBuf, String> {
     let BootOptions {
         changes,
         journal: import_journal,
@@ -213,7 +232,7 @@ fn cmd_boot(windows_dir: &str, args: &[String]) -> Result<(), String> {
             .and_then(|()| cmd_init_gpu())
             .map_err(|e| format!("driver startup incomplete on {active}: {e}"))?;
     }
-    Ok(())
+    Ok(windows)
 }
 
 fn cmd_unload(name: &str) -> Result<(), String> {
@@ -549,7 +568,8 @@ fn main() -> ExitCode {
         "load" if args.len() >= 3 => cmd_load(&args[2], args.get(3).map(String::as_str)),
         "unload" if args.len() >= 3 => cmd_unload(&args[2]),
         "list" => cmd_list(),
-        "boot" if args.len() >= 3 => cmd_boot(&args[2], &args[3..]),
+        "boot" if args.len() >= 3 => cmd_boot(&args[2], &args[3..]).map(drop),
+        "start" if args.len() >= 3 => cmd_start(&args[2], &args[3..]),
         "mount" if args.len() >= 3 => cmd_mount(&args[2], &args[3..]),
         "unmount" => drive::unmount(),
         "network" => open_gb().and_then(|device| network::enter_name_servers(&device)),

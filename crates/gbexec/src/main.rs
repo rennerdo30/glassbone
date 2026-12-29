@@ -8,6 +8,15 @@
 //!   - Dynamically scans real Microsoft `ntdll.dll` stubs for build-independent SSN mapping
 //!   - Hands imported executables to the Windows loader from the configured system image.
 
+/// What the loader has to say about its own work, unless the program runs in a terminal of the user
+macro_rules! note {
+    ($($text:tt)*) => {
+        if !crate::terminal::is_quiet() {
+            eprintln!($($text)*);
+        }
+    };
+}
+
 mod d3d9_shader;
 mod d3dkmt;
 mod dxbc;
@@ -16,6 +25,7 @@ mod nt_syscalls;
 mod runtime;
 mod stacks;
 mod startup;
+mod terminal;
 mod user_apc;
 mod wddm_d3d11;
 mod wddm_d3d9;
@@ -442,7 +452,8 @@ pub fn scan_syscall_stubs(dll_label: &str, img: &[u8], meta: &PeMeta) {
             name_system_call(runtime_ssn, Box::leak(name.to_string().into_boxed_str()));
         }
     });
-    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 || FULL_WINDOWS_MODE.load(Ordering::Relaxed) != 0
+    if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0
+        || (FULL_WINDOWS_MODE.load(Ordering::Relaxed) != 0 && !terminal::is_quiet())
     {
         let _ = writeln!(
             std::io::stderr(),
@@ -3032,7 +3043,10 @@ fn shared_u32(offset: usize) -> u32 {
     unsafe { ptr::read_volatile((KUSER_SHARED_DATA_ADDR + offset) as *const u32) }
 }
 
-fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters), String> {
+fn setup_early_teb_peb(
+    detached: bool,
+    user_environment: Option<&[u16]>,
+) -> Result<(*mut u8, startup::Parameters), String> {
     let alloc_pages = |bytes: usize| -> Result<*mut u8, String> {
         let aligned = (bytes + 4095) & !4095;
         let p = unsafe {
@@ -3151,7 +3165,12 @@ fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters),
                 desktop_info.as_deref().unwrap_or_default(),
                 detached,
             );
-            p.set_stdio(nt_syscalls::standard_handles());
+            if !terminal::has_console() {
+                p.set_stdio(nt_syscalls::standard_handles());
+                if !detached {
+                    p.set_console(startup::CONSOLE_WITHOUT_WINDOW);
+                }
+            }
             p
         });
         launch.populate(
@@ -3162,7 +3181,15 @@ fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters),
         // UTF-16LE environment block (inherit parent Windows environment when spawned via NtCreateUserProcess)
         let mut epos = 0usize;
         let eptr = env_blk as *mut u16;
-        let inherited_env = nt_syscalls::creation::environment()?;
+        let inherited_env = match user_environment {
+            Some(own) => Some(
+                startup::merge_environment(own, env::vars())
+                    .iter()
+                    .flat_map(|unit| unit.to_le_bytes())
+                    .collect(),
+            ),
+            None => nt_syscalls::creation::environment()?,
+        };
         if let Some(raw_env) = inherited_env
             && raw_env.len() >= 4
         {
@@ -3237,7 +3264,8 @@ fn setup_early_teb_peb(detached: bool) -> Result<(*mut u8, startup::Parameters),
                 .sum();
             for (k, v) in env::vars() {
                 let kl = k.to_ascii_lowercase();
-                if k.is_empty() || k.contains('=') || reserved.iter().any(|&r| r == kl) {
+                let is_ours = kl.starts_with("glassbone_");
+                if k.is_empty() || k.contains('=') || is_ours || reserved.contains(&kl.as_str()) {
                     continue;
                 }
                 let entry = format!("{k}={v}");
@@ -3760,13 +3788,57 @@ fn main() -> ExitCode {
         st.sysroot = Some(PathBuf::from(env_root));
     }
 
-    let Some(exe) = exe_path else {
+    let Some(mut exe) = exe_path else {
         eprintln!(
             "usage: {} [--sysroot <Windows/System32>] [--trace] [--detached] <app.exe> [args...]",
             args.first().map(String::as_str).unwrap_or("gbexec")
         );
         return ExitCode::from(2);
     };
+    let dev_path = GLASSBONE_DEVICE_PATH.trim_end_matches('\0');
+    let file = match OpenOptions::new().read(true).write(true).open(dev_path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("gbexec: open {dev_path}: {e} (is glassbone.ko loaded?)");
+            return ExitCode::FAILURE;
+        }
+    };
+    GB_FD.store(file.into_raw_fd(), Ordering::Release);
+    if nt_syscalls::is_windows_path(&exe) {
+        match nt_syscalls::creation::path_of_program(&exe) {
+            Some(path) => {
+                guest_args[0].clone_from(&path);
+                exe = path;
+            }
+            None => {
+                eprintln!("gbexec: there is no {exe}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    terminal::take_pipes();
+    if !nt_syscalls::creation::is_created() {
+        if env::var_os("GLASSBONE_TOKEN").is_none() && TRACE_SYSCALLS.load(Ordering::Relaxed) == 0 {
+            terminal::be_quiet();
+        }
+        if terminal::needs_windows(&exe) && !nt_syscalls::windows_runs() {
+            eprintln!(
+                "gbexec: Windows is not running. Start it with: sudo systemctl start glassbone (or: gbctl start)"
+            );
+            return ExitCode::FAILURE;
+        }
+        if env::var_os("GLASSBONE_TOKEN").is_none()
+            && terminal::needs_windows(&exe)
+            && let Err(why) = nt_syscalls::creation::await_sign_in()
+        {
+            eprintln!("gbexec: {why}");
+            return ExitCode::FAILURE;
+        }
+        if !detached && terminal::is_wanted(&exe) {
+            return terminal::attend();
+        }
+    }
 
     // GLASSBONE_TRACE_ONLY=<text>[,<text>...]: trace the programs whose command line contains
     // one of them and no others. Tracing a whole session changes its timing too much to study a
@@ -3831,15 +3903,6 @@ fn main() -> ExitCode {
     }
     register_thread_spawner(spawn_win32_thread_cb);
 
-    let dev_path = GLASSBONE_DEVICE_PATH.trim_end_matches('\0');
-    let file = match OpenOptions::new().read(true).write(true).open(dev_path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("gbexec: open {dev_path}: {e} (is glassbone.ko loaded?)");
-            return ExitCode::FAILURE;
-        }
-    };
-    GB_FD.store(file.into_raw_fd(), Ordering::Release);
     // There is only one Windows at a time, and the kernel knows where it is.
     if let Ok(mut st) = LOADER.lock()
         && st.sysroot.is_none()
@@ -3936,7 +3999,13 @@ fn main() -> ExitCode {
         }
     }
 
-    let (peb, launch) = match setup_early_teb_peb(detached) {
+    let is_system = env::var_os("GLASSBONE_TOKEN").is_some();
+    let user_environment = if is_created_child() || is_system {
+        None
+    } else {
+        nt_syscalls::creation::join_user()
+    };
+    let (peb, launch) = match setup_early_teb_peb(detached, user_environment.as_deref()) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("gbexec: {e}");
@@ -4371,7 +4440,7 @@ fn main() -> ExitCode {
                     if shared[8] != 0 {
                         NTDLL32_RTL_USER_THREAD_START_ADDR.store(shared[8], Ordering::Release);
                     }
-                    eprintln!(
+                    note!(
                         "[gbexec-wow64] mapped 32-bit SysWOW64\\ntdll.dll @ 0x{:x} (LdrInitializeThunk=0x{:x}, Wow64Transition=0x{:x})",
                         nt32_base as u64,
                         shared[0],
@@ -4405,9 +4474,13 @@ fn main() -> ExitCode {
                 }
                 nt_syscalls::set_peb32_address(peb32 as u64);
                 WOW64_MODE.store(1, Ordering::Release);
-                eprintln!(
+                note!(
                     "[gbexec-wow64] initialized 32-bit WoW64 environment (PEB32=0x{:x}, TEB32=0x{:x}, FS=0x{:x}, stk32=0x{:x}..0x{:x})",
-                    peb32 as u64, teb32 as u64, sel, stk32_limit, stk32_base
+                    peb32 as u64,
+                    teb32 as u64,
+                    sel,
+                    stk32_limit,
+                    stk32_base
                 );
             }
             {
@@ -4489,7 +4562,25 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
-            eprintln!(
+            // Now that the kernel knows the program, it can start another one.
+            unsafe {
+                let parameters = ptr::read_unaligned(peb.add(0x20).cast::<u64>());
+                if let Some(console) = terminal::open_console(parameters) {
+                    let own = parameters as *mut u8;
+                    ptr::write_unaligned(own.add(0x10).cast::<u64>(), console);
+                    ptr::write_unaligned(own.add(0x18).cast(), startup::CONSOLE_OF_A_TERMINAL);
+                    let peb32 = nt_syscalls::get_peb32_address() as *mut u8;
+                    if !peb32.is_null() {
+                        let own = ptr::read_unaligned(peb32.add(0x10).cast::<u32>()) as usize;
+                        ptr::write_unaligned((own + 0x10) as *mut u32, console as u32);
+                        ptr::write_unaligned(
+                            (own + 0x14) as *mut _,
+                            startup::CONSOLE_OF_A_TERMINAL,
+                        );
+                    }
+                }
+            }
+            note!(
                 "[gbexec] booting real Windows 11 ntdll!LdrInitializeThunk (ntdll=0x{:x}, exe=0x{:x}, entry=+0x{:x}, mode={})",
                 nt_base as u64,
                 exe_base as u64,

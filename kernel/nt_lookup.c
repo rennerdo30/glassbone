@@ -5,6 +5,7 @@
  * The lookup goes from folder to folder, never from the top of Linux again. The index of names (nt_dirindex.c) knows how a name
  * is spelled, and that there is none, which is what programs ask for most of the time.
  */
+#include <linux/cred.h>
 #include <linux/ctype.h>
 #include <linux/dcache.h>
 #include <linux/err.h>
@@ -27,6 +28,7 @@
 #include "nt_nls.h"
 #include "nt_ob.h"
 #include "nt_root.h"
+#include "nt_se.h"
 
 #define STATUS_REPARSE                      ((NTSTATUS)0x00000104L)
 #define STATUS_FILE_IS_A_DIRECTORY          ((NTSTATUS)0xC00000BAL)
@@ -38,6 +40,7 @@
 static struct path drive_c;
 static struct dentry *windows_folder; /* there */
 static char *drive_c_below; /* the name of that folder in its file system, "" when it is the top there */
+static const struct cred *drive_c_user;
 
 int gb_drives_open(const char *windows)
 {
@@ -68,8 +71,23 @@ int gb_drives_open(const char *windows)
 	gb_drives_close();
 	drive_c_below = name;
 	windows_folder = here.dentry;
+	drive_c_user = get_current_cred();
 	drive_c = top;
 	return 0;
+}
+
+const struct cred *gb_drive_enter(const struct path *file)
+{
+	if (!drive_c.dentry || file->dentry->d_sb != drive_c.dentry->d_sb || uid_eq(current_fsuid(), drive_c_user->fsuid) ||
+	    !gb_se_caller_is_known())
+		return NULL;
+	return override_creds(drive_c_user);
+}
+
+void gb_drive_leave(const struct cred *before)
+{
+	if (before)
+		revert_creds(before);
 }
 
 void gb_drives_close(void)
@@ -83,6 +101,8 @@ void gb_drives_close(void)
 		path_put(&before);
 	kfree(drive_c_below);
 	drive_c_below = NULL;
+	put_cred(drive_c_user);
+	drive_c_user = NULL;
 }
 
 bool gb_path_is_in_windows(const struct path *file)
@@ -405,7 +425,12 @@ out:
 struct file *gb_place_open(const struct gb_place *p, int flags, umode_t mode)
 {
 	/* An empty name opens the path itself, which need not be a folder. */
-	return file_open_root(p->file.dentry ? &p->file : &p->folder, p->file.dentry ? "" : p->name, flags | O_LARGEFILE, mode);
+	const struct path *from = p->file.dentry ? &p->file : &p->folder;
+	struct file *file = NULL;
+
+	gb_on_drive_of(from)
+		file = file_open_root(from, p->file.dentry ? "" : p->name, flags | O_LARGEFILE, mode);
+	return file;
 }
 
 static bool is_on_overlay(const struct path *file)
@@ -413,7 +438,7 @@ static bool is_on_overlay(const struct path *file)
 	return file->dentry->d_sb->s_magic == OVERLAYFS_SUPER_MAGIC;
 }
 
-int gb_place_make_folder(struct gb_place *p)
+static int make_folder(struct gb_place *p)
 {
 	struct mnt_idmap *idmap = mnt_idmap(p->folder.mnt);
 	struct dentry *child;
@@ -468,6 +493,15 @@ int gb_place_make_folder(struct gb_place *p)
 		err = gb_look_up_child(&p->folder, p->name, &p->file);
 	if (!err && is_on_overlay(&p->file)) /* one with the same name may have been here before, and gone elsewhere */
 		(void)gb_file_set_id(&p->file, get_random_u64() | 1);
+	return err;
+}
+
+int gb_place_make_folder(struct gb_place *p)
+{
+	int err = 0;
+
+	gb_on_drive_of(&p->folder)
+		err = make_folder(p);
 	return err;
 }
 

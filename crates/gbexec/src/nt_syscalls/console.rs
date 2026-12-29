@@ -25,7 +25,7 @@ const MAXIMUM_ALLOWED: u64 = 0x0200_0000;
 const PS_ATTRIBUTE_IMAGE_NAME: u64 = 0x2_0005;
 const PS_ATTRIBUTE_HANDLE_LIST: u64 = 0x2_000b;
 
-struct Handle(u64);
+pub(crate) struct Handle(pub(crate) u64);
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -65,16 +65,10 @@ fn unicode_string(block: &mut [u8], offset: usize, text: &[u16]) -> Result<(), i
     Ok(())
 }
 
-fn launch(server: u64, parameters: u64) -> Result<(), i32> {
-    // For a 32-bit program wow64.dll asks, also with 64-bit parameters.
-    let mut block = creation::read::<{ startup::SIZE64 }>(parameters)?;
-    let console = inheritable(server)?;
-    let image = creation::parameters_string(&block, IMAGE_PATH_NAME)?;
-    let command: Vec<u16> = format!("{image} {:#x}", console.0).encode_utf16().collect();
-    unicode_string(&mut block, COMMAND_LINE, &command)?;
-    // The server has no console itself.
-    block[CONSOLE_HANDLE..CONSOLE_HANDLE + 8].fill(0);
-
+/// Starts a `conhost.exe` with these parameters, which inherits exactly these handles. The answer is its number.
+pub(crate) fn start_host(block: &[u8], handles: &[u64]) -> Result<u32, i32> {
+    const PROCESS_BASIC_INFORMATION: u64 = 0;
+    const UNIQUE_PROCESS_ID: usize = 4;
     let image: Vec<u16> = IMAGE.encode_utf16().collect();
     let attributes = [
         8 + 2 * 32,
@@ -83,8 +77,8 @@ fn launch(server: u64, parameters: u64) -> Result<(), i32> {
         image.as_ptr() as u64,
         0,
         PS_ATTRIBUTE_HANDLE_LIST,
-        8,
-        &console.0 as *const u64 as u64,
+        size_of_val(handles) as u64,
+        handles.as_ptr() as u64,
         0,
     ];
     let (mut process, mut thread) = (Handle(0), Handle(0));
@@ -101,11 +95,34 @@ fn launch(server: u64, parameters: u64) -> Result<(), i32> {
         0,
         attributes.as_ptr() as u64,
     ]);
-    if status == STATUS_SUCCESS {
-        Ok(())
-    } else {
-        Err(status)
+    if status != STATUS_SUCCESS {
+        return Err(status);
     }
+    let mut basic = [0u64; 6];
+    ask_kernel(
+        "NtQueryInformationProcess",
+        &[
+            process.0,
+            PROCESS_BASIC_INFORMATION,
+            basic.as_mut_ptr() as u64,
+            size_of_val(&basic) as u64,
+            0,
+        ],
+    );
+    Ok(basic[UNIQUE_PROCESS_ID] as u32)
+}
+
+fn launch(server: u64, parameters: u64) -> Result<(), i32> {
+    // For a 32-bit program wow64.dll asks, also with 64-bit parameters.
+    let mut block = creation::read::<{ startup::SIZE64 }>(parameters)?;
+    let console = inheritable(server)?;
+    let image = creation::parameters_string(&block, IMAGE_PATH_NAME)?;
+    let command: Vec<u16> = format!("{image} {:#x}", console.0).encode_utf16().collect();
+    unicode_string(&mut block, COMMAND_LINE, &command)?;
+    // The server has no console itself.
+    block[CONSOLE_HANDLE..CONSOLE_HANDLE + 8].fill(0);
+
+    start_host(&block, &[console.0]).map(drop)
 }
 
 /// `parameters` is the `RTL_USER_PROCESS_PARAMETERS` that kernelbase made for the server.

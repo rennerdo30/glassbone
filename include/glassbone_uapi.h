@@ -308,6 +308,12 @@ struct gb_load_image_set {
 #define GB_HANDLE_OP_AWAIT_START 20
 /* In: options = a descriptor of the caller. Out: handle of a File object for what it has open there, which children inherit */
 #define GB_HANDLE_OP_HOST_FILE 21
+/* A program that Linux starts becomes one of the user who is signed in. In: kind = the session, handle = memory for the environment
+ * of this user's programs, options = its size. Out: access = the bytes there. Without memory it only asks whether that is
+ * possible now. STATUS_NO_SUCH_LOGON_SESSION: nobody is signed in. STATUS_ACCESS_DENIED: this user of Linux is
+ * neither root nor the one that the module parameter "owner" names.
+ */
+#define GB_HANDLE_OP_JOIN_USER 22
 struct gb_child_handles {
 	__u32 process_access;
 	__u32 thread_access;

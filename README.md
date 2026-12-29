@@ -81,12 +81,15 @@ From a clone, run `./install.sh [options]` instead; it builds that checkout.
 ## Quick start
 
 ```sh
-# With a full installation, start the kernel on it first: this puts drive C: together (/run/glassbone/c) and loads the registry.
+# With a full installation, start Windows first: its services, the sign-in and the desktop, up to the point where programs run.
 # The installation stays as it is; what programs change is kept in /var/lib/glassbone/changes, or in the folder of --changes
-sudo gbctl boot /usr/local/share/glassbone/sysroot/Windows
+sudo systemctl start glassbone          # or: sudo gbctl start /usr/local/share/glassbone/sysroot/Windows
 # Run Windows programs straight from the shell (binfmt_misc) or explicitly
 ./hello.exe
 gbexec app.exe
+# Console programs use the terminal, also with keys, colours and Ctrl+C, and their output goes into pipes and files
+gbexec 'C:\Windows\System32\cmd.exe'
+gbexec 'C:\Windows\System32\ipconfig.exe' | grep IPv4
 
 # Load an unmodified Windows driver into Ring 0 and talk to it
 sudo gbctl load /opt/glassbone/samples/hello_drv/hello_drv.sys

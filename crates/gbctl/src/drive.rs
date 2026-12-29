@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 const DRIVE: &str = "/run/glassbone/c";
 const OWN_FILES: &str = "/run/glassbone/files";
+/// Only for some installations, see [`forgets_its_files`]
+const IMAGE: &str = "/run/glassbone/image";
 const CHANGES: &str = "/var/lib/glassbone/changes";
 /// `overlayfs` needs an empty folder next to the changes for its work.
 const WORK_SUFFIX: &str = ".work";
@@ -41,6 +43,19 @@ unsafe extern "C" {
         data: *const c_void,
     ) -> c_int;
     fn umount2(target: *const c_char, flags: c_int) -> c_int;
+    fn statfs(path: *const c_char, answer: *mut [u64; 15]) -> c_int;
+}
+
+/// overlayfs notes at each file that it copies which one it was, by a handle of the file system below. That of FUSE, which is also
+/// a shared folder of a virtual machine or NTFS by ntfs-3g, only means something as long as the file system stays mounted. Later it
+/// can be another file, and then overlayfs mixes them up. For an overlay below there are no such handles.
+fn forgets_its_files(image: &Path) -> io::Result<bool> {
+    const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+    let mut answer = [0; 15];
+    if unsafe { statfs(c_path(image)?.as_ptr(), &mut answer) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(answer[0] == FUSE_SUPER_MAGIC)
 }
 
 fn say<'a>(what: &'a str, path: &'a Path) -> impl Fn(io::Error) -> String + 'a {
@@ -86,34 +101,74 @@ fn escaped(path: &Path) -> Result<String, String> {
     Ok(out)
 }
 
-fn options(image: &Path, changes: &Path, work: &Path) -> Result<String, String> {
+/// The folders below the changes, the first one on top
+fn lower_layers(image: &Path, between: bool) -> Result<String, String> {
+    if between {
+        return Ok(IMAGE.to_string());
+    }
+    Ok(format!("{OWN_FILES}:{}", escaped(image)?))
+}
+
+fn options(lower: &str, changes: &Path, work: &Path) -> Result<String, String> {
     // Without xino a folder is listed without a look at each file. redirect_dir: folders of the installation can be renamed.
     // With an index the changes would only ever fit these very layers, and one of them is made anew at each start.
     Ok(format!(
-        "lowerdir={}:{},upperdir={},workdir={},xino=off,redirect_dir=on,index=off",
-        escaped(Path::new(OWN_FILES))?,
-        escaped(image)?,
+        "lowerdir={lower},upperdir={},workdir={},xino=off,redirect_dir=on,index=off",
         escaped(changes)?,
         escaped(work)?
     ))
 }
 
-/// The options of what is mounted at the drive, if anything is. Blanks and the like are octal numbers there.
-fn mounted(mounts: &str) -> Option<&str> {
+/// The options of what is mounted at a folder, if anything is. Blanks and the like are octal numbers there.
+fn mounted<'a>(mounts: &'a str, at: &str) -> Option<&'a str> {
     mounts
         .lines()
         .rev()
         .map(|line| line.split(' ').collect::<Vec<_>>())
-        .find(|fields| fields.get(1) == Some(&DRIVE))
+        .find(|fields| fields.get(1) == Some(&at))
         .and_then(|fields| fields.get(3).copied())
 }
 
 /// Whether the drive that is there has the same installation and the same changes
-fn is_same(there: &str, image: &Path, changes: &Path) -> Result<bool, String> {
-    let layers = format!(",lowerdir={OWN_FILES}:{},", escaped(image)?);
-    let upper = format!(",upperdir={},", escaped(changes)?);
-    let there = format!(",{there},");
-    Ok(there.contains(&layers) && there.contains(&upper))
+fn is_same(mounts: &str, image: &Path, between: bool, changes: &Path) -> Result<bool, String> {
+    let has = |at: &str, option: &str| {
+        mounted(mounts, at)
+            .is_some_and(|there| format!(",{there},").contains(&format!(",{option},")))
+    };
+    Ok(has(
+        DRIVE,
+        &format!("lowerdir={}", lower_layers(image, between)?),
+    ) && has(DRIVE, &format!("upperdir={}", escaped(changes)?))
+        && (!between || has(IMAGE, &format!("lowerdir={}", lower_layers(image, false)?))))
+}
+
+fn mount_overlay(at: &Path, options: &str) -> Result<(), String> {
+    const MS_RDONLY: c_ulong = 1;
+    let kind = c"overlay";
+    let flags = if options.contains("upperdir=") {
+        0
+    } else {
+        MS_RDONLY
+    };
+    let target = c_path(at).map_err(say("mount at", at))?;
+    let text = CString::new(options).map_err(|e| format!("{options}: {e}"))?;
+    let rc = unsafe {
+        mount(
+            kind.as_ptr(),
+            target.as_ptr(),
+            kind.as_ptr(),
+            flags,
+            text.as_ptr().cast(),
+        )
+    };
+    if rc != 0 {
+        let e = io::Error::last_os_error();
+        return Err(format!(
+            "cannot put {} together ({options}): {e}",
+            at.display()
+        ));
+    }
+    Ok(())
 }
 
 fn write_own_files(image_root: &Path, windows: &Path) -> Result<(), String> {
@@ -133,10 +188,12 @@ fn write_own_files(image_root: &Path, windows: &Path) -> Result<(), String> {
 }
 
 pub fn unmount() -> Result<(), String> {
-    let target = CString::new(DRIVE).expect("no zero in it");
-    while fs::read_to_string(MOUNTS).is_ok_and(|mounts| mounted(&mounts).is_some()) {
-        if unsafe { umount2(target.as_ptr(), MNT_DETACH) } != 0 {
-            return Err(say("unmount", Path::new(DRIVE))(io::Error::last_os_error()));
+    for at in [DRIVE, IMAGE] {
+        let target = CString::new(at).expect("no zero in it");
+        while fs::read_to_string(MOUNTS).is_ok_and(|mounts| mounted(&mounts, at).is_some()) {
+            if unsafe { umount2(target.as_ptr(), MNT_DETACH) } != 0 {
+                return Err(say("unmount", Path::new(at))(io::Error::last_os_error()));
+            }
         }
     }
     Ok(())
@@ -158,43 +215,27 @@ pub fn put_together(windows: &Path, changes: Option<&Path>) -> Result<PathBuf, S
     work.push(WORK_SUFFIX);
     let work = PathBuf::from(work);
     let drive = Path::new(DRIVE);
-    for folder in [changes, &work, drive] {
+    for folder in [changes, &work, drive, Path::new(IMAGE)] {
         fs::create_dir_all(folder).map_err(say("make", folder))?;
     }
     let changes = changes.canonicalize().map_err(say("open", changes))?;
     let result = drive.join(name);
 
+    let between = forgets_its_files(image_root).map_err(say("look at", image_root))?;
     let mounts = fs::read_to_string(MOUNTS).map_err(say("read", Path::new(MOUNTS)))?;
-    if let Some(there) = mounted(&mounts) {
-        if is_same(there, image_root, &changes)? {
-            return Ok(result);
-        }
-        unmount()?;
+    if is_same(&mounts, image_root, between, &changes)? {
+        return Ok(result);
     }
+    unmount()?;
     write_own_files(image_root, &windows)?;
     attributes::mark_folders_once(&changes).map_err(say("read the attributes below", &changes))?;
 
-    let kind = c"overlay";
-    let target = CString::new(DRIVE).expect("no zero in it");
-    let options = CString::new(options(image_root, &changes, &work)?)
-        .map_err(|e| format!("{}: {e}", changes.display()))?;
-    let rc = unsafe {
-        mount(
-            kind.as_ptr(),
-            target.as_ptr(),
-            kind.as_ptr(),
-            0,
-            options.as_ptr().cast(),
-        )
-    };
-    if rc != 0 {
-        return Err(format!(
-            "cannot put drive C: together from {} and {}: {}",
-            image_root.display(),
-            changes.display(),
-            io::Error::last_os_error()
-        ));
+    if between {
+        let layers = lower_layers(image_root, false)?;
+        mount_overlay(Path::new(IMAGE), &format!("lowerdir={layers},xino=off"))?;
     }
+    let lower = lower_layers(image_root, between)?;
+    mount_overlay(drive, &options(&lower, &changes, &work)?)?;
     for folder in FOLDERS {
         let path = spelled_path(&result, folder);
         fs::create_dir_all(&path).map_err(say("make", &path))?;
@@ -214,7 +255,7 @@ mod tests {
     #[test]
     fn layers_with_special_characters_stay_apart() {
         let all = options(
-            Path::new("/srv/win: 11"),
+            &lower_layers(Path::new("/srv/win: 11"), false).unwrap(),
             Path::new("/home/a,b/c"),
             Path::new("/home/a,b/c.work"),
         )
@@ -226,14 +267,28 @@ mod tests {
     }
 
     #[test]
+    fn a_layer_in_between_belongs_to_one_installation() {
+        let mounts = "overlay /run/glassbone/image overlay ro,lowerdir=/run/glassbone/files:/srv/w,xino=off 0 0\n\
+                      overlay /run/glassbone/c overlay rw,lowerdir=/run/glassbone/image,upperdir=/c,workdir=/c.work 0 0\n";
+        let same = |image: &str, between: bool| {
+            is_same(mounts, Path::new(image), between, Path::new("/c")).unwrap()
+        };
+        assert!(same("/srv/w", true));
+        assert!(!same("/srv/x", true));
+        assert!(!same("/srv/w", false));
+    }
+
+    #[test]
     fn the_last_mount_counts() {
         let mounts = "overlay /run/glassbone/c overlay rw,lowerdir=/a,upperdir=/b 0 0\n\
                       tmpfs /tmp tmpfs rw 0 0\n\
                       overlay /run/glassbone/c overlay rw,relatime,lowerdir=/run/glassbone/files:/srv/w,upperdir=/c,workdir=/c.work 0 0\n";
-        let there = mounted(mounts).unwrap();
-        assert!(is_same(there, Path::new("/srv/w"), Path::new("/c")).unwrap());
-        assert!(!is_same(there, Path::new("/srv"), Path::new("/c")).unwrap());
-        assert!(!is_same(there, Path::new("/srv/w"), Path::new("/c.work")).unwrap());
-        assert_eq!(mounted("tmpfs /tmp tmpfs rw 0 0\n"), None);
+        let same = |image: &str, changes: &str| {
+            is_same(mounts, Path::new(image), false, Path::new(changes)).unwrap()
+        };
+        assert!(same("/srv/w", "/c"));
+        assert!(!same("/srv", "/c"));
+        assert!(!same("/srv/w", "/c.work"));
+        assert_eq!(mounted("tmpfs /tmp tmpfs rw 0 0\n", DRIVE), None);
     }
 }

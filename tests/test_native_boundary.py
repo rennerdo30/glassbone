@@ -57,8 +57,10 @@ RULES = {
     "third-party translation": r'["/\\](?:wine(?:server|64|boot)?|dxvk|vkd3d)(?:[\\/."_-]|\b)',
 }
 PATTERNS = [(key, re.compile(value, re.I)) for key, value in RULES.items()]
-# The kernel's own console driver, the file system that finds it by name, and its test. The loader is not among them.
-CONSOLE_DRIVER = {"kernel/nt_condrv.c", "kernel/nt_condrv.h", "kernel/nt_file.c", "samples/console_driver/console_driver.c"}
+# The kernel's own console driver, the file system that finds it by name, and its test. The loader is not among them, except for
+# the terminal: that opens the device of the kernel as Windows Terminal does, and starts the real conhost.exe with it.
+CONSOLE_DRIVER = {"kernel/nt_condrv.c", "kernel/nt_condrv.h", "kernel/nt_file.c", "samples/console_driver/console_driver.c",
+                  "crates/gbexec/src/terminal.rs"}
 
 
 def violations(source, name=""):

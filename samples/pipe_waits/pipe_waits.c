@@ -230,6 +230,67 @@ static void test_signals(void)
 	CALL("NtClose", c);
 }
 
+/* ---- Another thread ends the wait ---- */
+
+static uint32_t cancel(uint64_t thread, void *which, struct iosb *io)
+{
+	*io = (struct iosb){ 0x7777, 0x7777 };
+	return CALL("NtCancelSynchronousIoFile", thread, PTR(which), PTR(io));
+}
+
+/* What Windows 11 answers: without a request it is STATUS_NOT_FOUND, also in the status block; a wait for an object is none. */
+static void cancel_read(uint64_t h, const char *what)
+{
+	const uint32_t no_access = 0xC0000022U, not_found = 0xC0000225U, cancelled = 0xC0000120U;
+	struct oattr oa = { .length = sizeof(oa) };
+	struct reader r = { .h = h };
+	uint64_t cid[2], thread = 0, weak = 0;
+	struct iosb io, other;
+	pthread_t t;
+	uint32_t st;
+
+	pthread_create(&t, NULL, read_thread, &r);
+	rest(30);
+	cid[0] = (uint64_t)getpid() << 2;
+	cid[1] = (uint64_t)r.tid << 2;
+	st = CALL("NtOpenThread", PTR(&thread), 1, PTR(&oa), PTR(cid)); /* THREAD_TERMINATE */
+	check(st == ST_SUCCESS, "open the thread", st);
+	CALL("NtOpenThread", PTR(&weak), 0x40, PTR(&oa), PTR(cid));
+	st = cancel(weak, NULL, &io);
+	check(st == no_access && io.status == 0x7777, "not without the right to end the thread", st);
+	st = cancel(thread, &other, &io);
+	check(st == not_found && (uint32_t)io.status == not_found && !io.info, "another request", st);
+	st = cancel(thread, &r.io, &io);
+	check(st == ST_SUCCESS && !io.status && !io.info, what, st);
+	pthread_join(t, NULL);
+	check(r.status == cancelled && (uint32_t)r.io.status == cancelled && !r.io.info, "the thread hears of it", r.status);
+	st = cancel(thread, NULL, &io);
+	check(st == not_found, "and waits for nothing now", st);
+	CALL("NtClose", thread);
+	CALL("NtClose", weak);
+}
+
+static void test_cancel(void)
+{
+	uint64_t s = server("cancel", 0, SYNC_NONALERT, 4096), c = client("cancel", getpid(), SYNC_NONALERT);
+	struct gb_handle_op op = { .op = GB_HANDLE_OP_HOST_FILE };
+	char byte = 0;
+	int fds[2];
+
+	cancel_read(s, "a read of a pipe");
+	CALL("NtClose", s);
+	CALL("NtClose", c);
+	if (pipe(fds))
+		return;
+	op.options = (uint32_t)fds[0];
+	ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op);
+	cancel_read(op.handle, "a read of what Linux gave the program");
+	check(write(fds[1], "x", 1) == 1 && read(fds[0], &byte, 1) == 1 && byte == 'x', "which still works", 0);
+	CALL("NtClose", op.handle);
+	close(fds[0]);
+	close(fds[1]);
+}
+
 /* ---- Another process ---- */
 
 static int child_reads(int parent)
@@ -495,6 +556,7 @@ int main(void)
 	}
 	sigaction(SIGUSR1, &sa, NULL);
 	test_signals();
+	test_cancel();
 	test_processes();
 	test_overlapped();
 	test_flush();
