@@ -12,6 +12,7 @@
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/nls.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/timex.h>
 
