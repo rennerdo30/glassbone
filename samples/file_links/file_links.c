@@ -258,6 +258,35 @@ static void list(const char *path)
 		CALL("NtClose", h);
 }
 
+/* "." and ".." have the times and attributes of the folder and of its parent. */
+static void dots(const char *path, const char *parent)
+{
+	struct { uint32_t next, index; int64_t times[4], end, allocated; uint32_t attributes, name_size, ea_size; uint16_t name[300]; } e;
+	struct { int64_t times[4]; uint32_t attributes, pad; } basic;
+	const char *of[2] = { path, parent };
+	struct nt_iosb io;
+	uint64_t h;
+	int i;
+
+	open_at(&h, 0, path, READS, OPEN_ONLY, AS_FOLDER, NULL);
+	for (i = 0; h && i < 2; i++) {
+		uint16_t wide[600];
+		struct nt_text us = { .text = PTR(wide) };
+		struct nt_object_attributes oa = { .length = sizeof(oa), .name = PTR(&us), .flags = 0x40 };
+
+		memset(&e, 0, sizeof(e));
+		memset(&basic, 0, sizeof(basic));
+		CALL("NtQueryDirectoryFile", h, 0, 0, 0, PTR(&io), PTR(&e), sizeof(e), 2, 1, 0, !i);
+		full_name(wide, of[i]);
+		us.length = us.room = (uint16_t)(units(wide) * 2);
+		CALL("NtQueryAttributesFile", PTR(&oa), PTR(&basic));
+		say("entry of %u dots: created as the folder %d, written as the folder %d, attributes as the folder %d, a time %d", e.name_size / 2,
+		    e.times[0] == basic.times[0], e.times[2] == basic.times[2], e.attributes == basic.attributes, e.times[0] > 116444736000000000);
+	}
+	if (h)
+		CALL("NtClose", h);
+}
+
 static void delete_it(const char *path)
 {
 	uint64_t h;
@@ -377,6 +406,7 @@ static void symbolic_links(void)
 	try_open("\\la", 0);
 	list("");
 	list("\\d");
+	dots("\\real\\sub", "\\real");
 
 	open_at(&h, 0, "\\r.txt", READS, OPEN_ONLY, THE_LINK, NULL);
 	memset(&d, 0, sizeof(d));

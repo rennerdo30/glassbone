@@ -7,6 +7,7 @@ mod drive;
 mod firstboot;
 mod hives;
 mod import;
+mod links;
 mod module;
 mod network;
 mod pointer;

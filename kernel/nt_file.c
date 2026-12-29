@@ -3610,8 +3610,12 @@ static void gb_dir_look(const struct gb_file *f, struct gb_dir_ent *e)
 	if (e->looked)
 		return;
 	e->looked = true;
-	if (!strcmp(e->name, ".") || !strcmp(e->name, "..") || gb_look_up_child(&f->filp->f_path, e->name, &p))
+	if (!strcmp(e->name, ".") || !strcmp(e->name, "..")) {
+		p.mnt = mntget(f->filp->f_path.mnt);
+		p.dentry = e->name[1] ? dget_parent(f->filp->f_path.dentry) : dget(f->filp->f_path.dentry);
+	} else if (gb_look_up_child(&f->filp->f_path, e->name, &p)) {
 		return;
+	}
 	inode = d_inode(p.dentry);
 	gb_file_look(&p, &view);
 	e->created = view.created;

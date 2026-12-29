@@ -48,6 +48,8 @@ pub struct Entry<'a> {
     /// From the top of the image, with `/`
     pub path: &'a Path,
     pub attributes: u32,
+    /// Of a link and the like; else 0
+    pub reparse_tag: u32,
     /// As Windows counts: in units of 100 ns since 1601
     pub created: u64,
 }
@@ -103,6 +105,7 @@ extern "C" fn visit_raw(entry: *const RawEntry, context: *mut c_void) -> c_int {
     visit(Entry {
         path: Path::new(OsStr::from_bytes(path.to_bytes())),
         attributes: entry.attributes,
+        reparse_tag: entry.reparse_tag,
         created: as_filetime(&entry.created),
     });
     0

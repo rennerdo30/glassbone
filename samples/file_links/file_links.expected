@@ -135,6 +135,8 @@ list \d: 00000000
   nothing.txt: attributes 20 size 0 tag 0
   sub: attributes 10 size 0 tag 0
   up.txt: attributes 420 size 0 tag a000000c
+entry of 1 dots: created as the folder 1, written as the folder 1, attributes as the folder 1, a time 1
+entry of 2 dots: created as the folder 1, written as the folder 1, attributes as the folder 1, a time 1
 its data: 00000000, 64 bytes, tag a000000c, 20 for the name, flags 1
 a plain file again: 00000000
 too little data: c0000278

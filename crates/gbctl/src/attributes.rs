@@ -8,6 +8,7 @@
 //! database of them with these times, and reads thousands of files again when one is another. That takes minutes.
 
 use crate::drive::c_path;
+use crate::links;
 use crate::wim::{Entry, Wim};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs;
@@ -127,14 +128,33 @@ fn stored_form(attributes: u32, created: u64) -> [u8; 16] {
 /// Gives the files below `root` the attributes they have in the image; how many are unusual.
 pub fn apply(wim: &Wim, image: u32, root: &Path) -> Result<usize, String> {
     let mut list: Vec<(PathBuf, u32, u64)> = Vec::new();
+    let mut linked: Vec<(PathBuf, u32, bool)> = Vec::new();
     wim.for_each(image, &mut |entry| {
+        if links::is_link(entry.reparse_tag) {
+            let is_folder = entry.attributes & FOLDER != 0;
+            linked.push((entry.path.to_path_buf(), entry.reparse_tag, is_folder));
+        }
         if let Some((attributes, created)) = remembered(&entry) {
             list.push((entry.path.to_path_buf(), attributes, created));
         }
     })?;
+    let below_root = |name: &Path| root.join(name.strip_prefix("/").unwrap_or(name));
+    for (name, tag, is_folder) in &linked {
+        let path = below_root(name);
+        let say = |e: io::Error| format!("{}: {e}", path.display());
+        if !path.is_symlink() {
+            continue;
+        }
+        if let Some(data) = links::replace(&path, *tag, *is_folder).map_err(say)? {
+            store(&path, REPARSE, &data).map_err(say)?;
+            if let Some(folder) = path.parent() {
+                store(folder, MARK, b"1").map_err(say)?;
+            }
+        }
+    }
     let mut done = 0;
     for (name, attributes, created) in &list {
-        let path = root.join(name.strip_prefix("/").unwrap_or(name));
+        let path = below_root(name);
         // Links have no attributes of their own on Linux; a file can be missing by choice.
         if path.is_symlink() || !path.exists() {
             continue;
@@ -157,6 +177,7 @@ mod tests {
         remembered(&Entry {
             path: Path::new(path),
             attributes,
+            reparse_tag: 0,
             created: 77,
         })
     }
