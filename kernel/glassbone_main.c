@@ -41,6 +41,7 @@
 #include "nt_input.h"
 #include "nt_volume.h"
 #include "nt_audio.h"
+#include "nt_battery.h"
 #include "nt_condrv.h"
 #include "nt_iocp.h"
 #include "nt_shutdown.h"
@@ -758,7 +759,12 @@ static int __init glassbone_init(void)
 		return rc;
 	}
 
-	rc = gb_audio_init();
+	rc = gb_battery_init();
+	if (!rc) {
+		rc = gb_audio_init();
+		if (rc)
+			gb_battery_exit();
+	}
 	if (rc) {
 		gb_input_exit();
 		gb_volume_exit();
@@ -771,6 +777,7 @@ static int __init glassbone_init(void)
 	if (rc) {
 		pr_err("glassbone: misc_register failed (%d)\n", rc);
 		gb_audio_exit();
+		gb_battery_exit();
 		gb_input_exit();
 		gb_volume_exit();
 		gb_driver_host_exit();
@@ -786,6 +793,7 @@ static void __exit glassbone_exit(void)
 {
 	misc_deregister(&gb_misc_dev);
 	gb_audio_exit();
+	gb_battery_exit();
 	gb_input_exit();
 	gb_wddm_quiesce();
 	gb_volume_exit();

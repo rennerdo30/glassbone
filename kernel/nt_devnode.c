@@ -10,12 +10,14 @@
  * (nt_cmnotify.c). Both hang in one tree.
  */
 #include <linux/jhash.h>
+#include <linux/ktime.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include "nt_cm.h"
 #include "nt_cmnotify.h"
 #include "nt_devnode.h"
 #include "nt_exports_internal.h"
+#include "nt_input.h"
 #include "nt_ob.h"
 
 /* A child number that is only valid on its bus gets this in front: level, hash of the parent's path, bus */
@@ -25,6 +27,9 @@
 #define TYPE_STRING     0x12U /* DEVPROP_TYPE_STRING */
 #define TYPE_BOOLEAN    0x11U /* DEVPROP_TYPE_BOOLEAN */
 #define TYPE_NUMBER     0x07U /* DEVPROP_TYPE_UINT32 */
+#define TYPE_GUID       0x0DU /* DEVPROP_TYPE_GUID */
+#define TYPE_TIME       0x10U /* DEVPROP_TYPE_FILETIME */
+#define TYPE_TEXTS      0x2012U /* DEVPROP_TYPE_STRING_LIST */
 #define BOOLEAN_TRUE    0xFFU
 #define BOOLEAN_FALSE   0x00U
 
@@ -37,6 +42,8 @@
 #define DN_NT_ENUMERATOR   0x00800000U
 #define DN_NT_DRIVER       0x01000000U
 #define DN_NO_SHOW_IN_DM   0x40000000U
+
+#define GB_FILETIME_OF_UNIX 116444736000000000ULL
 
 struct property_key {
 	GUID  format;
@@ -127,6 +134,92 @@ void gb_devnode_started(PDEVICE_OBJECT device, u32 capabilities, unsigned int tr
 	gb_pnp_set_dev_prop(device, (PVOID)&key_capabilities, TYPE_NUMBER, sizeof(capabilities), &capabilities);
 	gb_pnp_set_dev_prop(device, (PVOID)&key_present, TYPE_BOOLEAN, sizeof(yes), (PVOID)&yes);
 	gb_pnp_set_dev_prop(device, (PVOID)&key_problem, TYPE_BOOLEAN, sizeof(no), (PVOID)&no);
+}
+
+/* ---- Devices of the kernel itself ---- */
+
+/* The formats of property keys: those of a device, of its container, of its installation, of an interface */
+#define FORMAT_DEVICE    { 0xa45c254eU, 0xdf1cU, 0x4efdU, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }
+#define FORMAT_CONTAINER { 0x8c7ed206U, 0x3f8aU, 0x4827U, { 0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c } }
+#define FORMAT_PRESENT   { 0x540b947eU, 0x8b40U, 0x45bcU, { 0xa8, 0xa2, 0x6a, 0x0b, 0x89, 0x4c, 0xbd, 0xa2 } }
+#define FORMAT_INSTALL   { 0x83da6326U, 0x97a6U, 0x4088U, { 0x94, 0x53, 0xa1, 0x92, 0x3f, 0x57, 0x3b, 0x29 } }
+#define FORMAT_INTERFACE { 0x026e516eU, 0xb814U, 0x414bU, { 0x83, 0xcd, 0x85, 0x6d, 0x6f, 0xef, 0x48, 0x22 } }
+
+/* The container of everything that is built into the computer */
+static const GUID this_computer = { 0, 0, 0, { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff } };
+
+static void set_value(PDEVICE_OBJECT device, const struct property_key key, u32 type, const void *value, u32 size)
+{
+	gb_pnp_set_dev_prop(device, (PVOID)&key, type, size, (PVOID)value);
+}
+
+NTSTATUS gb_devnode_make_own(PDEVICE_OBJECT device, const struct gb_devnode_own *own)
+{
+	const struct { u32 id; const char *text; } texts[] = {
+		{ 2, own->name }, { 9, own->class_name }, { 14, own->name }, { 16, own->nt_name }, { 24, "ROOT" },
+	};
+	const u8 yes = BOOLEAN_TRUE, no = BOOLEAN_FALSE;
+	const u64 now = ktime_get_real_ns() / 100 + GB_FILETIME_OF_UNIX;
+	char path[GB_DEVNODE_NAME], link[GB_DEVNODE_NAME];
+	WCHAR wide[GB_DEVNODE_NAME] = { };
+	UNICODE_STRING name = { .Buffer = wide };
+	struct property_key key;
+	int i, chars;
+
+	for (i = 0; i < (int)ARRAY_SIZE(texts); i++) {
+		key = (struct property_key){ FORMAT_DEVICE, texts[i].id };
+		set_text(device, &key, texts[i].text);
+	}
+	chars = gb_ascii_to_utf16(own->id, wide, ARRAY_SIZE(wide) - 2);
+	set_value(device, (struct property_key){ FORMAT_DEVICE, 3 }, TYPE_TEXTS, wide, (chars + 2) * sizeof(WCHAR));
+	set_value(device, (struct property_key){ FORMAT_DEVICE, 10 }, TYPE_GUID, &own->class_guid, sizeof(GUID));
+	set_value(device, (struct property_key){ FORMAT_DEVICE, 38 }, TYPE_GUID, &this_computer, sizeof(GUID));
+	set_value(device, (struct property_key){ FORMAT_CONTAINER, 2 }, TYPE_GUID, &this_computer, sizeof(GUID));
+	snprintf(path, sizeof(path), "%s\\0001", own->id);
+	set_text(device, &key_instance, path);
+	set_text(device, &key_parent, GB_DEVNODE_ROOT);
+	gb_devnode_started(device, 0, own->traits);
+	/* Nothing is being installed, and no restart is needed. */
+	set_value(device, (struct property_key){ FORMAT_PRESENT, 13 }, TYPE_BOOLEAN, &no, sizeof(no));
+	set_value(device, (struct property_key){ FORMAT_PRESENT, 16 }, TYPE_BOOLEAN, &no, sizeof(no));
+	set_value(device, (struct property_key){ FORMAT_INSTALL, 9 }, TYPE_BOOLEAN, &no, sizeof(no));
+	for (i = 100; i <= 102; i++) /* installed, for the first time, last seen */
+		set_value(device, (struct property_key){ FORMAT_INSTALL, i }, TYPE_TIME, &now, sizeof(now));
+
+	if (!gb_devnode_interface(device, &own->interface, "", link, sizeof(link)))
+		return STATUS_INSUFFICIENT_RESOURCES;
+	memset(wide, 0, sizeof(wide));
+	chars = gb_ascii_to_utf16(link, wide, ARRAY_SIZE(wide) - 1);
+	name.Length = (USHORT)(chars * sizeof(WCHAR));
+	name.MaximumLength = name.Length + sizeof(WCHAR);
+	key = (struct property_key){ FORMAT_INTERFACE, 3 }; /* enabled */
+	gb_pnp_set_iface_prop(&name, &key, TYPE_BOOLEAN, sizeof(yes), (PVOID)&yes);
+	key.id = 4;
+	gb_pnp_set_iface_prop(&name, &key, TYPE_GUID, sizeof(GUID), (PVOID)&own->interface);
+	key = (struct property_key){ FORMAT_CONTAINER, 2 };
+	gb_pnp_set_iface_prop(&name, &key, TYPE_GUID, sizeof(GUID), (PVOID)&this_computer);
+	{
+		WCHAR instance[GB_DEVNODE_NAME] = { };
+
+		chars = gb_ascii_to_utf16(path, instance, ARRAY_SIZE(instance) - 1);
+		gb_pnp_set_iface_prop(&name, (PVOID)&key_instance, TYPE_STRING, (chars + 1) * sizeof(WCHAR), instance);
+	}
+	if (!NT_SUCCESS(gb_host_register_symlink(link, own->nt_name)))
+		return STATUS_INSUFFICIENT_RESOURCES;
+	if (NT_SUCCESS(gb_dev_iface_register_builtin(device, &own->interface, link)))
+		return STATUS_SUCCESS;
+	gb_host_unregister_symlink(link);
+	return STATUS_INSUFFICIENT_RESOURCES;
+}
+
+void gb_devnode_end_own(PDEVICE_OBJECT device, const struct gb_devnode_own *own)
+{
+	char link[GB_DEVNODE_NAME];
+
+	if (gb_devnode_interface(device, &own->interface, "", link, sizeof(link)))
+		gb_host_unregister_symlink(link);
+	gb_dev_iface_unregister_pdo(device);
+	gb_host_unregister_device(device);
 }
 
 void gb_devnode_name_child(PDEVICE_OBJECT child, PDEVICE_OBJECT parent, const char *id, const char *number, u32 capabilities,

@@ -16,6 +16,7 @@
 #include <linux/uaccess.h>
 
 #include "nt_alpc.h"
+#include "nt_battery.h"
 #include "nt_caller.h"
 #include "nt_exports.h"
 #include "nt_power.h"
@@ -458,9 +459,15 @@ void gb_power_pdc_handle_request(u8 *buf, u32 len, u32 msg_id)
 	memcpy(buf, &status, sizeof(status));
 }
 
+static void power_changed(void)
+{
+	gb_power_settings_changed();
+	gb_battery_changed();
+}
+
 int gb_power_init(void)
 {
-	return gb_power_facts_init(gb_power_settings_changed) ? -ENODEV : 0;
+	return gb_power_facts_init(power_changed) ? -ENODEV : 0;
 }
 
 void gb_power_exit(void)

@@ -6,8 +6,9 @@
  * power scheme, which are in the registry: what the user has chosen, else what Windows has as its default. A setting that is
  * neither is not there, and the caller is told so. Measured on Windows 11 with samples/power_settings.
  *
- * Each program gets a WNF name of its own for a setting; the first value waits there. States are told when they change. That a
- * setting in the registry has changed is not told, a program sees it when it asks again.
+ * Each program gets a WNF name of its own for a setting, with the value: several parts of Explorer watch the same one, and each
+ * gets it at once. States are told when they change. That a setting in the registry has changed is not told, a program sees it
+ * when it asks again.
  */
 #include <linux/kernel.h>
 #include <linux/list.h>
@@ -280,61 +281,22 @@ struct watched {
 	u64 exec_id;
 	bool has_guid;
 	u8 guid[GB_POWER_GUID_LEN];
-	struct gb_wnf_source source;
+	u64 name;
 	u8 data[GB_POWER_SETTING_MAX];
-	u32 size, stamp;
-	bool pending, looked_at;
+	u32 size;
+	bool looked_at;
 };
 
-/* The lock of WNF is taken before this one, so nothing of WNF is called with it. */
 static DEFINE_SPINLOCK(watched_lock);
 static LIST_HEAD(watched_settings);
 
-static struct watched *find_name(u64 name)
+#define STATE_OF_A_PROCESS 3U /* WNF_STATE_NAME_LIFETIME, WNF_DATA_SCOPE */
+#define FOR_THE_MACHINE    4U
+
+static void publish(u64 name, const u8 *data, u32 size)
 {
-	struct watched *w;
-
-	list_for_each_entry(w, &watched_settings, node)
-		if (w->source.name == name)
-			return w;
-	return NULL;
+	(void)gb_wnf_update_kernel(&name, data, size, NULL, 0, 0, false);
 }
-
-static bool peek(u64 name, void *out, u32 room, u32 *size, u32 *stamp)
-{
-	const struct watched *w;
-	bool there = false;
-	unsigned long flags;
-
-	spin_lock_irqsave(&watched_lock, flags);
-	w = find_name(name);
-	if (w && w->pending && w->size <= room) {
-		memcpy(out, w->data, w->size);
-		*size = w->size;
-		*stamp = w->stamp;
-		there = true;
-	}
-	spin_unlock_irqrestore(&watched_lock, flags);
-	return there;
-}
-
-static bool consume(u64 name, u32 stamp)
-{
-	struct watched *w;
-	bool taken = false;
-	unsigned long flags;
-
-	spin_lock_irqsave(&watched_lock, flags);
-	w = find_name(name);
-	if (w && w->pending && w->stamp == stamp) {
-		w->pending = false;
-		taken = true;
-	}
-	spin_unlock_irqrestore(&watched_lock, flags);
-	return taken;
-}
-
-static const struct gb_wnf_source_ops watched_ops = { .peek = peek, .consume = consume };
 
 static struct watched *find_own(const u8 *guid)
 {
@@ -351,14 +313,13 @@ static struct watched *find_own(const u8 *guid)
 
 static void end_watched(struct watched *w)
 {
-	gb_wnf_source_delete(&w->source);
+	(void)gb_wnf_delete_kernel(&w->name);
 	put_pid(w->owner);
 	kfree(w);
 }
 
 NTSTATUS gb_power_setting_name(const u8 *guid, u64 *name)
 {
-	struct gb_wnf_source source;
 	struct watched *w, *old;
 	unsigned long flags;
 	NTSTATUS st;
@@ -366,7 +327,7 @@ NTSTATUS gb_power_setting_name(const u8 *guid, u64 *name)
 	spin_lock_irqsave(&watched_lock, flags);
 	old = find_own(guid);
 	if (old)
-		*name = old->source.name;
+		*name = old->name;
 	spin_unlock_irqrestore(&watched_lock, flags);
 	if (old)
 		return STATUS_SUCCESS;
@@ -378,7 +339,7 @@ NTSTATUS gb_power_setting_name(const u8 *guid, u64 *name)
 		kfree(w);
 		return STATUS_NOT_FOUND;
 	}
-	st = gb_wnf_source_create(&w->source, GB_POWER_SETTING_MAX, &watched_ops);
+	st = gb_wnf_create_kernel(&w->name, STATE_OF_A_PROCESS, FOR_THE_MACHINE, false, NULL, GB_POWER_SETTING_MAX, NULL);
 	if (!NT_SUCCESS(st)) {
 		kfree(w);
 		return st;
@@ -388,24 +349,21 @@ NTSTATUS gb_power_setting_name(const u8 *guid, u64 *name)
 	w->has_guid = guid;
 	if (guid)
 		memcpy(w->guid, guid, GB_POWER_GUID_LEN);
-	w->stamp = 1;
-	w->pending = guid;
+	if (w->size)
+		publish(w->name, w->data, w->size);
 
 	spin_lock_irqsave(&watched_lock, flags);
 	old = current->flags & PF_EXITING ? NULL : find_own(guid);
 	if (old || current->flags & PF_EXITING) {
 		if (old)
-			*name = old->source.name;
+			*name = old->name;
 		spin_unlock_irqrestore(&watched_lock, flags);
 		end_watched(w);
 		return old ? STATUS_SUCCESS : STATUS_PROCESS_IS_TERMINATING;
 	}
 	list_add_tail(&w->node, &watched_settings);
-	source = w->source;
-	*name = source.name;
+	*name = w->name;
 	spin_unlock_irqrestore(&watched_lock, flags);
-	if (guid)
-		gb_wnf_source_publish(&source);
 	return STATUS_SUCCESS;
 }
 
@@ -413,9 +371,9 @@ NTSTATUS gb_power_setting_name(const u8 *guid, u64 *name)
 void gb_power_settings_changed(void)
 {
 	u8 data[GB_POWER_SETTING_MAX], guid[GB_POWER_GUID_LEN];
-	struct gb_wnf_source source;
 	struct watched *w;
 	unsigned long flags;
+	u64 name = 0;
 	u32 size;
 
 	spin_lock_irqsave(&watched_lock, flags);
@@ -429,7 +387,7 @@ void gb_power_settings_changed(void)
 		list_for_each_entry(w, &watched_settings, node) {
 			if (!w->looked_at) {
 				w->looked_at = found = true;
-				source = w->source;
+				name = w->name;
 				memcpy(guid, w->guid, sizeof(guid));
 				break;
 			}
@@ -440,16 +398,16 @@ void gb_power_settings_changed(void)
 		if (!NT_SUCCESS(gb_power_setting_value(guid, data, &size)))
 			continue;
 		spin_lock_irqsave(&watched_lock, flags);
-		w = find_name(source.name);
-		if (w && (w->size != size || memcmp(w->data, data, size))) {
-			memcpy(w->data, data, size);
-			w->size = size;
-			w->stamp++;
-			w->pending = news = true;
+		list_for_each_entry(w, &watched_settings, node) {
+			if (w->name == name && (w->size != size || memcmp(w->data, data, size))) {
+				memcpy(w->data, data, size);
+				w->size = size;
+				news = true;
+			}
 		}
 		spin_unlock_irqrestore(&watched_lock, flags);
 		if (news)
-			gb_wnf_source_publish(&source);
+			publish(name, data, size);
 	}
 }
 

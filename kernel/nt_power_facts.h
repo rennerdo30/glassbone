@@ -8,12 +8,17 @@
 /* All batteries of the computer together; those of a mouse or a headset do not count. */
 struct gb_batteries {
 	bool mains, present, charging, discharging;
-	u32 full, left; /* milliwatt hours; of 100 when the battery only says a percentage */
+	bool relative;          /* the battery only says a percentage: the numbers are of 100 */
+	u32 design, full, left; /* milliwatt hours */
+	u32 cycles;             /* 0: not known */
 	s32 rate;       /* milliwatts; negative while it is discharged, 0 if not known */
 };
 
 void gb_power_batteries(struct gb_batteries *b);
 u32 gb_power_battery_percent(const struct gb_batteries *b);
+/* What the maker wrote on the first battery; "" if there is nothing */
+enum gb_battery_text { GB_BATTERY_MODEL, GB_BATTERY_MAKER, GB_BATTERY_SERIAL };
+void gb_power_battery_text(enum gb_battery_text which, char *text, size_t room);
 
 struct gb_processor_speed {
 	u32 most, now, limit; /* MHz */

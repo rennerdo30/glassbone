@@ -1214,8 +1214,12 @@ links the buffers it holds inside of their headers, so a page in use must never 
   sleeps is Linux' decision, so Windows is told that it cannot. Power settings (`nt_power_settings.c`) are either such a state or
   what the registry has for the active scheme: a policy, else the user's choice, else the default. A question that has no answer
   gets an error and a line in the kernel log. It once got zeros, and drivers had a table of invented settings.
-  Not done: telling programs that a setting in the registry has changed, and a battery as a device, which Explorer needs for
-  its icon.
+  A battery is also a device (`nt_battery.c`), which answers the `IOCTL_BATTERY_*` requests of the SDK and lets a program wait
+  for another status. Linux' module `test_power` makes one for tests. The kernel's own devices, this one, the keyboard and the
+  mouse, are described by `gb_devnode_make_own()`.
+  Not done: telling programs that a setting in the registry has changed, and Explorer's battery icon. Explorer asks the device and
+  gets the right answers, but the tray also watches the WNF state 0x41c6013da3bdc875. It has 4 bytes, 0 on a computer without a
+  battery, and is in no public list. A Windows in a virtual machine with a battery would show what belongs there.
 - Power requests (`nt_power_request.c`): programs say with them that the computer has to stay awake, or the screen on
   (`PowerCreateRequest`, `SetThreadExecutionState`), and others can ask for the sum. Linux does not hear of them yet.
 - `NtAllocateUuids` (`nt_uuid.c`) hands out pieces of a millisecond, and never one of the future: `rpcrt4.dll` asks again then.

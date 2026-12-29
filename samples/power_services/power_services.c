@@ -266,6 +266,20 @@ int main(void)
 		check(svc_call(s_wnf_unsub, PTR(&wnf_disp1), 0, 0, 0, 0, 0) == STATUS_SUCCESS,
 		      "NtUnsubscribeWnfStateChange succeeds");
 
+		/* Explorer has several parts that watch the same setting. */
+		sub_id = 0;
+		memset(dbuf, 0, sizeof(dbuf));
+		check(svc_call(s_wnf_sub, PTR(&wnf_disp1), 0, 1, PTR(&sub_id), 0, 0) == STATUS_SUCCESS &&
+		      svc_call(s_wnf_comp, 0, 0, 0, 0, PTR(dbuf), sizeof(dbuf)) == STATUS_SUCCESS &&
+		      desc->state_name == wnf_disp1 && desc->state_data_size == 36,
+		      "who subscribes later gets the value, too");
+		{
+			uint64_t ack_name = desc->state_name, ack_sub = desc->subscription_id;
+
+			svc_call(s_wnf_comp, PTR(&ack_name), PTR(&ack_sub), 1, 0, PTR(dbuf), sizeof(dbuf));
+		}
+		svc_call(s_wnf_unsub, PTR(&wnf_disp1), 0, 0, 0, 0, 0);
+
 		/* PowerSettingValue (0x3b) */
 		check(svc_call(s_power, POWER_SETTING_VALUE, 0, 0,
 			       PTR(val40), sizeof(val40), 0) == STATUS_INVALID_PARAMETER,

@@ -3,6 +3,7 @@
  * What Linux knows about the power of the computer: batteries, mains, the speed of the processors, the kind of computer and when
  * it slept. The answers for Windows are made of this in nt_power.c.
  */
+#include <linux/acpi.h>
 #include <linux/cpufreq.h>
 #include <linux/cpuidle.h>
 #include <linux/device.h>
@@ -53,7 +54,7 @@ static s64 at_voltage(struct power_supply *psy, s64 current_ua)
 static int add_battery(struct power_supply *psy, void *data)
 {
 	struct gb_batteries *b = data;
-	s64 value, full = 0, left = 0, rate = 0;
+	s64 value, design = 0, full = 0, left = 0, rate = 0;
 
 	if (psy->desc->type != POWER_SUPPLY_TYPE_BATTERY ||
 	    (get(psy, POWER_SUPPLY_PROP_SCOPE, &value) && value == POWER_SUPPLY_SCOPE_DEVICE) ||
@@ -62,14 +63,19 @@ static int add_battery(struct power_supply *psy, void *data)
 	if (get(psy, POWER_SUPPLY_PROP_ENERGY_FULL, &full) && get(psy, POWER_SUPPLY_PROP_ENERGY_NOW, &left)) {
 		full = div_s64(full, MICRO_PER_MILLI);
 		left = div_s64(left, MICRO_PER_MILLI);
+		if (get(psy, POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN, &design))
+			design = div_s64(design, MICRO_PER_MILLI);
 	} else if (get(psy, POWER_SUPPLY_PROP_CHARGE_FULL, &full) && get(psy, POWER_SUPPLY_PROP_CHARGE_NOW, &left)) {
 		full = at_voltage(psy, full);
 		left = at_voltage(psy, left);
+		if (get(psy, POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN, &design))
+			design = at_voltage(psy, design);
 	}
 	if (full <= 0) { /* it says no more than a percentage */
 		if (!get(psy, POWER_SUPPLY_PROP_CAPACITY, &left))
 			return 0;
-		full = PERCENT;
+		full = design = PERCENT;
+		b->relative = true;
 	}
 	if (get(psy, POWER_SUPPLY_PROP_POWER_NOW, &rate))
 		rate = div_s64(rate, MICRO_PER_MILLI);
@@ -85,29 +91,70 @@ static int add_battery(struct power_supply *psy, void *data)
 			b->rate -= rate;
 		}
 	}
+	if (get(psy, POWER_SUPPLY_PROP_CYCLE_COUNT, &value) && value > 0)
+		b->cycles = max_t(u32, b->cycles, value);
 	b->present = true;
+	b->design += clamp_t(s64, design > 0 ? design : full, 0, S32_MAX);
 	b->full += clamp_t(s64, full, 0, S32_MAX);
 	b->left += clamp_t(s64, left, 0, S32_MAX);
 	return 0;
 }
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 14, 0)
-static int add_device(struct device *dev, void *data)
+struct text_wanted {
+	enum power_supply_property what;
+	char *text;
+	size_t room;
+};
+
+static int find_text(struct power_supply *psy, void *data)
 {
-	return add_battery(dev_get_drvdata(dev), data);
+	const struct text_wanted *w = data;
+	union power_supply_propval v = { };
+	s64 value;
+
+	if (psy->desc->type != POWER_SUPPLY_TYPE_BATTERY ||
+	    (get(psy, POWER_SUPPLY_PROP_SCOPE, &value) && value == POWER_SUPPLY_SCOPE_DEVICE) ||
+	    power_supply_get_property(psy, w->what, &v) || !v.strval)
+		return 0;
+	strscpy(w->text, v.strval, w->room);
+	return 1;
+}
+
+/* Until @look says something else than 0 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
+static void for_each_supply(int (*look)(struct power_supply *psy, void *data), void *data)
+{
+	power_supply_for_each_psy(data, look);
+}
+#else
+struct looking {
+	int (*look)(struct power_supply *psy, void *data);
+	void *data;
+};
+
+static int look_at_device(struct device *dev, void *data)
+{
+	const struct looking *l = data;
+
+	return l->look(dev_get_drvdata(dev), l->data);
+}
+
+static void for_each_supply(int (*look)(struct power_supply *psy, void *data), void *data)
+{
+	struct looking l = { look, data };
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0)
+	power_supply_for_each_device(&l, look_at_device);
+#else
+	class_for_each_device(power_supply_class, NULL, &l, look_at_device);
+#endif
 }
 #endif
 
 static void look_at_batteries(struct gb_batteries *b)
 {
 	b->mains = power_supply_is_system_supplied(); /* also when there is no power supply that Linux knows */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
-	power_supply_for_each_psy(b, add_battery);
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0)
-	power_supply_for_each_device(b, add_device);
-#else
-	class_for_each_device(power_supply_class, NULL, b, add_device);
-#endif
+	for_each_supply(add_battery, b);
 	if (b->charging && b->discharging) { /* one battery charges the other: what counts is the sum */
 		b->charging = b->rate > 0;
 		b->discharging = !b->charging;
@@ -115,10 +162,28 @@ static void look_at_batteries(struct gb_batteries *b)
 	if (!b->present)
 		b->mains = true;
 }
+
+void gb_power_battery_text(enum gb_battery_text which, char *text, size_t room)
+{
+	static const enum power_supply_property wanted[] = {
+		[GB_BATTERY_MODEL] = POWER_SUPPLY_PROP_MODEL_NAME,
+		[GB_BATTERY_MAKER] = POWER_SUPPLY_PROP_MANUFACTURER,
+		[GB_BATTERY_SERIAL] = POWER_SUPPLY_PROP_SERIAL_NUMBER,
+	};
+	struct text_wanted w = { wanted[which], text, room };
+
+	text[0] = '\0';
+	for_each_supply(find_text, &w);
+}
 #else
 static void look_at_batteries(struct gb_batteries *b)
 {
 	b->mains = true;
+}
+
+void gb_power_battery_text(enum gb_battery_text which, char *text, size_t room)
+{
+	text[0] = '\0';
 }
 #endif
 
@@ -160,6 +225,11 @@ u32 gb_power_role(void)
 	unsigned long type;
 	size_t i;
 
+#if IS_ENABLED(CONFIG_ACPI)
+	/* The firmware says it with the same numbers as Windows. 0: it does not say it. */
+	if (acpi_gbl_FADT.preferred_profile)
+		return acpi_gbl_FADT.preferred_profile;
+#endif
 	if (text && !kstrtoul(text, 10, &type))
 		for (i = 0; i < ARRAY_SIZE(mobile); i++)
 			if (mobile[i] == type)

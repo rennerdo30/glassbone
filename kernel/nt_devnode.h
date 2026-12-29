@@ -29,6 +29,21 @@ void gb_devnode_name_child(PDEVICE_OBJECT child, PDEVICE_OBJECT parent, const ch
 			   unsigned int traits);
 u32 gb_devnode_status(const char *instance, u32 capabilities, unsigned int traits);
 void gb_devnode_started(PDEVICE_OBJECT device, u32 capabilities, unsigned int traits);
+
+/* A device that the kernel makes itself, without a driver of Windows and its installation */
+struct gb_devnode_own {
+	const char *name, *id;       /* "Battery", "ROOT\\GLASSBONE_BATTERY": the only one with this id */
+	const char *class_name;
+	GUID class_guid;             /* of setup */
+	const char *nt_name;         /* "\\Device\\GlassboneBattery" */
+	GUID interface;
+	unsigned int traits;
+};
+
+/* Gives the device everything that programs ask about it, and its interface, which is a link to it */
+NTSTATUS gb_devnode_make_own(PDEVICE_OBJECT device, const struct gb_devnode_own *own);
+void gb_devnode_end_own(PDEVICE_OBJECT device, const struct gb_devnode_own *own);
+
 NTSTATUS gb_devnode_status_of(const char *instance, u32 *status);
 bool gb_devnode_exists(const char *instance);
 /* CONFIGFLAG_*: what setup has noted about the device, in its key below "Enum" */
