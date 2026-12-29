@@ -198,6 +198,8 @@ struct shape {
 	uint32_t type, read_mode, completion, max, in, out;
 };
 
+static uint64_t g_security; /* of the pipes that are made now */
+
 static uint64_t create(const char *what, const char *leaf, uint32_t access, uint32_t share, uint32_t disposition,
 		       uint32_t options, struct shape s)
 {
@@ -205,8 +207,11 @@ static uint64_t create(const char *what, const char *leaf, uint32_t access, uint
 	struct iosb io = { UNTOUCHED, UNTOUCHED };
 	struct oattr oa;
 	uint64_t h = 0;
-	uint32_t st = CALL("NtCreateNamedPipeFile", PTR(&h), access, name_oa(&oa, 0, pipe_name(leaf), 0), PTR(&io), share,
-			   disposition, options, s.type, s.read_mode, s.completion, s.max, s.in, s.out, PTR(&timeout));
+	uint32_t st;
+
+	name_oa(&oa, 0, pipe_name(leaf), 0);
+	oa.sd = g_security;
+	st = CALL("NtCreateNamedPipeFile", PTR(&h), access, PTR(&oa), PTR(&io), share, disposition, options, s.type, s.read_mode, s.completion, s.max, s.in, s.out, PTR(&timeout));
 
 	say("%s: create %08x block %x/%x", what, st, (uint32_t)io.status, (uint32_t)io.info);
 	return st >> 31 ? 0 : h;
@@ -523,6 +528,65 @@ static void test_connecting(void)
 	listen_("listen a last time", s, 1);
 	shut(&s);
 	state("the listener of a closed server", 1, 0);
+}
+
+/* Everybody has these rights, and nobody any other. */
+static void only(uint32_t rights)
+{
+	static struct {
+		uint8_t revision, pad;
+		uint16_t control;
+		uint32_t owner, group, sacl, dacl;
+		uint8_t acl_revision, pad2;
+		uint16_t acl_size, count, pad3;
+		uint8_t type, flags;
+		uint16_t size;
+		uint32_t mask;
+		uint8_t everybody[12];
+	} sd = { 1, 0, 0x8004, 0, 0, 0, 20, 2, 0, 28, 1, 0, 0, 0, 20, 0, { 1, 1, 0, 0, 0, 0, 0, 1 } };
+
+	sd.mask = rights;
+	g_security = PTR(&sd);
+}
+
+static void rights_of(const char *what, uint64_t h)
+{
+	struct iosb io = { 0 };
+	uint32_t granted = 0;
+
+	if (h)
+		CALL("NtQueryInformationFile", h, PTR(&io), PTR(&granted), 4, 8); /* FileAccessInformation */
+	say("%s: rights %08x", what, granted);
+}
+
+static void test_rights(void)
+{
+	static const uint32_t asked[] = { GENERIC_RW, 0x0012019F, 0x4, 0x6, GENERIC_W, 0x10000000, 0x40000, 0x02000000 };
+	uint64_t s, more, c;
+	size_t i;
+
+	say("== rights");
+	only(0x0012019B); /* reading and writing, but no further instances: as most services have it */
+	s = create("server", "acl", GENERIC_RW, 3, CREATE_, 0, byte_pipe);
+	more = create("a further instance", "acl", GENERIC_RW, 3, OPEN_, 0, byte_pipe);
+	shut(&more);
+	for (i = 0; i < sizeof(asked) / sizeof(*asked); i++) {
+		c = connect_as("a client", "acl", asked[i] | SYNCHRONIZE_, 3, 0);
+		rights_of("a client", c);
+		shut(&c);
+		control("disconnect", s, 0, FSCTL_DISCONNECT, NULL, 0, 0);
+		listen_("listen again", s, 1);
+	}
+	shut(&s);
+	only(0x00120089);
+	s = create("server to read from", "acl2", GENERIC_RW, 3, CREATE_, 0, byte_pipe);
+	c = connect_as("a client that writes", "acl2", GENERIC_RW, 3, 0);
+	shut(&c);
+	c = connect_as("a client that reads", "acl2", GENERIC_R, 3, 0);
+	rights_of("a client that reads", c);
+	shut(&c);
+	shut(&s);
+	g_security = 0;
 }
 
 static void test_bytes(void)
@@ -959,6 +1023,7 @@ int main(int argc, char **argv)
 	snprintf(g_dir, sizeof(g_dir), "gb-%08llx-", (unsigned long long)process_id());
 	test_names();
 	test_connecting();
+	test_rights();
 	test_bytes();
 	test_messages();
 	test_room();

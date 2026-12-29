@@ -61,6 +61,7 @@
 #define PIPE_READ_DATA      0x0001U
 #define PIPE_WRITE_DATA     0x0002U
 #define PIPE_NEW_INSTANCE   0x0004U
+#define PIPE_MAXIMUM_ALLOWED 0x02000000U
 #define PIPE_READ_ATTRS     0x0080U
 
 #define PIPE_INFO_BASIC     4U
@@ -89,7 +90,9 @@ struct gb_pipe {
 	char *shown;                /* as the creator wrote it */
 	u32 type, share, max, count;
 	s64 timeout;
-	struct gb_se_captured_sd *sd;
+	struct gb_se_captured_sd *sd; /* for checks */
+	u8 *security;                 /* the whole descriptor, for those who ask */
+	u32 security_length;
 };
 
 /* What has been written and not read */
@@ -287,6 +290,7 @@ static void pipe_put(struct gb_pipe *p)
 	if (!refcount_dec_and_test(&p->refs))
 		return;
 	gb_se_release_state_sd(p->sd);
+	kfree(p->security);
 	kfree(p->name);
 	kfree(p->shown);
 	kfree(p);
@@ -479,16 +483,11 @@ static NTSTATUS pipe_new(const char *name, char *low, const struct gb_pipe_shape
 
 	if (!p)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	if (sd) {
-		st = gb_se_capture_state_sd(sd, &p->sd);
-	} else {
-		u32 length = 0;
-		u8 *own = gb_se_build_default_object_sd(&length);
-
-		st = own ? gb_se_capture_state_sd_blob(own, length, &p->sd) : STATUS_INSUFFICIENT_RESOURCES;
-		kfree(own);
-	}
+	st = gb_se_make_creator_sd(sd, &pipe_mapping, &p->security, &p->security_length);
+	if (NT_SUCCESS(st))
+		st = gb_se_capture_state_sd_blob(p->security, p->security_length, &p->sd);
 	if (!NT_SUCCESS(st)) {
+		kfree(p->security);
 		kfree(p);
 		return st;
 	}
@@ -628,7 +627,52 @@ static void pipe_remember_client(struct pipe_instance *i, u64 qos)
 	i->client_session = process ? gb_ps_process_session_id(process) : 0;
 }
 
-NTSTATUS gb_pipe_connect(const char *name, struct gb_pipe_end *server, u32 access, u64 qos, struct gb_pipe_end **out)
+NTSTATUS gb_pipe_security(struct gb_pipe_end *end, u8 **sd, u32 *length)
+{
+	struct gb_pipe *p = end->inst->pipe;
+
+	mutex_lock(&gb_pipe_lock);
+	*length = p->security_length;
+	*sd = kmemdup(p->security, p->security_length, GFP_KERNEL);
+	mutex_unlock(&gb_pipe_lock);
+	return *sd ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+}
+
+NTSTATUS gb_pipe_set_security(struct gb_pipe_end *end, const u8 *sd, u32 length)
+{
+	struct gb_pipe *p = end->inst->pipe;
+	struct gb_se_captured_sd *checked;
+	u8 *own = kmemdup(sd, length, GFP_KERNEL);
+	NTSTATUS st;
+
+	if (!own)
+		return STATUS_NO_MEMORY;
+	st = gb_se_capture_state_sd_blob(own, length, &checked);
+	if (NT_SUCCESS(st)) {
+		mutex_lock(&gb_pipe_lock);
+		swap(p->sd, checked);
+		swap(p->security, own);
+		p->security_length = length;
+		mutex_unlock(&gb_pipe_lock);
+		gb_se_release_state_sd(checked);
+	}
+	kfree(own);
+	return st;
+}
+
+/* A client that wants to write asks for the right to more instances, too. It gets it whatever the descriptor says: it means nothing. */
+static NTSTATUS pipe_rights_of_client(const struct gb_pipe *p, u32 *access)
+{
+	const u32 asked = gb_se_map_generic(*access, &pipe_mapping);
+	u32 granted;
+	NTSTATUS st = gb_se_state_sd_rights(p->sd, asked & ~PIPE_NEW_INSTANCE, &pipe_mapping, &granted);
+
+	if (NT_SUCCESS(st))
+		*access = asked & PIPE_MAXIMUM_ALLOWED ? granted | (asked & ~PIPE_MAXIMUM_ALLOWED) : asked;
+	return st;
+}
+
+NTSTATUS gb_pipe_connect(const char *name, struct gb_pipe_end *server, u32 *access, u64 qos, struct gb_pipe_end **out)
 {
 	struct pipe_instance *i, *found = NULL;
 	struct gb_pipe_end *end = kzalloc(sizeof(*end), GFP_KERNEL);
@@ -646,11 +690,11 @@ NTSTATUS gb_pipe_connect(const char *name, struct gb_pipe_end *server, u32 acces
 	p = low ? pipe_find(low) : server->inst->pipe;
 	if (!p)
 		st = STATUS_OBJECT_NAME_NOT_FOUND;
-	else if (((access & PIPE_READ_DATA) && !(p->share & PIPE_SHARE_READ)) ||
-		 ((access & PIPE_WRITE_DATA) && !(p->share & PIPE_SHARE_WRITE)))
-		st = STATUS_ACCESS_DENIED;
 	else if (low)
-		st = gb_se_check_state_sd(p->sd, access, &pipe_mapping);
+		st = pipe_rights_of_client(p, access);
+	if (NT_SUCCESS(st) && (((*access & PIPE_READ_DATA) && !(p->share & PIPE_SHARE_READ)) ||
+			       ((*access & PIPE_WRITE_DATA) && !(p->share & PIPE_SHARE_WRITE))))
+		st = STATUS_ACCESS_DENIED;
 	if (NT_SUCCESS(st)) {
 		list_for_each_entry(i, &p->instances, node) {
 			mutex_lock(&i->lock);
@@ -668,7 +712,7 @@ NTSTATUS gb_pipe_connect(const char *name, struct gb_pipe_end *server, u32 acces
 
 		refcount_inc(&found->refs);
 		end->inst = found;
-		end->access = access;
+		end->access = *access;
 		found->client = end;
 		found->state = PIPE_CONNECTED;
 		pipe_remember_client(found, qos);

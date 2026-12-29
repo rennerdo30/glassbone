@@ -125,6 +125,27 @@ static const char *normal_form(u32 number)
 	}
 }
 
+/*
+ * The leap seconds that Windows knows, for programs that count the time with them. There was none since Windows can do that (2018).
+ * The time service looks into this before anything else.
+ */
+static struct file *leap_seconds(void)
+{
+	struct {
+		u8 enabled, pad[3];
+		u32 count;
+	} *known;
+	struct file *f;
+
+	known = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!known)
+		return ERR_PTR(-ENOMEM);
+	known->enabled = 1;
+	f = table_of(known, PAGE_SIZE);
+	kfree(known);
+	return f;
+}
+
 static struct file *make(u32 kind, u32 number)
 {
 	const char *name;
@@ -153,6 +174,8 @@ static struct file *make(u32 kind, u32 number)
 		return open_below("System32", "ntdll.dll");
 	case GB_SYSTEM_DATA_NTDLL32:
 		return open_below("SysWOW64", "ntdll.dll");
+	case GB_SYSTEM_DATA_LEAP_SECONDS:
+		return leap_seconds();
 	default:
 		return ERR_PTR(-EINVAL);
 	}

@@ -537,7 +537,7 @@ static void check_creator_exit(int32_t create, int32_t info, int32_t remove, int
 	int ready[2], finish[2], status;
 	uint64_t state = 0, id = 0, process = 0;
 	uint32_t exists = 1;
-	int64_t immediate = 0;
+	const int64_t soon = -50000000; /* 5 s */
 	pid_t pid;
 
 	if (pipe(ready) || pipe(finish) || (pid = fork()) < 0) {
@@ -575,7 +575,8 @@ static void check_creator_exit(int32_t create, int32_t info, int32_t remove, int
 	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status) && state,
 	      "WNF-only creator exited");
 	if (process) {
-		CHECK(!svc_call7(wait1, process, 0, PTR(&immediate), 0, 0, 0, 0), "Creator exited in NT");
+		/* NT says so when everything of the process is gone, a little later than Linux */
+		CHECK(!svc_call7(wait1, process, 0, PTR(&soon), 0, 0, 0, 0), "Creator exited in NT");
 		close_handle(process);
 	}
 	for (int i = 0; i < 500 && exists; i++) {

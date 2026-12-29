@@ -23,6 +23,7 @@
 #define GB_SYSINFO_PROCESSOR_PERFORMANCE 8U
 #define GB_SYSINFO_PRIORITY_SEPARATION   0x27U
 #define GB_SYSINFO_TIME_ZONE             0x2cU
+#define GB_SYSINFO_TIME_SLIP_NOTIFICATION 0x2eU
 #define GB_SYSINFO_EMULATION_BASIC       0x3eU
 #define GB_SYSINFO_EMULATION_PROCESSOR   0x3fU
 #define GB_SYSINFO_DYNAMIC_TIME_ZONE     0x66U
@@ -206,6 +207,11 @@ struct gb_boot_environment {
 };
 /* nt_bootcfg.c */
 void gb_sysinfo_init(void);
+
+/* nt_time_slip.c: the event at @address is set when the clock has jumped */
+NTSTATUS gb_time_slip_notify(u64 address, u32 length);
+int  gb_time_slip_init(void);
+void gb_time_slip_exit(void);
 void gb_boot_environment(struct gb_boot_environment *out);
 
 /* Returns true iff info_class is implemented by this module. */

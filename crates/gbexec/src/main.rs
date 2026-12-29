@@ -2634,6 +2634,7 @@ fn load_apiset_and_nls(peb: *mut u8) -> Result<(), String> {
     const PEB_ANSI_CODE_PAGE: usize = 0xA0;
     const PEB_OEM_CODE_PAGE: usize = 0xA8;
     const PEB_CASE_TABLE: usize = 0xB0;
+    const PEB_LEAP_SECONDS: usize = 0x7B8;
     let Some(sysroot) = LOADER.lock().ok().and_then(|s| s.sysroot.clone()) else {
         return Ok(());
     };
@@ -2657,6 +2658,10 @@ fn load_apiset_and_nls(peb: *mut u8) -> Result<(), String> {
         (PEB_ANSI_CODE_PAGE, ansi),
         (PEB_OEM_CODE_PAGE, if oem != 0 { oem } else { ansi }),
         (PEB_CASE_TABLE, table(glassbone_uapi::GB_SYSTEM_DATA_CASE)),
+        (
+            PEB_LEAP_SECONDS,
+            table(glassbone_uapi::GB_SYSTEM_DATA_LEAP_SECONDS),
+        ),
     ] {
         if value != 0 {
             unsafe { ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), peb.add(field), 8) };
@@ -4337,6 +4342,7 @@ fn main() -> ExitCode {
                     w32(peb32, 0x58, r64(peb, 0xA0) as u32); // AnsiCodePageData
                     w32(peb32, 0x5C, r64(peb, 0xA8) as u32); // OemCodePageData
                     w32(peb32, 0x60, r64(peb, 0xB0) as u32); // UnicodeCaseTableData
+                    w32(peb32, 0x470, r64(peb, 0x7B8) as u32); // LeapSecondData
                     w32(peb32, 0x64, shared_u32(0x3c0)); // NumberOfProcessors
                     w64(peb32, 0x70, (-25_920_000_000_000i64) as u64); // CriticalSectionTimeout
                     w32(peb32, 0x88, 0); // NumberOfHeaps

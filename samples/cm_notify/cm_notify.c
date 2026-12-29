@@ -770,7 +770,7 @@ static void check_peer(int shared_mm)
 		.parent = getpid(), .source = open_device(1), .close_explicitly = shared_mm
 	};
 	uint64_t event = 0, process = 0;
-	int64_t immediate = 0;
+	const int64_t soon = -50000000; /* 5 s: NT says that a process has ended when everything of it is gone */
 	pid_t child;
 	int status = 0;
 	ssize_t n;
@@ -803,7 +803,7 @@ static void check_peer(int shared_mm)
 	if (!WIFEXITED(status) || WEXITSTATUS(status))
 		fprintf(stderr, "cm_notify peer shared_mm=%d status=%x\n", shared_mm, status);
 	CHECK(WIFEXITED(status) && !WEXITSTATUS(status) && event);
-	CHECK(!CALL("NtWaitForSingleObject", process, 0, PTR(&immediate)));
+	CHECK(!CALL("NtWaitForSingleObject", process, 0, PTR(&soon)));
 	release(process);
 	/* The duplicated Event survives the child's state and process. */
 	CHECK(!CALL("NtResetEvent", event, 0));

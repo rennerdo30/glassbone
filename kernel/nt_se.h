@@ -153,6 +153,14 @@ void     gb_se_release_subject_context(struct gb_se_subject_context *ctx);
 /* A validated, immutable snapshot for named state with a user-mode DACL. */
 struct gb_se_captured_sd;
 NTSTATUS gb_se_capture_state_sd(u64 address, struct gb_se_captured_sd **out);
+u32 gb_se_map_generic(u32 mask, const struct gb_generic_mapping *map);
+/* gb_se_check_state_sd() that also says which rights those are: with MAXIMUM_ALLOWED all that there are */
+NTSTATUS gb_se_state_sd_rights(const struct gb_se_captured_sd *sd, u32 access, const struct gb_generic_mapping *map, u32 *granted);
+/*
+ * The complete descriptor of a new object, in one piece: what its creator gave (@address, or 0 for nothing), and the rest from the
+ * token. To be freed with kfree().
+ */
+NTSTATUS gb_se_make_creator_sd(u64 address, const struct gb_generic_mapping *map, u8 **sd, u32 *length);
 NTSTATUS gb_se_capture_state_sd_blob(const u8 *data, size_t size, struct gb_se_captured_sd **out);
 NTSTATUS gb_se_capture_state_sd_kernel(const void *sd_ptr, struct gb_se_captured_sd **out);
 void gb_se_release_state_sd(struct gb_se_captured_sd *sd);

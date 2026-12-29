@@ -1329,6 +1329,11 @@ static struct file *gb_file_ref_secured(PVOID object)
 	return NULL;
 }
 
+static struct gb_pipe_end *gb_file_pipe_of(PVOID object)
+{
+	return object && gb_ob_is_object(object) && gb_ob_type_of(object) == gb_io_file_object_type ? ((struct gb_file *)object)->pipe : NULL;
+}
+
 NTSTATUS gb_file_load_security(PVOID object, u8 **out_sd, u32 *out_len)
 {
 	struct file *filp = gb_file_ref_secured(object);
@@ -1340,6 +1345,8 @@ NTSTATUS gb_file_load_security(PVOID object, u8 **out_sd, u32 *out_len)
 
 	*out_sd = NULL;
 	*out_len = 0;
+	if (gb_file_pipe_of(object))
+		return gb_pipe_security(gb_file_pipe_of(object), out_sd, out_len);
 	if (!filp)
 		return STATUS_SUCCESS;
 	idmap = mnt_idmap(filp->f_path.mnt);
@@ -1371,6 +1378,8 @@ NTSTATUS gb_file_store_security(PVOID object, const u8 *sd, u32 len)
 	struct gb_folder_meaning security;
 	int err;
 
+	if (gb_file_pipe_of(object))
+		return gb_pipe_set_security(gb_file_pipe_of(object), sd, len);
 	if (!filp)
 		return STATUS_SUCCESS;
 	(void)gb_file_keep_number(&filp->f_path);
@@ -6827,6 +6836,7 @@ static NTSTATUS gb_pipe_file_open(HANDLE root_h, const char *raw, ULONG oa_attrs
 	char *name = kmalloc(3 * GLASSBONE_MAX_WIN_PATH, GFP_KERNEL);
 	char *norm = name + GLASSBONE_MAX_WIN_PATH, *nt = norm + GLASSBONE_MAX_WIN_PATH;
 	struct gb_pipe_end *end = NULL;
+	const ACCESS_MASK asked = access;
 	struct gb_file *root = NULL;
 	NTSTATUS st = STATUS_NOT_IMPLEMENTED;
 	u64 qos = 0;
@@ -6837,9 +6847,9 @@ static NTSTATUS gb_pipe_file_open(HANDLE root_h, const char *raw, ULONG oa_attrs
 		goto out;
 	if (get_user(qos, qos_at))
 		qos = 0;
-	access = gb_pipe_map_access(access);
+	access = gb_pipe_map_access(asked);
 	if (root && root->pipe) {
-		st = *raw ? STATUS_OBJECT_NAME_INVALID : gb_pipe_connect(NULL, root->pipe, access, qos, &end);
+		st = *raw ? STATUS_OBJECT_NAME_INVALID : gb_pipe_connect(NULL, root->pipe, &access, qos, &end);
 	} else if (!*name) {
 		const size_t length = strlen(raw);
 
@@ -6850,7 +6860,9 @@ static NTSTATUS gb_pipe_file_open(HANDLE root_h, const char *raw, ULONG oa_attrs
 					      GLASSBONE_MAX_WIN_PATH)) {
 		goto out; /* a folder for the pipes of a session or an app container */
 	} else {
-		st = gb_pipe_connect(name, NULL, access, qos, &end);
+		if (asked & GB_PIPE_MAXIMUM_ALLOWED) /* the pipe knows how much that is */
+			access = gb_pipe_map_access(asked & ~GB_PIPE_MAXIMUM_ALLOWED) | GB_PIPE_MAXIMUM_ALLOWED;
+		st = gb_pipe_connect(name, NULL, &access, qos, &end);
 	}
 	if (NT_SUCCESS(st))
 		st = gb_pipe_file_new(oa_attrs, end, name, false, access, options, out);

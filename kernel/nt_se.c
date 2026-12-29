@@ -1331,7 +1331,7 @@ static bool gb_se_token_matches_sid_locked(const struct gb_se_token *tok,
 	return false;
 }
 
-static u32 gb_se_map_generic(u32 mask, const struct gb_generic_mapping *map)
+u32 gb_se_map_generic(u32 mask, const struct gb_generic_mapping *map)
 {
 	if (!map)
 		return mask;
@@ -2505,11 +2505,10 @@ NTSTATUS gb_se_capture_state_sd_blob(const u8 *data, size_t size, struct gb_se_c
 		return STATUS_NOT_SUPPORTED;
 	if ((rel->dacl | rel->owner | rel->group | rel->sacl) & 3 ||
 	    (rel->sacl && (rel->sacl < sizeof(*rel) || rel->sacl > size - sizeof(ACL))) ||
-	    rel->dacl < sizeof(*rel) ||
-	    rel->dacl > size - sizeof(ACL))
+	    (rel->dacl && (rel->dacl < sizeof(*rel) || rel->dacl > size - sizeof(ACL))))
 		return STATUS_INVALID_ACL;
-	acl = (const ACL *)(data + rel->dacl);
-	if (acl->AclSize < sizeof(ACL) || acl->AclSize > size - rel->dacl)
+	acl = rel->dacl ? (const ACL *)(data + rel->dacl) : NULL; /* without a list everybody may do everything */
+	if (acl && (acl->AclSize < sizeof(ACL) || acl->AclSize > size - rel->dacl))
 		return STATUS_INVALID_ACL;
 	if (rel->group && (rel->group < sizeof(*rel) || rel->group >= size ||
 	    !gb_se_sid_from_buf(data + rel->group, size - rel->group, &group)))
@@ -2525,10 +2524,14 @@ NTSTATUS gb_se_capture_state_sd_blob(const u8 *data, size_t size, struct gb_se_c
 		}
 		sd->has_owner = true;
 	}
-	sd->present = true;
-	sd->len = acl->AclSize;
-	sd->dacl = kmemdup(acl, sd->len, GFP_KERNEL_ACCOUNT);
-	st = sd->dacl ? gb_se_validate_state_acl(sd) : STATUS_NO_MEMORY;
+	if (acl) {
+		sd->present = true;
+		sd->len = acl->AclSize;
+		sd->dacl = kmemdup(acl, sd->len, GFP_KERNEL_ACCOUNT);
+		st = sd->dacl ? gb_se_validate_state_acl(sd) : STATUS_NO_MEMORY;
+	} else {
+		st = STATUS_SUCCESS;
+	}
 	sd->integrity = 0x2000; /* Unlabeled, provisioned objects are medium. */
 	sd->policy = 1;
 	if (NT_SUCCESS(st) && rel->sacl) {
@@ -2787,6 +2790,13 @@ bool gb_se_app_container_name(PEPROCESS process, char *text, size_t room)
 NTSTATUS gb_se_check_state_sd(const struct gb_se_captured_sd *sd, u32 access,
 			      const struct gb_generic_mapping *map)
 {
+	u32 granted;
+
+	return gb_se_state_sd_rights(sd, access, map, &granted);
+}
+
+NTSTATUS gb_se_state_sd_rights(const struct gb_se_captured_sd *sd, u32 access, const struct gb_generic_mapping *map, u32 *rights)
+{
 	struct gb_se_subject_context ctx;
 	struct gb_se_token *tok;
 	NTSTATUS st = STATUS_ACCESS_DENIED;
@@ -2817,6 +2827,9 @@ NTSTATUS gb_se_check_state_sd(const struct gb_se_captured_sd *sd, u32 access,
 			} else if (!gb_se_state_restricted_access(sd, tok, access, map)) {
 				st = STATUS_ACCESS_DENIED;
 				deny_reason = "restricted";
+			} else if (tok_il < sd->integrity) { /* what is left of all rights */
+				granted &= ~((sd->policy & 1 ? map->generic_write | GB_DELETE : 0) |
+					     (sd->policy & 2 ? map->generic_read : 0) | (sd->policy & 4 ? map->generic_execute : 0));
 			}
 			up_read(&tok->lock);
 		}
@@ -2842,6 +2855,7 @@ NTSTATUS gb_se_check_state_sd(const struct gb_se_captured_sd *sd, u32 access,
 				    tok_il, sd->integrity);
 	}
 	gb_se_release_subject_context(&ctx);
+	*rights = NT_SUCCESS(st) ? granted : 0;
 	return st;
 }
 
@@ -8301,6 +8315,16 @@ static u8 *gb_se_pack_sd(u16 ctrl, const struct gb_se_sid *owner, const struct g
 	return packed;
 }
 
+static NTSTATUS gb_se_store_packed(PVOID object, const u8 *packed, u32 total)
+{
+	NTSTATUS st;
+
+	if (gb_cm_is_key_object(object))
+		return gb_cm_store_security(object, packed, total);
+	st = gb_file_store_security(object, packed, total);
+	return NT_SUCCESS(st) ? gb_ob_set_security_desc(object, packed, total) : st;
+}
+
 /* Stores a descriptor made of these parts as the object's own. */
 static NTSTATUS gb_se_store_sd(PVOID object, u16 ctrl, const struct gb_se_sid *owner,
 			       const struct gb_se_sid *group, const u8 *dacl, u32 dacl_len,
@@ -8312,13 +8336,7 @@ static NTSTATUS gb_se_store_sd(PVOID object, u16 ctrl, const struct gb_se_sid *o
 
 	if (!packed)
 		return STATUS_NO_MEMORY;
-	if (gb_cm_is_key_object(object)) {
-		st = gb_cm_store_security(object, packed, total);
-	} else {
-		st = gb_file_store_security(object, packed, total);
-		if (NT_SUCCESS(st))
-			st = gb_ob_set_security_desc(object, packed, total);
-	}
+	st = gb_se_store_packed(object, packed, total);
 	kfree(packed);
 	return st;
 }
@@ -8788,29 +8806,23 @@ out_deref:
  * access list it leaves out comes from the caller's token. Without a descriptor the object keeps
  * the default one.
  */
-NTSTATUS gb_se_set_creator_sd(PVOID object, u64 oa_ptr)
+NTSTATUS gb_se_make_creator_sd(u64 address, const struct gb_generic_mapping *map, u8 **sd, u32 *length)
 {
-	OBJECT_ATTRIBUTES oa;
 	struct gb_se_token *tok = NULL;
-	struct gb_generic_mapping map;
 	struct gb_se_sid owner = { 0 }, group = { 0 };
-	bool has_owner, has_group, has_dacl, has_sacl;
+	bool has_owner = false, has_group = false, has_dacl = false, has_sacl = false;
 	u8 *dacl = NULL, *sacl = NULL;
 	u32 dacl_len = 0, sacl_len = 0;
-	u16 given, ctrl = SE_SELF_RELATIVE | SE_DACL_PRESENT;
-	NTSTATUS st;
+	u16 given = 0, ctrl = SE_SELF_RELATIVE | SE_DACL_PRESENT;
+	NTSTATUS st = STATUS_SUCCESS;
 
-	if (!oa_ptr)
-		return STATUS_SUCCESS;
-	if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
-		return STATUS_ACCESS_VIOLATION;
-	if (!oa.SecurityDescriptor)
-		return STATUS_SUCCESS;
-	st = gb_se_parse_user_sd_set((u64)(uintptr_t)oa.SecurityDescriptor,
-				     GB_OWNER_SECURITY_INFORMATION | GB_GROUP_SECURITY_INFORMATION |
-				     GB_DACL_SECURITY_INFORMATION | GB_SACL_SECURITY_INFORMATION,
-				     &given, &owner, &has_owner, &group, &has_group,
-				     &has_dacl, &dacl, &dacl_len, &has_sacl, &sacl, &sacl_len);
+	*sd = NULL;
+	if (address)
+		st = gb_se_parse_user_sd_set(address,
+					     GB_OWNER_SECURITY_INFORMATION | GB_GROUP_SECURITY_INFORMATION |
+					     GB_DACL_SECURITY_INFORMATION | GB_SACL_SECURITY_INFORMATION,
+					     &given, &owner, &has_owner, &group, &has_group,
+					     &has_dacl, &dacl, &dacl_len, &has_sacl, &sacl, &sacl_len);
 	if (!NT_SUCCESS(st))
 		return st;
 	if (!gb_se_may_give_trust(sacl, sacl_len, false)) {
@@ -8842,12 +8854,35 @@ NTSTATUS gb_se_set_creator_sd(PVOID object, u64 oa_ptr)
 	if (has_sacl)
 		ctrl |= GB_SE_SACL_PRESENT | GB_SE_SACL_AUTO_INHERITED |
 			(given & GB_SE_SACL_PROTECTED);
-	if (dacl && gb_ob_generic_mapping(object, &map))
-		gb_se_map_acl(dacl, dacl_len, &map);
-	st = gb_se_store_sd(object, ctrl, &owner, &group, dacl, dacl_len, sacl, sacl_len);
+	if (dacl && map)
+		gb_se_map_acl(dacl, dacl_len, map);
+	*sd = gb_se_pack_sd(ctrl, &owner, &group, dacl, dacl_len, sacl, sacl_len, length);
+	st = *sd ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 out:
 	kfree(dacl);
 	kfree(sacl);
+	return st;
+}
+
+NTSTATUS gb_se_set_creator_sd(PVOID object, u64 oa_ptr)
+{
+	struct gb_generic_mapping map;
+	OBJECT_ATTRIBUTES oa;
+	NTSTATUS st;
+	u32 length;
+	u8 *sd;
+
+	if (!oa_ptr)
+		return STATUS_SUCCESS;
+	if (copy_from_user(&oa, (const void __user *)(uintptr_t)oa_ptr, sizeof(oa)))
+		return STATUS_ACCESS_VIOLATION;
+	if (!oa.SecurityDescriptor)
+		return STATUS_SUCCESS;
+	st = gb_se_make_creator_sd((u64)(uintptr_t)oa.SecurityDescriptor, gb_ob_generic_mapping(object, &map) ? &map : NULL, &sd, &length);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_se_store_packed(object, sd, length);
+	kfree(sd);
 	return st;
 }
 

@@ -589,9 +589,12 @@ out:
  */
 int gb_file_keep_number(const struct path *file)
 {
-	const struct inode *inode = d_inode(file->dentry);
+	struct kstat stat;
 
-	if (!is_on_overlay(file) || (!S_ISDIR(inode->i_mode) && inode->i_nlink < 2) || gb_file_id(file))
+	if (!is_on_overlay(file) || gb_file_id(file))
+		return 0;
+	/* The inode of overlayfs itself does not know of the other names, only the file below it does. */
+	if (!d_is_dir(file->dentry) && (vfs_getattr(file, &stat, STATX_NLINK, AT_STATX_DONT_SYNC) || stat.nlink < 2))
 		return 0;
 	return gb_file_set_id(file, gb_file_number(gb_volume_of_file(file), file));
 }

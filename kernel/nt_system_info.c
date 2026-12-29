@@ -1454,6 +1454,7 @@ bool gb_sysinfo_handles_set_class(u32 info_class)
 	       info_class == GB_SYSINFO_CONSOLE ||
 	       info_class == GB_SYSINFO_TIME_ZONE ||
 	       info_class == GB_SYSINFO_DYNAMIC_TIME_ZONE ||
+	       info_class == GB_SYSINFO_TIME_SLIP_NOTIFICATION ||
 	       info_class == GB_SYSINFO_ALLOWED_CPU_SETS ||
 	       info_class == GB_SYSINFO_WORKLOAD_ALLOWED_CPU_SETS;
 }
@@ -1491,6 +1492,8 @@ NTSTATUS gb_sysinfo_set_user(const u64 *a)
 		kfree(zone);
 		return st;
 	}
+	case GB_SYSINFO_TIME_SLIP_NOTIFICATION:
+		return gb_time_slip_notify(buf_ptr, len);
 	case GB_SYSINFO_CONSOLE: {
 		u32 val = 0;
 

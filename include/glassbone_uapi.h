@@ -392,6 +392,7 @@ struct gb_service_call {
 #define GB_SYSTEM_DATA_API_SET     7U
 #define GB_SYSTEM_DATA_NTDLL       8U
 #define GB_SYSTEM_DATA_NTDLL32     9U
+#define GB_SYSTEM_DATA_LEAP_SECONDS 10U
 
 struct gb_system_data {
 	__u32 kind;   /* in */

@@ -390,7 +390,10 @@ others. `gbexec` gets a descriptor and maps it, also for `NtGetNlsSectionPtr` an
 - The code pages are those of the installation (`Control\Nls\CodePage`).
 - Nobody lists `System32` for this any more. That took most of the time of a program start, because it has thousands of names.
 - The creator of a program sleeps until the first thread is held at its start (`GB_HANDLE_OP_AWAIT_START`).
+- The list of leap seconds is there, too. It is empty: there was none since Windows knows them. The time service needs it.
 - `samples/locale_time` reads the tables.
+- The clock belongs to Linux, and nobody in Windows sets it. The time service runs and can say how far the clock is off. The event that
+  it leaves with the kernel (`nt_time_slip.c`) is set when the computer has slept. Not done: times of arrival for its packets.
 
 ### Languages, regions and the time zone
 
@@ -940,8 +943,9 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
   - A server can act as its client only after it has read something from it.
   - `LOCAL\` is a folder of its own for an app container and an ordinary name for all others. Names from
     `Services\Npfs\Aliases` lead to the pipe they stand for.
-  - Not done: `FSCTL_PIPE_ASSIGN_EVENT`, attributes that a server in the kernel sets, and reading or
-    setting the security descriptor of an open pipe.
+  - A pipe has one security descriptor for all its instances. A client that wants to write asks for the right to make instances
+    as well (they are the same bit), and gets it whatever the descriptor says. Most services rely on that.
+  - Not done: `FSCTL_PIPE_ASSIGN_EVENT`, and attributes that a server in the kernel sets.
 
   A thread that waits on a synchronous handle and gets a Linux signal leaves the kernel with
   `STATUS_KERNEL_APC`; its request stays, and the same call, made again, waits on (`gb_io_request_resumed`).

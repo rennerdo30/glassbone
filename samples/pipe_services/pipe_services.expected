@@ -76,6 +76,45 @@ cancel the listener: cancel 00000000 block 0/0
 the cancelled listener: block c0000120/0 event 1
 listen a last time: control 110008 00000103 block 5555/5555 event 0
 the listener of a closed server: block c000014b/0 event 1
+== rights
+server: create 00000000 block 0/2
+a further instance: create c0000022 block 5555/5555
+a client: open 00000000 block 0/1
+a client: rights 0012019f
+disconnect: control 110004 00000103 block 0/0 event 1
+listen again: control 110008 00000103 block 5555/5555 event 0
+a client: open 00000000 block 0/1
+a client: rights 0012019f
+disconnect: control 110004 00000103 block 0/0 event 1
+listen again: control 110008 00000103 block 5555/5555 event 0
+a client: open 00000000 block 0/1
+a client: rights 00100004
+disconnect: control 110004 00000103 block 0/0 event 1
+listen again: control 110008 00000103 block 5555/5555 event 0
+a client: open 00000000 block 0/1
+a client: rights 00100006
+disconnect: control 110004 00000103 block 0/0 event 1
+listen again: control 110008 00000103 block 5555/5555 event 0
+a client: open 00000000 block 0/1
+a client: rights 00120116
+disconnect: control 110004 00000103 block 0/0 event 1
+listen again: control 110008 00000103 block 5555/5555 event 0
+a client: open c0000022 block 5555/5555
+a client: rights 00000000
+disconnect: control 110004 00000103 block 0/0 event 1
+listen again: control 110008 00000103 block 5555/5555 event 0
+a client: open 00000000 block 0/1
+a client: rights 00140000
+disconnect: control 110004 00000103 block 0/0 event 1
+listen again: control 110008 00000103 block 5555/5555 event 0
+a client: open 00000000 block 0/1
+a client: rights 0016019b
+disconnect: control 110004 00000103 block 0/0 event 1
+listen again: control 110008 00000103 block 5555/5555 event 0
+server to read from: create 00000000 block 0/2
+a client that writes: open c0000022 block 5555/5555
+a client that reads: open 00000000 block 0/1
+a client that reads: rights 00120089
 == bytes
 bytes: create 00000000 block 0/2
 bytes: open 00000000 block 0/1

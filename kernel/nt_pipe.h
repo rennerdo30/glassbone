@@ -54,8 +54,12 @@ void gb_pipe_real_name(char *name, size_t room);
 NTSTATUS gb_pipe_create(const char *name, const struct gb_pipe_shape *shape, u32 access, u32 share, u32 disposition,
 			u64 sd, struct gb_pipe_end **out, bool *created);
 /* The client's end, by name or of the server's end @server */
-NTSTATUS gb_pipe_connect(const char *name, struct gb_pipe_end *server, u32 access, u64 qos, struct gb_pipe_end **out);
+/* @access: what is asked for, and then what it gets */
+NTSTATUS gb_pipe_connect(const char *name, struct gb_pipe_end *server, u32 *access, u64 qos, struct gb_pipe_end **out);
 void gb_pipe_close(struct gb_pipe_end *end); /* the last handle */
+/* The descriptor of the pipe, the same for all its instances. The copy is freed with kfree(). */
+NTSTATUS gb_pipe_security(struct gb_pipe_end *end, u8 **sd, u32 *length);
+NTSTATUS gb_pipe_set_security(struct gb_pipe_end *end, const u8 *sd, u32 length);
 void gb_pipe_free(struct gb_pipe_end *end);  /* the last reference */
 
 /* These start a request: STATUS_PENDING, or what it came to at once, with the bytes moved in @info. */

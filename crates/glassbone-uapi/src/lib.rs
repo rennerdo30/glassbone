@@ -460,6 +460,7 @@ pub const GB_SYSTEM_DATA_NORMAL_FORM: u32 = 6;
 pub const GB_SYSTEM_DATA_API_SET: u32 = 7;
 pub const GB_SYSTEM_DATA_NTDLL: u32 = 8;
 pub const GB_SYSTEM_DATA_NTDLL32: u32 = 9;
+pub const GB_SYSTEM_DATA_LEAP_SECONDS: u32 = 10;
 
 /// Tables and files that all programs share; the kernel answers with a descriptor to map.
 #[repr(C)]
