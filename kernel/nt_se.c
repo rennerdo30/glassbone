@@ -2983,6 +2983,31 @@ NTSTATUS gb_se_query_token_id(PVOID token, u64 *token_id)
 	return gb_se_query_token_luid(token, token_id, GB_SE_LUID_TOKEN);
 }
 
+/* The token that counts: the one of a client, or else that of the program */
+bool gb_se_caller_is_admin(void)
+{
+	PETHREAD cur_th = gb_ps_current_thread();
+	PEPROCESS cur_proc = gb_ps_current_process();
+	u32 imp_level = 0;
+	PVOID tok = cur_th ?
+		gb_se_reference_impersonation_token(cur_th, NULL, NULL, &imp_level) : NULL;
+	bool allowed = true;
+
+	if (tok) {
+		if (imp_level < GB_SEC_IMPERSONATION || !gb_se_token_is_admin(tok))
+			allowed = false;
+	} else if (cur_proc) {
+		tok = gb_se_reference_primary_token(cur_proc);
+		if (!tok || !gb_se_token_is_admin(tok))
+			allowed = false;
+	} else {
+		allowed = false;
+	}
+	if (tok)
+		gb_se_dereference_token(tok);
+	return allowed;
+}
+
 BOOLEAN gb_se_single_privilege_check(u64 luid, u8 previous_mode)
 {
 	struct gb_se_token *tok;

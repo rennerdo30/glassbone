@@ -1239,6 +1239,22 @@ A driver can secure memory of a program (`MmSecureVirtualMemory`, `nt_secure.c`)
 lets go, the program cannot free or unmap this memory, and not make it read-only: `STATUS_INVALID_PAGE_PROTECTION`. gbexec asks the
 kernel before it frees memory of its own process. The hold ends with the process.
 
+### Feature switches
+
+Windows ships many functions that are off until a switch in the registry turns them on (`Control\FeatureManagement`, several thousand
+of them). `nt_feature.c` reads them at the start and hands them to every program: `ntdll.dll` gets read-only sections with the tables
+(`SystemFeatureConfigurationSectionInformation`) and looks there. It only does that when the change stamp in the shared data page is not
+zero. Without it a program runs as if all of these functions were off: the quick settings did not open, because `sihost.exe` did not
+start `ShellHost.exe`, and the Start menu was an older one.
+
+- A feature can have several switches. The one with the highest priority counts.
+- Features are in groups. A member goes along with its group, or depends on it and is off when the group is off. The rule is in
+  `nt_feature_rules.h`; `tests/test_feature_rules.c` has the cases of a real Windows 11 (2167 features of 73 kinds).
+- An administrator can change the present state. Programs and drivers hear of it. The state of the next start is what the registry has,
+  and the tools write into that themselves.
+- `samples/feature_switches` compares the system calls with Windows 11.
+- Not done: counting how often features are used, and the state after a failed start (`LastKnownGood`).
+
 ### Event tracing
 
 `NtTraceControl` is the kernel's (`nt_etw.c`): provider registration creates

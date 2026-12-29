@@ -277,9 +277,6 @@ extern spinlock_t gb_win_proc_lock;
 /* nt_exports.c */
 void *gb_ntoskrnl_lookup(const char *symbol_name);
 
-/* nt_feature.c */
-void gb_feat_exit(void);
-
 /* nt_boot_screen.c */
 void *gb_boot_fb_ensure(void);
 void gb_boot_fb_exit(void);

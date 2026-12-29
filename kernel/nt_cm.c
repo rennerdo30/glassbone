@@ -37,6 +37,7 @@
 #include "nt_time_zone.h"
 #include "nt_codepage.h"
 #include "nt_etw.h"
+#include "nt_feature.h"
 #include "cm_hive.h"
 #include "cm_hive_write.h"
 #include "cm_journal.h"
@@ -892,6 +893,7 @@ int gb_cm_boot(struct gb_boot *req)
 	(void)gb_host_load_apiset_schema(req->system_root);
 	gb_codepage_load(req->system_root);
 	gb_time_zone_changed();
+	gb_feat_boot();
 	gb_etw_boot();
 	smp_store_release(&gb_cm_booted, req->hives_loaded);
 	req->nt_status = STATUS_SUCCESS;

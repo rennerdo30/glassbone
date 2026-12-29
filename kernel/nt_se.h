@@ -180,6 +180,7 @@ bool     gb_se_current_user_name(char *text, size_t room);
 #define GB_SE_SID_ROOM 68U /* the longest SID */
 u32      gb_se_current_user_sid(u8 *sid, u32 room);
 BOOLEAN  gb_se_token_is_admin(PVOID token);
+bool     gb_se_caller_is_admin(void);
 NTSTATUS gb_se_query_modified_id(PVOID token, u64 *modified_id);
 NTSTATUS gb_se_query_auth_id(PVOID token, u64 *auth_id);
 NTSTATUS gb_se_query_token_id(PVOID token, u64 *token_id);

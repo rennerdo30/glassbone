@@ -39,6 +39,7 @@
 #include "nt_devnode.h"
 #include "nt_etw_drivers.h"
 #include "nt_exports.h"
+#include "nt_feature.h"
 #include "nt_file.h"
 #include "nt_cm.h"
 #include "nt_ob.h"
@@ -4777,6 +4778,8 @@ NTSTATUS gb_svc_NtSetSystemInformation(const u64 *a)
 	}
 	if (gb_sysinfo_handles_set_class((u32)a[0]))
 		return gb_sysinfo_set_user(a);
+	if (gb_feat_has_class((u32)a[0]))
+		return gb_feat_set_user(a);
 	if ((u32)a[0] != 0x26) /* SystemExtendServiceTableInformation */
 		return STATUS_INVALID_INFO_CLASS;
 	/* NT supports the original UNICODE_STRING. Current session startup

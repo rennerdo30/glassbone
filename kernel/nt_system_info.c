@@ -55,6 +55,7 @@
 #include "nt_ps.h"
 #include "nt_se.h"
 #include "nt_etw.h"
+#include "nt_feature.h"
 #include "nt_topology.h"
 
 #ifndef STATUS_PRIVILEGE_NOT_HELD
@@ -1743,5 +1744,7 @@ NTSTATUS gb_svc_NtQuerySystemInformationEx(const u64 *a)
 					    (u32 *)(uintptr_t)a[5]);
 	if ((u32)a[0] == GB_SYSINFO_CPU_SET)
 		return gb_sysinfo_query_cpu_set_ex(a);
+	if (gb_feat_has_class((u32)a[0]))
+		return gb_feat_query_user(a);
 	return gb_svc_NtQuerySystemInformation(basic);
 }

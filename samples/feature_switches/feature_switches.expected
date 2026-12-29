@@ -1,0 +1,172 @@
+one: 0 bytes in, 0 out: c000000d, told 77
+sections: 0 bytes in, 0 out: c000000d, told 77
+usage: 0 bytes in, 0 out: c000000d, told 77
+one: 0 bytes in, 20 out: c000000d, told 77
+sections: 0 bytes in, 20 out: c000000d, told 77
+usage: 0 bytes in, 20 out: c000000d, told 77
+one: 0 bytes in, 24 out: c000000d, told 77
+sections: 0 bytes in, 24 out: c000000d, told 77
+usage: 0 bytes in, 24 out: c000000d, told 77
+one: 0 bytes in, 32 out: c000000d, told 77
+sections: 0 bytes in, 32 out: c000000d, told 77
+usage: 0 bytes in, 32 out: c000000d, told 77
+one: 0 bytes in, 80 out: c000000d, told 77
+sections: 0 bytes in, 80 out: c000000d, told 77
+usage: 0 bytes in, 80 out: c000000d, told 77
+one: 0 bytes in, 104 out: c000000d, told 77
+sections: 0 bytes in, 104 out: c000000d, told 77
+usage: 0 bytes in, 104 out: c000000d, told 77
+one: 0 bytes in, 112 out: c000000d, told 77
+sections: 0 bytes in, 112 out: c000000d, told 77
+usage: 0 bytes in, 112 out: c000000d, told 77
+one: 4 bytes in, 0 out: c0000004, told 0
+sections: 4 bytes in, 0 out: c0000004, told 0
+usage: 4 bytes in, 0 out: c0000003, told 77
+one: 4 bytes in, 20 out: c0000004, told 0
+sections: 4 bytes in, 20 out: c0000004, told 0
+usage: 4 bytes in, 20 out: c0000003, told 77
+one: 4 bytes in, 24 out: c0000004, told 0
+sections: 4 bytes in, 24 out: c0000004, told 0
+usage: 4 bytes in, 24 out: c0000003, told 77
+one: 4 bytes in, 32 out: c0000004, told 0
+sections: 4 bytes in, 32 out: c0000004, told 0
+usage: 4 bytes in, 32 out: c0000003, told 77
+one: 4 bytes in, 80 out: c0000004, told 0
+sections: 4 bytes in, 80 out: c0000004, told 0
+usage: 4 bytes in, 80 out: c0000003, told 77
+one: 4 bytes in, 104 out: c0000004, told 0
+sections: 4 bytes in, 104 out: c0000004, told 0
+usage: 4 bytes in, 104 out: c0000003, told 77
+one: 4 bytes in, 112 out: c0000004, told 0
+sections: 4 bytes in, 112 out: c0000004, told 0
+usage: 4 bytes in, 112 out: c0000003, told 77
+one: 8 bytes in, 0 out: c0000004, told 18
+sections: 8 bytes in, 0 out: c0000004, told 0
+usage: 8 bytes in, 0 out: c0000003, told 77
+one: 8 bytes in, 20 out: c0000004, told 18
+sections: 8 bytes in, 20 out: c0000004, told 0
+usage: 8 bytes in, 20 out: c0000003, told 77
+one: 8 bytes in, 24 out: c0000225, told 18
+sections: 8 bytes in, 24 out: c0000004, told 0
+usage: 8 bytes in, 24 out: c0000003, told 77
+one: 8 bytes in, 32 out: c0000004, told 18
+sections: 8 bytes in, 32 out: c0000004, told 0
+usage: 8 bytes in, 32 out: c0000003, told 77
+one: 8 bytes in, 80 out: c0000004, told 18
+sections: 8 bytes in, 80 out: c0000004, told 0
+usage: 8 bytes in, 80 out: c0000003, told 77
+one: 8 bytes in, 104 out: c0000004, told 18
+sections: 8 bytes in, 104 out: c0000004, told 0
+usage: 8 bytes in, 104 out: c0000003, told 77
+one: 8 bytes in, 112 out: c0000004, told 18
+sections: 8 bytes in, 112 out: c0000004, told 0
+usage: 8 bytes in, 112 out: c0000003, told 77
+one: 12 bytes in, 0 out: c0000004, told 0
+sections: 12 bytes in, 0 out: c0000004, told 0
+usage: 12 bytes in, 0 out: c0000003, told 77
+one: 12 bytes in, 20 out: c0000004, told 0
+sections: 12 bytes in, 20 out: c0000004, told 0
+usage: 12 bytes in, 20 out: c0000003, told 77
+one: 12 bytes in, 24 out: c0000004, told 0
+sections: 12 bytes in, 24 out: c0000004, told 0
+usage: 12 bytes in, 24 out: c0000003, told 77
+one: 12 bytes in, 32 out: c0000004, told 0
+sections: 12 bytes in, 32 out: c0000004, told 0
+usage: 12 bytes in, 32 out: c0000003, told 77
+one: 12 bytes in, 80 out: c0000004, told 0
+sections: 12 bytes in, 80 out: c0000004, told 0
+usage: 12 bytes in, 80 out: c0000003, told 77
+one: 12 bytes in, 104 out: c0000004, told 0
+sections: 12 bytes in, 104 out: c0000004, told 0
+usage: 12 bytes in, 104 out: c0000003, told 77
+one: 12 bytes in, 112 out: c0000004, told 0
+sections: 12 bytes in, 112 out: c0000004, told 0
+usage: 12 bytes in, 112 out: c0000003, told 77
+one: 24 bytes in, 0 out: c0000004, told 0
+sections: 24 bytes in, 0 out: c0000004, told 0
+usage: 24 bytes in, 0 out: c0000003, told 77
+one: 24 bytes in, 20 out: c0000004, told 0
+sections: 24 bytes in, 20 out: c0000004, told 0
+usage: 24 bytes in, 20 out: c0000003, told 77
+one: 24 bytes in, 24 out: c0000004, told 0
+sections: 24 bytes in, 24 out: c0000004, told 0
+usage: 24 bytes in, 24 out: c0000003, told 77
+one: 24 bytes in, 32 out: c0000004, told 0
+sections: 24 bytes in, 32 out: c0000004, told 0
+usage: 24 bytes in, 32 out: c0000003, told 77
+one: 24 bytes in, 80 out: c0000004, told 0
+sections: 24 bytes in, 80 out: c0000004, told 0
+usage: 24 bytes in, 80 out: c0000003, told 77
+one: 24 bytes in, 104 out: c0000004, told 0
+sections: 24 bytes in, 104 out: c0000004, told 0
+usage: 24 bytes in, 104 out: c0000003, told 77
+one: 24 bytes in, 112 out: c0000004, told 0
+sections: 24 bytes in, 112 out: c0000004, told 0
+usage: 24 bytes in, 112 out: c0000003, told 77
+one: 32 bytes in, 0 out: c0000004, told 0
+sections: 32 bytes in, 0 out: c0000004, told 68
+usage: 32 bytes in, 0 out: c0000003, told 77
+one: 32 bytes in, 20 out: c0000004, told 0
+sections: 32 bytes in, 20 out: c0000004, told 68
+usage: 32 bytes in, 20 out: c0000003, told 77
+one: 32 bytes in, 24 out: c0000004, told 0
+sections: 32 bytes in, 24 out: c0000004, told 68
+usage: 32 bytes in, 24 out: c0000003, told 77
+one: 32 bytes in, 32 out: c0000004, told 0
+sections: 32 bytes in, 32 out: c0000004, told 68
+usage: 32 bytes in, 32 out: c0000003, told 77
+one: 32 bytes in, 80 out: c0000004, told 0
+sections: 32 bytes in, 80 out: c0000004, told 68
+usage: 32 bytes in, 80 out: c0000003, told 77
+one: 32 bytes in, 104 out: c0000004, told 0
+sections: 32 bytes in, 104 out: 0, told 68
+usage: 32 bytes in, 104 out: c0000003, told 77
+one: 32 bytes in, 112 out: c0000004, told 0
+sections: 32 bytes in, 112 out: c0000004, told 68
+usage: 32 bytes in, 112 out: c0000003, told 77
+one: 40 bytes in, 0 out: c0000004, told 0
+sections: 40 bytes in, 0 out: c0000004, told 0
+usage: 40 bytes in, 0 out: c0000003, told 77
+one: 40 bytes in, 20 out: c0000004, told 0
+sections: 40 bytes in, 20 out: c0000004, told 0
+usage: 40 bytes in, 20 out: c0000003, told 77
+one: 40 bytes in, 24 out: c0000004, told 0
+sections: 40 bytes in, 24 out: c0000004, told 0
+usage: 40 bytes in, 24 out: c0000003, told 77
+one: 40 bytes in, 32 out: c0000004, told 0
+sections: 40 bytes in, 32 out: c0000004, told 0
+usage: 40 bytes in, 32 out: c0000003, told 77
+one: 40 bytes in, 80 out: c0000004, told 0
+sections: 40 bytes in, 80 out: c0000004, told 0
+usage: 40 bytes in, 80 out: c0000003, told 77
+one: 40 bytes in, 104 out: c0000004, told 0
+sections: 40 bytes in, 104 out: c0000004, told 0
+usage: 40 bytes in, 104 out: c0000003, told 77
+one: 40 bytes in, 112 out: c0000004, told 0
+sections: 40 bytes in, 112 out: c0000004, told 0
+usage: 40 bytes in, 112 out: c0000003, told 77
+210 without a question: c0000003, told 77
+211 without a question: c0000003, told 77
+212 without a question: c0000003, told 77
+a third state: c000000d
+a feature that does not exist: c0000225, id 0, flags 0, stamp 1
+all tables: 0
+boot: access 4, attributes 0, for writing c0000022
+boot: for reading 0
+boot: sorted 1, all of it there 1
+runtime: access 4, attributes 0, for writing c0000022
+runtime: for reading 0
+runtime: sorted 1, all of it there 1
+usage: access 4, attributes 0, for writing c0000022
+usage: for reading 0
+usage: sorted 1, all of it there 1
+groups: access 4, attributes 0, for writing c0000022
+groups: for reading 0
+groups: sorted 1, all of it there 1
+answers that are not what the tables say: 0
+a second time: 0, the same stamp 1
+boot: stamp 0, section 0, bytes 0
+runtime: stamp 0, section 0, bytes 0
+usage: stamp 0, section 0, bytes 0
+groups: stamp 0, section 0, bytes 0
+only one of them: 0: 0 1 0 0

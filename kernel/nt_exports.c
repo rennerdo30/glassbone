@@ -7,6 +7,7 @@
 #include "nt_power.h"
 #include "nt_power_request.h"
 #include "nt_exports_internal.h"
+#include "nt_feature.h"
 #include "nt_shutdown.h"
 #include "nt_small_svc.h"
 

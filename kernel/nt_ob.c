@@ -4480,30 +4480,6 @@ log_out:
 
 /* ---- Memory Partitions (NtOpenPartition / NtCreatePartition / NtManagePartition) ---- */
 
-static bool gb_ob_caller_is_admin(void)
-{
-	PETHREAD cur_th = gb_ps_current_thread();
-	PEPROCESS cur_proc = gb_ps_current_process();
-	u32 imp_level = 0;
-	PVOID tok = cur_th ?
-		gb_se_reference_impersonation_token(cur_th, NULL, NULL, &imp_level) : NULL;
-	bool allowed = true;
-
-	if (tok) {
-		if (imp_level < GB_SEC_IMPERSONATION || !gb_se_token_is_admin(tok))
-			allowed = false;
-	} else if (cur_proc) {
-		tok = gb_se_reference_primary_token(cur_proc);
-		if (!tok || !gb_se_token_is_admin(tok))
-			allowed = false;
-	} else {
-		allowed = false;
-	}
-	if (tok)
-		gb_se_dereference_token(tok);
-	return allowed;
-}
-
 static void gb_ob_init_partition_body(PVOID body, const void *ctx)
 {
 	struct gb_ob_partition *part = body;
@@ -4548,7 +4524,7 @@ NTSTATUS gb_svc_NtOpenPartition(const u64 *a)
 	st = gb_ob_reference_by_name(&name, attributes, gb_ob_partition_type, &object);
 	if (st)
 		goto out;
-	if (!gb_ob_caller_is_admin()) {
+	if (!gb_se_caller_is_admin()) {
 		gb_ob_dereference(object);
 		st = STATUS_ACCESS_DENIED;
 		goto out;
@@ -4598,7 +4574,7 @@ NTSTATUS gb_svc_NtCreatePartition(const u64 *a)
 		if (!NT_SUCCESS(st))
 			return st;
 	}
-	if (!gb_ob_caller_is_admin()) {
+	if (!gb_se_caller_is_admin()) {
 		if (parent_obj)
 			gb_ob_dereference(parent_obj);
 		return STATUS_ACCESS_DENIED;
@@ -4739,7 +4715,7 @@ NTSTATUS gb_svc_NtManagePartition(const u64 *a)
 						&part_obj, &is_pseudo);
 		if (!NT_SUCCESS(st))
 			return st;
-		if (is_pseudo && !gb_ob_caller_is_admin()) {
+		if (is_pseudo && !gb_se_caller_is_admin()) {
 			st = STATUS_ACCESS_DENIED;
 			goto out_deref;
 		}
@@ -4791,7 +4767,7 @@ NTSTATUS gb_svc_NtManagePartition(const u64 *a)
 						&part_obj, &is_pseudo);
 		if (!NT_SUCCESS(st))
 			return st;
-		if (is_pseudo && !gb_ob_caller_is_admin()) {
+		if (is_pseudo && !gb_se_caller_is_admin()) {
 			st = STATUS_ACCESS_DENIED;
 			goto out_deref;
 		}
