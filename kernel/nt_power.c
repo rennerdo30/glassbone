@@ -19,6 +19,7 @@
 #include <linux/uaccess.h>
 
 #include "nt_power.h"
+#include "nt_power_request.h"
 #include "nt_alpc.h"
 #include "nt_exports.h"
 #include "nt_wnf.h"
@@ -29,6 +30,8 @@
 #define GB_POWER_PROCESSOR_INFO            11U
 #define GB_POWER_EXECUTION_STATE           16U
 #define GB_POWER_VIDEO_STATE               29U
+#define GB_POWER_REQUEST_CREATE            43U
+#define GB_POWER_REQUEST_ACTION            44U
 #define GB_POWER_SETTING_NOTIFICATION_NAME 0x3aU
 #define GB_POWER_SETTING_VALUE             0x3bU
 #define GB_POWER_LEVEL_66                  0x42U
@@ -279,8 +282,7 @@ static NTSTATUS gb_power_query_capabilities(u32 in_len, u64 out_ptr, u32 out_len
 
 	memset(cap, 0, sizeof(cap));
 	cap[0] = 1; /* PowerButtonPresent */
-	cap[1] = 1; /* SleepButtonPresent */
-	cap[5] = 1; /* SystemS3 */
+	/* No sleep states: when the computer sleeps is Linux' decision. The Start menu offers no "Sleep" then. */
 	cap[7] = 1; /* SystemS5 */
 	cap[9] = 1; /* FullWake */
 	/* Win11 SDK winnt.h SYSTEM_POWER_CAPABILITIES (76 bytes):
@@ -432,8 +434,12 @@ NTSTATUS gb_svc_NtPowerInformation(const u64 *a)
 	case GB_POWER_PROCESSOR_INFO:
 		st = gb_power_query_processor_info(out_ptr, out_len);
 		break;
+	case GB_POWER_REQUEST_CREATE:
+		return gb_power_request_create(in_ptr, in_len, out_ptr, out_len);
+	case GB_POWER_REQUEST_ACTION:
+		return gb_power_request_action(in_ptr, in_len);
 	case GB_POWER_EXECUTION_STATE: {
-		u32 state = 0;
+		u32 state = gb_power_execution_state();
 
 		if (!out_ptr || out_len < sizeof(state)) {
 			st = STATUS_BUFFER_TOO_SMALL;

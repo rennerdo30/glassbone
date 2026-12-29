@@ -445,7 +445,6 @@ struct gb_sd_relative_u {
 POBJECT_TYPE gb_se_token_type;
 static atomic64_t gb_se_luid_seq = ATOMIC64_INIT(0x00010000);
 static atomic_t gb_se_ac_num_seq = ATOMIC_INIT(0);
-static u8 gb_uuid_seed[6];
 
 u64 gb_se_alloc_luid(void)
 {
@@ -9412,19 +9411,6 @@ out:
 	gb_ob_dereference(client);
 	*token = own;
 	return st;
-}
-
-/* NtSetUuidSeed(PUCHAR Seed) */
-NTSTATUS gb_svc_NtSetUuidSeed(const u64 *a)
-{
-	u64 seed_ptr = a[0];
-
-	if (!seed_ptr)
-		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(gb_uuid_seed, (const void __user *)(uintptr_t)seed_ptr,
-			   sizeof(gb_uuid_seed)))
-		return STATUS_ACCESS_VIOLATION;
-	return STATUS_SUCCESS;
 }
 
 /* ---- Module init / exit ---- */

@@ -778,6 +778,7 @@ static NTSTATUS gb_cmo_do_delete_key(struct gb_cmo_layer *l, const WCHAR *p, siz
 	if (!k)
 		return STATUS_INSUFFICIENT_RESOURCES;
 	gb_cmo_clear_state(k);
+	gb_cmo_forget_merge(k); /* made again, the key has none of the hive's subkeys */
 	gb_cmo_touch_parent(l, k, gb_cmo_now());
 	gb_cmo_unindex(k);
 	k->last_write = 0;
@@ -1834,6 +1835,18 @@ struct gb_cmj *gb_cmo_journal_of(const WCHAR *path, size_t chars)
 	const struct gb_cmo_log *log = gb_cmo_is_in_app_hive(path, chars) ? NULL : gb_cmo_log_of(path, chars);
 
 	return log && log->journal ? gb_cmj_get(log->journal) : NULL;
+}
+
+struct gb_cmj *gb_cmo_journal_at(u32 at)
+{
+	const struct gb_cmo_log *log;
+
+	if (gb_cmo_boot_log && !at--)
+		return gb_cmj_get(gb_cmo_boot_log->journal);
+	list_for_each_entry(log, &gb_cmo_logs, link)
+		if (log->journal && !at--)
+			return gb_cmj_get(log->journal);
+	return NULL;
 }
 
 /* ---- Init ---- */

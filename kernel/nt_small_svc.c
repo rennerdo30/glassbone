@@ -17,6 +17,7 @@
 #include "nt_ke.h"
 #include "nt_locale.h"
 #include "nt_ob.h"
+#include "nt_power_request.h"
 #include "nt_ps.h"
 #include "nt_se.h"
 #include "nt_services.h"
@@ -119,27 +120,19 @@ NTSTATUS gb_svc_NtYieldExecution(const u64 *a)
 	return switches == current->nvcsw + current->nivcsw ? STATUS_NO_YIELD : STATUS_SUCCESS;
 }
 
-/*
- * NtSetThreadExecutionState(EXECUTION_STATE New, EXECUTION_STATE *Previous). The state is only kept: whether the computer
- * goes to sleep is for the Linux desktop to decide.
- */
-#define ES_SYSTEM_REQUIRED   0x00000001U
-#define ES_DISPLAY_REQUIRED  0x00000002U
-#define ES_AWAYMODE_REQUIRED 0x00000040U
-#define ES_CONTINUOUS        0x80000000U
-
+/* NtSetThreadExecutionState(EXECUTION_STATE New, EXECUTION_STATE *Previous). See nt_power_request.c */
 NTSTATUS gb_svc_NtSetThreadExecutionState(const u64 *a)
 {
 	struct gb_ps_thread_attrs *own = gb_ps_thread_attrs(gb_ps_current_thread());
 	const u32 state = (u32)a[0];
 
-	if (!own || put_user(own->execution_state | ES_CONTINUOUS, (u32 __user *)a[1]))
+	if (!own || put_user(own->execution_state | GB_ES_CONTINUOUS, (u32 __user *)a[1]))
 		return STATUS_ACCESS_VIOLATION;
-	if ((state & ~(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_AWAYMODE_REQUIRED | ES_CONTINUOUS)) ||
-	    (state & (ES_AWAYMODE_REQUIRED | ES_CONTINUOUS)) == ES_AWAYMODE_REQUIRED)
+	if ((state & ~(GB_ES_SYSTEM_REQUIRED | GB_ES_DISPLAY_REQUIRED | GB_ES_AWAYMODE_REQUIRED | GB_ES_CONTINUOUS)) ||
+	    (state & (GB_ES_AWAYMODE_REQUIRED | GB_ES_CONTINUOUS)) == GB_ES_AWAYMODE_REQUIRED)
 		return STATUS_INVALID_PARAMETER;
-	if (state & ES_CONTINUOUS)
-		own->execution_state = state;
+	if (state & GB_ES_CONTINUOUS)
+		gb_power_thread_wants(xchg(&own->execution_state, state), state);
 	return STATUS_SUCCESS;
 }
 

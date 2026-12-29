@@ -57,6 +57,7 @@
 #include "nt_section.h"
 #include "nt_wnf.h"
 #include "nt_power.h"
+#include "nt_power_request.h"
 #include "nt_alpc.h"
 #include "nt_iocp.h"
 #include "nt_job.h"
@@ -610,6 +611,7 @@ static void gb_ps_mark_thread_exited(struct gb_ps_object *thread, NTSTATUS statu
 	*(s32 *)gb_ps_at(thread, L.ethread_exit_status) = status;
 	*(u64 *)gb_ps_at(thread, L.ethread_exit_time) = gb_ps_nt_time_now();
 	*(u32 *)gb_ps_at(thread, L.ethread_cross_thread_flags) |= GB_ETHREAD_CROSS_TERMINATED;
+	gb_power_thread_wants(xchg(&thread->thread_attrs.execution_state, 0), 0);
 	gb_ke_thread_exited((PETHREAD)thread->body);
 	gb_ke_signal_object(hdr);
 }

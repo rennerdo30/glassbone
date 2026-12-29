@@ -13,6 +13,7 @@
 #include "nt_cmapi.h"
 #include "nt_cmnotify.h"
 #include "nt_devnode.h"
+#include "nt_driverdb.h"
 #include "nt_exports.h"
 #include "nt_ob.h"
 
@@ -26,6 +27,7 @@
 #define GB_IOCTL_DEVAPI_GET_OBJ_PROP          0x00470813U
 #define GB_IOCTL_DEVAPI_SET_OBJ_PROP          0x00470817U
 #define GB_IOCTL_DEVAPI_GET_REG_PROP          0x0047081BU
+#define GB_IOCTL_DEVAPI_SET_REG_PROP          0x0047081FU
 #define GB_IOCTL_DEVAPI_GET_RELATED_DEV       0x00470823U
 #define GB_IOCTL_DEVAPI_GET_DEV_STATUS        0x00470827U
 #define GB_IOCTL_DEVAPI_GET_IFACE_ALIAS       0x0047083FU
@@ -34,6 +36,7 @@
 #define GB_IOCTL_DEVAPI_OPEN_DEV_KEY          0x0047085BU
 #define GB_IOCTL_DEVAPI_OPEN_CLASS_KEY        0x00470863U
 #define GB_IOCTL_DEVAPI_OPEN_OBJ_KEY          0x0047086BU
+#define GB_IOCTL_DEVAPI_LIST_DRIVER_DATABASE  0x00470877U
 
 static NTSTATUS gb_cmapi_read_user_str(u64 user_ptr, u32 byte_len,
 				       char *out, size_t cap, bool optional)
@@ -714,7 +717,7 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		name_ptr = *(const u64 *)(req + 0x10);
 		name_len = *(const u32 *)(req + 0x18);
 		out_hdr_sz = *(const u32 *)(req + 0x20);
-		if (obj_type != 1U && obj_type != 2U && obj_type != 3U && obj_type != 4U)
+		if (obj_type != 1U && obj_type != 2U && obj_type != 3U && obj_type != 4U && !gb_driverdb_has_kind(obj_type))
 			return gb_cmapi_reply_data(out_ptr, out_len,
 						   (out_hdr_sz >= 0x14U) ? out_hdr_sz : 0x14U,
 						   STATUS_OBJECT_NAME_NOT_FOUND, 0U, 0U,
@@ -737,6 +740,8 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		}
 		if (obj_type == 2U || obj_type == 3U) {
 			inner = class_property_keys(obj_type, name_a, kbuf, cap, &req_bytes);
+		} else if (gb_driverdb_has_kind(obj_type)) {
+			inner = gb_driverdb_property_keys(obj_type, name_a, kbuf, cap, &req_bytes);
 		} else {
 			inner = gb_pnp_get_object_prop_keys(obj_type == 4U, name_a,
 							    kbuf, cap, &req_bytes);
@@ -767,7 +772,7 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		name_ptr = *(const u64 *)(req + 0x10);
 		name_len = *(const u32 *)(req + 0x18);
 		out_hdr_sz = *(const u32 *)(req + 0x44);
-		if (obj_type != 1U && obj_type != 2U && obj_type != 3U && obj_type != 4U)
+		if (obj_type != 1U && obj_type != 2U && obj_type != 3U && obj_type != 4U && !gb_driverdb_has_kind(obj_type))
 			return gb_cmapi_reply_data(out_ptr, out_len,
 						   (out_hdr_sz >= 0x14U) ? out_hdr_sz : 0x14U,
 						   STATUS_OBJECT_NAME_NOT_FOUND, 0U, 0U,
@@ -791,6 +796,8 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		if (obj_type == 2U || obj_type == 3U) {
 			inner = class_property(obj_type, name_a, req + 0x1C,
 							kbuf, cap, &req_bytes, &prop_type);
+		} else if (gb_driverdb_has_kind(obj_type)) {
+			inner = gb_driverdb_property(obj_type, name_a, req + 0x1C, kbuf, cap, &req_bytes, &prop_type);
 		} else {
 			inner = gb_pnp_get_object_prop(obj_type == 4U, name_a, req + 0x1C,
 						       kbuf, cap, &req_bytes, &prop_type);
@@ -960,6 +967,38 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 					 (out_hdr_sz >= 0x14U) ? out_hdr_sz : 0x14U,
 					 inner, req_bytes, reg_type, kbuf, false, out_info);
 		kvfree(kbuf);
+		return st;
+	}
+	case GB_IOCTL_DEVAPI_SET_REG_PROP: {
+		struct {
+			u32 size, flags, kind, pad;
+			u64 name;
+			u32 name_bytes, property, type, pad2;
+			u64 data;
+			u32 bytes, answer_size;
+		} req;
+		char *name_a;
+		u32 value;
+
+		BUILD_BUG_ON(sizeof(req) != 56);
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr)
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(&req, u64_to_user_ptr(in_ptr), sizeof(req)))
+			return STATUS_ACCESS_VIOLATION;
+		/* What setup notes about a device. The others belong to its driver's installation, which nothing here needs. */
+		if (req.kind != 1U || req.property != 11U /* CM_DRP_CONFIGFLAGS */ || req.type != GB_REG_DWORD || req.bytes != sizeof(value)) {
+			pr_info_ratelimited("glassbone: %s sets property %u of a device, which is not built\n", current->comm, req.property);
+			return gb_cmapi_reply_status(out_ptr, out_len, STATUS_NOT_SUPPORTED, out_info);
+		}
+		if (copy_from_user(&value, u64_to_user_ptr(req.data), sizeof(value)))
+			return STATUS_ACCESS_VIOLATION;
+		name_a = kmalloc(GB_CMAPI_MAX_OBJ_NAME, GFP_KERNEL);
+		if (!name_a)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		st = gb_cmapi_read_user_str(req.name, req.name_bytes, name_a, GB_CMAPI_MAX_OBJ_NAME, false);
+		if (NT_SUCCESS(st))
+			st = gb_cmapi_reply_status(out_ptr, out_len, gb_devnode_set_config_flags(name_a, value), out_info);
+		kfree(name_a);
 		return st;
 	}
 	case GB_IOCTL_DEVAPI_GET_RELATED_DEV: {
@@ -1175,6 +1214,8 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 			   (obj_type == 2U || obj_type == 3U)) {
 			inner = gb_pnp_open_user_class_key(obj_type == 3U, name_a,
 							   disp == 0U, &reg_h);
+		} else if (ioctl_code == GB_IOCTL_DEVAPI_OPEN_OBJ_KEY && gb_driverdb_has_kind(obj_type)) {
+			inner = gb_driverdb_open_key(obj_type, name_a, &reg_h);
 		} else if (ioctl_code == GB_IOCTL_DEVAPI_OPEN_OBJ_KEY && obj_type == 4U) {
 			inner = gb_pnp_open_user_iface_key(name_a, disp == 0U, &reg_h);
 			if (inner == STATUS_OBJECT_NAME_NOT_FOUND)
@@ -1185,6 +1226,22 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		}
 		kfree(name_a);
 		return gb_cmapi_reply_handle(out_ptr, out_len, inner, reg_h, out_info);
+	}
+	case GB_IOCTL_DEVAPI_LIST_DRIVER_DATABASE: {
+		/* Size, flags, kind, 20 bytes that were always zero (a filter?), the size of the answer's head */
+		u32 req[10], bytes = 0;
+		WCHAR *names = NULL;
+
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr)
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
+			return STATUS_ACCESS_VIOLATION;
+		st = gb_driverdb_has_kind(req[2]) ? gb_driverdb_names(req[2], &names, &bytes) : STATUS_NOT_SUPPORTED;
+		if (!gb_driverdb_has_kind(req[2]))
+			pr_info_ratelimited("glassbone: %s lists objects %#x of the driver database, which is not built\n", current->comm, req[2]);
+		st = gb_cmapi_reply_data(out_ptr, out_len, req[8], st, bytes, 0, names, false, out_info);
+		kvfree(names);
+		return st;
 	}
 	default:
 		pr_info_ratelimited("glassbone: the device API does not know request %#x of %s\n", ioctl_code, current->comm);

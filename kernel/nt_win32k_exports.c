@@ -43,6 +43,7 @@
 #include "nt_services.h"
 #include "nt_exports.h"
 #include "nt_ex_lock.h"
+#include "nt_shutdown.h"
 #include "nt_worker.h"
 
 #ifndef STATUS_BUFFER_ALL_ZEROS
@@ -233,11 +234,6 @@ static NTSTATUS NTAPI w32_ZwCreateUserProcess(PHANDLE proc_h, PHANDLE thread_h,
 					      PVOID attr_list)
 {
 	return STATUS_NOT_IMPLEMENTED;
-}
-
-static NTSTATUS NTAPI w32_NtShutdownSystem(ULONG action)
-{
-	return STATUS_PRIVILEGE_NOT_HELD;
 }
 
 static NTSTATUS NTAPI w32_ZwAllocateVirtualMemoryEx(HANDLE proc_h, PVOID *base_addr,
@@ -1856,25 +1852,10 @@ static void NTAPI w32_PoLatencySensitivityHint(ULONG type) {}
 static void NTAPI w32_PoNotifyVSyncChange(BOOLEAN enabled) {}
 static void NTAPI w32_PoSetUserPresent(ULONG flags) {}
 
-static NTSTATUS NTAPI w32_PoRequestShutdownEvent(PVOID *event_out)
+/* Without a place for the event the caller only wants to be told at all, which is not needed here. */
+static NTSTATUS NTAPI w32_PoRequestShutdownEvent(PVOID *event)
 {
-	PVOID obj = NULL;
-	NTSTATUS st;
-
-	if (!event_out)
-		return STATUS_SUCCESS;
-	*event_out = NULL;
-	if (!gb_ke_event_type)
-		return STATUS_INSUFFICIENT_RESOURCES;
-	st = gb_ob_create_object(gb_ke_event_type, NULL, 0, NULL,
-				 sizeof(KEVENT), &obj);
-	if (!NT_SUCCESS(st))
-		return st;
-	gb_ke_initialize_event((PKEVENT)obj, NotificationEvent, false);
-	*event_out = obj;
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: PoRequestShutdownEvent -> 0x00000000 ev=%px\n", obj);
-	return STATUS_SUCCESS;
+	return event ? gb_shutdown_event_reference(event) : STATUS_SUCCESS;
 }
 
 static void NTAPI w32_InbvNotifyDisplayOwnershipChange(BOOLEAN acquired, PVOID cb) {}
@@ -2741,7 +2722,7 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 
 	/* Ordinal #2 (ZwCreateUserProcess) & Zw* / Nt* */
 	{ "#2",                                  (void *)w32_ZwCreateUserProcess },
-	{ "NtShutdownSystem",                    (void *)w32_NtShutdownSystem },
+	{ "NtShutdownSystem",                    (void *)nt_ZwShutdownSystem },
 	{ "ZwAllocateVirtualMemoryEx",           (void *)w32_ZwAllocateVirtualMemoryEx },
 	{ "ZwSetInformationVirtualMemory",       (void *)w32_ZwSetInformationVirtualMemory },
 	{ "ZwImpersonateAnonymousToken",         (void *)w32_ZwImpersonateAnonymousToken },

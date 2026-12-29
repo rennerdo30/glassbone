@@ -1,6 +1,7 @@
 //! Zero-dependency Wayland (`wl_shm` + `xdg_shell`) display presenter and
 //! framebuffer inspector for Glassbone's kernel GOP framebuffer (`/dev/glassbone`).
 
+use crate::module::{self, Windows};
 use crate::presenter::{Events, Frames, View};
 use glassbone_uapi::{
     GB_INPUT_KIND_KEYBOARD, GB_INPUT_KIND_MOUSE, GB_KEY_BREAK, GB_KEY_E0, GB_KEY_MAKE,
@@ -1102,6 +1103,9 @@ pub fn cmd_display(args: &[String]) -> Result<(), String> {
     } else {
         "desktop"
     };
+    if !once && !log_events && !info_only && !require_windows && dump_ppm.is_none() {
+        return show(desktop_mode, stop_on_eof, fps, &title);
+    }
     let mut events = Events::new(log_events.then_some(&mut out), mode);
     events.stop_on_eof = stop_on_eof;
     let fb = match MappedFb::open() {
@@ -1147,6 +1151,46 @@ pub fn cmd_display(args: &[String]) -> Result<(), String> {
         };
     events.record("disconnected", format_args!(r#""ok":{}"#, result.is_ok()))?;
     result
+}
+
+/// How long Windows takes at most from its end until it shows something again
+const TIME_TO_RESTART: Duration = Duration::from_secs(120);
+
+/// The screen for a person: it stays when Windows restarts, and goes with Windows.
+fn show(desktop_mode: bool, stop_on_eof: bool, fps: u32, title: &str) -> Result<(), String> {
+    loop {
+        // The window keeps the kernel module from being unloaded only while it is open.
+        let result = {
+            let fb = MappedFb::open()?;
+            let mut events = Events::new(None, "desktop");
+            events.stop_on_eof = stop_on_eof;
+            let windows = (!desktop_mode)
+                .then(|| crate::seamless::WmShm::open_live(false))
+                .flatten();
+            match windows {
+                Some(wm) => crate::seamless::run_seamless(&fb, wm, fps, false, &mut events),
+                None => run_desktop(&fb, title, fps, false, &mut events),
+            }
+            .map_err(|e| (e, module::windows()))
+        };
+        match result {
+            Ok(()) | Err((_, Ok(Some(Windows::Ended)))) => return Ok(()),
+            Err((_, Ok(Some(Windows::Restarts)))) => wait_for_windows()?,
+            Err((e, _)) => return Err(e),
+        }
+    }
+}
+
+fn wait_for_windows() -> Result<(), String> {
+    const STEP: Duration = Duration::from_millis(200);
+    let until = Instant::now() + TIME_TO_RESTART;
+    while module::windows() != Ok(Some(Windows::Running)) {
+        if Instant::now() >= until {
+            return Err("Windows does not start again".into());
+        }
+        std::thread::sleep(STEP);
+    }
+    Ok(())
 }
 
 fn run_desktop(

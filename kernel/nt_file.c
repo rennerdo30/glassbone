@@ -46,6 +46,7 @@
 #include "nt_file_ea.h"
 #include "nt_image.h"
 #include "nt_links.h"
+#include "nt_reparse_index.h"
 #include "nt_folder_watch.h"
 #include "nt_lock.h"
 #include "nt_lookup.h"
@@ -157,6 +158,8 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_FILE_DEV_NULL              13U
 #define GB_FILE_DEV_DRIVER            14U /* of a loaded driver, see nt_devfile.c */
 #define GB_FILE_DEV_HOST              15U /* that Linux gave the program: a pipe, a terminal or a file */
+#define GB_FILE_DEV_REPARSE_INDEX     16U /* the list of all links on drive C:, see nt_reparse_index.c */
+#define GB_INFO_REPARSE_POINTS        33U /* FileReparsePointInformation */
 /* FileIoCompletionNotificationInformation and its modes. The third, no event after fast I/O, is only kept. */
 #define GB_INFO_NOTIFICATION          41U
 #define GB_SKIP_PORT_ON_SUCCESS       1U /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS */
@@ -182,6 +185,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_IOCTL_STORAGE_GET_DEVICE_NUMBER    0x002D1080U
 #define GB_IOCTL_STORAGE_QUERY_PROPERTY       0x002D1400U
 #define GB_IOCTL_VOLUME_GET_DISK_EXTENTS      0x00560000U
+#define GB_IOCTL_VOLUME_IS_PARTITION          0x00560028U
 #define GB_IOCTL_MOUNTDEV_QUERY_DEVICE_NAME   0x004D0008U
 #define GB_FSCTL_SET_REPARSE_POINT            0x000900A4U
 #define GB_FSCTL_GET_REPARSE_POINT            0x000900A8U
@@ -297,6 +301,7 @@ struct gb_file {
 		u64 key, uses;
 	} completion;                     /* the same for drivers, IO_COMPLETION_CONTEXT */
 	struct gb_dir_ent *dir_entries;
+	struct gb_reparse_entry *reparse_points; /* instead of entries */
 	size_t dir_count;
 	size_t dir_cursor;
 	bool dir_scanned;
@@ -840,6 +845,8 @@ static void gb_file_free_dir_cache(struct gb_file *f)
 		kvfree(f->dir_entries);
 		f->dir_entries = NULL;
 	}
+	kvfree(f->reparse_points);
+	f->reparse_points = NULL;
 	f->dir_count = 0;
 	f->dir_cursor = 0;
 	f->dir_scanned = false;
@@ -1529,6 +1536,28 @@ static NTSTATUS gb_file_read_oa_user_raw(u64 oa_ptr, HANDLE *out_root, char **ou
 	return st;
 }
 
+/*
+ * FILE_OPEN_BY_FILE_ID: the "name" is the number of a file. Linux does not find files by that, so it works for those that the list of
+ * links has named (nt_reparse_index.c); who reads that list goes on that way.
+ */
+static NTSTATUS gb_file_name_by_number(u64 oa_ptr, char **name, ULONG *attributes)
+{
+	OBJECT_ATTRIBUTES oa;
+	UNICODE_STRING us;
+	u64 number;
+
+	if (!oa_ptr || copy_from_user(&oa, u64_to_user_ptr(oa_ptr), sizeof(oa)) || !oa.ObjectName ||
+	    copy_from_user(&us, (const void __user *)oa.ObjectName, sizeof(us)))
+		return STATUS_ACCESS_VIOLATION;
+	if (us.Length != sizeof(number)) /* else it is the identifier of an object, which no file has here */
+		return STATUS_NOT_SUPPORTED;
+	if (copy_from_user(&number, (const void __user *)us.Buffer, sizeof(number)))
+		return STATUS_ACCESS_VIOLATION;
+	*attributes = oa.Attributes;
+	*name = gb_reparse_index_name(number);
+	return *name ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+}
+
 static NTSTATUS gb_file_read_oa_user(u64 oa_ptr, HANDLE *out_root, char **out_name)
 {
 	return gb_file_read_oa_user_raw(oa_ptr, out_root, out_name, NULL, NULL, NULL);
@@ -2003,7 +2032,7 @@ static NTSTATUS gb_file_new_builtin(ULONG oa_attrs, u8 kind, const char *nt_name
 	gb_ke_initialize_event(&f->fo.lock, SynchronizationEvent, true);
 	gb_ke_initialize_event(&f->fo.event, NotificationEvent, true);
 	f->dev_kind = kind;
-	f->is_dir = kind == GB_FILE_DEV_NPFS_DIR;
+	f->is_dir = kind == GB_FILE_DEV_NPFS_DIR || kind == GB_FILE_DEV_REPARSE_INDEX;
 	f->nt_name = kstrdup(nt_name, GFP_KERNEL);
 	f->nt_name_w = kmalloc_array(chars + 1, sizeof(WCHAR), GFP_KERNEL);
 	if (!f->nt_name || !f->nt_name_w) {
@@ -2327,6 +2356,35 @@ static NTSTATUS gb_file_open_on_volume(HANDLE root_h, const char *name, const st
 }
 
 /* With GB_STATUS_REPARSE_NOT_HANDLED, `out_info` is the tag of the reparse point. */
+/* The list of links by its name on drive C:, a full one or from the top of the drive on */
+static bool gb_file_is_reparse_index(HANDLE root, const char *name)
+{
+	const struct gb_volume *volume;
+	const char *rest;
+	bool is_top = false;
+	PVOID obj;
+
+	if (!name || !strstr(name, "$"))
+		return false;
+	if (!root) {
+		volume = gb_volume_of_path(gb_file_strip_globalroot(name), &rest);
+		return volume == &gb_volumes[0] && rest[0] == '\\' && !strcasecmp(rest + 1, GB_REPARSE_INDEX_NAME);
+	}
+	if (strcasecmp(name, GB_REPARSE_INDEX_NAME) || !NT_SUCCESS(gb_ob_reference_by_handle(root, gb_io_file_object_type, &obj, NULL)))
+		return false;
+	{
+		const struct gb_file *f = obj;
+		char *buf = kmalloc(PATH_MAX, GFP_KERNEL), *at = NULL;
+
+		if (buf && f->volume == &gb_volumes[0] && f->filp)
+			at = gb_volume_file_name(f->volume, &f->filp->f_path, buf, PATH_MAX);
+		is_top = at && !strcmp(at, "\\");
+		kfree(buf);
+	}
+	gb_ob_dereference(obj);
+	return is_top;
+}
+
 static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_attrs,
 				    ACCESS_MASK desired_access, ULONG share_mode, ULONG create_disp,
 				    ULONG create_opts, u32 file_attrs, u64 ea, u32 ea_len,
@@ -2380,6 +2438,10 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 			}
 		}
 		dev_nt_name = nt_raw;
+		if (gb_file_is_reparse_index(root_h, nt_raw)) {
+			dev_nt_name = GB_VOLUME_PREFIX "1\\" GB_REPARSE_INDEX_NAME;
+			dk = GB_FILE_DEV_REPARSE_INDEX;
+		}
 
 		if (!root_h) {
 			if (strcasecmp(nt_raw, "\\Device\\DeviceApi\\CMApi") == 0 ||
@@ -2415,7 +2477,7 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 			} else if (gb_audio_match_path(nt_raw, NULL))
 				dk = GB_FILE_DEV_AUDIO;
 		} else {
-			if (NT_SUCCESS(gb_ob_reference_by_handle(root_h, gb_io_file_object_type,
+			if (dk == GB_FILE_DEV_NONE && NT_SUCCESS(gb_ob_reference_by_handle(root_h, gb_io_file_object_type,
 								 &parent_obj, NULL))) {
 				struct gb_file *pf = parent_obj;
 
@@ -3939,9 +4001,6 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 	if (!out_h_ptr || !gb_file_arguments_valid(desired, is_create ? (u32)a[5] : 0, (u32)a[is_create ? 6 : 4], create_disp,
 						    create_opts))
 		return STATUS_INVALID_PARAMETER;
-	/* The name would be a number: files are not found by that. */
-	if (create_opts & GB_FILE_OPEN_BY_FILE_ID)
-		return STATUS_NOT_SUPPORTED;
 	st = gb_ea_from_user(ea, ea_length, &list);
 	if (NT_SUCCESS(st) && list.bad_names && create_disp != GB_FILE_OPEN && create_disp != GB_FILE_OPEN_IF) {
 		gb_ea_free(&list);
@@ -3952,7 +4011,13 @@ static NTSTATUS gb_file_create_or_open_svc(const u64 *a, bool is_create)
 			gb_file_write_iosb_user(iosb_ptr, st, 0);
 		return st;
 	}
-	st = gb_file_read_oa_user_raw(oa_ptr, &root_h, &nt_name, &oa_attrs, &raw_bytes, &raw_len);
+	if (create_opts & GB_FILE_OPEN_BY_FILE_ID) {
+		st = gb_file_name_by_number(oa_ptr, &nt_name, &oa_attrs);
+		root_h = NULL;
+		create_opts &= ~GB_FILE_OPEN_BY_FILE_ID;
+	} else {
+		st = gb_file_read_oa_user_raw(oa_ptr, &root_h, &nt_name, &oa_attrs, &raw_bytes, &raw_len);
+	}
 	if (!NT_SUCCESS(st)) {
 		gb_ea_free(&list);
 		return st;
@@ -4855,6 +4920,50 @@ NTSTATUS gb_svc_NtFlushBuffersFileEx(const u64 *a)
 	return st;
 }
 
+/* FileReparsePointInformation: the next entries of the list of links. It is made at the first question. */
+static NTSTATUS gb_file_query_reparse_index(HANDLE h, void __user *out, u32 room, bool single, bool restart, u64 iosb)
+{
+	const size_t one = sizeof(struct gb_reparse_entry);
+	struct gb_file *f;
+	size_t count = 0;
+	NTSTATUS st;
+	PVOID obj;
+
+	st = gb_ob_reference_by_handle(h, gb_io_file_object_type, &obj, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	f = obj;
+	if (f->dev_kind != GB_FILE_DEV_REPARSE_INDEX) {
+		gb_ob_dereference(obj);
+		return STATUS_INVALID_INFO_CLASS;
+	}
+	mutex_lock(&f->io_lock);
+	if (restart || !f->dir_scanned) {
+		u32 found = 0;
+
+		gb_file_free_dir_cache(f);
+		st = gb_reparse_index_make(&f->reparse_points, &found);
+		f->dir_scanned = NT_SUCCESS(st);
+		f->dir_count = found;
+	}
+	if (NT_SUCCESS(st)) {
+		count = min_t(size_t, f->dir_count - f->dir_cursor, single ? 1 : room / one);
+		if (f->dir_cursor == f->dir_count)
+			st = GB_STATUS_NO_MORE_FILES;
+		else if (room < one)
+			st = STATUS_INFO_LENGTH_MISMATCH;
+		else if (copy_to_user(out, f->reparse_points + f->dir_cursor, count * one))
+			st = STATUS_ACCESS_VIOLATION;
+		else
+			f->dir_cursor += count;
+	}
+	mutex_unlock(&f->io_lock);
+	gb_ob_dereference(obj);
+	if (NT_SUCCESS(st) || st == GB_STATUS_NO_MORE_FILES)
+		gb_file_write_iosb_user(iosb, st, NT_SUCCESS(st) ? count * one : 0);
+	return st;
+}
+
 static NTSTATUS gb_file_query_dir_common(const u64 *a, bool is_ex)
 {
 	HANDLE file_h = (HANDLE)(uintptr_t)a[0];
@@ -4886,6 +4995,8 @@ static NTSTATUS gb_file_query_dir_common(const u64 *a, bool is_ex)
 
 	if (!out_ptr || out_len == 0)
 		return STATUS_INVALID_PARAMETER;
+	if (info_class == GB_INFO_REPARSE_POINTS)
+		return gb_file_query_reparse_index(file_h, u64_to_user_ptr(out_ptr), out_len, single, restart, iosb_ptr);
 	if (!gb_dir_entry_fixed_size(info_class))
 		return STATUS_INVALID_INFO_CLASS;
 
@@ -5559,6 +5670,9 @@ static NTSTATUS gb_file_volume_ioctl(struct gb_file *f, u32 ioctl_code,
 		*out_info = sizeof(ext);
 		return STATUS_SUCCESS;
 	}
+	case GB_IOCTL_VOLUME_IS_PARTITION: /* of one disk, as opposed to a set of several; yes or an error */
+		*out_info = 0;
+		return f->vol_is_raw_disk ? STATUS_INVALID_DEVICE_REQUEST : STATUS_SUCCESS;
 	case GB_IOCTL_DISK_IS_WRITABLE:
 		*out_info = 0;
 		return STATUS_SUCCESS;
@@ -7656,6 +7770,7 @@ void gb_file_exit(void)
 	gb_ob_delete_left(gb_io_file_object_type);
 	gb_dirindex_forget();
 	gb_file_attrs_forget();
+	gb_reparse_index_forget();
 	gb_pipe_exit();
 	gb_echo_exit();
 	gb_nsi_exit();

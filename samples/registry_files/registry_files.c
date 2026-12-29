@@ -1040,6 +1040,44 @@ static void test_rights(void)
 	release(root);
 }
 
+static uint32_t told_subkeys(uint64_t key)
+{
+	uint32_t info[12] = { 0 }, need;
+
+	CALL("NtQueryKey", key, 2, PTR(info), sizeof(info), PTR(&need)); /* KeyFullInformation */
+	return info[5];
+}
+
+/* A key of a file goes, first its subkey and then itself, and comes back without it. bcdboot does that with every boot entry. */
+static void test_made_again(void)
+{
+	uint64_t root, k, sub;
+
+	unlink(path_of("again.dat"));
+	load("again", "again.dat", APP_HIVE, KEY_ALL, &root);
+	k = create_key(root, "Elements", 0);
+	release(create_key(k, "12000004", 0));
+	release(k);
+	release(root);
+	load("again", "again.dat", APP_HIVE, KEY_ALL, &root);
+	open_key(root, "Elements", &k);
+	check(told_subkeys(k) == 1, "a key of a file with one subkey");
+	key_call("NtOpenKey", k, "12000004", KEY_ALL, 0, &sub);
+	check_status(CALL("NtDeleteKey", sub), SUCCESS, "delete the subkey");
+	release(sub);
+	check(told_subkeys(k) == 0, "it has none now");
+	release(k);
+	key_call("NtOpenKey", root, "Elements", KEY_ALL, 0, &k);
+	check_status(CALL("NtDeleteKey", k), SUCCESS, "delete the key, too");
+	release(k);
+	k = create_key(root, "Elements", 0);
+	check(told_subkeys(k) == 0 && count_keys(k) == 0, "the new one of the same name is empty");
+	release(create_key(k, "12000004", 0));
+	check(told_subkeys(k) == 1 && count_keys(k) == 1, "and gets the subkey again");
+	release(k);
+	release(root);
+}
+
 /* The same value once more, and a key that is deleted while others have it open */
 static void test_unchanged(void)
 {
@@ -1414,6 +1452,7 @@ int main(int argc, char **argv)
 	test_watches();
 	test_told();
 	test_rights();
+	test_made_again();
 	test_unchanged();
 	test_large();
 	test_merged();

@@ -136,9 +136,12 @@ int main(void)
 		memset(cap, 0, sizeof(cap));
 		check(svc_call(s_power, POWER_CAPABILITIES, 0, 0,
 			       PTR(cap), sizeof(cap), 0) == STATUS_SUCCESS &&
-		      cap[0] == 1 && cap[5] == 1 && cap[7] == 1,
-		      "SystemPowerCapabilities returns valid capabilities");
+		      cap[0] == 1 && !cap[3] && !cap[4] && !cap[5] && !cap[6] && cap[7] == 1,
+		      "SystemPowerCapabilities: can be switched off, does not sleep");
 	}
+
+	/* Never with a valid action: that would end everything, this test as well */
+	check(svc_call(svc_lookup("NtShutdownSystem"), 99, 0, 0, 0, 0, 0) < 0, "NtShutdownSystem refuses an unknown action");
 
 	/* 2. SystemBatteryState (5) & ProcessorInformation (11) & level 0x42 (66) */
 	{

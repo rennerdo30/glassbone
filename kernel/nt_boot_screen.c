@@ -3,6 +3,7 @@
  * The picture of the boot screen, until the graphics driver takes over.
  */
 #include "nt_exports_internal.h"
+#include "nt_shutdown.h"
 
 static DEFINE_MUTEX(gb_boot_fb_lock);
 
@@ -33,7 +34,7 @@ void gb_nt_boot_fb_info(struct gb_fb_info *out)
 	out->format = 4U; /* SystemPixelFormatB8G8R8X8 == WL_SHM_FORMAT_XRGB8888 */
 	out->size = GB_BOOT_FB_SIZE;
 	out->phys_addr = GB_BOOT_FB_PHYS;
-	out->active = READ_ONCE(gb_boot_fb) ? 1U : 0U;
+	out->active = READ_ONCE(gb_boot_fb) && !gb_windows_ended();
 }
 
 void gb_nt_boot_fb_init(void)

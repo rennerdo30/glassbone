@@ -208,6 +208,7 @@ NTSTATUS gb_svc_NtQuerySecurityAttributesToken(const u64 *a);
 NTSTATUS gb_svc_NtImpersonateAnonymousToken(const u64 *a);
 NTSTATUS gb_svc_NtQuerySecurityObject(const u64 *a);
 NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a);
+NTSTATUS gb_svc_NtAllocateUuids(const u64 *a);
 NTSTATUS gb_svc_NtSetUuidSeed(const u64 *a);
 
 /* Processes and threads (nt_ps_svc.c) */
@@ -347,6 +348,9 @@ NTSTATUS gb_svc_NtPrivilegeObjectAuditAlarm(const u64 *a);
 NTSTATUS gb_svc_NtQuerySystemEnvironmentValueEx(const u64 *a);
 NTSTATUS gb_svc_NtSetSystemEnvironmentValueEx(const u64 *a);
 NTSTATUS gb_svc_NtEnumerateSystemEnvironmentValuesEx(const u64 *a);
+NTSTATUS gb_svc_no_boot_entries(const u64 *a);
+NTSTATUS gb_svc_NtQueryBootOptions(const u64 *a);
+NTSTATUS gb_svc_change_of_boot_entries(const u64 *a);
 NTSTATUS gb_svc_NtDisplayString(const u64 *a);
 NTSTATUS gb_svc_NtNotifyChangeDirectoryFile(const u64 *a);
 NTSTATUS gb_svc_NtNotifyChangeDirectoryFileEx(const u64 *a);

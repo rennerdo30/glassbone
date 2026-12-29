@@ -27,6 +27,8 @@
 #define ACCESS_VIOLATION  0xC0000005U
 #define INVALID_HANDLE    0xC0000008U
 #define INVALID_PARAMETER 0xC000000DU
+#define UUID_LOCAL_ONLY   0x40020056U
+#define RETRY             0xC000022DU
 #define WRONG(n)          (0xC00000EEU + (n)) /* STATUS_INVALID_PARAMETER_1 and so on */
 #define LENGTH_MISMATCH   0xC0000004U
 #define TIMEOUT           0x102U
@@ -318,6 +320,25 @@ static void test_host_files(void)
 	unlink(path);
 }
 
+/* Pieces of time for identifiers: each call gets a millisecond that nobody else gets. The first one is that of a second ago. */
+static void test_identifiers(void)
+{
+	uint64_t now = 0, time[3] = { 0 }, seed[2] = { 0 };
+	uint32_t range = 0, sequence[2] = { 0 }, st = 0, i;
+
+	CALL("NtQuerySystemTime", PTR(&now));
+	for (i = 0; i < 3 && (!i || st == UUID_LOCAL_ONLY); i++)
+		st = CALL("NtAllocateUuids", PTR(&time[i]), PTR(&range), PTR(&sequence[!!i]), PTR(&seed[!!i]));
+	check(st == UUID_LOCAL_ONLY && range == 10000, "a millisecond, and the note that the address is not that of a network card");
+	check(time[0] + 11000000 > now && time[0] < now, "it is not longer ago than a second");
+	check(time[1] == time[0] + 10000 && time[2] == time[1] + 10000, "the next ones follow without a gap");
+	check(seed[0] && seed[0] == seed[1], "always with the same address"); /* NtSetUuidSeed can have given one */
+	check(sequence[0] && sequence[0] == sequence[1], "and with the same number");
+	for (i = 0; i < 2000 && st == UUID_LOCAL_ONLY; i++)
+		st = CALL("NtAllocateUuids", PTR(&time[0]), PTR(&range), PTR(&sequence[0]), PTR(&seed[0]));
+	check(st == RETRY, "who takes more than there is has to wait");
+}
+
 int main(void)
 {
 	g_fd = open(GLASSBONE_DEVICE_PATH, O_RDWR);
@@ -332,6 +353,7 @@ int main(void)
 	test_memory();
 	test_the_rest();
 	test_host_files();
+	test_identifiers();
 	close(g_fd);
 	printf("small_services: %d passed, %d failed\n", g_good, g_bad);
 	return g_bad ? 1 : 0;

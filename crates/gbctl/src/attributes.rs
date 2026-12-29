@@ -1,22 +1,27 @@
 //! The attributes of the files in a Windows image: hidden, system, read-only.
 //!
-//! `wimapply` leaves them out on Linux. The image knows them, `wimdir --detailed` lists them, and here they are stored where
-//! the kernel looks for those of every other file (`nt_file_attrs.c`): in the file itself. Nearly all files have the usual
-//! attributes ("archive", a folder none) and stay as they are. The folders of the others get a mark, so that the kernel does
-//! not have to ask for each file.
+//! `wimapply` leaves them out on Linux. The image knows them, and here they are stored where the kernel looks for those of every
+//! other file (`nt_file_attrs.c`): in the file itself. Nearly all files have the usual attributes ("archive", a folder none) and
+//! stay as they are. The folders of the others get a mark, so that the kernel does not have to ask for each file.
+//!
+//! The time at which a file was made is lost as well. Only the catalogs get it back, the lists of signatures: Windows has a
+//! database of them with these times, and reads thousands of files again when one is another. That takes minutes.
 
 use crate::drive::c_path;
+use crate::wim;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs;
-use std::io::{self, BufRead, BufReader};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::io;
+use std::path::{Path, PathBuf};
 
 const ATTRIBUTES: &str = "user.glassbone.attrs";
 const REPARSE: &str = "user.glassbone.reparse";
 const MARK: &str = "user.glassbone.unusual";
 /// Of the folder with all changes: the folders below have their marks.
 const MARKED: &str = "user.glassbone.marked";
+
+/// The catalogs are below this folder of the image.
+const CATALOGS: &str = "/Windows/System32/CatRoot";
 
 const READ_ONLY: u32 = 0x0001;
 const HIDDEN: u32 = 0x0002;
@@ -51,28 +56,12 @@ fn unusual(attributes: u32) -> Option<u32> {
     (kept != usual && kept != 0).then_some(kept)
 }
 
-/// The files of a `wimdir --detailed` list whose attributes are not the usual ones
-fn read_list(list: impl BufRead) -> io::Result<Vec<(String, u32)>> {
-    let mut found = Vec::new();
-    let mut path = String::new();
-    for line in list.lines() {
-        let line = line?;
-        let Some((what, value)) = line.split_once(" = ") else {
-            continue;
-        };
-        match what.trim_end() {
-            "Full Path" => path = value.trim_matches('"').to_string(),
-            "Attributes" => {
-                let bits = value.trim().trim_start_matches("0x");
-                let bits = u32::from_str_radix(bits, 16).map_err(io::Error::other)?;
-                if let Some(kept) = unusual(bits) {
-                    found.push((path.clone(), kept));
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(found)
+/// What has to be stored with a file: its attributes, and when it was made; 0 stands for what Linux says
+fn remembered(entry: &wim::Entry) -> Option<(u32, u64)> {
+    let attributes = unusual(entry.attributes).unwrap_or(0);
+    let is_catalog = entry.attributes & FOLDER == 0 && entry.path.starts_with(CATALOGS);
+    let created = if is_catalog { entry.created } else { 0 };
+    (attributes != 0 || created != 0).then_some((attributes, created))
 }
 
 fn store(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
@@ -127,37 +116,31 @@ pub fn mark_folders_once(root: &Path) -> io::Result<()> {
     store(root, MARKED, b"1")
 }
 
-/// `struct gb_file_dos` of the kernel: the attributes, and no time of creation
-fn stored_form(attributes: u32) -> [u8; 16] {
+/// `struct gb_file_dos` of the kernel
+fn stored_form(attributes: u32, created: u64) -> [u8; 16] {
     let mut form = [0; 16];
     form[..4].copy_from_slice(&attributes.to_le_bytes());
+    form[8..].copy_from_slice(&created.to_le_bytes());
     form
 }
 
 /// Gives the files below `root` the attributes they have in the image; how many are unusual.
 pub fn apply(wim: &Path, index: &str, root: &Path) -> Result<usize, String> {
-    let mut child = Command::new("wimdir")
-        .arg(wim)
-        .arg(index)
-        .arg("--detailed")
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to run wimdir (install wimlib): {e}"))?;
-    let output = child.stdout.take().ok_or("wimdir has no output")?;
-    let list = read_list(BufReader::new(output)).map_err(|e| format!("wimdir: {e}"))?;
-    let status = child.wait().map_err(|e| format!("wimdir: {e}"))?;
-    if !status.success() {
-        return Err(format!("wimdir exited with {status}"));
-    }
+    let mut list: Vec<(PathBuf, u32, u64)> = Vec::new();
+    wim::for_each(wim, index, &mut |entry| {
+        if let Some((attributes, created)) = remembered(&entry) {
+            list.push((entry.path.to_path_buf(), attributes, created));
+        }
+    })?;
     let mut done = 0;
-    for (name, attributes) in &list {
-        let path = root.join(name.trim_start_matches('/'));
+    for (name, attributes, created) in &list {
+        let path = root.join(name.strip_prefix("/").unwrap_or(name));
         // Links have no attributes of their own on Linux; a file can be missing by choice.
         if path.is_symlink() || !path.exists() {
             continue;
         }
         let say = |e: io::Error| format!("{}: {e}", path.display());
-        store(&path, ATTRIBUTES, &stored_form(*attributes)).map_err(say)?;
+        store(&path, ATTRIBUTES, &stored_form(*attributes, *created)).map_err(say)?;
         if let Some(folder) = path.parent() {
             store(folder, MARK, b"1").map_err(say)?;
         }
@@ -170,35 +153,33 @@ pub fn apply(wim: &Path, index: &str, root: &Path) -> Result<usize, String> {
 mod tests {
     use super::*;
 
-    const LIST: &str = r#"----------------------------------------------------------------------------
-Full Path           = "/Users/Public/Desktop/desktop.ini"
-Short Name          = ""
-Attributes          = 0x00000026
-    FILE_ATTRIBUTE_HIDDEN is set
-Creation Time       = Mon Apr 01 07:26:11 2024 UTC
-----------------------------------------------------------------------------
-Full Path           = "/Users/Default"
-Attributes          = 0x00000013
-----------------------------------------------------------------------------
-Full Path           = "/Windows/a = b.dll"
-Attributes          = 0x00000020
-----------------------------------------------------------------------------
-Full Path           = "/Windows/Fonts"
-Attributes          = 0x00000010
-"#;
+    fn stored(path: &str, attributes: u32) -> Option<(u32, u64)> {
+        remembered(&wim::Entry {
+            path: Path::new(path),
+            attributes,
+            created: 77,
+        })
+    }
 
     #[test]
-    fn only_unusual_files_are_found() {
-        let found = read_list(LIST.as_bytes()).unwrap();
-        let expected = [
-            (
-                "/Users/Public/Desktop/desktop.ini",
-                HIDDEN | SYSTEM | ARCHIVE,
-            ),
-            ("/Users/Default", READ_ONLY | HIDDEN),
-        ];
-        let expected: Vec<_> = expected.map(|(p, a)| (p.to_string(), a)).into();
-        assert_eq!(found, expected);
+    fn only_unusual_files_are_stored() {
+        let desktop = "/Users/Public/Desktop/desktop.ini";
+        let kept = HIDDEN | SYSTEM | ARCHIVE;
+        assert_eq!(stored(desktop, 0x26), Some((kept, 0)));
+        let hidden_folder = Some((READ_ONLY | HIDDEN, 0));
+        assert_eq!(stored("/Users/Default", 0x13), hidden_folder);
+        assert_eq!(stored("/Windows/a.dll", 0x20), None);
+        assert_eq!(stored("/Windows/Fonts", 0x10), None);
+    }
+
+    #[test]
+    fn catalogs_keep_their_time() {
+        assert_eq!(
+            stored("/Windows/System32/CatRoot/{F7}/a.cat", 0x20),
+            Some((0, 77))
+        );
+        assert_eq!(stored("/Windows/System32/CatRoot/{F7}", 0x10), None);
+        assert_eq!(stored("/Windows/System32/catroot2/a.log", 0x20), None);
     }
 
     #[test]
@@ -211,7 +192,8 @@ Attributes          = 0x00000010
 
     #[test]
     fn the_kernel_reads_sixteen_bytes() {
-        assert_eq!(stored_form(0x26)[..4], [0x26, 0, 0, 0]);
-        assert_eq!(stored_form(0x26)[4..], [0; 12]);
+        let form = stored_form(0x26, 0x0102);
+        assert_eq!(form[..8], [0x26, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(form[8..], [2, 1, 0, 0, 0, 0, 0, 0]);
     }
 }

@@ -88,6 +88,32 @@ All of them are done. Each one moved one area into the kernel.
 The win32k milestones (`docs/WIN32K.md`) continue on top: the `Ob*`, `Ps*`, `Se*` and `Zw*`
 routines win32k imports are the kernel's own.
 
+### The first start, the end and the restart
+
+An installation from `install.wim` is set up by Windows itself, as on a new PC: `setupcl.exe` gives it an identity, then
+`windeploy.exe` and `setup.exe` prepare devices, services and packages ("Getting ready"), Windows restarts, and `msoobe.exe` creates
+the account and signs in for the first time. Nothing of that is ours. What it needs from around it:
+
+- An answer file (`C:\Windows\Panther\unattend.xml`) says what a person would be asked. It has to skip the welcome pages
+  (`SkipMachineOOBE`, `SkipUserOOBE`): they are an app like those from the Store, which does not start here (see
+  `NtQueryLicenseValue` below). Without these two lines Setup tries it twice, and shows "Why did my PC restart?" then.
+- The files to start a computer from, and the list of what can be started (the BCD store). Usually the installation program makes
+  them with `bcdboot.exe` before the first start. `gbctl start` lets Setup do it: it names the program in the registry key
+  `SYSTEM\Setup\FirstBoot\PreSysprep`, whose commands `windeploy.exe` runs before anything else.
+- Windows asks which entry of that list was started, and where from (`nt_bootcfg.c`). It is always the default one, and the disk is
+  `multi(0)disk(0)rdisk(0)partition(1)`, which is a link to `\Device\HarddiskVolume1` in `\ArcName`. `\Device\Harddisk0` has the
+  usual links, too. The boot entries of the real firmware are not shown, and cannot be changed: `bcdboot.exe` would correct them.
+- The driver database (`nt_driverdb.c`): the packages of drivers in the hives `SYSTEM` and `DRIVERS`, with their properties as
+  Windows gives them out (`samples/driver_database`). Only `cfgmgr32.dll`'s kinds "database" and "package" are there.
+- The list of all links of drive C:, `\$Extend\$Reparse` (`nt_reparse_index.c`). Linux has no such list, so it is made by going
+  through all folders. `setupcl.exe` reads it once. That takes seconds, and more than a minute on a shared folder of a virtual machine.
+
+`NtShutdownSystem` (`nt_shutdown.c`) is the last step of a shutdown. By then `winlogon.exe`, `csrss.exe` and `services.exe` have ended the
+programs and services. The kernel tells the drivers that asked for it, writes the registry to the disk, and ends what is left. The computer
+stays on: it belongs to Linux. The parameter `windows` of the module says "restart" or "ended" then. `gbctl start` reads it, and for a
+restart it loads the module anew, so nothing is left of the Windows before. `gbctl stop` runs Windows' own `shutdown.exe`, and the service of
+Linux does that, too, before the computer is switched off. There are no sleep states.
+
 ### The end of a session
 
 When a whole session ends, all its programs are killed at once. win32k runs its input and its desktops on threads that `csrss.exe`
@@ -1151,6 +1177,9 @@ links the buffers it holds inside of their headers, so a page in use must never 
   those that somebody signed himself are not asked about and run. "About Windows" has no logo, and `Win32_OperatingSystem`
   no name. Explorer has a thread that ends then and is started again
   at once, 1500 times a second. Such a thread, and no other one, waits a second for the answer.
+- Power requests (`nt_power_request.c`): programs say with them that the computer has to stay awake, or the screen on
+  (`PowerCreateRequest`, `SetThreadExecutionState`), and others can ask for the sum. Linux does not hear of them yet.
+- `NtAllocateUuids` (`nt_uuid.c`) hands out pieces of a millisecond, and never one of the future: `rpcrt4.dll` asks again then.
 - `NtSerializeBoot` (`driver_host.c`) returns at once: ntoskrnl waits until Plug and Play has
   enumerated the system devices, and the driver host has no enumeration in flight once user
   mode runs. Its SeTcbPrivilege check waits for K4.

@@ -213,6 +213,7 @@ typedef union _LARGE_INTEGER {
 #define IRP_MJ_WRITE                    0x04
 #define IRP_MJ_DEVICE_CONTROL           0x0E
 #define IRP_MJ_INTERNAL_DEVICE_CONTROL  0x0F
+#define IRP_MJ_SHUTDOWN                 0x10
 #define IRP_MJ_CLEANUP                  0x12
 #define IRP_MJ_POWER                    0x16
 #define IRP_MJ_SYSTEM_CONTROL           0x17

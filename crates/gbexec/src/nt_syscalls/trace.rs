@@ -198,6 +198,38 @@ fn trace_request(args: &Args) -> String {
     )
 }
 
+/// What `NtQueryKey` and `NtEnumerateKey` tell about a key: its name, or the numbers of `KEY_FULL_INFORMATION`
+fn key_text(class: u32, info: u64) -> Option<String> {
+    const LONGEST: usize = 512;
+    let word = |at: u64| creation::read::<4>(info + at).map(u32::from_le_bytes).ok();
+    let (length, at) = match class {
+        0 => (word(0x0C)?, 0x10),
+        1 => (word(0x14)?, 0x18),
+        2 => {
+            return Some(format!(
+                "{} keys, longest {}, {} values, longest {}, most data {}",
+                word(0x14)?,
+                word(0x18)?,
+                word(0x20)?,
+                word(0x24)?,
+                word(0x28)?
+            ));
+        }
+        3 => (word(0)?, 4),
+        _ => return None,
+    };
+    let text = unsafe {
+        std::slice::from_raw_parts((info + at) as *const u8, (length as usize).min(LONGEST))
+    };
+    let units: Vec<u16> = text
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&unit| u16::from_le_bytes(unit))
+        .collect();
+    Some(format!("'{}'", String::from_utf16_lossy(&units)))
+}
+
 /// `NtWaitForMultipleObjects`: (Count, Handles, WaitType, Alertable, Timeout). The status says which one it was.
 fn waited_for(args: &Args) -> String {
     const SHOWN: u64 = 8;
@@ -245,6 +277,12 @@ pub fn answered(name: &str, args: &Args, status: i32) {
         )
     } else if name == "NtWaitForMultipleObjects" {
         waited_for(args)
+    } else if name == "NtQueryKey" && status == STATUS_SUCCESS {
+        let told = key_text(args[1] as u32, args[2]).unwrap_or_default();
+        format!("h={:#x} class {} = {told}", args[0], args[1] as u32)
+    } else if name == "NtEnumerateKey" && status == STATUS_SUCCESS {
+        let told = key_text(args[2] as u32, args[3]).unwrap_or_default();
+        format!("h={:#x} number {} = {told}", args[0], args[1] as u32)
     } else {
         return;
     };

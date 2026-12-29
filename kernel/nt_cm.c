@@ -20,6 +20,7 @@
 #include <linux/hashtable.h>
 #include <linux/list.h>
 #include <linux/mm.h>
+#include <linux/namei.h>
 #include <linux/sched.h>
 #include <linux/sched/task.h>
 #include <linux/sizes.h>
@@ -41,6 +42,7 @@
 #include "cm_journal.h"
 #include "cm_overlay.h"
 #include "nt_tm.h"
+#include "nt_volume.h"
 #include "nt_file.h"
 #include "nt_ke.h"
 #include "nt_lookup.h"
@@ -696,6 +698,7 @@ static void gb_cm_installation_build(void)
  * are mounted (caller holds gb_cm_lock for writing):
  *   \REGISTRY\MACHINE\SECURITY\SAM -> \REGISTRY\MACHINE\SAM\SAM
  *   \REGISTRY\MACHINE\SYSTEM\ControlSetNNN\Hardware Profiles\Current -> ...\0001
+ * and the values that Windows writes at every start: which disk it started from, and with which options.
  */
 static void gb_cm_create_volatile_link(const WCHAR *link_path, size_t link_chars,
 				       const WCHAR *target_path, size_t target_chars)
@@ -716,6 +719,12 @@ static void gb_cm_seed_boot_links(void)
 	static const WCHAR sys_root[] = L"\\REGISTRY\\MACHINE\\SYSTEM";
 	static const WCHAR hw_cur_sfx[] = L"\\Hardware Profiles\\Current";
 	static const WCHAR hw_0001_sfx[] = L"\\Hardware Profiles\\0001";
+	static const WCHAR control[] = L"\\Control";
+	static const WCHAR firmware_boot[] = L"FirmwareBootDevice";
+	static const WCHAR system_boot[] = L"SystemBootDevice";
+	static const WCHAR arc[] = GB_ARC_PARTITION;
+	static const WCHAR start_options[] = L"SystemStartOptions";
+	static const WCHAR options[] = L" NOEXECUTE=OPTIN"; /* as in the shared page */
 	struct gb_cm_key *tmp;
 	unsigned int i;
 
@@ -759,6 +768,14 @@ static void gb_cm_seed_boot_links(void)
 		if (gb_cm_resolve_opts(NULL, p_0001, p0001_len, false, tmp) == STATUS_SUCCESS &&
 		    gb_cm_resolve_opts(NULL, p_cur, cur_len, true, tmp) != STATUS_SUCCESS)
 			gb_cm_create_volatile_link(p_cur, cur_len, p_0001, p0001_len);
+		memcpy(p_cur + base_len, control, (ARRAY_SIZE(control) - 1) * sizeof(WCHAR));
+		cur_len = base_len + ARRAY_SIZE(control) - 1;
+		(void)gb_cmo_set_value(NULL, p_cur, cur_len, firmware_boot, ARRAY_SIZE(firmware_boot) - 1,
+				       GB_REG_SZ, (const u8 *)arc, sizeof(arc), true);
+		(void)gb_cmo_set_value(NULL, p_cur, cur_len, system_boot, ARRAY_SIZE(system_boot) - 1,
+				       GB_REG_SZ, (const u8 *)arc, sizeof(arc), true);
+		(void)gb_cmo_set_value(NULL, p_cur, cur_len, start_options, ARRAY_SIZE(start_options) - 1,
+				       GB_REG_SZ, (const u8 *)options, sizeof(options), true);
 		kfree(p_cur);
 		break;
 	}
@@ -2882,6 +2899,24 @@ NTSTATUS gb_cm_flush_key(HANDLE h)
 	return st;
 }
 
+/* Windows ends. */
+void gb_cm_flush_all(void)
+{
+	struct gb_cmj *journal;
+	u32 at = 0;
+
+	for (;;) {
+		down_read(&gb_cm_lock);
+		journal = gb_cmo_journal_at(at++);
+		up_read(&gb_cm_lock);
+		if (!journal)
+			return;
+		if (gb_cmj_flush(journal))
+			pr_warn("glassbone: changes of the registry could not be written\n");
+		gb_cmj_put_ref(journal);
+	}
+}
+
 /* ---- Writing registry files ---- */
 
 #define GB_CM_FILETIME_1970 116444736000000000ULL
@@ -4138,7 +4173,7 @@ static NTSTATUS gb_cm_mount_file(const char *linux_path, WCHAR *target, size_t *
 		return STATUS_OBJECT_NAME_INVALID;
 	for (i = 0; !is_app && i < gb_cm_mount_count; i++)
 		if (gb_eq_ci(gb_cm_mounts[i].path, gb_cm_mounts[i].chars, target, *chars))
-			return STATUS_SUCCESS;
+			return STATUS_ACCESS_DENIED; /* bcd.dll takes the next name then */
 	st = gb_cm_open_hive_file(linux_path, target, *chars, is_app, &read_only, &f);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -4197,6 +4232,35 @@ static NTSTATUS gb_cm_mount_file(const char *linux_path, WCHAR *target, size_t *
 		gb_cm_start_log(m);
 	}
 	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_cm_load_own_hive(const char *name, const char *file)
+{
+	char *path = kmalloc(GB_CM_LINUX_PATH, GFP_KERNEL);
+	char *key = kasprintf(GFP_KERNEL, "\\REGISTRY\\MACHINE\\%s", name);
+	WCHAR *target = kmalloc_array(GB_CM_MOUNT_PATH, sizeof(WCHAR), GFP_KERNEL);
+	NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
+	struct gb_cm_loaded *held = NULL;
+	struct path there;
+	size_t chars;
+
+	if (path && key && target)
+		st = gb_file_linux_path(NULL, file, path, GB_CM_LINUX_PATH);
+	if (NT_SUCCESS(st) && kern_path(path, LOOKUP_FOLLOW, &there))
+		st = STATUS_OBJECT_NAME_NOT_FOUND;
+	if (NT_SUCCESS(st)) {
+		path_put(&there);
+		chars = gb_ascii_to_utf16(key, target, GB_CM_MOUNT_PATH);
+		down_write(&gb_cm_lock);
+		st = gb_cm_mount_file(path, target, &chars, 0, &held);
+		up_write(&gb_cm_lock);
+		if (st == STATUS_ACCESS_DENIED) /* the name is taken: it is loaded */
+			st = STATUS_SUCCESS;
+	}
+	kfree(target);
+	kfree(key);
+	kfree(path);
+	return st;
 }
 
 static NTSTATUS gb_cm_load_key_common(u64 target_oa_ptr, u64 file_oa_ptr, u32 flags,

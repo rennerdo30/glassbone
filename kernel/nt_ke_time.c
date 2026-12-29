@@ -99,17 +99,6 @@ void gb_nt_flush_boot_work(void)
 	gb_dpc_flush();
 }
 
-/* ExUuidCreate (RFC 4122 version 4 UUID) */
-static NTSTATUS NTAPI nt_ExUuidCreate(PGUID uuid)
-{
-	if (!uuid)
-		return STATUS_INVALID_PARAMETER;
-	get_random_bytes(uuid, sizeof(*uuid));
-	uuid->Data3 = (USHORT)((uuid->Data3 & 0x0FFFU) | 0x4000U);
-	uuid->Data4[0] = (UCHAR)((uuid->Data4[0] & 0x3FU) | 0x80U);
-	return STATUS_SUCCESS;
-}
-
 struct gb_io_workitem {
 	struct work_struct      work;
 	struct gb_driver_activity *activity;
@@ -533,7 +522,7 @@ static const struct nt_export_entry exports[] = {
 	{ "KeQueryUnbiasedInterruptTime", (void *)nt_KeQueryUnbiasedInterruptTime },
 	{ "KeQueryTickCount", (void *)nt_KeQueryTickCount },
 	{ "KeStallExecutionProcessor", (void *)nt_KeStallExecutionProcessor },
-	{ "ExUuidCreate", (void *)nt_ExUuidCreate },
+	{ "ExUuidCreate", (void *)gb_ExUuidCreate },
 	{ "IoSizeofWorkItem", (void *)nt_IoSizeofWorkItem },
 	{ "IoInitializeWorkItem", (void *)nt_IoInitializeWorkItem },
 	{ "IoUninitializeWorkItem", (void *)nt_IoUninitializeWorkItem },

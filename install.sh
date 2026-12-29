@@ -626,7 +626,7 @@ install_windows_service() {
     local win="$1"
     as_root rm -f "$GB_PROFILE_FILE" "$GB_ENVD_FILE" # programs ask the kernel where Windows is
     if have_systemd; then
-        sed -e "s#/usr/local/bin/gbctl#$PREFIX/bin/gbctl#" -e "s#@WINDOWS@#$win#" -e "s#@USER@#${SUDO_USER:-$(id -un)}#" \
+        sed -e "s#/usr/local/bin/gbctl#$PREFIX/bin/gbctl#g" -e "s#@WINDOWS@#$win#" -e "s#@USER@#${SUDO_USER:-$(id -un)}#" \
             "$SRC/packaging/glassbone.service" \
             | as_root tee "$GB_WINDOWS_UNIT" >/dev/null
         as_root systemctl daemon-reload

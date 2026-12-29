@@ -3,6 +3,7 @@
  * Services that have a function of their own for drivers.
  */
 #include "nt_exports_internal.h"
+#include "nt_shutdown.h"
 
 #define GB_OPEN_REPARSE_POINT 0x00200000U
 
@@ -33,10 +34,10 @@ static NTSTATUS NTAPI nt_ZwQuerySystemInformation(ULONG info_class,
 		return STATUS_NOT_FOUND;
 	case 90: /* SystemBootEnvironmentInformation */
 		if (ret_len)
-			*ret_len = sizeof(gb_boot_env);
-		if (!sys_info || sys_info_len < sizeof(gb_boot_env))
+			*ret_len = sizeof(struct gb_boot_environment);
+		if (!sys_info || sys_info_len < sizeof(struct gb_boot_environment))
 			return STATUS_INFO_LENGTH_MISMATCH;
-		memcpy(sys_info, &gb_boot_env, sizeof(gb_boot_env));
+		gb_boot_environment(sys_info);
 		return STATUS_SUCCESS;
 	case 103: { /* SystemCodeIntegrityInformation */
 		struct {
@@ -1174,8 +1175,6 @@ static NTSTATUS NTAPI nt_ZwPowerInformation(ULONG level, PVOID in_buf, ULONG in_
 		if (!out_buf || out_len < 76U)
 			return STATUS_BUFFER_TOO_SMALL;
 		cap[0] = 1; /* PowerButtonPresent */
-		cap[1] = 1; /* SleepButtonPresent */
-		cap[5] = 1; /* SystemS3 */
 		cap[7] = 1; /* SystemS5 */
 		cap[9] = 1; /* FullWake */
 		memcpy(cap + 64, &rtc_wake, sizeof(rtc_wake));
@@ -1710,10 +1709,9 @@ static NTSTATUS NTAPI nt_ZwQueryBootOptions(PVOID opts, PULONG len)
 	return STATUS_NOT_SUPPORTED;
 }
 
-static NTSTATUS NTAPI nt_ZwShutdownSystem(ULONG action)
+NTSTATUS NTAPI nt_ZwShutdownSystem(ULONG action)
 {
-	(void)action;
-	return STATUS_NOT_SUPPORTED;
+	return gb_shutdown_system(action);
 }
 
 static NTSTATUS NTAPI nt_ZwDisplayString(PUNICODE_STRING str)

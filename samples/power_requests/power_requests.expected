@@ -1,0 +1,106 @@
+a simple reason, 0 bytes, room 8: c000000d, handle 0
+a simple reason, 8 bytes, room 8: c0000023, handle 0
+a simple reason, 16 bytes, room 8: c0000023, handle 0
+a simple reason, 24 bytes, room 8: c0000023, handle 0
+a simple reason, 32 bytes, room 8: c0000023, handle 0
+a simple reason, 40 bytes, room 8: 00000000, handle 1
+a simple reason, 48 bytes, room 8: c0000023, handle 0
+a simple reason, 40 bytes, room 0: c000000d, handle 0
+a simple reason, 40 bytes, room 4: c0000023, handle 0
+a simple reason, 40 bytes, room 16: c0000023, handle 0
+no reason, 40 bytes, room 8: c000000d, handle 0
+no reason, 0 bytes, room 8: c000000d, handle 0
+flags 0:
+  a reason, 40 bytes, room 8: c000000d, handle 0
+flags 1:
+  a reason, 40 bytes, room 8: 00000000, handle 1
+flags 2:
+  a reason, 40 bytes, room 8: 00000000, handle 1
+flags 3:
+  a reason, 40 bytes, room 8: 00000000, handle 1
+flags 4:
+  a reason, 40 bytes, room 8: c000000d, handle 0
+a detailed reason without texts, 40 bytes, room 8: 00000000, handle 1
+a detailed reason with texts at 0, 40 bytes, room 8: c0000005, handle 0
+a reason that is not told, 40 bytes, room 8: 00000000, handle 1
+version 1, 40 bytes, room 8: c000000d, handle 0
+an empty text, 40 bytes, room 8: 00000000, handle 1
+a text of 7 bytes, 40 bytes, room 8: c000000d, handle 0
+a text at a bad place, 40 bytes, room 8: c0000005, handle 0
+a reason at a bad place: c0000005
+room at a bad place: c0000005
+made: 00000000
+its type is PowerRequest, attributes 20, rights 0
+type 0:
+  taken back before it is set: c00000bb
+  set: 00000000
+  set again: 00000000
+  taken back: 00000000
+  taken back again: 00000000
+  taken back once more: c00000bb
+type 1:
+  taken back before it is set: c00000bb
+  set: 00000000
+  set again: 00000000
+  taken back: 00000000
+  taken back again: 00000000
+  taken back once more: c00000bb
+type 2:
+  taken back before it is set: c00000bb
+  set: 00000000
+  set again: 00000000
+  taken back: 00000000
+  taken back again: 00000000
+  taken back once more: c00000bb
+type 3:
+  taken back before it is set: c00000bb
+  set: 00000000
+  set again: 00000000
+  taken back: 00000000
+  taken back again: 00000000
+  taken back once more: c00000bb
+type 4:
+  taken back before it is set: c00000bb
+  set: 00000000
+  set again: 00000000
+  taken back: 00000000
+  taken back again: 00000000
+  taken back once more: c00000bb
+type 5:
+  taken back before it is set: c00000bb
+  set: 00000000
+  set again: 00000000
+  taken back: 00000000
+  taken back again: 00000000
+  taken back once more: c00000bb
+type 6:
+  taken back before it is set: c00000bb
+  set: c00000bb
+  set again: c00000bb
+  taken back: c00000bb
+  taken back again: c00000bb
+  taken back once more: c00000bb
+type 7:
+  taken back before it is set: c00000bb
+  set: c00000bb
+  set again: c00000bb
+  taken back: c00000bb
+  taken back again: c00000bb
+  taken back once more: c00000bb
+type 8:
+  taken back before it is set: c00000bb
+  set: c00000bb
+  set again: c00000bb
+  taken back: c00000bb
+  taken back again: c00000bb
+  taken back once more: c00000bb
+an action of 0 bytes: c000000d
+an action of 8 bytes: c0000023
+an action of 16 bytes: c0000023
+an action of 24 bytes: 00000000
+an action of 32 bytes: c0000023
+an action at a bad place: c0000005
+with an event: c0000024
+without a request: c0000008
+closed while it is set: 00000000
+after it: c0000008

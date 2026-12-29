@@ -31,6 +31,9 @@ u32 gb_devnode_status(const char *instance, u32 capabilities, unsigned int trait
 void gb_devnode_started(PDEVICE_OBJECT device, u32 capabilities, unsigned int traits);
 NTSTATUS gb_devnode_status_of(const char *instance, u32 *status);
 bool gb_devnode_exists(const char *instance);
+/* CONFIGFLAG_*: what setup has noted about the device, in its key below "Enum" */
+u32 gb_devnode_config_flags(const char *instance);
+NTSTATUS gb_devnode_set_config_flags(const char *instance, u32 flags);
 NTSTATUS gb_devnode_relative(const char *instance, u32 relation, WCHAR *out, u32 size, u32 *bytes);
 bool gb_devnode_interface(PDEVICE_OBJECT device, const GUID *class, const char *reference, char *out, size_t size);
 

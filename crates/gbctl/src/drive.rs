@@ -199,6 +199,21 @@ pub fn unmount() -> Result<(), String> {
     Ok(())
 }
 
+/// Whether drive C: has this file
+pub fn has(path: &str) -> bool {
+    spelled_path(Path::new(DRIVE), path).is_file()
+}
+
+/// A program of Windows on drive C:, by its path below the Windows folder
+pub fn program(path: &str) -> Result<PathBuf, String> {
+    let program = spelled_path(&spelled(Path::new(DRIVE), "Windows"), path);
+    if program.is_file() {
+        Ok(program)
+    } else {
+        Err(format!("{} is missing", program.display()))
+    }
+}
+
 /// Puts drive C: together. `windows` is the Windows folder of the installation; the answer is the one to boot on.
 pub fn put_together(windows: &Path, changes: Option<&Path>) -> Result<PathBuf, String> {
     let windows = windows

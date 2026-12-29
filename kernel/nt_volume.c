@@ -3,6 +3,9 @@
  * The devices under the files: drivers find a file's volume in its File object, ask for the drive's
  * letter and tell a network drive from a disk by the device's type. Files themselves are served by
  * nt_file.c; nothing is ever sent to these devices.
+ *
+ * Both volumes are partitions of one disk, and the names are there as on Windows: bcd.dll goes through \Device for the disks,
+ * and through each disk's folder for its partitions.
  */
 #include <linux/ctype.h>
 #include <linux/kernel.h>
@@ -24,9 +27,14 @@ const struct gb_volume gb_volumes[GB_VOLUMES] = {
 };
 
 static struct {
-	const char letter;
+	const char letter; /* 0: the disk */
+	const WCHAR *name;
 	PDEVICE_OBJECT device;
-} volumes[] = { { 'C' }, { 'Z' } };
+} volumes[] = {
+	{ 'C', L"\\Device\\HarddiskVolume1" },
+	{ 'Z', L"\\Device\\HarddiskVolume2" },
+	{ 0, L"\\Device\\Harddisk0\\DR0" },
+};
 
 static PDRIVER_OBJECT volume_driver;
 
@@ -117,6 +125,11 @@ PDEVICE_OBJECT gb_volume_device(char letter)
 	return NULL;
 }
 
+bool gb_volume_is_ours(const DEVICE_OBJECT *device)
+{
+	return volume_driver && device->DriverObject == volume_driver;
+}
+
 char gb_volume_letter(const DEVICE_OBJECT *device)
 {
 	int i;
@@ -152,8 +165,12 @@ int gb_volume_init(void)
 	for (i = 0; i < ARRAY_SIZE(volume_driver->MajorFunction); i++)
 		volume_driver->MajorFunction[i] = volume_refuse;
 	for (i = 0; i < ARRAY_SIZE(volumes); i++) {
-		if (!NT_SUCCESS(gb_host_register_device(volume_driver, 0, NULL, DEVICE_TYPE_DISK, 0, 0,
-							&volumes[i].device))) {
+		UNICODE_STRING name = { .Buffer = (WCHAR *)volumes[i].name };
+
+		while (name.Buffer[name.Length / sizeof(WCHAR)])
+			name.Length += sizeof(WCHAR);
+		name.MaximumLength = name.Length + sizeof(WCHAR);
+		if (!NT_SUCCESS(gb_host_register_device(volume_driver, 0, &name, DEVICE_TYPE_DISK, 0, 0, &volumes[i].device))) {
 			volumes[i].device = NULL;
 			gb_volume_exit();
 			return -ENOMEM;

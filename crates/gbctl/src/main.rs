@@ -3,12 +3,16 @@
 mod attributes;
 mod display;
 mod drive;
+mod firstboot;
 mod hives;
+mod module;
 mod network;
 mod presenter;
+mod registry;
 mod seamless;
 mod session;
 mod sysimage;
+mod wim;
 
 use glassbone_uapi::{
     GLASSBONE_DEVICE_PATH, GLASSBONE_IOC_BOOT, GLASSBONE_IOC_DEVICE_IOCTL,
@@ -34,6 +38,7 @@ fn usage(prog: &str) {
          \x20 {prog} unload <driver-or-device-name>\n\
          \x20 {prog} list\n\
          \x20 {prog} start <Windows-dir> [--user <Linux-user>] [--changes <dir>]\n\
+         \x20 {prog} stop\n\
          \x20 {prog} boot <Windows-dir> [--changes <dir>] [--import-journal <user_reg.bin>] [--drivers]\n\
          \x20 {prog} mount <Windows-dir> [--changes <dir>]\n\
          \x20 {prog} unmount\n\
@@ -147,7 +152,8 @@ fn cmd_mount(windows_dir: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Starts Windows: the kernel with the drivers, and then the session manager. Comes back when that has ended.
+/// Starts Windows: the kernel with the drivers, and then the session manager. Comes back when Windows has ended. When it is to
+/// start again after that, it does.
 fn cmd_start(windows_dir: &str, args: &[String]) -> Result<(), String> {
     let mut args = args.to_vec();
     let user = match args.iter().position(|arg| arg == "--user") {
@@ -158,9 +164,21 @@ fn cmd_start(windows_dir: &str, args: &[String]) -> Result<(), String> {
     if !args.iter().any(|arg| arg == "--drivers") {
         args.push("--drivers".into());
     }
-    let windows = cmd_boot(windows_dir, &args)?;
-    session::set_owner(user.as_deref())?;
-    session::run_session_manager(&windows)
+    if boot_options(&args)?.journal.is_some() {
+        return Err("start does not take --import-journal".into());
+    }
+    loop {
+        module::make_new()?;
+        let windows = cmd_boot(windows_dir, &args)?;
+        session::set_owner(user.as_deref())?;
+        let end = session::run_session_manager(&windows);
+        // The kernel ends the session manager with all the others.
+        match module::windows()? {
+            Some(module::Windows::Restarts) => println!("Windows starts again"),
+            Some(module::Windows::Ended) => return Ok(()),
+            _ => return end,
+        }
+    }
 }
 
 /// Put drive C: together, load the installation's machine hives, then optionally start its native drivers.
@@ -222,6 +240,7 @@ fn cmd_boot(windows_dir: &str, args: &[String]) -> Result<PathBuf, String> {
          (NTSTATUS=0x{:08x})",
         req.hives_loaded, req.records_replayed, req.records_imported, req.nt_status as u32
     );
+    firstboot::prepare(&file)?;
     // Windows starts without a network too, only without names.
     if let Err(e) = network::enter_name_servers(&file) {
         eprintln!("warning: Windows does not know the name servers: {e}");
@@ -570,6 +589,7 @@ fn main() -> ExitCode {
         "list" => cmd_list(),
         "boot" if args.len() >= 3 => cmd_boot(&args[2], &args[3..]).map(drop),
         "start" if args.len() >= 3 => cmd_start(&args[2], &args[3..]),
+        "stop" => session::stop(),
         "mount" if args.len() >= 3 => cmd_mount(&args[2], &args[3..]),
         "unmount" => drive::unmount(),
         "network" => open_gb().and_then(|device| network::enter_name_servers(&device)),

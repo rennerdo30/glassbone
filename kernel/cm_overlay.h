@@ -73,6 +73,8 @@ int  gb_cmo_attach_log(const WCHAR *top, size_t chars, const char *path, unsigne
 void gb_cmo_detach_log(const WCHAR *top, size_t chars);
 /* The journal that has the key's changes, for gb_cmj_flush() without the lock; NULL when there is none. With a reference */
 struct gb_cmj *gb_cmo_journal_of(const WCHAR *path, size_t chars);
+/* All journals one after the other: number @at, NULL after the last one. With a reference */
+struct gb_cmj *gb_cmo_journal_at(u32 at);
 
 /* The same for all spellings of a path. `hash`: of what is in front of it, or 0 */
 u32  gb_cmo_path_hash(const WCHAR *path, size_t chars, u32 hash);

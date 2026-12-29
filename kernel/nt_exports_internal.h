@@ -298,6 +298,9 @@ void NTAPI nt_IoAcquireCancelSpinLock(KIRQL *old_irql);
 void NTAPI nt_IoReleaseCancelSpinLock(KIRQL old_irql);
 
 /* nt_ke_time.c */
+NTSTATUS NTAPI gb_ExUuidCreate(PGUID uuid);
+/* A key with all that is missing above it (nt_io_pnp.c) */
+NTSTATUS gb_cm_open_or_create_path_ex(const char *path, ULONG handle_attrs, bool create, PHANDLE out);
 void NTAPI nt_KeQuerySystemTimePrecise(PLARGE_INTEGER current_time);
 NTSTATUS NTAPI nt_KeDelayExecutionThread(KPROCESSOR_MODE wait_mode,
 						BOOLEAN alertable,

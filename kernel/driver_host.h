@@ -160,6 +160,8 @@ bool gb_host_lookup_object_name(PVOID object, char *out, size_t out_sz);
 NTSTATUS gb_host_create_driver(PUNICODE_STRING drv_name,
 			       PDRIVER_INITIALIZE init_fn);
 NTSTATUS gb_host_register_shutdown(PDEVICE_OBJECT dev_obj);
+/* Windows ends: tells every driver that asked for it, each one once */
+void gb_host_tell_shutdown(void);
 void     gb_host_unregister_shutdown(PDEVICE_OBJECT dev_obj);
 NTSTATUS gb_host_query_modules_ex(void *out, ULONG out_len, PULONG ret_len);
 void gb_host_hide_modules(void *list, bool extended);

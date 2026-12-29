@@ -20,6 +20,7 @@
 #include "nt_file.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
+#include "nt_volume.h"
 #include "nt_caller.h"
 
 #define FIRST_ERROR        0xC0000000U /* of an NTSTATUS */
@@ -357,6 +358,10 @@ NTSTATUS gb_devfile_open(const char *name, ACCESS_MASK access, ULONG share, ULON
 	*file = NULL;
 	if (!device)
 		return STATUS_OBJECT_NAME_NOT_FOUND;
+	if (gb_volume_is_ours(device)) { /* nt_file.c opens it */
+		gb_ob_dereference(device);
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+	}
 	top = gb_host_reference_stack(device, false);
 	gb_ob_dereference(device);
 	if (!top)

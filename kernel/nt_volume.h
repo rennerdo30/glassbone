@@ -11,8 +11,14 @@ void gb_volume_exit(void);
 PDEVICE_OBJECT gb_volume_device(char letter);
 /* The letter of such a device, 0 for any other */
 char gb_volume_letter(const DEVICE_OBJECT *device);
+/* Whether it is one of those, or the disk below them */
+bool gb_volume_is_ours(const DEVICE_OBJECT *device);
 
 #define GB_VOLUME_PREFIX "\\Device\\HarddiskVolume"
+
+/* The firmware's names of the disk that Windows starts from and of drive C: on it */
+#define GB_ARC_DISK      L"multi(0)disk(0)rdisk(0)"
+#define GB_ARC_PARTITION GB_ARC_DISK L"partition(1)"
 #define GB_VOLUMES       2
 
 /* C: is Windows' own drive, Z: the Linux file system. */

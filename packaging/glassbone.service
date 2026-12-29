@@ -6,8 +6,9 @@ ConditionPathExists=/dev/glassbone
 
 [Service]
 ExecStart=/usr/local/bin/gbctl start "@WINDOWS@" --user @USER@
+ExecStop=/usr/local/bin/gbctl stop
 KillMode=control-group
-TimeoutStopSec=10
+TimeoutStopSec=120
 
 [Install]
 WantedBy=multi-user.target

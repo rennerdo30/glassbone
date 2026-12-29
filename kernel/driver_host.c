@@ -2140,6 +2140,42 @@ void gb_host_unregister_shutdown(PDEVICE_OBJECT dev_obj)
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
 }
 
+static void gb_host_send_shutdown(PDEVICE_OBJECT device)
+{
+	PIRP irp = gb_nt_alloc_irp((CCHAR)(device->StackSize + 1));
+
+	if (!irp)
+		return;
+	irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+	(irp->Tail.CurrentStackLocation - 1)->MajorFunction = IRP_MJ_SHUTDOWN;
+	gb_nt_call_driver_and_wait(device, irp);
+	gb_nt_free_irp(irp);
+}
+
+/* The one that asked last is the first. */
+void gb_host_tell_shutdown(void)
+{
+	struct gb_shutdown_entry *entry;
+	struct hlist_node request;
+	unsigned long flags;
+
+	for (;;) {
+		spin_lock_irqsave(&gb_registry_lock, flags);
+		entry = list_empty(&gb_shutdowns) ? NULL : list_last_entry(&gb_shutdowns, struct gb_shutdown_entry, list);
+		if (entry)
+			list_del(&entry->list);
+		spin_unlock_irqrestore(&gb_registry_lock, flags);
+		if (!entry)
+			return;
+		INIT_HLIST_NODE(&request);
+		if (gb_host_claim_request(entry->dev_obj, &request)) {
+			gb_host_send_shutdown(entry->dev_obj);
+			gb_host_release_request(&request);
+		}
+		kfree(entry);
+	}
+}
+
 NTSTATUS gb_host_query_modules(PRTL_PROCESS_MODULES out,
 			       ULONG out_len,
 			       PULONG ret_len)

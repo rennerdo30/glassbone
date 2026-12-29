@@ -3051,6 +3051,7 @@ int gb_ob_init(void)
 		u32 session_id;
 	} dirs[] = {
 		{ L"\\Device", true, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\Device\\Harddisk0", false, GB_SE_BOOT_DIR_ROOT, 0 },
 		{ L"\\Driver", false, GB_SE_BOOT_DIR_ROOT, 0 },
 		{ L"\\DriverStore", false, GB_SE_BOOT_DIR_ROOT, 0 },
 		{ L"\\DriverStore\\Nodes", false, GB_SE_BOOT_DIR_ROOT, 0 },
@@ -3134,6 +3135,11 @@ int gb_ob_init(void)
 			    L"\\Device\\HarddiskVolume1") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\Volume{4742564f-0000-4000-8000-000000000002}",
 			    L"\\Device\\HarddiskVolume2") ||
+	    gb_ob_make_link(L"\\Device\\Harddisk0\\Partition0", L"\\Device\\Harddisk0\\DR0") ||
+	    gb_ob_make_link(L"\\Device\\Harddisk0\\Partition1", L"\\Device\\HarddiskVolume1") ||
+	    gb_ob_make_link(L"\\Device\\Harddisk0\\Partition2", L"\\Device\\HarddiskVolume2") ||
+	    gb_ob_make_link(L"\\ArcName\\" GB_ARC_DISK, L"\\Device\\Harddisk0\\Partition0") ||
+	    gb_ob_make_link(L"\\ArcName\\" GB_ARC_PARTITION, L"\\Device\\Harddisk0\\Partition1") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\Nsi", L"\\Device\\Nsi") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\GLOBALROOT", L"") ||
 	    gb_ob_make_link(L"\\BaseNamedObjects\\Global", L"\\BaseNamedObjects") ||

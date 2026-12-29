@@ -43,6 +43,7 @@
 #include "nt_audio.h"
 #include "nt_condrv.h"
 #include "nt_iocp.h"
+#include "nt_shutdown.h"
 #include "nt_wddm.h"
 #include "nt_win32k_exports.h"
 
@@ -518,6 +519,8 @@ static long gb_ioctl_boot(unsigned long arg)
 		rc = -EIO;
 	else if (copy_to_user((void __user *)arg, req, sizeof(*req)))
 		rc = -EFAULT;
+	if (!rc && req->system_root[0] && NT_SUCCESS(req->nt_status))
+		gb_windows_started();
 	kfree(req);
 	return rc;
 }

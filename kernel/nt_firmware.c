@@ -5,6 +5,8 @@
  * A program with SeSystemEnvironmentPrivilege reads the variables of the machine's own UEFI firmware, as Windows' setup
  * and its Secure Boot checks do. It cannot change them: the firmware belongs to the Linux system, and a wrong variable
  * can keep a machine from starting. That is refused like a variable that the firmware protects.
+ *
+ * What the machine can start (bcdedit shows it) belongs to the Linux system as well.
  */
 #include <linux/efi.h>
 #include <linux/err.h>
@@ -125,6 +127,51 @@ NTSTATUS gb_svc_NtSetSystemEnvironmentValueEx(const u64 *a)
 NTSTATUS gb_svc_NtEnumerateSystemEnvironmentValuesEx(const u64 *a)
 {
 	return gb_se_single_privilege_check(PRIVILEGE_FIRMWARE, gb_caller_mode()) ? STATUS_NOT_IMPLEMENTED : STATUS_PRIVILEGE_NOT_HELD;
+}
+
+/* ---- What the machine can start ---- */
+
+/* BOOT_OPTIONS */
+struct boot_options {
+	u32 version, length, timeout, current_id, next_id;
+	u32 headless; /* no text */
+};
+
+/* The size that is needed goes to `size`, which has the room that is there. */
+static NTSTATUS give(u64 to, u64 size, const void *from, u32 bytes)
+{
+	u32 room;
+
+	if (!gb_se_single_privilege_check(PRIVILEGE_FIRMWARE, gb_caller_mode()))
+		return STATUS_PRIVILEGE_NOT_HELD;
+	if (!size || get_user(room, (u32 __user *)u64_to_user_ptr(size)) || put_user(bytes, (u32 __user *)u64_to_user_ptr(size)))
+		return STATUS_ACCESS_VIOLATION;
+	if (room < bytes)
+		return STATUS_BUFFER_TOO_SMALL;
+	return bytes && copy_to_user(u64_to_user_ptr(to), from, bytes) ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
+}
+
+/*
+ * NtEnumerateBootEntries(PVOID Buffer, PULONG Length), NtQueryBootEntryOrder(PULONG Ids, PULONG Count): Windows has no entry in the
+ * firmware, and those of others are not shown to it: bcd.dll would tidy them up.
+ */
+NTSTATUS gb_svc_no_boot_entries(const u64 *a)
+{
+	return give(a[0], a[1], NULL, 0);
+}
+
+/* NtQueryBootOptions(PBOOT_OPTIONS Options, PULONG Length) */
+NTSTATUS gb_svc_NtQueryBootOptions(const u64 *a)
+{
+	const struct boot_options o = { .version = 1, .length = sizeof(o) };
+
+	return give(a[0], a[1], &o, sizeof(o));
+}
+
+/* NtAddBootEntry, NtDeleteBootEntry, NtModifyBootEntry, NtSetBootEntryOrder, NtSetBootOptions: as with every other variable */
+NTSTATUS gb_svc_change_of_boot_entries(const u64 *a)
+{
+	return gb_se_single_privilege_check(PRIVILEGE_FIRMWARE, gb_caller_mode()) ? STATUS_ACCESS_DENIED : STATUS_PRIVILEGE_NOT_HELD;
 }
 
 /* NtDrawText, NtDisplayString(PUNICODE_STRING Text): the boot screen is the log of Linux. */

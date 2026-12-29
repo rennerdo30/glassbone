@@ -1635,14 +1635,6 @@ NTSTATUS gb_svc_NtQuerySystemTime(const u64 *a)
 	return put_user(now, (u64 __user *)(uintptr_t)a[0]) ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 }
 
-struct gb_boot_environment gb_boot_env __ro_after_init;
-
-void gb_sysinfo_init(void)
-{
-	generate_random_guid(gb_boot_env.boot_id);
-	gb_boot_env.firmware = efi_enabled(EFI_BOOT) ? 2 : 1;
-}
-
 /* Never report data for a class that the kernel does not implement. */
 NTSTATUS gb_svc_NtQuerySystemInformation(const u64 *a)
 {
@@ -1655,6 +1647,7 @@ NTSTATUS gb_svc_NtQuerySystemInformation(const u64 *a)
 	const u64 manufacturing[3] = { 0 }; /* options 0 and an empty UNICODE_STRING */
 	const u8 debugger[2] = { 0, 1 };
 	const u32 integrity[2] = { 8, 0 }; /* NT code integrity is not enforced. */
+	struct gb_boot_environment boot;
 	const void *data;
 
 	if (info_class == GB_SYSINFO_LOGICAL_PROCESSOR_INFO)
@@ -1699,8 +1692,9 @@ NTSTATUS gb_svc_NtQuerySystemInformation(const u64 *a)
 	case 0x58: /* SystemProcessIdInformation */
 		return gb_ps_query_name_by_id(a);
 	case 0x5a: /* SystemBootEnvironmentInformation */
-		data = &gb_boot_env;
-		need = sizeof(gb_boot_env);
+		gb_boot_environment(&boot);
+		data = &boot;
+		need = sizeof(boot);
 		break;
 	case 0x9d: /* SystemManufacturingInformation: no factory profile */
 		data = manufacturing;

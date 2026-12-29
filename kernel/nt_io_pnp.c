@@ -998,7 +998,7 @@ static NTSTATUS NTAPI nt_IoGetDevicePropertyData(PDEVICE_OBJECT pdo, PVOID prop_
 	return st;
 }
 
-static NTSTATUS gb_cm_open_or_create_path_ex(const char *path, ULONG handle_attrs,
+NTSTATUS gb_cm_open_or_create_path_ex(const char *path, ULONG handle_attrs,
 					     bool create, PHANDLE reg_h)
 {
 	WCHAR *wide;
@@ -1869,7 +1869,7 @@ NTSTATUS gb_pnp_get_object_prop(bool is_iface, const char *object_name,
 				return STATUS_SUCCESS;
 			}
 			if (pid == 12U) { /* DEVPKEY_Device_ConfigFlags */
-				u32 val = 0U;
+				u32 val = gb_devnode_config_flags(object_name);
 
 				*req_bytes = sizeof(val);
 				*prop_type = 0x07U; /* DEVPROP_TYPE_UINT32 */
@@ -2224,6 +2224,7 @@ NTSTATUS gb_pnp_get_dev_reg_prop(const char *instance_id, u32 cm_drp,
 		return STATUS_SUCCESS;
 	}
 	case 10U: pid = 11U; *reg_type = 1U; break; /* CM_DRP_DRIVER -> REG_SZ */
+	case 11U: pid = 12U; *reg_type = 4U; break; /* CM_DRP_CONFIGFLAGS -> REG_DWORD */
 	case 12U: pid = 13U; *reg_type = 1U; break; /* CM_DRP_MFG -> REG_SZ */
 	case 13U: pid = 14U; *reg_type = 1U; break; /* CM_DRP_FRIENDLYNAME -> REG_SZ */
 	case 15U: pid = 16U; *reg_type = 1U; break; /* CM_DRP_PHYSICAL_DEVICE_OBJECT_NAME -> REG_SZ */

@@ -12,9 +12,11 @@
 #include <linux/jhash.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include "nt_cm.h"
 #include "nt_cmnotify.h"
 #include "nt_devnode.h"
-#include "nt_exports.h"
+#include "nt_exports_internal.h"
+#include "nt_ob.h"
 
 /* A child number that is only valid on its bus gets this in front: level, hash of the parent's path, bus */
 #define CHILD_LEVEL     1U
@@ -194,4 +196,36 @@ bool gb_devnode_interface(PDEVICE_OBJECT device, const GUID *class, const char *
 		return false;
 	strreplace(name, '\\', '#');
 	return snprintf(out, size, "\\??\\%s#{%pUl}%s%s", name, class, reference[0] ? "\\" : "", reference) < (int)size;
+}
+
+#define ENUM_KEY     "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\"
+#define CONFIG_FLAGS "ConfigFlags"
+
+u32 gb_devnode_config_flags(const char *instance)
+{
+	char *key = kasprintf(GFP_KERNEL, ENUM_KEY "%s", instance);
+	u32 flags = 0;
+
+	if (key)
+		gb_cm_read(key, CONFIG_FLAGS, &flags, sizeof(flags));
+	kfree(key);
+	return flags;
+}
+
+NTSTATUS gb_devnode_set_config_flags(const char *instance, u32 flags)
+{
+	char *key = kasprintf(GFP_KERNEL, ENUM_KEY "%s", instance);
+	NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
+	HANDLE h = NULL;
+
+	if (!gb_devnode_exists(instance))
+		st = STATUS_OBJECT_NAME_NOT_FOUND;
+	else if (key)
+		st = gb_cm_open_or_create_path_ex(key, GB_OBJ_CASE_INSENSITIVE | GB_OBJ_KERNEL_HANDLE, true, &h);
+	if (NT_SUCCESS(st)) {
+		gb_ob_close_handle(h);
+		st = gb_cm_write(key, CONFIG_FLAGS, GB_REG_DWORD, &flags, sizeof(flags));
+	}
+	kfree(key);
+	return st;
 }

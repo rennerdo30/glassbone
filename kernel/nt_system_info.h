@@ -204,8 +204,9 @@ struct gb_boot_environment {
 	u32 reserved;
 	u64 flags;
 };
-extern struct gb_boot_environment gb_boot_env;
+/* nt_bootcfg.c */
 void gb_sysinfo_init(void);
+void gb_boot_environment(struct gb_boot_environment *out);
 
 /* Returns true iff info_class is implemented by this module. */
 bool gb_sysinfo_handles_class(u32 info_class);

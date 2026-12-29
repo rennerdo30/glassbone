@@ -18,6 +18,7 @@
 #include "nt_ke.h"
 #include "nt_pause.h"
 #include "nt_ps.h"
+#include "nt_shutdown.h"
 #include "nt_small_svc.h"
 #include "nt_system_info.h"
 #include "../include/glassbone_uapi.h"
@@ -147,6 +148,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtImpersonateAnonymousToken", gb_svc_NtImpersonateAnonymousToken },
 	{ "NtQuerySecurityObject",      gb_svc_NtQuerySecurityObject },
 	{ "NtSetSecurityObject",        gb_svc_NtSetSecurityObject },
+	{ "NtAllocateUuids",            gb_svc_NtAllocateUuids },
 	{ "NtSetUuidSeed",              gb_svc_NtSetUuidSeed },
 	{ "NtOpenProcess",              gb_svc_NtOpenProcess },
 	{ "NtOpenThread",               gb_svc_NtOpenThread },
@@ -200,6 +202,7 @@ static const struct gb_service gb_services[] = {
 	{ "NtCreateWorkerFactory",      gb_svc_NtCreateWorkerFactory },
 	{ "NtReleaseWorkerFactoryWorker", gb_svc_NtReleaseWorkerFactoryWorker },
 	{ "NtShutdownWorkerFactory",    gb_svc_NtShutdownWorkerFactory },
+	{ "NtShutdownSystem",           gb_svc_NtShutdownSystem },
 	{ "NtQueryInformationWorkerFactory", gb_svc_NtQueryInformationWorkerFactory },
 	{ "NtSetInformationWorkerFactory", gb_svc_NtSetInformationWorkerFactory },
 	{ "NtWorkerFactoryWorkerReady", gb_svc_NtWorkerFactoryWorkerReady },
@@ -283,6 +286,14 @@ static const struct gb_service gb_services[] = {
 	{ "NtQuerySystemEnvironmentValueEx", gb_svc_NtQuerySystemEnvironmentValueEx },
 	{ "NtSetSystemEnvironmentValueEx", gb_svc_NtSetSystemEnvironmentValueEx },
 	{ "NtEnumerateSystemEnvironmentValuesEx", gb_svc_NtEnumerateSystemEnvironmentValuesEx },
+	{ "NtEnumerateBootEntries", gb_svc_no_boot_entries },
+	{ "NtQueryBootEntryOrder", gb_svc_no_boot_entries },
+	{ "NtQueryBootOptions", gb_svc_NtQueryBootOptions },
+	{ "NtAddBootEntry", gb_svc_change_of_boot_entries },
+	{ "NtDeleteBootEntry", gb_svc_change_of_boot_entries },
+	{ "NtModifyBootEntry", gb_svc_change_of_boot_entries },
+	{ "NtSetBootEntryOrder", gb_svc_change_of_boot_entries },
+	{ "NtSetBootOptions", gb_svc_change_of_boot_entries },
 	{ "NtDisplayString", gb_svc_NtDisplayString },
 	{ "NtLoadDriver",               gb_svc_NtLoadDriver },
 	{ "NtUnloadDriver",             gb_svc_NtUnloadDriver },

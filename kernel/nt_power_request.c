@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Power requests: a program makes an object with a reason and says with it that the computer or the display has to stay on
+ * (PowerCreateRequest, PowerSetRequest). Threads say the same with NtSetThreadExecutionState.
+ *
+ * What is wanted is counted here and told to who asks. Whether the computer goes to sleep is for the Linux desktop to decide.
+ * samples/power_requests has the rules, as measured on Windows 11.
+ */
+#include <linux/atomic.h>
+#include <linux/kernel.h>
+#include <linux/uaccess.h>
+
+#include "nt_ob.h"
+#include "nt_power_request.h"
+#include "nt_caller.h"
+
+/* POWER_REQUEST_TYPE: display, system, away mode, execution, performance boost, active lock screen */
+enum { GB_REQUEST_DISPLAY, GB_REQUEST_SYSTEM, GB_REQUEST_AWAY_MODE, GB_REQUEST_TYPES = 6 };
+
+#define GB_REASON_SIMPLE        0x00000001U
+#define GB_REASON_DETAILED      0x00000002U
+#define GB_REASON_NOT_SPECIFIED 0x80000000U
+#define GB_REASON_TEXTS_MAX     64U
+
+/* COUNTED_REASON_CONTEXT. A simple reason has only the first text; a detailed one names a resource of a file, and texts to put in. */
+struct gb_power_reason {
+	u32            version, flags;
+	UNICODE_STRING text;
+	u16            resource;
+	u32            count;
+	u64            texts;
+};
+
+/* POWER_REQUEST_ACTION */
+struct gb_power_action {
+	u64 request;
+	u32 type;
+	u8  set, unused[3];
+	u64 process;
+};
+
+struct gb_power_request {
+	atomic_t set[GB_REQUEST_TYPES];
+};
+
+static POBJECT_TYPE gb_power_request_type;
+/* By type: how many requests are set, and threads that want the same */
+static atomic_t gb_power_wanted[GB_REQUEST_TYPES];
+
+u32 gb_power_execution_state(void)
+{
+	return (atomic_read(&gb_power_wanted[GB_REQUEST_SYSTEM]) ? GB_ES_SYSTEM_REQUIRED : 0) |
+	       (atomic_read(&gb_power_wanted[GB_REQUEST_DISPLAY]) ? GB_ES_DISPLAY_REQUIRED : 0) |
+	       (atomic_read(&gb_power_wanted[GB_REQUEST_AWAY_MODE]) ? GB_ES_AWAYMODE_REQUIRED : 0);
+}
+
+void gb_power_thread_wants(u32 before, u32 now)
+{
+	static const u32 bits[] = { GB_ES_DISPLAY_REQUIRED, GB_ES_SYSTEM_REQUIRED, GB_ES_AWAYMODE_REQUIRED };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(bits); i++)
+		atomic_add(!!(now & bits[i]) - !!(before & bits[i]), &gb_power_wanted[i]);
+}
+
+static bool gb_power_text_ok(const UNICODE_STRING *text, NTSTATUS *st)
+{
+	const char __user *at = (const char __user *)text->Buffer;
+	char first, last;
+
+	*st = STATUS_SUCCESS;
+	if (text->Length & 1)
+		*st = STATUS_INVALID_PARAMETER;
+	else if (text->Length && (get_user(first, at) || get_user(last, at + text->Length - 1)))
+		*st = STATUS_ACCESS_VIOLATION;
+	return NT_SUCCESS(*st);
+}
+
+/* The reason is checked but not kept: nothing here shows it (that would be "powercfg /requests"). */
+static NTSTATUS gb_power_check_reason(const struct gb_power_reason *r)
+{
+	UNICODE_STRING text;
+	NTSTATUS st;
+	u32 i;
+
+	if (r->version || !(r->flags & (GB_REASON_SIMPLE | GB_REASON_DETAILED | GB_REASON_NOT_SPECIFIED)))
+		return STATUS_INVALID_PARAMETER;
+	if (r->flags & GB_REASON_NOT_SPECIFIED)
+		return STATUS_SUCCESS;
+	if (!gb_power_text_ok(&r->text, &st) || (r->flags & GB_REASON_SIMPLE))
+		return st;
+	if (r->count > GB_REASON_TEXTS_MAX)
+		return STATUS_INVALID_PARAMETER;
+	for (i = 0; i < r->count; i++) {
+		if (copy_from_user(&text, u64_to_user_ptr(r->texts + i * sizeof(text)), sizeof(text)))
+			return STATUS_ACCESS_VIOLATION;
+		if (!gb_power_text_ok(&text, &st))
+			return st;
+	}
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_power_request_create(u64 reason, u32 reason_bytes, u64 handle, u32 room)
+{
+	struct gb_power_reason r;
+	HANDLE h = NULL;
+	PVOID object;
+	NTSTATUS st;
+
+	if (!reason || !reason_bytes || !handle || !room)
+		return STATUS_INVALID_PARAMETER;
+	if (reason_bytes != sizeof(r) || room != sizeof(u64))
+		return STATUS_BUFFER_TOO_SMALL;
+	if (copy_from_user(&r, u64_to_user_ptr(reason), sizeof(r)) || clear_user(u64_to_user_ptr(handle), sizeof(u64)))
+		return STATUS_ACCESS_VIOLATION;
+	st = gb_power_check_reason(&r);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_ob_create_object(gb_power_request_type, NULL, GB_OBJ_EXCLUSIVE, NULL, sizeof(struct gb_power_request), &object);
+	if (!NT_SUCCESS(st))
+		return st;
+	memset(object, 0, sizeof(struct gb_power_request));
+	st = gb_ob_insert(object, 0, 0, NULL, &h);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (put_user((u64)(uintptr_t)h, (u64 __user *)u64_to_user_ptr(handle))) {
+		gb_ob_close_handle(h);
+		return STATUS_ACCESS_VIOLATION;
+	}
+	return st;
+}
+
+NTSTATUS gb_power_request_action(u64 action, u32 bytes)
+{
+	struct gb_power_action a;
+	struct gb_power_request *r;
+	PVOID object;
+	NTSTATUS st;
+
+	if (!action || !bytes)
+		return STATUS_INVALID_PARAMETER;
+	if (bytes != sizeof(a))
+		return STATUS_BUFFER_TOO_SMALL;
+	if (copy_from_user(&a, u64_to_user_ptr(action), sizeof(a)))
+		return STATUS_ACCESS_VIOLATION;
+	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a.request, gb_power_request_type, &object, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	r = object;
+	if (a.type >= GB_REQUEST_TYPES) {
+		st = STATUS_NOT_SUPPORTED;
+	} else if (a.set) {
+		atomic_inc(&r->set[a.type]);
+		atomic_inc(&gb_power_wanted[a.type]);
+	} else if (atomic_dec_if_positive(&r->set[a.type]) >= 0) {
+		atomic_dec(&gb_power_wanted[a.type]);
+	} else {
+		st = STATUS_NOT_SUPPORTED;
+	}
+	gb_ob_dereference(object);
+	return st;
+}
+
+static void gb_power_request_delete(PVOID object)
+{
+	const struct gb_power_request *r = object;
+	unsigned int i;
+
+	for (i = 0; i < GB_REQUEST_TYPES; i++)
+		atomic_sub(atomic_read(&r->set[i]), &gb_power_wanted[i]);
+}
+
+int gb_power_request_init(void)
+{
+	static const struct gb_ob_native_procs procs = { .delete_proc = gb_power_request_delete };
+	static const struct gb_object_type_initializer init = {
+		.Length = sizeof(init),
+		.ObjectTypeFlags = GB_OBTYPE_CASE_INSENSITIVE | GB_OBTYPE_UNNAMED_ONLY,
+		.GenericMapping = { 0x00020000U, 0x00020000U, 0x00020000U, 0x001F0000U },
+		.ValidAccessMask = 0x001F0000U,
+	};
+	unsigned int i;
+
+	BUILD_BUG_ON(sizeof(struct gb_power_reason) != 40);
+	BUILD_BUG_ON(sizeof(struct gb_power_action) != 24);
+	for (i = 0; i < GB_REQUEST_TYPES; i++)
+		atomic_set(&gb_power_wanted[i], 0);
+	return gb_ob_create_type(L"PowerRequest", &init, &procs, &gb_power_request_type) ? -ENOMEM : 0;
+}
+
+void gb_power_request_exit(void)
+{
+	gb_power_request_type = NULL;
+}

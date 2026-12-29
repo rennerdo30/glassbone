@@ -3,10 +3,13 @@
 //! The kernel starts one program, the session manager `smss.exe`. It starts everything else: `csrss.exe`, the services, the
 //! sign-in and the desktop. `gbctl` waits for its end, so a service manager of Linux sees Windows as one service.
 
+use crate::{drive, module};
 use std::env;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 unsafe extern "C" {
     fn prctl(option: i32, ...) -> i32;
@@ -80,6 +83,37 @@ pub fn run_session_manager(windows: &Path) -> Result<(), String> {
     } else {
         Err(format!("the session manager ended: {status}"))
     }
+}
+
+/// Programs get a while to save what they have open, and services as well.
+const TIME_TO_STOP: Duration = Duration::from_secs(90);
+const STEP: Duration = Duration::from_millis(100);
+
+/// Asks Windows to shut down, as its own program does, and waits for the end.
+pub fn stop() -> Result<(), String> {
+    if module::windows()? != Some(module::Windows::Running) {
+        println!("Windows is not running");
+        return Ok(());
+    }
+    let shutdown = drive::program("System32/shutdown.exe")?;
+    let status = Command::new(loader()?)
+        .arg(&shutdown)
+        .args(["/s", "/f", "/t", "0"])
+        .env("GLASSBONE_TOKEN", "system")
+        .env("GLASSBONE_SESSION_ID", "1")
+        .env("GLASSBONE_QUIET", "1")
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|e| format!("{} does not start: {e}", shutdown.display()))?;
+    let until = Instant::now() + TIME_TO_STOP;
+    while module::windows()? == Some(module::Windows::Running) {
+        // A program that ended with an error may still have been heard: only time tells.
+        if Instant::now() >= until {
+            return Err(format!("Windows is still running ({status})"));
+        }
+        sleep(STEP);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
