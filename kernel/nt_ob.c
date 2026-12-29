@@ -35,6 +35,7 @@
 #include "nt_info_classes.h"
 #include "nt_ob.h"
 #include "nt_nls.h"
+#include "nt_dos_names.h"
 #include "nt_volume.h"
 #include "../include/glassbone_uapi.h"
 #include "nt_services.h"
@@ -777,6 +778,12 @@ static bool gb_ob_type_case_insensitive(struct gb_ob_object *o)
 	return rec->body && (gb_ob_init_of(rec)->ObjectTypeFlags & GB_OBTYPE_CASE_INSENSITIVE);
 }
 
+/* \?? or something in it: that is a folder of the user (nt_dos_names.c). */
+static bool gb_ob_is_dos_name(const WCHAR *path, size_t chars)
+{
+	return chars >= 3 && path[0] == '\\' && path[1] == '?' && path[2] == '?' && (chars == 3 || path[3] == '\\');
+}
+
 /*
  * Resolves a path to its directory and last component. Symbolic links in
  * the middle are followed; the final one too unless OBJ_OPENLINK. Returns the
@@ -791,6 +798,7 @@ static NTSTATUS gb_ob_lookup(const WCHAR *path, size_t chars, ULONG attributes,
 	size_t len = chars, pos, reparse = 0;
 	bool ci = attributes & GB_OBJ_CASE_INSENSITIVE;
 	struct gb_ob_object *cur;
+	PVOID dos_names = NULL;
 	unsigned long flags;
 	NTSTATUS st = STATUS_SUCCESS;
 
@@ -805,9 +813,15 @@ static NTSTATUS gb_ob_lookup(const WCHAR *path, size_t chars, ULONG attributes,
 	memcpy(work, path, chars * sizeof(WCHAR));
 
 restart:
+	if (!dos_names && gb_ob_is_dos_name(work, len))
+		dos_names = gb_dos_names_folder();
 	spin_lock_irqsave(&gb_ob_lock, flags);
 	cur = gb_ob_root;
 	pos = 1;
+	if (dos_names && gb_ob_is_dos_name(work, len)) {
+		cur = gb_ob_of(dos_names);
+		pos = min_t(size_t, 4, len);
+	}
 	while (pos < len) {
 		size_t start = pos, n;
 		struct gb_ob_object *next;
@@ -877,6 +891,8 @@ restart:
 		*found = cur;
 	}
 	spin_unlock_irqrestore(&gb_ob_lock, flags);
+	if (dos_names)
+		gb_ob_dereference(dos_names);
 	kfree(work);
 	return st;
 }
@@ -2651,6 +2667,65 @@ static NTSTATUS gb_ob_make_link(const WCHAR *path, const WCHAR *target)
 	return st < 0 ? st : STATUS_SUCCESS;
 }
 
+PVOID gb_ob_make_folder(const WCHAR *path, PVOID behind, u32 session_id)
+{
+	struct gb_ob_object *made;
+	struct gb_ob_dir *d;
+
+	if (!NT_SUCCESS(gb_ob_make_dir(path, &made)))
+		return NULL;
+	d = (struct gb_ob_dir *)made->body;
+	gb_ob_reference(behind);
+	d->shadow = gb_ob_of(behind);
+	d->session_id = session_id;
+	return made->body;
+}
+
+NTSTATUS gb_ob_make_named_link(const WCHAR *path, const WCHAR *target)
+{
+	return gb_ob_make_link(path, target);
+}
+
+bool gb_ob_link_in_folder(PVOID folder, const WCHAR *name, size_t chars, bool behind, UNICODE_STRING *target)
+{
+	struct gb_ob_object *dir = gb_ob_of(folder), *o;
+	bool found = false;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_ob_lock, flags);
+	o = behind ? gb_ob_dir_find_locked(dir, name, chars, true) : gb_ob_dir_find_local_locked(dir, name, chars, true);
+	if (o && gb_ob_rec(o)->body == gb_ob_symlink_type) {
+		const struct gb_ob_symlink *link = (const struct gb_ob_symlink *)o->body;
+
+		if (link->target.Length <= target->MaximumLength) {
+			memcpy(target->Buffer, link->target.Buffer, link->target.Length);
+			target->Length = link->target.Length;
+			found = true;
+		}
+	}
+	spin_unlock_irqrestore(&gb_ob_lock, flags);
+	return found;
+}
+
+void gb_ob_empty_folder(PVOID folder)
+{
+	struct gb_ob_dir *d = folder;
+	struct gb_ob_object *o;
+	unsigned long flags;
+
+	for (;;) {
+		spin_lock_irqsave(&gb_ob_lock, flags);
+		o = list_first_entry_or_null(&d->entries, struct gb_ob_object, dir_link);
+		if (o)
+			gb_ob_reference(o->body);
+		spin_unlock_irqrestore(&gb_ob_lock, flags);
+		if (!o)
+			return;
+		gb_ob_unpublish_object(o->body);
+		gb_ob_dereference(o->body);
+	}
+}
+
 /* ---- Exports ---- */
 
 static NTSTATUS NTAPI ob_ObCreateObjectType(PUNICODE_STRING type_name,
@@ -3068,6 +3143,7 @@ int gb_ob_init(void)
 		{ L"\\Sessions", false, GB_SE_BOOT_DIR_ROOT, 0 },
 		{ L"\\Sessions\\0", false, GB_SE_BOOT_DIR_ROOT, 0 },
 		{ L"\\Sessions\\0\\AppContainerNamedObjects", false, GB_SE_BOOT_DIR_ROOT, 0 },
+		{ L"\\Sessions\\0\\DosDevices", false, GB_SE_BOOT_DIR_ROOT, 0 },
 		{ L"\\Sessions\\1", false, GB_SE_BOOT_DIR_ROOT, 0 },
 		{ L"\\Sessions\\1\\BaseNamedObjects", true, GB_SE_BOOT_DIR_SESSION_BNO, 1 },
 		{ L"\\Sessions\\1\\AppContainerNamedObjects", false, GB_SE_BOOT_DIR_ROOT, 0 },
@@ -3079,7 +3155,7 @@ int gb_ob_init(void)
 		.close_proc = gb_ob_dir_close,
 		.delete_proc = gb_ob_dir_delete,
 	};
-	struct gb_ob_object *root;
+	struct gb_ob_object *root, *names;
 	size_t i;
 
 	gb_ob_wq = alloc_workqueue("glassbone_ob", WQ_UNBOUND, 0);
@@ -3126,11 +3202,14 @@ int gb_ob_init(void)
 		if (dst)
 			goto nomem;
 	}
-	if (gb_ob_make_link(L"\\??", L"\\GLOBAL??") ||
+	if (gb_ob_lookup(L"\\GLOBAL??", 9, GB_OBJ_CASE_INSENSITIVE, &names, NULL, NULL, NULL))
+		goto nomem;
+	gb_dos_names_init(names->body);
+	gb_ob_dereference(names->body);
+	if (gb_ob_make_link(L"\\GLOBAL??\\Global", L"\\GLOBAL??") ||
 	    gb_ob_make_link(L"\\DosDevices", L"\\??") ||
 	    gb_ob_make_link(L"\\SystemRoot", L"\\Device\\HarddiskVolume1\\Windows") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\C:", L"\\Device\\HarddiskVolume1") ||
-	    gb_ob_make_link(L"\\GLOBAL??\\X:", L"\\Device\\HarddiskVolume1") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\Z:", L"\\Device\\HarddiskVolume2") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\MountPointManager", L"\\Device\\MountPointManager") ||
 	    gb_ob_make_link(L"\\GLOBAL??\\Volume{4742564f-0000-4000-8000-000000000001}",
@@ -3181,6 +3260,7 @@ void gb_ob_exit(void)
 	unsigned long flags;
 	int bkt;
 
+	gb_dos_names_exit();
 	if (gb_ob_wq) {
 		destroy_workqueue(gb_ob_wq);
 		gb_ob_wq = NULL;
@@ -3575,6 +3655,59 @@ NTSTATUS gb_ob_query_symlink_kernel(HANDLE link_h, PUNICODE_STRING target,
 NTSTATUS gb_svc_NtOpenSymbolicLinkObject(const u64 *a)
 {
 	return gb_ob_svc_open(a[0], (ACCESS_MASK)a[1], a[2], gb_ob_symlink_type, GB_OBJ_OPENLINK);
+}
+
+/* The name of a permanent object, and one reference, stay when its last handle is closed. */
+static NTSTATUS gb_ob_change_permanent(HANDLE handle, ACCESS_MASK needed, bool permanent)
+{
+	struct gb_ob_object *o;
+	unsigned long flags;
+	bool was = false;
+	ACCESS_MASK granted;
+	PVOID object;
+	NTSTATUS st = gb_ob_reference_by_handle(handle, NULL, &object, &granted);
+
+	if (!NT_SUCCESS(st))
+		return st;
+	if (needed & ~granted) {
+		gb_ob_dereference(object);
+		return STATUS_ACCESS_DENIED;
+	}
+	if (!gb_ob_is_ps(object)) { /* those have no names */
+		o = gb_ob_of(object);
+		spin_lock_irqsave(&gb_ob_lock, flags);
+		was = o->header[GB_OB_HEADER_FLAGS] & GB_OB_FLAG_PERMANENT;
+		if (!o->parent)
+			permanent = was; /* there is nothing to keep */
+		else if (permanent)
+			o->header[GB_OB_HEADER_FLAGS] |= GB_OB_FLAG_PERMANENT;
+		else
+			o->header[GB_OB_HEADER_FLAGS] &= ~GB_OB_FLAG_PERMANENT;
+		spin_unlock_irqrestore(&gb_ob_lock, flags);
+		if (permanent && !was)
+			gb_ob_reference(object);
+		else if (was && !permanent)
+			gb_ob_dereference(object);
+	}
+	gb_ob_dereference(object);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_ob_make_temporary(HANDLE handle, ACCESS_MASK needed)
+{
+	return gb_ob_change_permanent(handle, needed, false);
+}
+
+NTSTATUS gb_svc_NtMakeTemporaryObject(const u64 *a)
+{
+	return gb_ob_make_temporary((HANDLE)(uintptr_t)a[0], GB_OB_ACCESS_DELETE);
+}
+
+NTSTATUS gb_svc_NtMakePermanentObject(const u64 *a)
+{
+	if (!gb_se_single_privilege_check(16, gb_caller_mode())) /* SeCreatePermanentPrivilege */
+		return STATUS_PRIVILEGE_NOT_HELD;
+	return gb_ob_change_permanent((HANDLE)(uintptr_t)a[0], 0, true);
 }
 
 /* NtQuerySymbolicLinkObject(HANDLE, PUNICODE_STRING LinkTarget, PULONG ReturnedLength) */

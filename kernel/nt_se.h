@@ -138,6 +138,9 @@ u64 gb_se_alloc_luid(void);
 
 /* Kernel-mode process/thread token management (Ring-0 Ps* / Se* backing) */
 PVOID gb_se_reference_primary_token(PEPROCESS process);
+/* The one that counts for the calling thread: whose it stands for, else the one of its process. NULL: there is none */
+PVOID gb_se_reference_effective_token(void);
+u32 gb_se_token_session(PVOID token);
 /* Whether a program without the rights to write somewhere shall get a place of its own instead. The token remembers it, nobody does it yet. */
 NTSTATUS gb_se_set_virtualization(PEPROCESS process, bool on);
 PVOID gb_se_reference_impersonation_token(PETHREAD thread, BOOLEAN *copy_on_open,
@@ -294,5 +297,7 @@ enum gb_se_boot_dir_sd {
 };
 
 u8 *gb_se_build_boot_dir_sd(enum gb_se_boot_dir_sd kind, u32 session_id, u32 *out_len);
+/* The folder with the drive letters of the token's user */
+u8 *gb_se_build_dos_names_sd(PVOID token, u32 *out_len);
 
 #endif /* _GLASSBONE_NT_SE_H */

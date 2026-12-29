@@ -37,6 +37,8 @@ static const struct gb_service gb_services[] = {
 	{ "NtQueryDirectoryObject",     gb_svc_NtQueryDirectoryObject },
 	{ "NtCreateSymbolicLinkObject", gb_svc_NtCreateSymbolicLinkObject },
 	{ "NtOpenSymbolicLinkObject",   gb_svc_NtOpenSymbolicLinkObject },
+	{ "NtMakeTemporaryObject",      gb_svc_NtMakeTemporaryObject },
+	{ "NtMakePermanentObject",      gb_svc_NtMakePermanentObject },
 	{ "NtQuerySymbolicLinkObject",  gb_svc_NtQuerySymbolicLinkObject },
 	{ "NtQueryObject",              gb_svc_NtQueryObject },
 	{ "NtCompareObjects",           gb_svc_NtCompareObjects },

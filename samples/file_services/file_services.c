@@ -396,7 +396,6 @@ static void test_mount_queries(void)
 		const char *path, *device; /* no device: a file or a folder */
 	} cases[] = {
 		{ "\\??\\C:", "\\Device\\HarddiskVolume1" },
-		{ "\\??\\X:", "\\Device\\HarddiskVolume1" }, /* the image's own registry names X: */
 		{ "\\Device\\Harddisk0\\DR0", "\\Device\\Harddisk0\\DR0" },
 		{ "\\??\\C:\\", NULL },
 		{ "\\??\\C:\\Windows", NULL },

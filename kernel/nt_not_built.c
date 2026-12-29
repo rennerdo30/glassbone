@@ -28,7 +28,6 @@
 	X(ZwEnumerateBootEntries)        /* they belong to the Linux system */ \
 	X(ZwFlushVirtualMemory) \
 	X(ZwLockVirtualMemory) \
-	X(ZwMakeTemporaryObject) \
 	X(ZwQueryBootEntryOrder) \
 	X(ZwSetSystemTime)               /* Linux keeps the clock */ \
 	X(ZwUnlockVirtualMemory)

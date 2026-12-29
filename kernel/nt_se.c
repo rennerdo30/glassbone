@@ -29,6 +29,7 @@
 #include "../include/glassbone_uapi.h"
 #include "driver_host.h"
 #include "nt_se.h"
+#include "nt_dos_names.h"
 #include "nt_se_attr.h"
 #include "nt_cm.h"
 #include "nt_file.h"
@@ -87,6 +88,7 @@
 #define GB_SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE      0x12U
 #define GB_SYSTEM_SCOPED_POLICY_ID_ACE_TYPE        0x13U
 #define GB_SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE     0x14U
+#define GB_ACE_FLAG_OI                             0x01U
 #define GB_ACE_FLAG_CI                             0x02U
 #define GB_OBJECT_INHERIT_ACE                      0x01U
 #define GB_CONTAINER_INHERIT_ACE                   0x02U
@@ -663,6 +665,7 @@ static void gb_se_leave_logon(struct gb_se_token *tok)
 	struct gb_se_logon *s = tok->logon;
 	struct gb_se_token *gone[2] = { };
 	unsigned long flags;
+	u64 ended = 0;
 
 	if (!s)
 		return;
@@ -671,12 +674,16 @@ static void gb_se_leave_logon(struct gb_se_token *tok)
 	/* Only the two that stand for the halves are left. */
 	if (s->half && s->tokens == 1 && s->half->tokens == 1)
 		gb_se_part_logons(s, gone);
-	if (s->tokens)
+	if (s->tokens) {
 		s = NULL;
-	else
+	} else {
 		list_del(&s->node);
+		ended = s->luid;
+	}
 	spin_unlock_irqrestore(&gb_se_logon_lock, flags);
 	kfree(s);
+	if (ended)
+		gb_dos_names_forget(ended);
 	gb_se_put_tokens(gone, ARRAY_SIZE(gone));
 }
 
@@ -1149,6 +1156,11 @@ static bool gb_se_is_of_root(PEPROCESS process)
 	return root;
 }
 
+u32 gb_se_token_session(PVOID token)
+{
+	return READ_ONCE(((struct gb_se_token *)token)->session_id);
+}
+
 PVOID gb_se_reference_primary_token(PEPROCESS process)
 {
 	PVOID tok;
@@ -1264,6 +1276,13 @@ static NTSTATUS gb_se_ref_token_handle(HANDLE h, struct gb_se_token **out, ACCES
 		return st;
 	*out = tok;
 	return STATUS_SUCCESS;
+}
+
+PVOID gb_se_reference_effective_token(void)
+{
+	struct gb_se_token *tok;
+
+	return NT_SUCCESS(gb_se_ref_token_handle(GB_CURRENT_EFFECTIVE_TOKEN_HANDLE, &tok, NULL)) ? tok : NULL;
 }
 
 /* ---- Privilege & SID matching (caller holds read lock on tok->lock) ---- */
@@ -7588,6 +7607,32 @@ u8 *gb_se_build_boot_dir_sd(enum gb_se_boot_dir_sd kind, u32 session_id, u32 *ou
 	}
 	default:
 		return NULL;
+	}
+}
+
+u8 *gb_se_build_dos_names_sd(PVOID token, u32 *out_len)
+{
+	static const u32 dir_all = 0x000F000FU;
+	struct gb_se_sid user, group;
+	struct gb_se_token *tok = token;
+
+	down_read(&tok->lock);
+	user = tok->user;
+	group = tok->primary_group;
+	up_read(&tok->lock);
+	{
+		const struct gb_se_ace_spec dacl[] = {
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_ACE_FLAG_OI | GB_ACE_FLAG_CI, dir_all,
+			  gb_sid_local_system, sizeof(gb_sid_local_system) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_ACE_FLAG_OI | GB_ACE_FLAG_CI, dir_all,
+			  gb_sid_administrators, sizeof(gb_sid_administrators) },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, 0, dir_all, user.bytes, user.len },
+			{ GB_ACCESS_ALLOWED_ACE_TYPE, GB_ACE_FLAG_OICIIO, GB_GENERIC_ALL,
+			  gb_sid_creator_owner, sizeof(gb_sid_creator_owner) },
+		};
+
+		return gb_se_pack_sd_specs(user.bytes, user.len, group.bytes, group.len, 0, dacl, ARRAY_SIZE(dacl), NULL, 0,
+					   out_len);
 	}
 }
 

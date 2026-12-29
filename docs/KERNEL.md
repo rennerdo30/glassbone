@@ -937,6 +937,9 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
   like any other (`crates/glassbone-display`; their folder is made anew at each start, so the changes must not be tied to
   it: `index=off`). The kernel only sees the result. It once looked for each file in two places and copied on its own; the
   copies, the marks for deleted files and the listing of both folders were mistakes that Linux does not make.
+  Drive letters are links in `\??` (`nt_dos_names.c`, `samples/dos_names`). That is no folder of its own: each sign-in has one,
+  `\Sessions\0\DosDevices\<number>`, with `\GLOBAL??` behind it for the names that everybody has. C: and Z: are there; a letter
+  that a user gives to a folder (`subst`) is only theirs. The drives of a process (`ProcessDeviceMap`) are what these folders say.
   A name is followed folder by folder, never as a path of Linux from the top. First the letters, `\SystemRoot` and other links
   of the object namespace are replaced, then each name is looked up in its folder. Names are case-insensitive: an index of
   the folder's names (`nt_dirindex.c`) knows how a name is spelled, and that there is none, which is what programs ask for

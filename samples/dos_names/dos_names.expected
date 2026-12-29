@@ -1,0 +1,40 @@
+\?? as a link: c0000024 ''
+\DosDevices: 00000000 '\??'
+the shared folder in itself: 00000000 '\GLOBAL??'
+the shared folder in the own one: 00000000 '\Global??'
+the root: 00000000 ''
+drive C: 00000000 '\Device\HarddiskVolume#'
+drive C, shared: 00000000 '\Device\HarddiskVolume#'
+no drive: c0000034 ''
+the shared folder: 00000000 '\GLOBAL??'
+through \DosDevices: 00000000 '\Sessions\0\DosDevices\0'
+the own folder: 00000000 '\Sessions\0\DosDevices\0'
+drive C in it: 00000000 '\Device\HarddiskVolume#'
+a link of one's own: 00000000
+for good: c0000061, without a handle c0000061
+not for good: 00000000, without a handle c0000008
+not for good, who can only read: c0000022
+this process for good: c0000061, not for good: 00000000
+it: 00000000 '\Device\Null'
+it in the folder: 00000000 '\Device\Null'
+it for others: c0000034 ''
+one that hides a shared one: 00000000
+the own one: 00000000 '\Device\Null'
+the shared one: 00000000 ''
+after it is gone: 00000000 ''
+the first one is gone: c0000034 ''
+drives, 0 bytes: c0000004 told 1, C: there 1 type 204, behind it cccccccc
+drives, 4 bytes: c0000004 told 1, C: there 1 type 204, behind it cccccccc
+drives, 35 bytes: c0000004 told 1, C: there 1 type 204, behind it cccccccc
+drives, 36 bytes: 00000000 told 36, C: there 1 type 3, behind it cccccccc
+drives, 37 bytes: c0000004 told 1, C: there 1 type 204, behind it cccccccc
+drives, 39 bytes: c0000004 told 1, C: there 1 type 204, behind it cccccccc
+drives, 40 bytes: c0000004 told 1, C: there 1 type 204, behind it cccccccc
+drives, 47 bytes: c0000004 told 1, C: there 1 type 204, behind it cccccccc
+drives, 48 bytes: 00000000 told 48, C: there 1 type 3, behind it cccccccc
+drives, 49 bytes: c0000004 told 1, C: there 1 type 204, behind it cccccccc
+drives, 64 bytes: c0000004 told 1, C: there 1 type 204, behind it cccccccc
+drives, flags 0: 00000000 C: there 1
+drives, flags 1: 00000000 C: there 0
+drives, flags 2: c000000d C: there 1
+drives, flags 3: c000000d C: there 1

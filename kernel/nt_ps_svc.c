@@ -44,6 +44,7 @@
 #include "nt_thread.h"
 #include "nt_system_info.h"
 #include "nt_exports.h"
+#include "nt_dos_names.h"
 #include "nt_volume.h"
 #include "nt_caller.h"
 
@@ -98,6 +99,10 @@
 #define GB_PROC_INFO_AFFINITY_MASK       21U
 #define GB_PROC_INFO_PRIORITY_BOOST      22U
 #define GB_PROC_INFO_DEVICE_MAP          23U
+/* PROCESS_DEVICEMAP_INFORMATION_EX: the same with room for a handle, then flags */
+#define GB_DEVICE_MAP_EX_SIZE            48U
+#define GB_DEVICE_MAP_EX_FLAGS           40U
+#define GB_DEVICE_MAP_OWN_ONLY           1U /* PROCESS_LUID_DOSDEVICES_ONLY */
 #define GB_PROC_INFO_SESSION             24U
 #define GB_PROC_INFO_FOREGROUND          25U
 #define GB_PROC_INFO_WOW64               26U
@@ -2132,16 +2137,36 @@ NTSTATUS gb_svc_NtQueryInformationProcess(const u64 *a)
 		break;
 	}
 	case GB_PROC_INFO_DEVICE_MAP: {
-		u8 dmap[40] = { };
-		u32 out_sz = (buf_len >= 40U) ? 40U : 36U;
+		struct gb_dos_drives drives;
+		u32 which = 0;
+		PVOID token;
 
 		if (!(granted & GB_PROCESS_QUERY)) {
 			st = STATUS_ACCESS_DENIED;
 			break;
 		}
-		*(u32 *)(dmap + 0) = 0x00000004U; /* C: drive bit */
-		dmap[4 + 2] = 3; /* DRIVE_FIXED */
-		st = gb_ps_put_fixed_info(buf_ptr, buf_len, ret_ptr, dmap, out_sz);
+		if (buf_len != sizeof(drives) && buf_len != GB_DEVICE_MAP_EX_SIZE) {
+			st = STATUS_INFO_LENGTH_MISMATCH;
+			break;
+		}
+		if (buf_len == GB_DEVICE_MAP_EX_SIZE &&
+		    get_user(which, (const u32 __user *)u64_to_user_ptr(buf_ptr + GB_DEVICE_MAP_EX_FLAGS))) {
+			st = STATUS_ACCESS_VIOLATION;
+			break;
+		}
+		if (which & ~GB_DEVICE_MAP_OWN_ONLY) {
+			st = STATUS_INVALID_PARAMETER;
+			break;
+		}
+		token = gb_se_reference_primary_token(proc);
+		gb_dos_names_drives(token, which & GB_DEVICE_MAP_OWN_ONLY, &drives);
+		if (token)
+			gb_ob_dereference(token);
+		if (copy_to_user(u64_to_user_ptr(buf_ptr), &drives, sizeof(drives)) ||
+		    (ret_ptr && put_user(buf_len, (u32 __user *)u64_to_user_ptr(ret_ptr))))
+			st = STATUS_ACCESS_VIOLATION;
+		else
+			st = STATUS_SUCCESS;
 		break;
 	}
 	case GB_PROC_INFO_LUID_DEVICEMAPS: {

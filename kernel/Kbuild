@@ -24,6 +24,7 @@ glassbone-y += nt_nls.o
 glassbone-y += nt_job.o
 glassbone-y += nt_ahc.o
 glassbone-y += nt_volume.o
+glassbone-y += nt_dos_names.o
 glassbone-y += nt_volume_info.o
 glassbone-y += nt_mountmgr.o
 glassbone-y += nt_links.o

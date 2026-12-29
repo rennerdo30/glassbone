@@ -210,6 +210,16 @@ extern POBJECT_TYPE gb_ob_device_type;
 /* Remove a permanent object name from its directory. Existing Ob references remain valid. */
 void gb_ob_unpublish_device(PDEVICE_OBJECT device);
 void gb_ob_unpublish_object(PVOID obj);
+#define GB_OB_ACCESS_DELETE 0x10000U /* DELETE */
+/* The object's name goes when its last handle is closed. */
+NTSTATUS gb_ob_make_temporary(HANDLE handle, ACCESS_MASK needed);
+
+/* For nt_dos_names.c: folders that show another one behind their own names. The new one is referenced; NULL if it fails. */
+PVOID gb_ob_make_folder(const WCHAR *path, PVOID behind, u32 session_id);
+NTSTATUS gb_ob_make_named_link(const WCHAR *path, const WCHAR *target);
+/* Where a link in the folder leads to; @behind: also one in the folder behind it */
+bool gb_ob_link_in_folder(PVOID folder, const WCHAR *name, size_t chars, bool behind, UNICODE_STRING *target);
+void gb_ob_empty_folder(PVOID folder);
 extern POBJECT_TYPE gb_ob_driver_type;
 extern POBJECT_TYPE gb_ob_symlink_type;
 extern POBJECT_TYPE gb_ob_session_type;

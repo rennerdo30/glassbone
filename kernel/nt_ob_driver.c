@@ -540,6 +540,11 @@ static NTSTATUS NTAPI nt_ZwOpenDirectoryObject(PHANDLE dir_h, ACCESS_MASK access
 	return st;
 }
 
+static NTSTATUS NTAPI nt_ZwMakeTemporaryObject(HANDLE handle)
+{
+	return gb_ob_make_temporary(handle, 0);
+}
+
 static NTSTATUS NTAPI nt_ZwOpenSymbolicLinkObject(PHANDLE link_h, ACCESS_MASK access,
 						  POBJECT_ATTRIBUTES obj_attr)
 {
@@ -826,6 +831,7 @@ static const struct nt_export_entry exports[] = {
 	{ "ZwDuplicateToken", (void *)gb_se_duplicate_for_driver },
 	{ "NtOpenDirectoryObject", (void *)nt_ZwOpenDirectoryObject },
 	{ "NtOpenSymbolicLinkObject", (void *)nt_ZwOpenSymbolicLinkObject },
+	{ "ZwMakeTemporaryObject", (void *)nt_ZwMakeTemporaryObject },
 	{ "NtQuerySymbolicLinkObject", (void *)nt_ZwQuerySymbolicLinkObject },
 	{ "NtDuplicateToken", (void *)gb_se_duplicate_for_driver },
 	{ "ObSetHandleAttributes", (void *)nt_ObSetHandleAttributes },

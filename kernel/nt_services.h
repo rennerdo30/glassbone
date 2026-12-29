@@ -63,6 +63,8 @@ NTSTATUS gb_svc_NtOpenDirectoryObject(const u64 *a);
 NTSTATUS gb_svc_NtQueryDirectoryObject(const u64 *a);
 NTSTATUS gb_svc_NtCreateSymbolicLinkObject(const u64 *a);
 NTSTATUS gb_svc_NtOpenSymbolicLinkObject(const u64 *a);
+NTSTATUS gb_svc_NtMakeTemporaryObject(const u64 *a);
+NTSTATUS gb_svc_NtMakePermanentObject(const u64 *a);
 NTSTATUS gb_svc_NtQuerySymbolicLinkObject(const u64 *a);
 NTSTATUS gb_svc_NtQueryObject(const u64 *a);
 NTSTATUS gb_svc_NtCompareObjects(const u64 *a);
