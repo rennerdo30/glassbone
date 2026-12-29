@@ -137,6 +137,82 @@ fn is_expected(status: i32, name: &str) -> bool {
         ))
 }
 
+/// The first bytes of memory of the program; text of 16-bit characters is shown as such
+fn bytes_text(address: u64, length: u64) -> String {
+    const SHOWN: usize = 96;
+    let Ok(data) = creation::read::<SHOWN>(address).or_else(|_| {
+        let mut start = [0u8; SHOWN];
+        creation::read::<16>(address).map(|first| {
+            start[..16].copy_from_slice(&first);
+            start
+        })
+    }) else {
+        return "-".into();
+    };
+    let data = &data[..SHOWN.min(length as usize)];
+    let mut out = String::new();
+    let mut at = 0;
+    while at < data.len() {
+        let units: Vec<u16> = data[at..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|unit| u16::from_le_bytes(*unit))
+            .take_while(|unit| (0x20..0x7f).contains(unit))
+            .collect();
+        if units.len() > 3 {
+            out.push_str(&format!("{:?} ", String::from_utf16_lossy(&units)));
+            at += units.len() * 2;
+        } else {
+            let word = &data[at..data.len().min(at + 4)];
+            let hex: Vec<String> = word.iter().rev().map(|b| format!("{b:02x}")).collect();
+            out.push_str(&format!("{} ", hex.concat()));
+            at += 4;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// `NtDeviceIoControlFile` and `NtFsControlFile`: (.., IoControlCode, InputBuffer, InputBufferLength, OutputBuffer, ..Length)
+fn device_request(args: &Args) -> String {
+    format!(
+        "h={:#x} code={:#010x} in={} [{}] out={} [{}]",
+        args[0],
+        args[5] as u32,
+        args[7] as u32,
+        bytes_text(args[6], u64::from(args[7] as u32)),
+        args[9] as u32,
+        bytes_text(args[8], u64::from(args[9] as u32)),
+    )
+}
+
+/// `NtTraceControl`: (FunctionCode, InBuffer, InBufferLen, OutBuffer, OutBufferLen, ReturnLength)
+fn trace_request(args: &Args) -> String {
+    format!(
+        "function {} in={} [{}] out={} [{}]",
+        args[0] as u32,
+        args[2] as u32,
+        bytes_text(args[1], u64::from(args[2] as u32)),
+        args[4] as u32,
+        bytes_text(args[3], u64::from(args[4] as u32)),
+    )
+}
+
+/// `NtWaitForMultipleObjects`: (Count, Handles, WaitType, Alertable, Timeout). The status says which one it was.
+fn waited_for(args: &Args) -> String {
+    const SHOWN: u64 = 8;
+    let handles: Vec<String> = (0..(args[0] as u32 as u64).min(SHOWN))
+        .map_while(|i| creation::read::<8>(args[1] + i * 8).ok())
+        .map(|h| format!("{:#x}", u64::from_le_bytes(h)))
+        .collect();
+    let kind = if args[2] as u32 == 0 {
+        "all of"
+    } else {
+        "one of"
+    };
+    format!("{kind} {}", handles.join(" "))
+}
+
 pub fn answered(name: &str, args: &Args, status: i32) {
     if errors_enabled() && status < 0 && !is_expected(status, name) {
         eprintln!(
@@ -156,8 +232,19 @@ pub fn answered(name: &str, args: &Args, status: i32) {
             Some(value) => format!("h={:#x} '{text}' = {value}", args[0]),
             None => format!("h={:#x} '{text}'", args[0]),
         }
+    } else if matches!(name, "NtDeviceIoControlFile" | "NtFsControlFile") {
+        device_request(args)
     } else if name == "NtTraceControl" {
-        event_logger(args).unwrap_or_default()
+        event_logger(args).unwrap_or_else(|| trace_request(args))
+    } else if name == "NtQuerySystemInformation" && status < 0 {
+        let length = u64::from(args[2] as u32);
+        format!(
+            "class {:#x}, {length}: [{}]",
+            args[0],
+            bytes_text(args[1], length)
+        )
+    } else if name == "NtWaitForMultipleObjects" {
+        waited_for(args)
     } else {
         return;
     };

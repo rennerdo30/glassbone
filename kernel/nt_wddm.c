@@ -22,6 +22,7 @@
 #include <linux/math64.h>
 #include <linux/uaccess.h>
 
+#include "nt_devnode.h"
 #include "nt_wddm.h"
 #include "nt_exports.h"
 #include "nt_ke.h"
@@ -755,11 +756,6 @@ static void gb_wddm_seed_dev_props(PDEVICE_OBJECT pdo, const u8 drv_date_data[8]
 		0x4340a6c5U, 0x93faU, 0x4706U,
 		{ 0x97, 0x2c, 0x7b, 0x64, 0x80, 0x08, 0xa5, 0xa7 }
 	};
-	/* DEVPKEY_Device_IsPresent/HasProblem: {540b947e-8b40-45bc-a8a2-6a0b894cbda2}, pid=5,6 */
-	static const GUID fmt_stat = {
-		0x540b947eU, 0x8b40U, 0x45bcU,
-		{ 0xa8, 0xa2, 0x6a, 0x0b, 0x89, 0x4c, 0xbd, 0xa2 }
-	};
 	/* DEVPKEY_Device_ContainerId/InLocalMachineContainer: {8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c}, pid=2,4 */
 	static const GUID fmt_cont = {
 		0x8c7ed206U, 0x3f8aU, 0x4827U,
@@ -785,14 +781,11 @@ static void gb_wddm_seed_dev_props(PDEVICE_OBJECT pdo, const u8 drv_date_data[8]
 	struct gb_wddm_devpropkey k_drv_date = { fmt_drv, 2U };
 	struct gb_wddm_devpropkey k_drv_rank = { fmt_drv, 14U };
 	struct gb_wddm_devpropkey k_inst_prog = { fmt_inst, 9U };
-	struct gb_wddm_devpropkey k_present = { fmt_stat, 5U };
-	struct gb_wddm_devpropkey k_problem = { fmt_stat, 6U };
 	struct gb_wddm_devpropkey k_cont_id = { fmt_cont, 2U };
 	struct gb_wddm_devpropkey k_in_local = { fmt_cont, 4U };
 	u32 drv_rank = 0x00FF0001U;
 	u8 inst_prog = 0U; /* DEVPROP_FALSE */
 	u8 dev_true = 0xFFU; /* DEVPROP_TRUE */
-	u8 dev_false = 0U; /* DEVPROP_FALSE */
 	WCHAR whwid[64];
 	int hn;
 
@@ -820,8 +813,7 @@ static void gb_wddm_seed_dev_props(PDEVICE_OBJECT pdo, const u8 drv_date_data[8]
 				    (ULONG)((hn + 2) * sizeof(WCHAR)), whwid);
 	}
 	gb_wddm_set_dev_str(pdo, &fmt_rel, 8U, "HTREE\\ROOT\\0");
-	gb_pnp_set_dev_prop(pdo, &k_present, 0x11U /* DEVPROP_TYPE_BOOLEAN */, 1U, &dev_true);
-	gb_pnp_set_dev_prop(pdo, &k_problem, 0x11U /* DEVPROP_TYPE_BOOLEAN */, 1U, &dev_false);
+	gb_devnode_started(pdo, 0, 0);
 	gb_pnp_set_dev_prop(pdo, &k_cont_id, 0x0DU /* DEVPROP_TYPE_GUID */,
 			    sizeof(guid_local_cont), (PVOID)&guid_local_cont);
 	gb_pnp_set_dev_prop(pdo, &k_in_local, 0x11U /* DEVPROP_TYPE_BOOLEAN */, 1U, &dev_true);

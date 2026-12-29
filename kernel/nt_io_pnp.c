@@ -2,6 +2,7 @@
 /*
  * Plug and Play: interfaces, notifications, properties and registry keys of devices.
  */
+#include "nt_devnode.h"
 #include "nt_exports_internal.h"
 
 /* Real Device Interface registry (IoRegisterDeviceInterface / IoSetDeviceInterfaceState / IoGetDeviceInterfaces) */
@@ -1324,7 +1325,7 @@ bool gb_pnp_validate_dev_instance(const char *instance_id)
 {
 	if (!instance_id || !instance_id[0])
 		return true; /* NULL/empty targets HTREE\ROOT\0 */
-	if (strcasecmp(instance_id, "HTREE\\ROOT\\0") == 0)
+	if (strcasecmp(instance_id, GB_DEVNODE_ROOT) == 0)
 		return true;
 	return gb_pnp_find_pdo_by_instance_id(instance_id) != NULL;
 }
@@ -1491,87 +1492,86 @@ NTSTATUS gb_pnp_query_device_ids_utf16(const char *filter, u32 flags_in,
 	return STATUS_SUCCESS;
 }
 
-NTSTATUS gb_pnp_get_related_dev_instance(const char *instance_id, u32 relation,
-					 WCHAR *out_buf, u32 cap_bytes, u32 *req_bytes)
+/* DEVPKEY_Device_Parent */
+static const u8 gb_devpkey_parent[20] = {
+	0xc5, 0xa6, 0x40, 0x43, 0xfa, 0x93, 0x06, 0x47, 0x97, 0x2c, 0x7b, 0x64, 0x80, 0x08, 0xa5, 0xa7, 8, 0, 0, 0
+};
+
+static bool gb_pnp_has_parent_locked(PDEVICE_OBJECT pdo, const char *parent)
 {
 	struct gb_pnp_prop_entry *e;
+
+	list_for_each_entry(e, &gb_pnp_props, list)
+		if (!e->is_iface && e->pdo == pdo && !memcmp(e->prop_key, gb_devpkey_parent, sizeof(gb_devpkey_parent)))
+			return gb_pnp_utf16_bytes_eq_ascii(e->data, e->data_size, parent);
+	return !strcasecmp(parent, GB_DEVNODE_ROOT);
+}
+
+/*
+ * The parent, first child or next sibling of a device among the devices of drivers. @parent: room for the name of the parent, "" when
+ * there is none.
+ */
+NTSTATUS gb_pnp_get_related_dev_instance(const char *instance_id, u32 relation, char *parent, size_t parent_size,
+					 WCHAR *out_buf, u32 cap_bytes, u32 *req_bytes)
+{
+	const bool is_root = !strcasecmp(instance_id, GB_DEVNODE_ROOT);
+	PDEVICE_OBJECT device = is_root ? NULL : gb_pnp_find_pdo_by_instance_id(instance_id);
+	bool behind = relation == GB_DEVNODE_CHILD;
+	NTSTATUS st = STATUS_NO_SUCH_DEVICE;
+	struct gb_pnp_prop_entry *e;
+	WCHAR wide[GB_DEVNODE_NAME];
+	UNICODE_STRING name = { .Buffer = wide };
 	unsigned long flags;
-	bool is_root;
+	ULONG used = 0;
 
-	if (!req_bytes)
-		return STATUS_INVALID_PARAMETER;
 	*req_bytes = 0;
-	if (!instance_id || !instance_id[0])
-		instance_id = "HTREE\\ROOT\\0";
-
-	is_root = (strcasecmp(instance_id, "HTREE\\ROOT\\0") == 0);
-	if (!is_root && !gb_pnp_find_pdo_by_instance_id(instance_id))
+	parent[0] = '\0';
+	if (!is_root && !device)
 		return STATUS_OBJECT_NAME_NOT_FOUND;
-
-	if (relation == 1U) { /* Parent */
-		static const WCHAR root_w[] = u"HTREE\\ROOT\\0";
-		u32 need = sizeof(root_w);
-
+	if (relation != GB_DEVNODE_PARENT && relation != GB_DEVNODE_CHILD && relation != GB_DEVNODE_SIBLING)
+		return STATUS_NO_SUCH_DEVICE;
+	if (relation == GB_DEVNODE_CHILD) {
+		strscpy(parent, instance_id, parent_size);
+	} else {
 		if (is_root)
 			return STATUS_NO_SUCH_DEVICE;
-		*req_bytes = need;
-		if (!out_buf || cap_bytes < need)
+		strscpy(parent, GB_DEVNODE_ROOT, parent_size);
+		if (NT_SUCCESS(gb_pnp_get_dev_prop(device, (PVOID)gb_devpkey_parent, sizeof(wide), wide, &used, NULL)) &&
+		    used > sizeof(WCHAR)) {
+			name.Length = (USHORT)(used - sizeof(WCHAR));
+			name.MaximumLength = (USHORT)used;
+			gb_utf16_to_ascii(&name, parent, parent_size);
+		}
+	}
+	if (relation == GB_DEVNODE_PARENT) {
+		const int chars = gb_ascii_to_utf16(parent, wide, ARRAY_SIZE(wide) - 1);
+
+		wide[chars] = 0;
+		*req_bytes = (u32)((chars + 1) * sizeof(WCHAR));
+		if (!out_buf || cap_bytes < *req_bytes)
 			return STATUS_BUFFER_TOO_SMALL;
-		memcpy(out_buf, root_w, need);
+		memcpy(out_buf, wide, *req_bytes);
 		return STATUS_SUCCESS;
 	}
 
-	if (relation == 2U && is_root) { /* First child of HTREE\ROOT\0 */
-		NTSTATUS st = STATUS_NO_SUCH_DEVICE;
-
-		spin_lock_irqsave(&gb_pnp_prop_lock, flags);
-		list_for_each_entry(e, &gb_pnp_props, list) {
-			if (e->is_iface || !e->pdo || !e->data || e->data_size < sizeof(WCHAR))
-				continue;
-			if (memcmp(e->prop_key, gb_devpkey_instance_id, 20) != 0)
-				continue;
-			*req_bytes = e->data_size;
-			if (!out_buf || cap_bytes < e->data_size) {
-				st = STATUS_BUFFER_TOO_SMALL;
-			} else {
-				memcpy(out_buf, e->data, e->data_size);
-				st = STATUS_SUCCESS;
-			}
-			break;
+	spin_lock_irqsave(&gb_pnp_prop_lock, flags);
+	list_for_each_entry(e, &gb_pnp_props, list) {
+		if (e->is_iface || !e->pdo || !e->data || memcmp(e->prop_key, gb_devpkey_instance_id, sizeof(gb_devpkey_instance_id)))
+			continue;
+		if (!behind) {
+			behind = e->pdo == device;
+			continue;
 		}
-		spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
-		return st;
+		if (!gb_pnp_has_parent_locked(e->pdo, parent))
+			continue;
+		*req_bytes = e->data_size;
+		st = !out_buf || cap_bytes < e->data_size ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+		if (!st)
+			memcpy(out_buf, e->data, e->data_size);
+		break;
 	}
-
-	if (relation == 3U && !is_root) { /* Next sibling under HTREE\ROOT\0 */
-		bool seen_self = false;
-		NTSTATUS st = STATUS_NO_SUCH_DEVICE;
-
-		spin_lock_irqsave(&gb_pnp_prop_lock, flags);
-		list_for_each_entry(e, &gb_pnp_props, list) {
-			if (e->is_iface || !e->pdo || !e->data || e->data_size < sizeof(WCHAR))
-				continue;
-			if (memcmp(e->prop_key, gb_devpkey_instance_id, 20) != 0)
-				continue;
-			if (!seen_self) {
-				if (gb_pnp_utf16_bytes_eq_ascii(e->data, e->data_size, instance_id))
-					seen_self = true;
-				continue;
-			}
-			*req_bytes = e->data_size;
-			if (!out_buf || cap_bytes < e->data_size) {
-				st = STATUS_BUFFER_TOO_SMALL;
-			} else {
-				memcpy(out_buf, e->data, e->data_size);
-				st = STATUS_SUCCESS;
-			}
-			break;
-		}
-		spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
-		return st;
-	}
-
-	return STATUS_NO_SUCH_DEVICE;
+	spin_unlock_irqrestore(&gb_pnp_prop_lock, flags);
+	return st;
 }
 
 NTSTATUS gb_pnp_get_object_prop_keys(bool is_iface, const char *object_name,
@@ -1923,17 +1923,6 @@ NTSTATUS gb_pnp_get_object_prop(bool is_iface, const char *object_name,
 				return (st == STATUS_OBJECT_NAME_NOT_FOUND) ? STATUS_NOT_FOUND : st;
 			}
 		} else if (memcmp(prop_key, &gb_fmtid_dev_status, sizeof(GUID)) == 0) {
-			if (pid == 2U || pid == 3U) { /* DevNodeStatus / ProblemCode */
-				/* DN_DRIVER_LOADED | DN_STARTED | DN_NT_ENUMERATOR | DN_NT_DRIVER */
-				u32 val = (pid == 2U) ? 0x0180000AU : 0U;
-
-				*req_bytes = sizeof(val);
-				*prop_type = 0x07U; /* DEVPROP_TYPE_UINT32 */
-				if (!out_data || cap_bytes < sizeof(val))
-					return STATUS_BUFFER_TOO_SMALL;
-				memcpy(out_data, &val, sizeof(val));
-				return STATUS_SUCCESS;
-			}
 			if (pid == 8U) { /* DEVPKEY_Device_Parent */
 				static const WCHAR root_w[] = u"HTREE\\ROOT\\0";
 				u32 need = sizeof(root_w);

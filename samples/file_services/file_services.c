@@ -1926,6 +1926,185 @@ static void test_change_numbers(const char *base)
 	close_handle(x);
 }
 
+/*
+ * What CM_Enumerate_Enumerators and CM_Enumerate_Classes ask \\Device\\DeviceApi\\CMApi. The answers are those of Windows 11; which names
+ * there are is a matter of the installation.
+ */
+static uint32_t names_request(uint64_t api, uint32_t kind, uint32_t index, uint32_t room, uint32_t *answer, uint64_t *info)
+{
+	uint32_t in[5] = { sizeof(in), 0, kind, index, 0x14 };
+	struct iosb io = { 0 };
+	const uint64_t args[11] = { api, 0, 0, 0, (uintptr_t)&io, 0x0047080BU, (uintptr_t)in, sizeof(in), (uintptr_t)answer, room };
+	uint32_t st;
+
+	memset(answer, 0xEE, 256);
+	st = svc_call(svc_lookup("NtDeviceIoControlFile"), args);
+	*info = io.info;
+	return st;
+}
+
+static void enumerate_names(uint64_t api)
+{
+	static const struct {
+		uint32_t kind, index, room;
+		uint32_t status, info, inner, bytes;
+	} cases[] = {
+		{ 2, 0, 98, 0, 98, 0, 78 },		  { 3, 0, 98, 0, 98, 0, 78 },
+		{ 2, 100000, 98, 0, 20, 0x8000001AU, 78 }, { 2, 100000, 50, 0, 20, 0x8000001AU, 30 },
+		{ 1, 100000, 98, 0, 20, 0x8000001AU, 78 }, { 2, 0, 97, 0, 20, 0xC0000023U, 78 },
+		{ 3, 0, 50, 0, 20, 0xC0000023U, 78 },	  { 4, 0, 50, 0, 20, 0xC000000DU, 30 },
+		{ 2, 0, 20, 0, 20, 0xC000000DU, 0 },	  { 2, 0, 8, 0xC000000DU, 0, 0xEEEEEEEEU, 0xEEEEEEEEU },
+	};
+	uint32_t answer[64], first[4];
+	const uint16_t *name = (const uint16_t *)(answer + 4);
+	uint64_t info;
+	unsigned int i;
+
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		const uint32_t st = names_request(api, cases[i].kind, cases[i].index, cases[i].room, answer, &info);
+
+		if (st != cases[i].status || info != cases[i].info || answer[1] != cases[i].inner || answer[2] != cases[i].bytes)
+			printf("  names of kind %u, %u, %u bytes: %#x info %llu, %#x %u\n", cases[i].kind, cases[i].index, cases[i].room,
+			       st, (unsigned long long)info, answer[1], answer[2]);
+		check(st == cases[i].status && info == cases[i].info && answer[1] == cases[i].inner && answer[2] == cases[i].bytes,
+		      "a request for the names of classes");
+	}
+	names_request(api, 2, 0, 98, answer, &info);
+	check(name[0] == '{' && name[37] == '}' && !name[38], "the name of a class is a GUID");
+	memcpy(first, answer + 4, sizeof(first));
+	names_request(api, 2, 1, 98, answer, &info);
+	check(!answer[1] && memcmp(first, answer + 4, sizeof(first)), "the next one is another one");
+	for (i = 0; !names_request(api, 2, i, 98, answer, &info) && !answer[1]; i++)
+		;
+	check(i > 20 && answer[1] == 0x8000001AU, "Windows has many classes");
+}
+
+/* A request about the device @name. @what: the relative that is asked for */
+static uint32_t device_request(uint64_t api, uint32_t code, const uint16_t *name, uint32_t what, void *answer, uint32_t room)
+{
+	struct {
+		uint32_t size, flags, kind, pad;
+		uint64_t name;
+		uint32_t bytes, what, header, pad2;
+	} in = { sizeof(in), 0, 1, 0, (uintptr_t)name, 0, what, 0x14, 0 };
+	struct iosb io = { 0 };
+	const uint64_t args[11] = { api, 0, 0, 0, (uintptr_t)&io, code, (uintptr_t)&in, sizeof(in), (uintptr_t)answer, room };
+	const uint32_t *inner = answer;
+	uint32_t st;
+
+	while (name[in.bytes / 2])
+		in.bytes += 2;
+	in.bytes += 2;
+	if (code == 0x00470827U) {
+		in.what = 0x14;
+		in.header = 0x14;
+	}
+	st = svc_call(svc_lookup("NtDeviceIoControlFile"), args);
+	return st ? st : inner[1];
+}
+
+#define DEVICE_NAME 200
+
+/* Every device below @parent. Returns how many there are */
+static int devices_below(uint64_t api, const uint16_t *parent, int depth)
+{
+	uint8_t answer[0x10 + 2 * DEVICE_NAME + 4];
+	uint16_t name[DEVICE_NAME];
+	uint32_t status[5];
+	int count = 0;
+
+	if (depth > 8 || device_request(api, 0x00470823U, parent, 2, answer, sizeof(answer)))
+		return 0;
+	do {
+		int root = 1;
+
+		memcpy(name, answer + 0x10, sizeof(name));
+		for (int i = 0; i < 5; i++)
+			root &= name[i] == (uint16_t)"ROOT\\"[i];
+		count++;
+		check(!device_request(api, 0x00470827U, name, 0, status, sizeof(status)), "a device has a status");
+		/* started, with a driver; ROOT devices say so, and only a few are hidden in the Device Manager */
+		check((status[2] & 0x0180000BU) == 0x0180000AU + root, "a status that Windows gives");
+		if (root)
+			check(!(status[2] & 0x40000000U), "the Device Manager shows it");
+		check(!device_request(api, 0x00470823U, name, 1, answer, sizeof(answer)) &&
+		      !memcmp(answer + 0x10, parent, ((const uint32_t *)answer)[2]), "the parent of a child");
+		count += devices_below(api, name, depth + 1);
+	} while (!device_request(api, 0x00470823U, name, 3, answer, sizeof(answer)));
+	return count;
+}
+
+/* The tree has every device of the list once */
+static void device_tree(uint64_t api)
+{
+	static const uint16_t root[] = u"HTREE\\ROOT\\0";
+	uint32_t in[6] = { sizeof(in), 0, 0, 0, 0, 0x14 }, status[5];
+	static uint8_t list[65536];
+	struct iosb io = { 0 };
+	const uint64_t args[11] = { api, 0, 0, 0, (uintptr_t)&io, 0x00470803U, (uintptr_t)in, sizeof(in), (uintptr_t)list, sizeof(list) };
+	const uint16_t *p = (const uint16_t *)(list + 0x10);
+	int listed = 0;
+
+	check(!svc_call(svc_lookup("NtDeviceIoControlFile"), args) && !((uint32_t *)list)[1], "the list of devices");
+	while (*p) {
+		listed++;
+		while (*p++)
+			;
+	}
+	check(devices_below(api, root, 0) + 1 == listed, "the tree has every device once");
+	check(!device_request(api, 0x00470827U, root, 0, status, sizeof(status)) && status[2] == 0x4180000AU, "the root");
+	check(device_request(api, 0x00470823U, root, 1, list, sizeof(list)) == 0xC000000EU, "nothing above the root");
+	check(device_request(api, 0x00470823U, root, 3, list, sizeof(list)) == 0xC000000EU, "nothing beside the root");
+}
+
+/* DEVPKEY_DeviceClass_*: what Windows 11 answers for the class Keyboard, whose key every installation has */
+static void class_properties(uint64_t api)
+{
+	static const uint16_t keyboard[] = u"{4d36e96b-e325-11ce-bfc1-08002be10318}", nobody[] = u"{00000000-1111-2222-3333-444444444444}";
+	static const uint32_t of_class[4] = { 0x259abffcU, 0x47ce50a7U, 0xc96808afU, 0x6633d7a7U };
+	static const uint32_t of_name[4] = { 0xb725f130U, 0x101a47efU, 0x6002f1a5U, 0xaceb9e8cU };
+	static const struct {
+		const uint16_t *class;
+		const uint32_t *format;
+		uint32_t id, status, type;
+		const char *text;
+	} cases[] = {
+		{ keyboard, of_class, 3, 0, 0x12, "Keyboard" },
+		{ keyboard, of_class, 2, 0, 0x19, "@%SystemRoot%\\System32\\SysClass.Dll,-3002" },
+		{ keyboard, of_name, 10, 0, 0x19, "@%SystemRoot%\\System32\\SysClass.Dll,-3002" },
+		{ keyboard, of_class, 12, 0, 0x2012, "%SystemRoot%\\System32\\setupapi.dll,-3" },
+		{ keyboard, of_class, 7, 0, 0x11, NULL },
+		{ keyboard, of_class, 14, 0, 0x10, NULL },
+		{ keyboard, of_class, 8, 0xC0000225U, 0, NULL },
+		{ nobody, of_class, 3, 0xC0000034U, 0, NULL },
+	};
+	uint32_t in[18], answer[256];
+	struct iosb io;
+	unsigned int i;
+
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		const uint64_t args[11] = { api, 0, 0, 0, (uintptr_t)&io, 0x00470813U, (uintptr_t)in, sizeof(in), (uintptr_t)answer,
+					    sizeof(answer) };
+
+		memset(in, 0, sizeof(in));
+		in[0] = sizeof(in);
+		in[2] = 2;
+		memcpy(in + 4, &cases[i].class, sizeof(uint64_t));
+		in[6] = sizeof(keyboard);
+		memcpy(in + 7, cases[i].format, 16);
+		in[11] = cases[i].id;
+		in[17] = 0x14;
+		memset(answer, 0xEE, sizeof(answer));
+		check(!svc_call(svc_lookup("NtDeviceIoControlFile"), args) && answer[1] == cases[i].status && answer[3] == cases[i].type,
+		      "a property of a class");
+		if (cases[i].text)
+			check(utf16_eq_ascii((const uint16_t *)(answer + 4), 2 * (uint32_t)strlen(cases[i].text) + 2, cases[i].text) &&
+			      answer[2] == 2 * strlen(cases[i].text) + (cases[i].type == 0x2012 ? 4 : 2), "its text");
+		if (cases[i].type == 0x11)
+			check(answer[2] == 1 && *(uint8_t *)(answer + 4) == 0xFF, "yes");
+	}
+}
+
 int main(void)
 {
 	int32_t s_create, s_open, s_read, s_write, s_qinfo, s_sinfo, s_flush;
@@ -2624,6 +2803,10 @@ int main(void)
 			uint8_t out_buf[512];
 			uint32_t *hdr = (uint32_t *)out_buf;
 
+			enumerate_names(cma_h);
+			device_tree(cma_h);
+			class_properties(cma_h);
+
 			/* 0x470807 GET_IFACE_LIST -> STATUS_SUCCESS with header + double-NUL list */
 			memset(req_in, 0, sizeof(req_in));
 			memset(out_buf, 0xAA, sizeof(out_buf));
@@ -2642,19 +2825,6 @@ int main(void)
 			check(st == STATUS_SUCCESS && hdr[0] == 0x14U &&
 			      hdr[1] == STATUS_SUCCESS && hdr[2] >= 2 && io.info >= 0x12U,
 			      "CMApi 0x470807 queries Ring-0 PnP device interfaces");
-
-			/* 0x47080B ENUM_CLASSES -> header[1] == STATUS_NO_MORE_ENTRIES */
-			memset(out_buf, 0, sizeof(out_buf));
-			memset(&io, 0, sizeof(io));
-			memset(args, 0, sizeof(args));
-			args[0] = cma_h;
-			args[4] = (uintptr_t)&io;
-			args[5] = 0x0047080BU;
-			args[8] = (uintptr_t)out_buf;
-			args[9] = 64;
-			st = svc_call(s_ioctl, args);
-			check(st == STATUS_SUCCESS && hdr[0] == 64 && hdr[1] == 0x8000001AU,
-			      "CMApi 0x47080B reports STATUS_NO_MORE_ENTRIES in response header");
 
 			/* 10. Ring-0 \Device\GbAudio KS interfaces, properties, aliases & keys via CMApi */
 			{
@@ -3107,7 +3277,7 @@ int main(void)
 						static const uint8_t pk_cls_cname[20] = {
 							0xfc, 0xbf, 0x9a, 0x25, 0xa7, 0x50, 0xce, 0x47,
 							0xaf, 0x08, 0x68, 0xc9, 0xa7, 0xd7, 0x33, 0x66,
-							2, 0, 0, 0
+							3, 0, 0, 0
 						};
 						uint16_t cls_w[48];
 						const char *cls_s = "{4d36e96c-e325-11ce-bfc1-08002be10318}";

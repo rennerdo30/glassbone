@@ -118,6 +118,8 @@ the stack of a call that was thrown away stays with the thread object, and the w
 - `ExitProcess` first asks the kernel to end the other threads (`NtTerminateProcess` without a handle). Each of them leaves its wait,
   also one in a window call, goes back to the loader and ends itself there. Then `ntdll.dll` tells the DLLs. This takes about a
   millisecond. A thread that cannot end, for example in a driver, holds it up for ten seconds, and the log names it.
+- After that the process still works, with one thread: it changes the rights of its pages, reads and allocates, but gets no new threads.
+  Others can read its memory and end it, and the status of whoever ends it last counts. Measured on Windows 11; `samples/ps_terminate`.
 - The process is signaled last, when its windows and handles are gone. Who has waited for it can delete its files.
 - Nobody's end is a success by mistake: a crash or a kill that nobody announced gets the status that fits the signal of Linux.
 - The port that a thread was registered with, or else the exception port of its process, gets `LPC_CLIENT_DIED`. `csrss.exe` has each
@@ -1008,10 +1010,19 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
     a program finds 6 in `ConsoleFlags`; without that it does not take its standard handles from the console. A
     terminal is a serial port for Windows (`gb_file_host_device`). `kernelbase` closes the handle of a console device
     that the program is not connected to.
+  - What somebody starts from Linux is started by the original `cmd.exe`, with the real `CreateProcess`. So a program gets its manifest
+    and the question for more rights, and batch files and documents work. `GLASSBONE_DIRECT=1` starts the program itself, for a look at it.
 - `NtCreateThreadEx` with another process (`nt_thread.c`): only a task of a process can give it another Linux
   thread. The one that starts the threads of worker factories does it, and the new thread waits in the kernel
   until its creator has a handle to it. csrss needs this for Ctrl+C, debuggers to break in.
 
+- `\Device\DeviceApi\CMApi` (`nt_cmapi.c`) answers `cfgmgr32.dll`, and with it the Device Manager and all setup programs.
+  - Devices are those of drivers and those that programs make with `SwDeviceCreate`. Both hang in one tree and have one status, which
+    is set when a device gets its name (`nt_devnode.c`). It says whether a device can be switched off or unplugged, and whether the
+    Device Manager leaves it out. The rules come from the devices of a Windows 11 computer.
+  - The properties of a class of devices are values of its key in the registry, `Control\Class`, or lie below its key `Properties`.
+  - `samples/file_services` walks through the tree and compares the answers with those of Windows 11.
+  - Not done: changing the properties of classes; the built-in devices have no drivers of Windows.
 - `\Device\DeviceApi\Dev\Query` (`nt_cmnotify.c`) answers `DevGetObjects`, `DevGetObjectProperties`
   and `DevCreateObjectQuery*` of `cfgmgr32.dll`. A request is about all objects of a type, one object
   or a list of objects. An object that exists is reported with every requested property, an empty one
@@ -1096,6 +1107,8 @@ through a notification when it changes later, the sum of what all sessions want 
 their keywords, the demands common to all. An event goes to each session that wants its level and keyword.
 A session that ends wants nothing any more. This is what fills the logs of the event viewer: the
 event log service reads its sessions through `EtwRealtimeConnect`.
+A reader is told of a buffer only when its list was empty before. It takes the whole list at once, and one that is woken up for nothing
+takes that for the end of the session: with a signal for each buffer the event log stopped shortly after its start.
 
 A session keeps the list of providers it does not want from a group, and whether it wants the events
 about program files of providers. Neither has an effect yet: there are no groups of providers, and

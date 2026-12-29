@@ -3742,6 +3742,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let mut exe_path: Option<String> = None;
     let mut detached = false;
+    let mut without_console = false;
     let mut guest_args: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -3817,7 +3818,7 @@ fn main() -> ExitCode {
         }
     }
 
-    terminal::take_pipes();
+    terminal::take_over();
     if !nt_syscalls::creation::is_created() {
         if env::var_os("GLASSBONE_TOKEN").is_none() && TRACE_SYSCALLS.load(Ordering::Relaxed) == 0 {
             terminal::be_quiet();
@@ -3835,8 +3836,25 @@ fn main() -> ExitCode {
             eprintln!("gbexec: {why}");
             return ExitCode::FAILURE;
         }
-        if !detached && terminal::is_wanted(&exe) {
-            return terminal::attend();
+        // GLASSBONE_DIRECT: the program itself, for a look at how it starts
+        let direct =
+            env::var_os("GLASSBONE_DIRECT").is_some() || env::var_os("GLASSBONE_TOKEN").is_some();
+        if !direct && terminal::needs_windows(&exe) {
+            if !terminal::is_attended() {
+                return terminal::attend(&exe);
+            }
+            if let Some(root) = runtime::kernel_boot_root() {
+                nt_syscalls::preset_windows_root(PathBuf::from(root));
+            }
+            without_console = terminal::is_window_program(&exe);
+            let program = nt_syscalls::host_path_to_windows_dos(&exe);
+            if let Some(starter) = terminal::starter(&program, &guest_args[1..])
+                && let Some(path) = nt_syscalls::creation::path_of_program(starter[0])
+            {
+                guest_args = starter.iter().map(|part| part.to_string()).collect();
+                guest_args[0].clone_from(&path);
+                exe = path;
+            }
         }
     }
 
@@ -4005,7 +4023,8 @@ fn main() -> ExitCode {
     } else {
         nt_syscalls::creation::join_user()
     };
-    let (peb, launch) = match setup_early_teb_peb(detached, user_environment.as_deref()) {
+    let without_console = detached || without_console;
+    let (peb, launch) = match setup_early_teb_peb(without_console, user_environment.as_deref()) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("gbexec: {e}");

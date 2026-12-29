@@ -196,6 +196,35 @@ static struct wish wish_of(const uint8_t *guid)
 	return w;
 }
 
+static int has_signal(uint64_t event)
+{
+	int64_t now = 0;
+
+	return service("NtWaitForSingleObject", event, 0, (uint64_t)(uintptr_t)&now, 0, 0, 0) == 0;
+}
+
+/*
+ * A reader hears of the first buffer in its list, not of those that come while it has not looked. It takes the whole list at once, and one
+ * that is woken up for nothing takes that for the end of the session.
+ */
+static void check_reader_signal(uint64_t provider, uint64_t event, uint64_t *list, uint64_t *pages)
+{
+	uint8_t ev[96] = { 0 };
+	int i;
+
+	*(uint16_t *)ev = sizeof(ev);
+	for (i = 0; i < 2; i++) {
+		__atomic_store_n(&list[0], 0, __ATOMIC_SEQ_CST);
+		__atomic_store_n(pages, 0, __ATOMIC_SEQ_CST);
+		has_signal(event);
+		service("NtTraceEvent", provider, 0x00000100U, sizeof(ev), (uint64_t)(uintptr_t)ev, 0, 0);
+		check(list[0] && has_signal(event) && !has_signal(event), "a reader hears of the first buffer");
+		service("NtTraceEvent", provider, 0x00000100U, sizeof(ev), (uint64_t)(uintptr_t)ev, 0, 0);
+		service("NtTraceEvent", provider, 0x00000100U, sizeof(ev), (uint64_t)(uintptr_t)ev, 0, 0);
+		check(!has_signal(event), "it hears nothing of others before it has taken the list");
+	}
+}
+
 /* More than one session: a provider gets the sum of what they want. */
 static void check_wishes(void)
 {
@@ -950,6 +979,7 @@ int main(void)
 				check(*(uint64_t *)(rt_reserve + 0x48 + 0x10) > 0x01d0000000000000ULL,
 				      "an event has the time of the clock that its session asked for");
 				check_reader_pages(reg_h, rt_reserve, &rt_bitmap);
+				check_reader_signal(reg_h, data_ev, rt_slist, &rt_bitmap);
 			}
 			if (rt_ctx.conn_handle) {
 				uint64_t ch = rt_ctx.conn_handle;

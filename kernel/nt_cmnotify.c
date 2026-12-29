@@ -27,6 +27,7 @@
 
 #include "nt_cm.h"
 #include "nt_cmnotify.h"
+#include "nt_devnode.h"
 #include "nt_exports.h"
 #include "nt_file.h"
 #include "nt_ke.h"
@@ -1613,8 +1614,10 @@ static bool dq_fetch_object_prop(bool is_iface, const char *obj_id, const GUID *
 	} else if (memcmp(fmtid, &dq_fmtid_dev_status, sizeof(GUID)) == 0) {
 		if (pid == 2U && out_cap >= sizeof(u32)) {
 			/* DEVPKEY_Device_DevNodeStatus */
-			u32 val = 0x0180200AU;
+			u32 val;
 
+			if (!NT_SUCCESS(gb_devnode_status_of(obj_id, &val)))
+				goto not_found;
 			memcpy(out_buf, &val, sizeof(val));
 			*out_type = DQ_DEVPROP_TYPE_UINT32;
 			*out_len = sizeof(val);
@@ -3352,7 +3355,6 @@ struct swd_device {
 	bool created;
 	bool closed;
 	u32 lifetime;
-	u32 caps;
 	char enumerator[64];
 	char parent_id[SWD_MAX_ID];
 	char inst_suffix[SWD_MAX_ID];
@@ -3695,12 +3697,6 @@ static NTSTATUS swd_synth_dev_prop(const struct swd_device *swd, const void *pro
 		return swd_reply_str_prop(swd->full_inst_id, out_data, cap_bytes,
 					  req_bytes, prop_type);
 	} else if (memcmp(prop_key, &dq_fmtid_dev_status, sizeof(GUID)) == 0) {
-		if (pid == 2U) {
-			u32 v = 0x0180200AU;
-
-			return swd_reply_raw_prop(&v, sizeof(v), DQ_DEVPROP_TYPE_UINT32,
-						  out_data, cap_bytes, req_bytes, prop_type);
-		}
 		if (pid == 3U) {
 			u32 v = 0U;
 
@@ -4317,6 +4313,19 @@ struct swd_create_parsed {
 	struct list_head props;
 };
 
+/* SW_DEVICE_CAPABILITIES of swdevicedef.h */
+#define SWD_CAPS_REMOVABLE        0x1U
+#define SWD_CAPS_SILENT_INSTALL   0x2U
+#define SWD_CAPS_NO_DISPLAY_IN_UI 0x4U
+#define SWD_CAPS_DRIVER_REQUIRED  0x8U
+
+/* What Windows says such a device can do */
+static u32 swd_capabilities(u32 asked)
+{
+	return GB_DEVCAP_UNIQUE_ID | GB_DEVCAP_SURPRISE_REMOVAL | (asked & SWD_CAPS_DRIVER_REQUIRED ? 0 : GB_DEVCAP_RAW_DEVICE_OK) |
+	       (asked & SWD_CAPS_SILENT_INSTALL ? GB_DEVCAP_SILENT_INSTALL : 0) | (asked & SWD_CAPS_REMOVABLE ? GB_DEVCAP_REMOVABLE : 0);
+}
+
 static void swd_create_parsed_free(struct swd_create_parsed *p)
 {
 	if (!p)
@@ -4864,7 +4873,7 @@ static NTSTATUS swd_handle_create(struct swd_device *swd, const u8 *kin, u32 in_
 	char *full_id;
 	u32 need_bytes;
 	u8 b_true = 0xFF, b_false = 0x00;
-	u32 status_val = 0x0180200AU, zero_u32 = 0U;
+	u32 status_val, capabilities, zero_u32 = 0U;
 	u64 inst_ft;
 	NTSTATUS st;
 
@@ -4919,7 +4928,8 @@ static NTSTATUS swd_handle_create(struct swd_device *swd, const u8 *kin, u32 in_
 		sizeof(swd->parent_id));
 	strscpy(swd->inst_suffix, p->inst_suffix, sizeof(swd->inst_suffix));
 	strscpy(swd->full_inst_id, full_id, sizeof(swd->full_inst_id));
-	swd->caps = p->caps;
+	capabilities = swd_capabilities(p->caps);
+	status_val = gb_devnode_status(swd->full_inst_id, capabilities, p->caps & SWD_CAPS_NO_DISPLAY_IN_UI ? GB_DEVNODE_HIDDEN : 0);
 	swd->has_container_id = p->has_container_id;
 	if (p->has_container_id)
 		swd->container_id = p->container_id;
@@ -4944,7 +4954,7 @@ static NTSTATUS swd_handle_create(struct swd_device *swd, const u8 *kin, u32 in_
 		swd_set_raw_prop(&swd->props, &dq_fmtid_dev_prop, 4U,
 				 DQ_DEVPROP_TYPE_STRING_LIST, p->compat_ids, p->compat_ids_len);
 	swd_set_raw_prop(&swd->props, &dq_fmtid_dev_prop, 17U,
-			 DQ_DEVPROP_TYPE_UINT32, &swd->caps, sizeof(swd->caps));
+			 DQ_DEVPROP_TYPE_UINT32, &capabilities, sizeof(capabilities));
 	swd_set_raw_prop(&swd->props, &dq_fmtid_dev_container, 2U,
 			 DQ_DEVPROP_TYPE_GUID,
 			 swd->has_container_id ? &swd->container_id : &dq_guid_container_base,
@@ -5947,12 +5957,6 @@ NTSTATUS gb_swdevice_get_related_dev_instance(const char *inst_id, u32 relation,
 		out_buf[i] = (u8)match[i];
 	out_buf[n] = 0;
 	return STATUS_SUCCESS;
-}
-
-NTSTATUS gb_swdevice_get_parent_instance(const char *inst_id, WCHAR *out_buf,
-					 u32 cap_bytes, u32 *req_bytes)
-{
-	return gb_swdevice_get_related_dev_instance(inst_id, 1U, out_buf, cap_bytes, req_bytes);
 }
 
 NTSTATUS gb_swdevice_query_children_prop(const char *parent_inst_id, void *out_data,

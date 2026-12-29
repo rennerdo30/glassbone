@@ -132,7 +132,7 @@ NTSTATUS gb_pnp_query_device_interfaces_utf16_filtered(const GUID *iface_guid,
 NTSTATUS gb_pnp_query_device_ids_utf16(const char *filter, u32 flags,
 				       WCHAR **out_buf, size_t *out_bytes);
 bool     gb_pnp_validate_dev_instance(const char *instance_id);
-NTSTATUS gb_pnp_get_related_dev_instance(const char *instance_id, u32 relation,
+NTSTATUS gb_pnp_get_related_dev_instance(const char *instance_id, u32 relation, char *parent, size_t parent_size,
 					 WCHAR *out_buf, u32 cap_bytes, u32 *req_bytes);
 NTSTATUS gb_pnp_get_object_prop_keys(bool is_iface, const char *object_name,
 				     void *out_keys, u32 cap_bytes, u32 *req_bytes);

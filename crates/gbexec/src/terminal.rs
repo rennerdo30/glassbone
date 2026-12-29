@@ -1,14 +1,21 @@
-//! Console programs in a terminal of Linux.
+//! Programs of Windows that somebody starts in Linux.
+//!
+//! In Windows a program is always started by another one, whose `CreateProcess` does a lot for it: it finds the manifest of the
+//! program, looks for known problems with it, and asks for more rights if it needs them. So `gbexec` does not become the program
+//! that it is given but `cmd.exe`, and that starts it ([`starter`]). `cmd.exe` also knows what to do with documents and scripts,
+//! waits for the end and hands the exit code on.
+//!
+//! In front of it is a process that stays a program of Linux ([`attend`]). When that is told to end, the programs behind it end.
+//!
+//! # Console programs in a terminal
 //!
 //! In Windows a terminal is a program: Windows Terminal, or the SSH server. It starts `conhost.exe --headless`, which keeps the
 //! screen of the console as always, but instead of drawing it talks to the terminal with escape sequences, and gets keys and
 //! the size of the window from it. That is a pseudo console (`src/winconpty` in <https://github.com/microsoft/terminal>).
 //!
-//! Here the terminal is the one that `gbexec` was started in. Two processes share the work:
-//!  - The one the shell started stays a program of Linux ([`attend`]). It switches the terminal to raw input, tells
-//!    `conhost.exe` about its size, waits for the end of both programs, and puts everything back.
-//!  - Its child becomes the Windows program. Before that it starts `conhost.exe` with the terminal as input and output
-//!    ([`open_console`]).
+//! Here the terminal is the one that `gbexec` was started in. The process of Linux switches it to raw input, tells `conhost.exe`
+//! about its size, waits for the end of both programs, and puts everything back. Its child starts `conhost.exe` with the terminal
+//! as input and output before it becomes `cmd.exe` ([`open_console`]).
 
 use crate::nt_syscalls::{Handle, ask_kernel, creation, handle_of_host, start_host};
 use crate::runtime::linux_pid_from_win;
@@ -21,6 +28,10 @@ use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+/// The child of [`attend`] finds this.
+const ATTENDED: &str = "GLASSBONE_ATTENDED";
+/// What `cmd.exe` runs. It takes it from there after it has looked at its command line, so no character in it means anything.
+const COMMAND: &str = "GBEXEC_COMMAND";
 /// Tells the child its two pipes: the one with the news from the terminal, and the one for the number of `conhost.exe`.
 const PIPES: &str = "GLASSBONE_TERMINAL_FDS";
 /// Programs that a user of Linux starts do not mix their output with what the loader has to say.
@@ -68,6 +79,7 @@ unsafe extern "C" {
     fn syscall(number: i64, ...) -> i64;
     fn fcntl(fd: i32, command: i32, ...) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn kill(pid: i32, signal: i32) -> i32;
 }
 
 /// For this program and those that it starts. At the very start, before there are other threads.
@@ -104,19 +116,26 @@ fn subsystem_of(path: &str) -> Option<u16> {
     subsystem(&header)
 }
 
-/// Whether it is a program for Windows and not one for the kernel alone, as `smss.exe` is
+/// Whether it is a program for Windows, or a script or document, and not a program for the kernel alone, as `smss.exe` is
 pub fn needs_windows(path: &str) -> bool {
-    matches!(
-        subsystem_of(path),
-        Some(IMAGE_SUBSYSTEM_WINDOWS_GUI | IMAGE_SUBSYSTEM_WINDOWS_CUI)
-    )
+    std::path::Path::new(path).is_file()
+        && matches!(
+            subsystem_of(path),
+            None | Some(IMAGE_SUBSYSTEM_WINDOWS_GUI | IMAGE_SUBSYSTEM_WINDOWS_CUI)
+        )
 }
 
 /// The two pipes, if this process is a Windows program with a terminal
 static GIVEN: OnceLock<Option<[i32; 2]>> = OnceLock::new();
+static IS_ATTENDED: OnceLock<bool> = OnceLock::new();
 
-/// At the very start, before there are other threads: these pipes are for this program and not for those that it starts.
-pub fn take_pipes() {
+/// At the very start, before there are other threads: this is for this program and not for those that it starts.
+pub fn take_over() {
+    IS_ATTENDED.get_or_init(|| {
+        let there = std::env::var_os(ATTENDED).is_some();
+        unsafe { std::env::remove_var(ATTENDED) };
+        there
+    });
     GIVEN.get_or_init(|| {
         let value = std::env::var(PIPES).ok()?;
         unsafe { std::env::remove_var(PIPES) };
@@ -135,12 +154,63 @@ pub fn has_console() -> bool {
     GIVEN.get().is_some_and(Option::is_some)
 }
 
-/// Whether this process has to become the terminal of a Windows program first
-pub fn is_wanted(exe: &str) -> bool {
-    !has_console()
-        && std::io::stdin().is_terminal()
-        && std::io::stdout().is_terminal()
-        && subsystem_of(exe) == Some(IMAGE_SUBSYSTEM_WINDOWS_CUI)
+/// Whether this is the child of [`attend`]
+pub fn is_attended() -> bool {
+    IS_ATTENDED.get().is_some_and(|there| *there)
+}
+
+/// Whether the program, or what opens the document, needs no console
+pub fn is_window_program(path: &str) -> bool {
+    let is_script = [".bat", ".cmd"].iter().any(|end| {
+        path.len() > end.len()
+            && path.is_char_boundary(path.len() - end.len())
+            && path[path.len() - end.len()..].eq_ignore_ascii_case(end)
+    });
+    !is_script && subsystem_of(path) != Some(IMAGE_SUBSYSTEM_WINDOWS_CUI)
+}
+
+fn wants_a_terminal(exe: &str) -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && !is_window_program(exe)
+}
+
+/// One argument, so that `CommandLineToArgvW` finds it as it was
+fn quoted(argument: &str) -> String {
+    if !argument.is_empty() && !argument.contains([' ', '\t', '"']) {
+        return argument.to_string();
+    }
+    let mut out = String::from('"');
+    let mut backslashes = 0;
+    for c in argument.chars() {
+        if c == '"' {
+            out.extend(std::iter::repeat_n('\\', backslashes + 1));
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+        out.push(c);
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes));
+    out.push('"');
+    out
+}
+
+/// `cmd.exe` in place of the program, with what it is to start in its environment. `None`: the command is too long for it.
+pub fn starter(program: &str, arguments: &[String]) -> Option<[&'static str; 5]> {
+    const MOST_CHARACTERS: usize = 8191;
+    let command = std::iter::once(format!("\"{program}\""))
+        .chain(arguments.iter().map(|argument| quoted(argument)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if command.encode_utf16().count() > MOST_CHARACTERS {
+        return None;
+    }
+    unsafe { std::env::set_var(COMMAND, command) };
+    // No AutoRun of the registry, and !names! of variables count.
+    Some([
+        r"C:\Windows\System32\cmd.exe",
+        "/d",
+        "/v:on",
+        "/c",
+        "!GBEXEC_COMMAND!",
+    ])
 }
 
 /// The terminal as it was, which comes back at the end
@@ -220,7 +290,36 @@ fn ready<const N: usize>(files: [&File; N], patience: Option<Duration>) -> [bool
     fds.map(|fd| fd.revents != 0)
 }
 
-/// Until the program has ended: tells `conhost.exe` about the window, and that it is closed when somebody ends us.
+/// The processes that this one and its children have started
+fn descendants(of: i32) -> Vec<i32> {
+    let parents: Vec<(i32, i32)> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.ok()?.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            // <pid> (<name>) <state> <parent>: the name can have blanks and brackets
+            let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+            Some((pid, parent.parse().ok()?))
+        })
+        .collect();
+    let mut found = vec![of];
+    let mut at = 0;
+    while at < found.len() {
+        found.extend(
+            parents
+                .iter()
+                .filter(|(_, parent)| *parent == found[at])
+                .map(|(pid, _)| *pid)
+                .collect::<Vec<_>>(),
+        );
+        at += 1;
+    }
+    found
+}
+
+/// Until the program has ended: tells `conhost.exe` about the window, and that it is closed when somebody ends us. Without a
+/// console the programs end with us.
 fn follow(
     child: &mut Child,
     news: &File,
@@ -243,7 +342,11 @@ fn follow(
             continue;
         }
         if i32::from_le_bytes([info[0], info[1], info[2], info[3]]) != SIGWINCH {
-            to_console = None;
+            if to_console.take().is_none() {
+                for pid in descendants(child.id() as i32) {
+                    unsafe { kill(pid, SIGTERM) };
+                }
+            }
         } else if let (Some(pipe), Some(size)) = (&mut to_console, window_size()) {
             let _ = pipe.write_all(&resize_message(size));
         }
@@ -259,7 +362,7 @@ fn exit_code(status: ExitStatus) -> ExitCode {
     }
 }
 
-fn run() -> std::io::Result<ExitCode> {
+fn run(with_terminal: bool) -> std::io::Result<ExitCode> {
     let (for_console, to_console) = std::io::pipe()?;
     let (mut from_child, for_child) = std::io::pipe()?;
     let ours = signals(&[SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH]);
@@ -277,13 +380,14 @@ fn run() -> std::io::Result<ExitCode> {
 
     let handed_down = [for_console.as_raw_fd(), for_child.as_raw_fd()];
     let mut command = Command::new("/proc/self/exe");
-    command
-        .args(std::env::args_os().skip(1))
-        .env(PIPES, format!("{},{}", handed_down[0], handed_down[1]));
+    command.args(std::env::args_os().skip(1)).env(ATTENDED, "1");
+    if with_terminal {
+        command.env(PIPES, format!("{},{}", handed_down[0], handed_down[1]));
+    }
     unsafe {
         command.pre_exec(move || {
             pthread_sigmask(SIG_SETMASK, &before, std::ptr::null_mut());
-            for fd in handed_down {
+            for fd in handed_down.into_iter().filter(|_| with_terminal) {
                 if fcntl(fd, F_SETFD, 0i32) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -291,12 +395,12 @@ fn run() -> std::io::Result<ExitCode> {
             Ok(())
         });
     }
-    let raw = RawInput::new();
+    let raw = with_terminal.then(RawInput::new);
     let mut child = command.spawn()?;
     drop((for_console, for_child));
 
     let to_console = unsafe { File::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(to_console)) };
-    let status = follow(&mut child, &news, Some(to_console))?;
+    let status = follow(&mut child, &news, with_terminal.then_some(to_console))?;
 
     // The last of the output is still on its way through conhost.exe.
     let mut pid = [0u8; 4];
@@ -312,10 +416,10 @@ fn run() -> std::io::Result<ExitCode> {
     Ok(exit_code(status))
 }
 
-/// Is the terminal for a Windows program, which runs in a process of its own.
-pub fn attend() -> ExitCode {
-    run().unwrap_or_else(|e| {
-        eprintln!("gbexec: no terminal for the program: {e}");
+/// Starts the program in a process of its own, and is its terminal if it needs one.
+pub fn attend(exe: &str) -> ExitCode {
+    run(wants_a_terminal(exe)).unwrap_or_else(|e| {
+        eprintln!("gbexec: {exe} does not start: {e}");
         ExitCode::FAILURE
     })
 }
@@ -467,6 +571,21 @@ mod tests {
             r"C:\Windows\System32\conhost.exe --headless --inheritcursor --width 120 --height 40 --signal 0x24 --server 0x18"
         );
         assert!(command_line(None, false, 4, 8).contains("--headless --width 80 --height 25 "));
+    }
+
+    #[test]
+    fn arguments_arrive_as_they_were() {
+        for (argument, line) in [
+            ("plain", "plain"),
+            ("", "\"\""),
+            ("two words", "\"two words\""),
+            (r"C:\dir\", r"C:\dir\"),
+            (r"C:\my dir\", r#""C:\my dir\\""#),
+            (r#"say "hi""#, r#""say \"hi\"""#),
+            (r#"a\"b"#, r#""a\\\"b""#),
+        ] {
+            assert_eq!(quoted(argument), line);
+        }
     }
 
     #[test]

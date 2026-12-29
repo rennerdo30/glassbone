@@ -1894,11 +1894,12 @@ NTSTATUS gb_ps_terminate_self(enum gb_ps_exit_request request, NTSTATUS *status,
 		}
 	}
 
-	/* The first accepted request owns the full NTSTATUS, including 0x103.
+	/* The first accepted request owns the full NTSTATUS, including 0x103,
+	 * unless the process then ends itself by its handle.
 	 * Only the initial NULL process call returns for user DLL shutdown.
 	 * The dispatcher object stays unsignaled until actual group exit.
 	 */
-	if (proc->termination == GB_PS_USER_RUNDOWN) {
+	if (proc->termination == GB_PS_USER_RUNDOWN && request != GB_PS_EXIT_PROCESS) {
 		*status = READ_ONCE(*process_status);
 	} else {
 		WRITE_ONCE(*process_status, *status);
@@ -1919,6 +1920,17 @@ out:
 	return st;
 }
 
+/*
+ * A process that has ended its other threads (NtTerminateProcess without a handle) goes on: its last thread cleans up, with all the calls
+ * it had before, and others can read its memory or end it.
+ */
+static bool gb_ps_still_works(const struct gb_ps_object *process)
+{
+	const enum gb_ps_termination state = READ_ONCE(process->termination);
+
+	return state == GB_PS_RUNNING || state == GB_PS_USER_RUNDOWN;
+}
+
 /* Ps lookups can materialize Linux tasks for enumeration. A handle to one
  * of those objects alone cannot authorize access to the host process. Hold
  * exec_update_lock while checking the image and while using the target.
@@ -1931,7 +1943,7 @@ static NTSTATUS gb_ps_validate_user_target(struct gb_ps_vm_target *target, bool 
 	const struct cred *cred;
 	bool compatible, direct;
 
-	if (!READ_ONCE(obj->pid_hashed) || READ_ONCE(obj->termination) != GB_PS_RUNNING ||
+	if (!READ_ONCE(obj->pid_hashed) || !gb_ps_still_works(obj) ||
 	    (READ_ONCE(task->flags) & PF_EXITING) || READ_ONCE(task->mm) != target->mm ||
 	    task_tgid(task) != obj->pid)
 		return STATUS_PROCESS_IS_TERMINATING;
@@ -2065,6 +2077,7 @@ NTSTATUS gb_ps_terminate_process(PEPROCESS process, NTSTATUS exit_status)
 {
 	struct gb_ps_vm_target target;
 	struct gb_ps_object *obj, *deferred, *t;
+	enum gb_ps_termination before;
 	unsigned long flags;
 	bool torn_down;
 	NTSTATUS st;
@@ -2078,7 +2091,8 @@ NTSTATUS gb_ps_terminate_process(PEPROCESS process, NTSTATUS exit_status)
 	 * request without exposing an unaccepted exit status to queries.
 	 */
 	spin_lock_irqsave(&gb_ps_lock, flags);
-	if (!obj->pid_hashed || obj->termination != GB_PS_RUNNING) {
+	before = obj->termination;
+	if (!obj->pid_hashed || !gb_ps_still_works(obj)) {
 		spin_unlock_irqrestore(&gb_ps_lock, flags);
 		st = STATUS_PROCESS_IS_TERMINATING;
 		goto out;
@@ -2090,7 +2104,7 @@ NTSTATUS gb_ps_terminate_process(PEPROCESS process, NTSTATUS exit_status)
 	rc = kill_pid(obj->pid, SIGKILL, 0);
 	spin_lock_irqsave(&gb_ps_lock, flags);
 	if (rc) {
-		WRITE_ONCE(obj->termination, GB_PS_RUNNING);
+		WRITE_ONCE(obj->termination, before);
 		st = rc == -ESRCH ? STATUS_PROCESS_IS_TERMINATING : STATUS_ACCESS_DENIED;
 	} else {
 		WRITE_ONCE(*(s32 *)gb_ps_at(obj, L.eprocess_exit_status), exit_status);

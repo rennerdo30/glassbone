@@ -27,6 +27,7 @@
 
 #include "nt_audio.h"
 #include "nt_cm.h"
+#include "nt_devnode.h"
 #include "nt_exports.h"
 #include "nt_input.h"
 #include "nt_ke.h"
@@ -2955,15 +2956,11 @@ int gb_audio_init(void)
 	};
 	static const WCHAR dev_name[] = u"\\Device\\GbAudio";
 	struct gb_audio_devpropkey k_cls = { fmt_dev, 10U };
-	struct gb_audio_devpropkey k_caps = { fmt_dev, 17U };
 	struct gb_audio_devpropkey k_bus = { fmt_dev, 21U };
 	struct gb_audio_devpropkey k_inst_st = { fmt_dev, 36U }; /* InstallState */
 	struct gb_audio_devpropkey k_cont = { fmt_dev, 38U };    /* BaseContainerId */
 	struct gb_audio_devpropkey k_cid = { fmt_cid, 2U };      /* ContainerId */
 	struct gb_audio_devpropkey k_local = { fmt_cid, 4U };    /* InLocalMachineContainer */
-	struct gb_audio_devpropkey k_stat = { fmt_status, 2U };
-	struct gb_audio_devpropkey k_prob = { fmt_status, 3U };
-	struct gb_audio_devpropkey k_pres = { fmt_present, 5U };
 	struct gb_audio_devpropkey k_post_inst = { fmt_present, 13U };
 	struct gb_audio_devpropkey k_reboot = { fmt_present, 16U };
 	struct gb_audio_devpropkey k_inst_prog = { fmt_install, 9U };
@@ -2971,12 +2968,7 @@ int gb_audio_init(void)
 	struct gb_audio_devpropkey k_first_date = { fmt_install, 101U };
 	struct gb_audio_devpropkey k_last_arr = { fmt_install, 102U };
 	struct gb_audio_devpropkey k_drv_date = { fmt_drv, 2U }; /* DriverDate */
-	u32 caps_val = 0U;
 	u32 install_state = 0U; /* InstallStateInstalled */
-	/* DN_STARTED(0x8) | DN_DRIVER_LOADED(0x2) | DN_NT_ENUMERATOR(0x01000000) |
-	 * DN_NT_DRIVER(0x00800000) | DN_DISABLEABLE(0x2000) */
-	u32 devnode_status = 0x0180200AU;
-	u32 problem_code = 0U;
 	s8 is_present = -1; /* DEVPROP_TRUE */
 	s8 prop_false = 0;  /* DEVPROP_FALSE */
 	u64 install_ft = (ktime_get_real_ns() / 100ULL) + 116444736000000000ULL;
@@ -3032,7 +3024,6 @@ int gb_audio_init(void)
 	gb_audio_set_dev_str(gb_audio_dev, &fmt_dev, 13U, 0x12U, "Glassbone", false);
 	gb_audio_set_dev_str(gb_audio_dev, &fmt_dev, 14U, 0x12U, "Glassbone Speakers", false);
 	gb_audio_set_dev_str(gb_audio_dev, &fmt_dev, 16U, 0x12U, "\\Device\\GbAudio", false);
-	gb_pnp_set_dev_prop(gb_audio_dev, &k_caps, 0x07U /* UINT32 */, sizeof(caps_val), &caps_val);
 	gb_pnp_set_dev_prop(gb_audio_dev, &k_bus, 0x0DU, sizeof(bus_internal), (PVOID)&bus_internal);
 	gb_audio_set_dev_str(gb_audio_dev, &fmt_dev, 24U, 0x12U, "ROOT", false);
 	gb_pnp_set_dev_prop(gb_audio_dev, &k_inst_st, 0x07U, sizeof(install_state), &install_state);
@@ -3042,10 +3033,8 @@ int gb_audio_init(void)
 			    (PVOID)&gb_audio_container_id);
 	gb_pnp_set_dev_prop(gb_audio_dev, &k_local, 0x11U, sizeof(is_present), &is_present);
 	gb_audio_set_dev_str(gb_audio_dev, &fmt_inst, 256U, 0x12U, "ROOT\\GBAUDIO\\0001", false);
-	gb_pnp_set_dev_prop(gb_audio_dev, &k_stat, 0x07U, sizeof(devnode_status), &devnode_status);
-	gb_pnp_set_dev_prop(gb_audio_dev, &k_prob, 0x07U, sizeof(problem_code), &problem_code);
+	gb_devnode_started(gb_audio_dev, 0, 0);
 	gb_audio_set_dev_str(gb_audio_dev, &fmt_status, 8U, 0x12U, "HTREE\\ROOT\\0", false);
-	gb_pnp_set_dev_prop(gb_audio_dev, &k_pres, 0x11U, sizeof(is_present), &is_present);
 	gb_pnp_set_dev_prop(gb_audio_dev, &k_post_inst, 0x11U, sizeof(prop_false), &prop_false);
 	gb_pnp_set_dev_prop(gb_audio_dev, &k_reboot, 0x11U, sizeof(prop_false), &prop_false);
 	gb_pnp_set_dev_prop(gb_audio_dev, &k_inst_prog, 0x11U, sizeof(prop_false), &prop_false);

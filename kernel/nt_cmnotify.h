@@ -47,8 +47,6 @@ NTSTATUS gb_swdevice_open_reg_key(bool is_iface, const char *obj_name, u32 cm_fl
 				  bool create, PHANDLE out_h);
 NTSTATUS gb_swdevice_get_iface_alias(const char *sym_link, const GUID *alias_guid,
 				     WCHAR *out_buf, u32 cap_bytes, u32 *req_bytes);
-NTSTATUS gb_swdevice_get_parent_instance(const char *inst_id, WCHAR *out_buf,
-					 u32 cap_bytes, u32 *req_bytes);
 NTSTATUS gb_swdevice_get_related_dev_instance(const char *inst_id, u32 relation,
 					      WCHAR *out_buf, u32 cap_bytes, u32 *req_bytes);
 NTSTATUS gb_swdevice_query_children_prop(const char *parent_inst_id, void *out_data,

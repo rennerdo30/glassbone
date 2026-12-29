@@ -31,6 +31,7 @@ glassbone-y += nt_devnode.o
 glassbone-y += nt_package.o
 glassbone-y += nt_se_attr.o
 glassbone-y += nt_cmnotify.o
+glassbone-y += nt_cmapi.o
 glassbone-y += nt_dirindex.o
 glassbone-y += nt_rename.o
 glassbone-y += nt_folder_watch.o

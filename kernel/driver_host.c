@@ -3583,7 +3583,9 @@ static void gb_pnp_query_child_ids(PDEVICE_OBJECT child, char *out, size_t out_s
 /* DEVICE_CAPABILITIES */
 #define GB_CAPS_SIZE         0x40U
 #define GB_CAPS_VERSION      1U
-#define GB_CAPS_UNIQUE_ID    BIT(6)
+/* The flags LockSupported to HardwareDisabled are those of CM_DEVCAP, two bits further */
+#define GB_CAPS_TO_DEVCAP(flags) (((flags) >> 2) & 0xFFU)
+#define GB_CAPS_NO_DISPLAY_IN_UI BIT(17)
 
 /* The name that the whole system knows the child by */
 static void gb_pnp_name_child(PDEVICE_OBJECT parent, PDEVICE_OBJECT child)
@@ -3604,7 +3606,10 @@ static void gb_pnp_name_child(PDEVICE_OBJECT parent, PDEVICE_OBJECT child)
 	    !gb_pnp_query_child_id(child, GB_ID_INSTANCE, number, sizeof(number)))
 		return;
 	st = gb_pnp_send_sync_irp(child, IRP_MN_QUERY_CAPABILITIES, &caps, NULL);
-	gb_devnode_name_child(child, parent, id, number, NT_SUCCESS(st) && (caps.flags & GB_CAPS_UNIQUE_ID));
+	if (!NT_SUCCESS(st))
+		caps.flags = 0;
+	gb_devnode_name_child(child, parent, id, number, GB_CAPS_TO_DEVCAP(caps.flags),
+			      caps.flags & GB_CAPS_NO_DISPLAY_IN_UI ? GB_DEVNODE_HIDDEN : 0);
 }
 
 bool gb_host_child_pdo_hwids(PDEVICE_OBJECT pdo, char *out, size_t out_sz)

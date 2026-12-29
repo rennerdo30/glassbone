@@ -11,6 +11,7 @@
 #include <linux/string.h>
 #include <linux/ktime.h>
 
+#include "nt_devnode.h"
 #include "nt_input.h"
 #include "nt_exports.h"
 #include "nt_file.h"
@@ -667,9 +668,6 @@ static void gb_input_populate_props(struct gb_input_channel *ch, PDEVICE_OBJECT 
 	};
 	struct gb_nt_devpropkey k;
 	GUID cls = ch->is_mouse ? cls_mouse : cls_kbd;
-	u32 status_val = 0x0180200AU;
-	u32 problem_val = 0U;
-	s8 present_val = -1; /* DEVPROP_TRUE */
 	s8 false_val = 0;    /* DEVPROP_FALSE */
 	u64 install_ft = (ktime_get_real_ns() / 100ULL) + 116444736000000000ULL;
 
@@ -702,15 +700,9 @@ static void gb_input_populate_props(struct gb_input_channel *ch, PDEVICE_OBJECT 
 	gb_input_set_utf16_prop(dev, &fmt_inst, 256U, 0x00000012U,
 				ch->is_mouse ? "ROOT\\GLASSBONE_MOU\\0001" : "ROOT\\GLASSBONE_KBD\\0001",
 				false);
-	k.fmtid = fmt_status;
-	k.pid = 2U;
-	gb_pnp_set_dev_prop(dev, &k, 0x00000007U, sizeof(status_val), &status_val);
-	k.pid = 3U;
-	gb_pnp_set_dev_prop(dev, &k, 0x00000007U, sizeof(problem_val), &problem_val);
+	gb_devnode_started(dev, 0, ch->is_mouse ? 0 : GB_DEVNODE_STAYS_ON);
 	gb_input_set_utf16_prop(dev, &fmt_status, 8U, 0x00000012U, "HTREE\\ROOT\\0", false);
 	k.fmtid = fmt_present;
-	k.pid = 5U;
-	gb_pnp_set_dev_prop(dev, &k, 0x00000011U, sizeof(present_val), &present_val);
 	k.pid = 13U; /* PostInstallInProgress */
 	gb_pnp_set_dev_prop(dev, &k, 0x00000011U, sizeof(false_val), &false_val);
 	k.pid = 16U; /* IsRebootRequired */

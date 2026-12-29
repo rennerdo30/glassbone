@@ -43,6 +43,10 @@
 #define STEPS 2000
 
 enum mode { RUNDOWN, RUNDOWN_PENDING, PSEUDO, REAL, LAST_PSEUDO, LAST_REAL, REMOTE };
+#define PAGE_READONLY 0x02U
+#define PAGE_READWRITE 0x04U
+#define MARK 4711U
+
 static int fd;
 static sigset_t drain;
 static pthread_barrier_t ready, release;
@@ -152,8 +156,32 @@ static void *peer(void *arg)
 	return NULL;
 }
 
+/* After NtTerminateProcess without a handle the last thread cleans up: ntdll.dll changes the rights of its pages, for example. */
+static void still_works(uint64_t page)
+{
+	uint64_t base = page, bytes = 4096;
+	uint32_t old = 0, value = 0;
+
+	CHECK(CALL("NtProtectVirtualMemory", CURRENT_PROCESS, (uintptr_t)&base, (uintptr_t)&bytes, PAGE_READONLY, (uintptr_t)&old) == 0);
+	CHECK(old == PAGE_READWRITE);
+	CHECK(CALL("NtReadVirtualMemory", CURRENT_PROCESS, page, (uintptr_t)&value, sizeof(value), 0) == 0 && value == MARK);
+	base = 0;
+	bytes = 4096;
+	CHECK(CALL("NtAllocateVirtualMemory", CURRENT_PROCESS, (uintptr_t)&base, 0, (uintptr_t)&bytes, 0x3000, PAGE_READWRITE) == 0);
+}
+
+static uint64_t marked_page(void)
+{
+	uint64_t base = 0, bytes = 4096;
+
+	CHECK(CALL("NtAllocateVirtualMemory", CURRENT_PROCESS, (uintptr_t)&base, 0, (uintptr_t)&bytes, 0x3000, PAGE_READWRITE) == 0);
+	*(uint32_t *)(uintptr_t)base = MARK;
+	return base;
+}
+
 static void rundown(uint64_t self, uint32_t code)
 {
+	const uint64_t page = marked_page();
 	pthread_t worker, helper;
 	sigset_t pending;
 
@@ -172,6 +200,7 @@ static void rundown(uint64_t self, uint32_t code)
 	pthread_barrier_destroy(&ready);
 	pthread_barrier_destroy(&release);
 	check_wait(self, STATUS_TIMEOUT);
+	still_works(page);
 	terminate(0, 0, 0xbad, 0, GB_TERMINATE_EXIT_GROUP, code);
 }
 
@@ -273,6 +302,46 @@ static void run(enum mode mode, uint32_t code)
 	CHECK(query(0, proc) == code && query(1, thread) == code);
 	CHECK(op(GB_HANDLE_OP_CLOSE, proc) == 0 && op(GB_HANDLE_OP_CLOSE, thread) == 0);
 	close(pair[0]);
+}
+
+/* A program that hangs while it cleans up can be looked at and ended. The last status counts. */
+static void end_while_cleaning_up(int by_itself)
+{
+	int pair[2], status;
+	uint64_t proc, page = 0;
+	uint32_t value = 0;
+	pid_t pid;
+
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (!pid) {
+		alarm(7);
+		CHECK(op(GB_HANDLE_OP_REGISTER_THREAD, (uintptr_t)teb) == 0);
+		page = marked_page();
+		terminate(0, 0, 0x11, 0, GB_TERMINATE_DRAIN_PEERS, 0x11);
+		CHECK(write(pair[1], &page, sizeof(page)) == sizeof(page));
+		if (!by_itself)
+			pause();
+		CHECK(read(pair[1], &value, 1) == 1);
+		terminate(0, CURRENT_PROCESS, 0x22, 0, GB_TERMINATE_EXIT_GROUP, 0x22);
+		_exit(0);
+	}
+	CHECK(read(pair[0], &page, sizeof(page)) == sizeof(page));
+	proc = open_object(pid, 0, ALL_ACCESS);
+	CHECK(query(0, proc) == 0x11);
+	check_wait(proc, STATUS_TIMEOUT);
+	CHECK(CALL("NtReadVirtualMemory", proc, page, (uintptr_t)&value, sizeof(value), 0) == 0 && value == MARK);
+	if (by_itself)
+		CHECK(write(pair[0], &value, 1) == 1);
+	else
+		terminate(0, proc, 0x22, 0, GB_TERMINATE_RETURN, 0);
+	CHECK(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) == !by_itself);
+	check_wait(proc, 0);
+	CHECK(query(0, proc) == 0x22);
+	CHECK(op(GB_HANDLE_OP_CLOSE, proc) == 0);
+	close(pair[0]);
+	close(pair[1]);
 }
 
 /* ---- Ends that nobody announces ---- */
@@ -452,6 +521,8 @@ int main(void)
 	CHECK(query(0, open_object(getpid(), 0, ALL_ACCESS)) == STATUS_PENDING);
 	CHECK(query(1, open_object(getpid(), getpid(), ALL_ACCESS)) == STATUS_PENDING);
 	count_objects(&processes, &threads);
+	end_while_cleaning_up(0);
+	end_while_cleaning_up(1);
 	run(RUNDOWN, 0xc0000005);
 	run(RUNDOWN_PENDING, STATUS_PENDING);
 	run(PSEUDO, 0x80001234);

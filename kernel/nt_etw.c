@@ -1676,8 +1676,9 @@ static void gb_etw_rt_release_pages(struct gb_etw_rt_conn *c, struct mm_struct *
 				     DIV_ROUND_UP(len, GB_ETW_RT_PAGE), false);
 }
 
+/* @was_empty: there was no other buffer in the reader's list */
 static bool gb_etw_rt_push_slist(struct mm_struct *mm, u64 list_va,
-				 u64 next_va, u64 new_head)
+				 u64 next_va, u64 new_head, bool *was_empty)
 {
 	struct page *list_pg = NULL, *next_pg = NULL;
 	bool same_pg = (list_va & PAGE_MASK) == (next_va & PAGE_MASK);
@@ -1711,6 +1712,7 @@ static bool gb_etw_rt_push_slist(struct mm_struct *mm, u64 list_va,
 		if (try_cmpxchg64(list_p, &old_head, new_head))
 			break;
 	}
+	*was_empty = !old_head;
 
 	if (!same_pg)
 		kunmap_local(next_base);
@@ -1779,6 +1781,7 @@ static void gb_etw_rt_flush_locked(struct gb_etw_rt_conn *c)
 		struct gb_etw_rt_pending_ev *pe, *ptmp;
 		LIST_HEAD(batch);
 		u32 first = 0, off = GB_ETW_RT_BUF_HDR, batch_cnt = 0;
+		bool was_empty;
 		u8 *kbuf;
 		u64 buf_va;
 
@@ -1837,10 +1840,14 @@ static void gb_etw_rt_flush_locked(struct gb_etw_rt_conn *c)
 		if (access_process_vm(c->task, (unsigned long)buf_va,
 				      kbuf, off, FOLL_WRITE) == (int)off &&
 		    gb_etw_rt_push_slist(mm, c->buf_list_ptr,
-					 buf_va + 0x20ULL, buf_va + 0x20ULL)) {
+					 buf_va + 0x20ULL, buf_va + 0x20ULL, &was_empty)) {
 			gb_etw_rt_atomic_inc_u32(mm, c->buf_cnt_ptr);
 			smp_wmb();
-			if (c->data_ev)
+			/*
+			 * Only the first buffer is news. A reader takes the whole list at once, and one that wakes up and finds
+			 * nothing takes that for the end of the session: ProcessTrace returns.
+			 */
+			if (c->data_ev && was_empty)
 				(void)gb_ke_set_event((PKEVENT)c->data_ev);
 			list_for_each_entry_safe(pe, ptmp, &batch, node) {
 				list_del(&pe->node);
