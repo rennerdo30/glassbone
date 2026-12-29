@@ -1,0 +1,130 @@
+capabilities, room for -76 more: c000000d, more than that written 0
+capabilities, room for -75 more: c0000023, more than that written 0
+capabilities, room for -1 more: c0000023, more than that written 0
+capabilities, room for 0 more: 00000000, more than that written 0
+capabilities, room for 1 more: 00000000, more than that written 0
+capabilities, room for 16 more: 00000000, more than that written 0
+capabilities with input: c0000061
+capabilities without a place: c000000d
+battery, room for -32 more: c000000d, more than that written 0
+battery, room for -31 more: c0000023, more than that written 0
+battery, room for -1 more: c0000023, more than that written 0
+battery, room for 0 more: 00000000, more than that written 0
+battery, room for 1 more: 00000000, more than that written 0
+battery, room for 16 more: 00000000, more than that written 0
+battery with input: c0000061
+battery without a place: c000000d
+system, room for -16 more: c000000d, more than that written 0
+system, room for -15 more: c0000023, more than that written 0
+system, room for -1 more: c0000023, more than that written 0
+system, room for 0 more: 00000000, more than that written 0
+system, room for 1 more: 00000000, more than that written 0
+system, room for 16 more: 00000000, more than that written 0
+system with input: c0000061
+system without a place: c000000d
+last wake, room for -8 more: c000000d, more than that written 0
+last wake, room for -7 more: c0000023, more than that written 0
+last wake, room for -1 more: c0000023, more than that written 0
+last wake, room for 0 more: 00000000, more than that written 0
+last wake, room for 1 more: 00000000, more than that written 0
+last wake, room for 16 more: 00000000, more than that written 0
+last wake with input: c0000061
+last wake without a place: c000000d
+last sleep, room for -8 more: c000000d, more than that written 0
+last sleep, room for -7 more: c0000023, more than that written 0
+last sleep, room for -1 more: c0000023, more than that written 0
+last sleep, room for 0 more: 00000000, more than that written 0
+last sleep, room for 1 more: 00000000, more than that written 0
+last sleep, room for 16 more: 00000000, more than that written 0
+last sleep with input: c0000061
+last sleep without a place: c000000d
+execution state, room for -4 more: c000000d, more than that written 0
+execution state, room for -3 more: c0000023, more than that written 0
+execution state, room for -1 more: c0000023, more than that written 0
+execution state, room for 0 more: 00000000, more than that written 0
+execution state, room for 1 more: 00000000, more than that written 0
+execution state, room for 16 more: 00000000, more than that written 0
+execution state with input: c0000061
+execution state without a place: c000000d
+video state, room for -4 more: c000000d, more than that written 0
+video state, room for -3 more: c0000023, more than that written 0
+video state, room for -1 more: c0000023, more than that written 0
+video state, room for 0 more: 00000000, more than that written 0
+video state, room for 1 more: 00000000, more than that written 0
+video state, room for 16 more: 00000000, more than that written 0
+video state with input: c0000061
+video state without a place: c000000d
+fast start, room for -1 more: c000000d, more than that written 0
+fast start, room for 0 more: 00000000, more than that written 0
+fast start, room for 0 more: 00000000, more than that written 0
+fast start, room for 1 more: 00000000, more than that written 0
+fast start, room for 16 more: 00000000, more than that written 0
+fast start with input: c0000061
+fast start without a place: c000000d
+standby with a network, room for -1 more: c000000d, more than that written 0
+standby with a network, room for 0 more: 00000000, more than that written 0
+standby with a network, room for 0 more: 00000000, more than that written 0
+standby with a network, room for 1 more: 00000000, more than that written 0
+standby with a network, room for 16 more: 00000000, more than that written 0
+standby with a network with input: c000000d
+standby with a network without a place: c000000d
+role, room for -4 more: c000000d, more than that written 0
+role, room for -3 more: c0000023, more than that written 0
+role, room for -1 more: c0000023, more than that written 0
+role, room for 0 more: 00000000, more than that written 0
+role, room for 1 more: 00000000, more than that written 0
+role, room for 16 more: 00000000, more than that written 0
+role with input: c000000d
+role without a place: c000000d
+precise battery, room for -32 more: c000000d, more than that written 0
+precise battery, room for -31 more: c0000023, more than that written 0
+precise battery, room for -1 more: c0000023, more than that written 0
+precise battery, room for 0 more: 00000000, more than that written 0
+precise battery, room for 1 more: 00000000, more than that written 0
+precise battery, room for 16 more: 00000000, more than that written 0
+precise battery with input: c0000061
+precise battery without a place: c000000d
+low power idle, room for -8 more: c0000023
+low power idle, room for 0 more: c00000bb
+low power idle, room for 4 more: c00000bb
+low power idle, half of the question: c000000d
+absence prediction, room for -1 more: c0000023
+absence prediction, room for 0 more: 00000000
+absence prediction, room for 4 more: 00000000
+absence prediction, half of the question: c000000d
+dirty transition, room for -1 more: c0000023
+dirty transition, room for 0 more: c0000023
+dirty transition, room for 4 more: c0000023
+dirty transition, half of the question: c000000d
+no such level: c000000d
+no question at all: c000000d
+battery: 00000000 booleans 1, not charging and discharging 1
+one processor of many: c0000023
+all processors: 00000000, number 0, speeds in order 1
+display: 00000000, sizes 1
+display, one byte less: c0000023
+display, more room: 00000000, more than that written 0
+display, a question that is too long: c0000023
+display, a name to watch: 00000000, there 1, the same again 1
+source of power: 00000000, sizes 1
+source of power, one byte less: c0000023
+source of power, more room: 00000000, more than that written 0
+source of power, a question that is too long: c0000023
+source of power, a name to watch: 00000000, there 1, the same again 1
+time until the display goes off: 00000000, sizes 1
+time until the display goes off, one byte less: c0000023
+time until the display goes off, more room: 00000000, more than that written 0
+time until the display goes off, a question that is too long: c0000023
+time until the display goes off, a name to watch: 00000000, there 1, the same again 1
+personality: 00000000, sizes 1
+personality, one byte less: c0000023
+personality, more room: 00000000, more than that written 0
+personality, a question that is too long: c0000023
+personality, a name to watch: 00000000, there 1, the same again 1
+no setting: c000000d, sizes 0
+no setting, one byte less: c000000d
+no setting, more room: c000000d, more than that written 0
+no setting, a question that is too long: c0000023
+no setting, a name to watch: c0000225, there 0, the same again 1
+no setting at all: c000000d
+no place for the value: c000000d

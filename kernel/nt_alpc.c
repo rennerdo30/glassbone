@@ -4058,12 +4058,9 @@ NTSTATUS gb_alpc_NtAlpcAcceptConnectPort(bool from_kernel, const u64 *a)
 				(unsigned long long)pm.unique_thread,
 				rw[0], rw[1], rw[2], rw[3], rw[4], rw[5], rw[6], rw[7],
 				rw[8], rw[9], rw[10], rw[11], rw[12], rw[13], rw[14], rw[15]);
-			/* Full reply (compare with the kconnreq dump of the same id)
-			 * and the pdc.sys globals handed to the Po PDC callbacks. */
-			if (atomic_inc_return(&reject_nz_logs) <= GB_ALPC_TRACE_NZ_PAYLOADS) {
+			/* Full reply (compare with the kconnreq dump of the same id) */
+			if (atomic_inc_return(&reject_nz_logs) <= GB_ALPC_TRACE_NZ_PAYLOADS)
 				gb_alpc_trace_nonzero("kreject", pm.message_id, reply_data, reply_len);
-				gb_pdc_trace_watch("kreject");
-			}
 		}
 		st = STATUS_SUCCESS; /* and the place for the handle stays as it is */
 		spin_lock_irqsave(&conn->lock, flags);

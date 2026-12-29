@@ -585,7 +585,7 @@ impl Attributes {
     }
 }
 
-fn call(name: &'static str, args: &[u64]) -> Result<(), i32> {
+pub(super) fn call(name: &'static str, args: &[u64]) -> Result<(), i32> {
     let id = crate::runtime::kernel_service(name).ok_or(STATUS_NOT_IMPLEMENTED)?;
     let status = crate::runtime::kernel_service_call(id, args);
     if status == STATUS_SUCCESS {
@@ -601,10 +601,10 @@ fn call(name: &'static str, args: &[u64]) -> Result<(), i32> {
     })
 }
 
-struct PendingHandle(u64);
+pub(super) struct PendingHandle(pub(super) u64);
 
 impl PendingHandle {
-    fn open(name: &'static str, args: &mut [u64]) -> Result<Self, i32> {
+    pub(super) fn open(name: &'static str, args: &mut [u64]) -> Result<Self, i32> {
         let mut h = Self(0);
         args[0] = &mut h.0 as *mut u64 as u64;
         call(name, args)?;
@@ -682,9 +682,7 @@ impl Drop for PendingChild {
     }
 }
 
-/// Where Linux has the file that is opened when a program wants to run `image`. All rules about names and links are the
-/// kernel's.
-/// Where Linux has the program that somebody names as in Windows
+/// Where Linux has the program that somebody names as in Windows. All rules about names and links are the kernel's.
 pub(crate) fn path_of_program(name: &str) -> Option<String> {
     let name = name.replace('/', "\\");
     let path = linux_path(&format!(r"\??\{}", name.trim_start_matches(r"\??\"))).ok()?;
@@ -740,8 +738,12 @@ fn parse_windows_cmdline(cmdline: &str) -> Vec<String> {
     args
 }
 
-fn open_image(image: &str, access: u32) -> Result<PendingHandle, i32> {
-    let units: Vec<u16> = image.encode_utf16().collect();
+/// Opens an object of the kernel by its name; `open` gets the address of the OBJECT_ATTRIBUTES.
+pub(super) fn by_name(
+    path: &str,
+    open: impl FnOnce(u64) -> Result<PendingHandle, i32>,
+) -> Result<PendingHandle, i32> {
+    let units: Vec<u16> = path.encode_utf16().collect();
     let n = u16::try_from(units.len() * 2).map_err(|_| STATUS_INVALID_PARAMETER)?;
     let name = glassbone_uapi::UnicodeString {
         length: n,
@@ -755,18 +757,24 @@ fn open_image(image: &str, access: u32) -> Result<PendingHandle, i32> {
         attributes: 0x40,
         ..Default::default()
     };
+    open(&oa as *const _ as u64)
+}
+
+fn open_image(image: &str, access: u32) -> Result<PendingHandle, i32> {
     let mut iosb = [0u64; 2];
-    PendingHandle::open(
-        "NtOpenFile",
-        &mut [
-            0,
-            u64::from(access),
-            &oa as *const _ as u64,
-            iosb.as_mut_ptr() as u64,
-            7,
-            0x60,
-        ],
-    )
+    by_name(image, |attributes| {
+        PendingHandle::open(
+            "NtOpenFile",
+            &mut [
+                0,
+                u64::from(access),
+                attributes,
+                iosb.as_mut_ptr() as u64,
+                7,
+                0x60,
+            ],
+        )
+    })
 }
 
 fn read_child(process: u64, address: u64, buf: &mut [u8]) -> Option<()> {

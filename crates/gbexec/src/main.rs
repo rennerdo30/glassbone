@@ -3819,6 +3819,23 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    } else if nt_syscalls::search::is_bare_name(&exe) && !std::path::Path::new(&exe).exists() {
+        let environment = if env::var_os("GLASSBONE_TOKEN").is_none() && nt_syscalls::windows_runs()
+        {
+            if let Err(why) = nt_syscalls::creation::await_sign_in() {
+                eprintln!("gbexec: {why}");
+                return ExitCode::FAILURE;
+            }
+            nt_syscalls::creation::join_user()
+        } else {
+            None
+        };
+        let Some(path) = nt_syscalls::search::find(&exe, environment.as_deref()) else {
+            eprintln!("gbexec: Windows has no program called {exe}");
+            return ExitCode::FAILURE;
+        };
+        guest_args[0].clone_from(&path);
+        exe = path;
     }
 
     terminal::take_over();

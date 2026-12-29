@@ -3,6 +3,7 @@
  * Notifications: processes, images, objects, callbacks, power, shutdown, WMI.
  */
 #include "nt_exports_internal.h"
+#include "nt_power_settings.h"
 
 struct gb_notify_entry {
 	struct list_head         list;
@@ -556,11 +557,8 @@ struct gb_po_setting_reg {
 	struct gb_driver_activity  *init_activity;
 	struct task_struct         *running_task;
 	GUID                        guid;
-	const char                 *name;
 	PVOID                       cb_fn;
 	PVOID                       ctx;
-	u8                          init_val[16];
-	u32                         init_len;
 	bool                        cancelled;
 	bool                        free_deferred;
 };
@@ -573,114 +571,9 @@ struct gb_po_cb_call {
 	PVOID       ctx;
 };
 
-struct gb_po_setting_def {
-	GUID        guid;
-	const char *name;
-	u32         len;
-	u32         u32_val;
-	const GUID *guid_val;
-};
-
 static DEFINE_SPINLOCK(gb_po_setting_lock);
 
 static LIST_HEAD(gb_po_setting_regs);
-
-static const GUID gb_guid_typical_power_savings = {
-	0x381B4222U, 0xF694U, 0x41F0U, { 0x96, 0x85, 0xFF, 0x5B, 0xB2, 0x60, 0xDF, 0x2E }
-};
-
-static const struct gb_po_setting_def gb_po_setting_defs[] = {
-	/* GUID_ACDC_POWER_SOURCE -> PoAc (0) */
-	{ { 0x5D3E9A59U, 0xE9D5U, 0x4B00U, { 0xA6, 0xBD, 0xFF, 0x34, 0xFF, 0x51, 0x65, 0x48 } },
-	  "GUID_ACDC_POWER_SOURCE", 4U, 0U, NULL },
-	/* GUID_BATTERY_PERCENTAGE_REMAINING -> 100 */
-	{ { 0xA7AD8041U, 0xB45AU, 0x4CAEU, { 0x87, 0xA3, 0xEE, 0xCB, 0xB4, 0x68, 0xA9, 0xE1 } },
-	  "GUID_BATTERY_PERCENTAGE_REMAINING", 4U, 100U, NULL },
-	/* GUID_BATTERY_COUNT -> 0 */
-	{ { 0x7D263F15U, 0xFCA4U, 0x49E5U, { 0x85, 0x4B, 0xA9, 0xF2, 0xBF, 0xBD, 0x5C, 0x24 } },
-	  "GUID_BATTERY_COUNT", 4U, 0U, NULL },
-	/* GUID_MONITOR_POWER_ON -> 1 (on) */
-	{ { 0x02731015U, 0x4510U, 0x4526U, { 0x99, 0xE6, 0xE5, 0xA1, 0x7E, 0xBD, 0x1A, 0xEA } },
-	  "GUID_MONITOR_POWER_ON", 4U, 1U, NULL },
-	/* GUID_CONSOLE_DISPLAY_STATE -> PowerMonitorOn (1) */
-	{ { 0x6FE69556U, 0x704AU, 0x47A0U, { 0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47 } },
-	  "GUID_CONSOLE_DISPLAY_STATE", 4U, 1U, NULL },
-	/* GUID_SESSION_DISPLAY_STATUS -> PowerMonitorOn (1) */
-	{ { 0x2B84C20EU, 0xAD23U, 0x4DDFU, { 0x93, 0xDB, 0x05, 0xFF, 0xBD, 0x7E, 0xFC, 0xA5 } },
-	  "GUID_SESSION_DISPLAY_STATUS", 4U, 1U, NULL },
-	/* GUID_SESSION_USER_PRESENCE -> PowerUserPresent (0) */
-	{ { 0x3C0F4548U, 0xC03FU, 0x4C4DU, { 0xB9, 0xF2, 0x23, 0x7E, 0xDE, 0x68, 0x63, 0x76 } },
-	  "GUID_SESSION_USER_PRESENCE", 4U, 0U, NULL },
-	/* GUID_GLOBAL_USER_PRESENCE -> PowerUserPresent (0) */
-	{ { 0x786E8A1DU, 0xB427U, 0x4344U, { 0x92, 0x07, 0x09, 0xE7, 0x0B, 0xDC, 0xBE, 0xA9 } },
-	  "GUID_GLOBAL_USER_PRESENCE", 4U, 0U, NULL },
-	/* GUID_LIDSWITCH_STATE_CHANGE -> 1 (open) */
-	{ { 0xBA3E0F4DU, 0xB817U, 0x4094U, { 0xA2, 0xD1, 0xD5, 0x63, 0x79, 0xE6, 0xA0, 0xF3 } },
-	  "GUID_LIDSWITCH_STATE_CHANGE", 4U, 1U, NULL },
-	/* GUID_POWER_SAVING_STATUS -> 0 (off) */
-	{ { 0xE00958C0U, 0xC213U, 0x4ACEU, { 0xAC, 0x77, 0xFE, 0xCC, 0xED, 0x2E, 0xEE, 0xA5 } },
-	  "GUID_POWER_SAVING_STATUS", 4U, 0U, NULL },
-	/* GUID_ENERGY_SAVER_STATUS -> ENERGY_SAVER_OFF (0) */
-	{ { 0x550E8400U, 0xE29BU, 0x41D4U, { 0xA7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00 } },
-	  "GUID_ENERGY_SAVER_STATUS", 4U, 0U, NULL },
-	/* GUID_SYSTEM_AWAYMODE -> 0 */
-	{ { 0x98A7F580U, 0x01F7U, 0x48AAU, { 0x9C, 0x0F, 0x44, 0x35, 0x2C, 0x29, 0xE5, 0xC0 } },
-	  "GUID_SYSTEM_AWAYMODE", 4U, 0U, NULL },
-	/* GUID_ALLOW_AWAYMODE -> 0 */
-	{ { 0x25DFA149U, 0x5DD1U, 0x4736U, { 0xB5, 0xAB, 0xE8, 0xA3, 0x7B, 0x5B, 0x81, 0x87 } },
-	  "GUID_ALLOW_AWAYMODE", 4U, 0U, NULL },
-	/* GUID_ALLOW_STANDBY_STATES -> 1 */
-	{ { 0xABFC2519U, 0x3608U, 0x4C2AU, { 0x94, 0xEA, 0x17, 0x1B, 0x0E, 0xD5, 0x46, 0xAB } },
-	  "GUID_ALLOW_STANDBY_STATES", 4U, 1U, NULL },
-	/* GUID_ALLOW_SYSTEM_REQUIRED -> 1 */
-	{ { 0xA4B195F5U, 0x8225U, 0x47D8U, { 0x80, 0x12, 0x9D, 0x41, 0x36, 0x97, 0x86, 0xE2 } },
-	  "GUID_ALLOW_SYSTEM_REQUIRED", 4U, 1U, NULL },
-	/* GUID_ALLOW_DISPLAY_REQUIRED -> 1 */
-	{ { 0xA9CEB8DAU, 0xCD46U, 0x44FBU, { 0xA9, 0x8B, 0x02, 0xAF, 0x69, 0xDE, 0x46, 0x23 } },
-	  "GUID_ALLOW_DISPLAY_REQUIRED", 4U, 1U, NULL },
-	/* GUID_IDLE_BACKGROUND_TASK -> 0 */
-	{ { 0x515C31D8U, 0xF734U, 0x163DU, { 0xA0, 0xFD, 0x11, 0xA0, 0x8C, 0x91, 0xE8, 0xF1 } },
-	  "GUID_IDLE_BACKGROUND_TASK", 4U, 0U, NULL },
-	/* GUID_POWERSCHEME_PERSONALITY -> GUID_TYPICAL_POWER_SAVINGS */
-	{ { 0x245D8541U, 0x3943U, 0x4422U, { 0xB0, 0x25, 0x13, 0xA7, 0x84, 0xF6, 0x79, 0xB7 } },
-	  "GUID_POWERSCHEME_PERSONALITY", 16U, 0U, &gb_guid_typical_power_savings },
-	/* GUID_ACTIVE_POWERSCHEME -> GUID_TYPICAL_POWER_SAVINGS */
-	{ { 0x31F9F286U, 0x5084U, 0x42FEU, { 0xB7, 0x20, 0x2B, 0x02, 0x64, 0x99, 0x37, 0x63 } },
-	  "GUID_ACTIVE_POWERSCHEME", 16U, 0U, &gb_guid_typical_power_savings },
-	/* GUID_EXECUTION_REQUIRED_REQUEST_TIMEOUT -> -1 (never deactivated) */
-	{ { 0x3166BC41U, 0x7E98U, 0x4E03U, { 0xB3, 0x4E, 0xEC, 0x0F, 0x5F, 0x2B, 0x21, 0x8E } },
-	  "GUID_EXECUTION_REQUIRED_REQUEST_TIMEOUT", 4U, 0xFFFFFFFFU, NULL },
-	/* GUID_STANDBY_TIMEOUT -> 0 */
-	{ { 0x29F6C1DBU, 0x86DAU, 0x48C5U, { 0x9F, 0xDB, 0xF2, 0xB6, 0x7B, 0x1F, 0x44, 0xDA } },
-	  "GUID_STANDBY_TIMEOUT", 4U, 0U, NULL },
-	/* GUID_VIDEO_POWERDOWN_TIMEOUT -> 0 */
-	{ { 0x3C0BC021U, 0xC8A8U, 0x4E07U, { 0xA9, 0x73, 0x6B, 0x14, 0xCB, 0xCB, 0x2B, 0x7E } },
-	  "GUID_VIDEO_POWERDOWN_TIMEOUT", 4U, 0U, NULL },
-	/* GUID_DEEP_SLEEP_ENABLED -> 0 */
-	{ { 0xD502F7EEU, 0x1DC7U, 0x4EFDU, { 0xA5, 0x5D, 0xF0, 0x4B, 0x6F, 0x5C, 0x05, 0x45 } },
-	  "GUID_DEEP_SLEEP_ENABLED", 4U, 0U, NULL },
-	/* GUID_MIXED_REALITY_MODE -> 0 */
-	{ { 0x1E626B4EU, 0xCF04U, 0x4F8DU, { 0x9C, 0xC7, 0xC9, 0x7C, 0x5B, 0x0F, 0x23, 0x91 } },
-	  "GUID_MIXED_REALITY_MODE", 4U, 0U, NULL },
-	/* GUID_SPR_ACTIVE_SESSION_CHANGE -> 1 */
-	{ { 0x0E24CE38U, 0xC393U, 0x4742U, { 0xBD, 0xB1, 0x74, 0x4F, 0x4B, 0x9E, 0xE0, 0x8E } },
-	  "GUID_SPR_ACTIVE_SESSION_CHANGE", 4U, 1U, NULL },
-	/* GUID_POWERBUTTON_ACTION -> POWERBUTTON_ACTION_VALUE_SHUTDOWN (6) */
-	{ { 0x7648EFA3U, 0xDD9CU, 0x4E3EU, { 0xB5, 0x66, 0x50, 0xF9, 0x29, 0x38, 0x62, 0x80 } },
-	  "GUID_POWERBUTTON_ACTION", 4U, 6U, NULL },
-	/* GUID_SLEEPBUTTON_ACTION -> POWERBUTTON_ACTION_VALUE_SLEEP (2) */
-	{ { 0x96996BC0U, 0xAD50U, 0x47ECU, { 0x92, 0x3B, 0x6F, 0x41, 0x87, 0x4D, 0xD9, 0xEB } },
-	  "GUID_SLEEPBUTTON_ACTION", 4U, 2U, NULL },
-	/* GUID_USERINTERFACEBUTTON_ACTION -> POWERBUTTON_ACTION_VALUE_SLEEP (2) */
-	{ { 0xA7066653U, 0x8D6CU, 0x40A8U, { 0x91, 0x0E, 0xA1, 0xF5, 0x4B, 0x84, 0xC7, 0xE5 } },
-	  "GUID_USERINTERFACEBUTTON_ACTION", 4U, 2U, NULL },
-	/* GUID_LIDCLOSE_ACTION -> POWERBUTTON_ACTION_VALUE_SLEEP (2) */
-	{ { 0x5CA83367U, 0x6E45U, 0x459FU, { 0xA2, 0x7B, 0x47, 0x6B, 0x1D, 0x01, 0xC9, 0x36 } },
-	  "GUID_LIDCLOSE_ACTION", 4U, 2U, NULL },
-	/* GUID_LIDOPEN_POWERSTATE -> 1 (turn on display) */
-	{ { 0x99FF10E7U, 0x23B1U, 0x4C07U, { 0xA9, 0xD1, 0x5C, 0x32, 0x06, 0xD7, 0x41, 0xB4 } },
-	  "GUID_LIDOPEN_POWERSTATE", 4U, 1U, NULL },
-};
 
 static u64 NTAPI gb_po_cb_trampoline(u64 a1, u64 a2)
 {
@@ -699,9 +592,8 @@ static void gb_po_setting_init_run(void *arg)
 	struct gb_po_setting_reg *reg = arg;
 	struct gb_driver_activity *act = xchg(&reg->init_activity, NULL);
 	struct gb_driver_scope scope;
-	NTSTATUS init_st = STATUS_SUCCESS;
-	const char *name;
-	PVOID cb_fn;
+	u8 value[GB_POWER_GUID_LEN];
+	u32 size;
 
 	if (!act)
 		return;
@@ -709,29 +601,17 @@ static void gb_po_setting_init_run(void *arg)
 		gb_driver_activity_put(act);
 		return;
 	}
-	if (gb_driver_activity_enter(&scope, act)) {
-		struct gb_po_cb_call call;
-		GUID guid_copy = reg->guid;
-		u8 val_copy[16];
-
-		name = reg->name ? reg->name : "unknown";
-		cb_fn = reg->cb_fn;
-		memcpy(val_copy, reg->init_val, sizeof(val_copy));
-		call.cb_fn = cb_fn;
-		call.guid = &guid_copy;
-		call.val = val_copy;
-		call.len = reg->init_len;
-		call.ctx = reg->ctx;
+	/* A setting that this computer has not has nothing to tell. */
+	if (!NT_SUCCESS(gb_power_setting_now((const u8 *)&reg->guid, value, &size))) {
+		gb_driver_activity_put(act);
+	} else if (gb_driver_activity_enter(&scope, act)) {
+		GUID guid = reg->guid;
+		struct gb_po_cb_call call = { .cb_fn = reg->cb_fn, .guid = &guid, .val = value, .len = size, .ctx = reg->ctx };
 
 		WRITE_ONCE(reg->running_task, current);
-		init_st = (NTSTATUS)gb_win64_call2_catch((void *)gb_po_cb_trampoline,
-							 (u64)(uintptr_t)&call, 0);
+		(void)gb_win64_call2_catch((void *)gb_po_cb_trampoline, (u64)(uintptr_t)&call, 0);
 		WRITE_ONCE(reg->running_task, NULL);
 		gb_driver_scope_leave(&scope);
-
-		if (unlikely(gb_trace_session || gb_trace_nt))
-			pr_info("glassbone[po]: PoSetting init cb name=%s cb=%px -> 0x%08x\n",
-				name, cb_fn, (u32)init_st);
 	}
 	if (READ_ONCE(reg->free_deferred))
 		kfree(reg);
@@ -769,11 +649,7 @@ static NTSTATUS NTAPI nt_PoRegisterPowerSettingCallback(PDEVICE_OBJECT dev, PVOI
 							PVOID cb_fn, PVOID ctx, PVOID *handle)
 {
 	struct gb_po_setting_reg *reg;
-	const struct gb_po_setting_def *def = NULL;
-	const GUID *g = (const GUID *)setting_guid;
 	unsigned long flags;
-	size_t i;
-	bool queued = false;
 
 	(void)dev;
 	if (!setting_guid || !cb_fn)
@@ -783,24 +659,9 @@ static NTSTATUS NTAPI nt_PoRegisterPowerSettingCallback(PDEVICE_OBJECT dev, PVOI
 	if (!reg)
 		return STATUS_INSUFFICIENT_RESOURCES;
 	INIT_WORK(&reg->init_work, gb_po_setting_init_work_fn);
-	reg->guid = *g;
+	reg->guid = *(const GUID *)setting_guid;
 	reg->cb_fn = cb_fn;
 	reg->ctx = ctx;
-
-	for (i = 0; i < ARRAY_SIZE(gb_po_setting_defs); i++) {
-		if (memcmp(&gb_po_setting_defs[i].guid, g, sizeof(GUID)) == 0) {
-			def = &gb_po_setting_defs[i];
-			break;
-		}
-	}
-	if (def) {
-		reg->name = def->name;
-		reg->init_len = def->len;
-		if (def->guid_val)
-			memcpy(reg->init_val, def->guid_val, sizeof(GUID));
-		else
-			memcpy(reg->init_val, &def->u32_val, sizeof(u32));
-	}
 
 	spin_lock_irqsave(&gb_po_setting_lock, flags);
 	list_add_tail(&reg->list, &gb_po_setting_regs);
@@ -809,28 +670,19 @@ static NTSTATUS NTAPI nt_PoRegisterPowerSettingCallback(PDEVICE_OBJECT dev, PVOI
 	if (handle)
 		*handle = reg;
 
-	if (def && gb_work_wq) {
+	if (gb_work_wq) {
 		struct gb_driver_activity *act;
 
 		act = gb_driver_activity_get(__builtin_return_address(0), cb_fn);
 		if (act) {
 			reg->init_activity = act;
-			if (queue_work(gb_work_wq, &reg->init_work)) {
-				queued = true;
-			} else {
+			if (!queue_work(gb_work_wq, &reg->init_work)) {
 				act = xchg(&reg->init_activity, NULL);
 				if (act)
 					gb_driver_activity_put(act);
 			}
 		}
 	}
-
-	if (unlikely(gb_trace_session || gb_trace_nt))
-		pr_info("glassbone[po]: PoRegisterPowerSettingCallback comm=%s guid=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x name=%s cb=%px queued=%d\n",
-			current->comm, g->Data1, g->Data2, g->Data3,
-			g->Data4[0], g->Data4[1], g->Data4[2], g->Data4[3],
-			g->Data4[4], g->Data4[5], g->Data4[6], g->Data4[7],
-			def ? def->name : "unknown", cb_fn, queued ? 1 : 0);
 
 	return STATUS_SUCCESS;
 }

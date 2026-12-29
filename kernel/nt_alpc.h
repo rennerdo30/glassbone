@@ -44,7 +44,6 @@ NTSTATUS gb_alpc_NtAlpcImpersonateClientOfPort(bool from_kernel, const u64 *a);
 void gb_alpc_trace_nonzero(const char *tag, u32 id, const void *buf, size_t len);
 /* Defined in nt_exports.c next to the Po PDC callbacks: prints the current
  * contents of image-resident pointers pdc.sys passed to those callbacks. */
-void gb_pdc_trace_watch(const char *tag);
 
 NTSTATUS gb_alpc_kernel_request_port(PVOID port_obj, const void *msg);
 void gb_alpc_send_process_moved(PVOID port_obj, PEPROCESS process);

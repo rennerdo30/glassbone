@@ -1209,6 +1209,13 @@ links the buffers it holds inside of their headers, so a page in use must never 
   those that somebody signed himself are not asked about and run. "About Windows" has no logo, and `Win32_OperatingSystem`
   no name. Explorer has a thread that ends then and is started again
   at once, 1500 times a second. Such a thread, and no other one, waits a second for the answer.
+- The power manager (`nt_power.c`, `samples/power_levels`) has one table of answers for programs and drivers. What it says comes from
+  Linux (`nt_power_facts.c`): batteries and mains, the speed of the processors, laptop or desktop, when the computer slept. When it
+  sleeps is Linux' decision, so Windows is told that it cannot. Power settings (`nt_power_settings.c`) are either such a state or
+  what the registry has for the active scheme: a policy, else the user's choice, else the default. A question that has no answer
+  gets an error and a line in the kernel log. It once got zeros, and drivers had a table of invented settings.
+  Not done: telling programs that a setting in the registry has changed, and a battery as a device, which Explorer needs for
+  its icon.
 - Power requests (`nt_power_request.c`): programs say with them that the computer has to stay awake, or the screen on
   (`PowerCreateRequest`, `SetThreadExecutionState`), and others can ask for the sum. Linux does not hear of them yet.
 - `NtAllocateUuids` (`nt_uuid.c`) hands out pieces of a millisecond, and never one of the future: `rpcrt4.dll` asks again then.

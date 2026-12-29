@@ -21,6 +21,7 @@ pub mod creation;
 mod errors;
 mod kernel_iocp;
 mod kernel_ps;
+pub mod search;
 mod services;
 mod threads;
 mod trace;

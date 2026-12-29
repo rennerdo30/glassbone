@@ -91,6 +91,8 @@ sudo systemctl stop glassbone           # shuts Windows down in order
 # Run Windows programs straight from the shell (binfmt_misc) or explicitly
 ./hello.exe
 gbexec app.exe
+# Programs of Windows by their name, as in its own console
+gbexec notepad
 # Console programs use the terminal, also with keys, colours and Ctrl+C, and their output goes into pipes and files
 gbexec 'C:\Windows\System32\cmd.exe'
 gbexec 'C:\Windows\System32\ipconfig.exe' | grep IPv4

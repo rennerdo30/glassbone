@@ -56,7 +56,7 @@
 #include "nt_lock.h"
 #include "nt_section.h"
 #include "nt_wnf.h"
-#include "nt_power.h"
+#include "nt_power_settings.h"
 #include "nt_power_request.h"
 #include "nt_alpc.h"
 #include "nt_iocp.h"

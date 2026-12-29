@@ -3,6 +3,7 @@
  * ntoskrnl.exe and hal.dll for drivers: finding their functions by name, start and end. The functions are in files by topic,
  * each with a table of its own.
  */
+#include "nt_power.h"
 #include "nt_power_request.h"
 #include "nt_exports_internal.h"
 #include "nt_shutdown.h"
@@ -252,6 +253,7 @@ static const struct {
 	{ gb_zw_init, NULL },
 	{ gb_cm_init, gb_cm_exit },
 	{ gb_wnf_init, gb_wnf_exit },
+	{ gb_power_init, gb_power_exit },
 	{ gb_etw_init, gb_etw_exit },
 	{ gb_win32k_exports_init, gb_win32k_exports_exit },
 	{ gb_dpc_init, gb_dpc_exit },

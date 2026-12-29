@@ -21,6 +21,7 @@
 
 #define STATUS_SUCCESS            0
 #define STATUS_INVALID_PARAMETER  ((int32_t)0xC000000D)
+#define STATUS_PRIVILEGE_NOT_HELD ((int32_t)0xC0000061)
 #define STATUS_BUFFER_TOO_SMALL   ((int32_t)0xC0000023)
 #define STATUS_NO_MORE_ENTRIES    ((int32_t)0x8000001A)
 
@@ -128,8 +129,8 @@ int main(void)
 		uint32_t dummy = 0;
 
 		check(svc_call(s_power, POWER_CAPABILITIES, PTR(&dummy), 4,
-			       PTR(cap), sizeof(cap), 0) == STATUS_INVALID_PARAMETER,
-		      "SystemPowerCapabilities rejects non-zero input length");
+			       PTR(cap), sizeof(cap), 0) == STATUS_PRIVILEGE_NOT_HELD,
+		      "SystemPowerCapabilities with input needs a right");
 		check(svc_call(s_power, POWER_CAPABILITIES, 0, 0,
 			       PTR(cap), 32, 0) == STATUS_BUFFER_TOO_SMALL,
 		      "SystemPowerCapabilities rejects short output buffer");
@@ -146,15 +147,15 @@ int main(void)
 	/* 2. SystemBatteryState (5) & ProcessorInformation (11) & level 0x42 (66) */
 	{
 		uint8_t bat[32];
-		uint32_t ppi[12];
+		uint32_t ppi[6 * 1024];
 		uint64_t l66 = 0xDEADBEEFULL;
 
 		check(svc_call(s_power, POWER_BATTERY_STATE, 0, 0,
 			       PTR(bat), 16, 0) == STATUS_BUFFER_TOO_SMALL,
 		      "SystemBatteryState rejects short output buffer");
 		check(svc_call(s_power, POWER_BATTERY_STATE, 0, 0,
-			       PTR(bat), sizeof(bat), 0) == STATUS_SUCCESS && bat[0] == 1,
-		      "SystemBatteryState reports AC online");
+			       PTR(bat), sizeof(bat), 0) == STATUS_SUCCESS && (bat[0] == 1 || bat[1] == 1),
+		      "SystemBatteryState reports mains or a battery");
 
 		check(svc_call(s_power, POWER_PROCESSOR_INFO, 0, 0,
 			       PTR(ppi), 12, 0) == STATUS_BUFFER_TOO_SMALL,
@@ -162,8 +163,9 @@ int main(void)
 		memset(ppi, 0, sizeof(ppi));
 		check(svc_call(s_power, POWER_PROCESSOR_INFO, 0, 0,
 			       PTR(ppi), sizeof(ppi), 0) == STATUS_SUCCESS &&
-		      ppi[0] == 0 && ppi[1] == 3200 && ppi[6] == 1 && ppi[7] == 3200,
-		      "ProcessorInformation populates per-CPU entries");
+		      ppi[0] == 0 && ppi[1] >= ppi[2] && ppi[2] > 0 && ppi[3] <= ppi[1] &&
+		      (sysconf(_SC_NPROCESSORS_ONLN) < 2 || (ppi[6] == 1 && ppi[7] >= ppi[8] && ppi[8] > 0)),
+		      "ProcessorInformation tells the speed of each processor");
 
 		{
 			uint8_t b = 0xAA;
@@ -178,8 +180,8 @@ int main(void)
 				       PTR(&b), sizeof(b), 0) == STATUS_SUCCESS && b == 0,
 			      "level 0x42 succeeds and zero-fills 1-byte BOOLEAN output");
 			check(svc_call(s_power, POWER_LEVEL_66, 0, 0,
-				       PTR(&l66), sizeof(l66), 0) == STATUS_SUCCESS && l66 == 0,
-			      "level 0x42 succeeds and zero-fills 8-byte output");
+				       PTR(&l66), sizeof(l66), 0) == STATUS_SUCCESS && l66 == 0xDEADBE00ULL,
+			      "level 0x42 writes one byte");
 		}
 	}
 
