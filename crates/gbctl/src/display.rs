@@ -41,6 +41,9 @@ const BLACK: [u8; 4] = [0, 0, 0, 255];
 /* What the kernel takes at least, see `include/glassbone_uapi.h` */
 const GB_SCREEN_MIN_WIDTH: u32 = 800;
 const GB_SCREEN_MIN_HEIGHT: u32 = 600;
+const GB_SCREEN_MAX_WIDTH: u32 = 3840;
+const GB_SCREEN_MAX_HEIGHT: u32 = 2400;
+const GB_SCREEN_USUAL_DPI: u32 = 96;
 
 #[repr(C)]
 struct PollFd {
@@ -180,9 +183,14 @@ impl MappedFb {
         (self.info.width, self.info.height) == (other.info.width, other.info.height)
     }
 
-    /// Tells Windows how large the window is. It switches its screen a moment later.
-    fn ask_for_size(&self, (width, height): (u32, u32)) -> Result<(), String> {
-        let mut size = GbScreenSize { width, height };
+    /// Tells Windows how large the window is, in dots, and how close they are. It switches its screen a moment later.
+    fn ask_for_size(&self, (width, height): (u32, u32), dpi: u32) -> Result<(), String> {
+        let mut size = GbScreenSize {
+            width,
+            height,
+            dpi,
+            reserved: 0,
+        };
         let rc = unsafe {
             ioctl(
                 self.file.as_raw_fd(),
@@ -493,6 +501,46 @@ pub(crate) fn remaining_ms(deadline: Instant) -> Result<c_int, String> {
     Ok(remaining.as_millis().max(1) as c_int)
 }
 
+/// How many dots the screen has for one unit of the compositor, in 120ths as `wp_fractional_scale_v1` counts
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Scale(u32);
+
+impl Scale {
+    const ONE: Self = Self(120);
+
+    /// This scale, or the largest one at which Windows can have a screen as large as the window
+    fn for_window(self, (width, height): (u32, u32)) -> Self {
+        let most_wide = GB_SCREEN_MAX_WIDTH * Self::ONE.0 / width.max(1);
+        let most_high = GB_SCREEN_MAX_HEIGHT * Self::ONE.0 / height.max(1);
+        Self(self.0.min(most_wide).min(most_high).max(Self::ONE.0))
+    }
+
+    fn to_dots(self, units: u32) -> u32 {
+        (units * self.0 + Self::ONE.0 / 2) / Self::ONE.0
+    }
+
+    fn size(self, (width, height): (u32, u32)) -> (u32, u32) {
+        (self.to_dots(width), self.to_dots(height))
+    }
+
+    fn to_units(self, dots: u32) -> u32 {
+        (dots * Self::ONE.0).div_ceil(self.0)
+    }
+
+    /// A place of the pointer, which comes with 8 bits behind the point
+    fn place(self, fixed: u32) -> i32 {
+        (i64::from(fixed as i32) * i64::from(self.0) / i64::from(Self::ONE.0 * 256)) as i32
+    }
+
+    fn of_dpi(dpi: u32) -> Self {
+        Self((dpi * Self::ONE.0 / GB_SCREEN_USUAL_DPI).max(Self::ONE.0))
+    }
+
+    fn dpi(self) -> u32 {
+        GB_SCREEN_USUAL_DPI * self.0 / Self::ONE.0
+    }
+}
+
 struct WlClient {
     stream: UnixStream,
     next_id: u32,
@@ -504,6 +552,14 @@ struct WlClient {
     deco_mgr_id: u32,
     seat_id: u32,
     seat_ver: u32,
+    viewporter_id: u32,
+    scale_mgr_id: u32,
+    scale_id: u32,
+    viewport_id: u32,
+    pointer_viewport_id: u32,
+    /// What the compositor wants, and what the window has
+    wanted_scale: Scale,
+    scale: Scale,
     pointer_id: u32,
     keyboard_id: u32,
     surface_id: u32,
@@ -522,6 +578,8 @@ struct WlClient {
     origin: (i32, i32),
     /// What the window manager wants the window to be, if that is something new
     wanted: Option<(u32, u32)>,
+    /// The largest window that makes sense
+    bounds: Option<(u32, u32)>,
     /// The mouse came into the window with this number, and the window has not said yet what pointer it wants.
     entered: Option<u32>,
     enter_serial: u32,
@@ -562,6 +620,13 @@ impl WlClient {
             deco_mgr_id: 0,
             seat_id: 0,
             seat_ver: 0,
+            viewporter_id: 0,
+            scale_mgr_id: 0,
+            scale_id: 0,
+            viewport_id: 0,
+            pointer_viewport_id: 0,
+            wanted_scale: Scale::ONE,
+            scale: Scale::ONE,
             pointer_id: 0,
             keyboard_id: 0,
             surface_id: 0,
@@ -578,6 +643,7 @@ impl WlClient {
             fb_height: 720,
             origin: (0, 0),
             wanted: None,
+            bounds: None,
             entered: None,
             enter_serial: 0,
             pointer_surface_id: 0,
@@ -701,13 +767,23 @@ impl WlClient {
                     }
                     "xdg_wm_base" if self.xdg_wm_base_id == 0 => {
                         let id = self.alloc_id();
-                        self.bind_global(name, &iface, ver.min(2), id)?;
+                        self.bind_global(name, &iface, ver.min(4), id)?;
                         self.xdg_wm_base_id = id;
                     }
                     "zxdg_decoration_manager_v1" if self.deco_mgr_id == 0 => {
                         let id = self.alloc_id();
                         self.bind_global(name, &iface, 1, id)?;
                         self.deco_mgr_id = id;
+                    }
+                    "wp_viewporter" if self.viewporter_id == 0 => {
+                        let id = self.alloc_id();
+                        self.bind_global(name, &iface, 1, id)?;
+                        self.viewporter_id = id;
+                    }
+                    "wp_fractional_scale_manager_v1" if self.scale_mgr_id == 0 => {
+                        let id = self.alloc_id();
+                        self.bind_global(name, &iface, 1, id)?;
+                        self.scale_mgr_id = id;
                     }
                     "wl_seat" if self.seat_id == 0 => {
                         let bind_ver = ver.min(7);
@@ -729,6 +805,14 @@ impl WlClient {
 
         if sender == self.frame_cb_id && self.frame_pending && opcode == 0 && payload.len() == 4 {
             self.frame_pending = false;
+            return Ok(());
+        }
+
+        if sender == self.scale_id && self.scale_id != 0 && opcode == 0 {
+            // wp_fractional_scale_v1::preferred_scale(120ths)
+            if let Some(scale) = Self::read_u32(payload, 0) {
+                self.wanted_scale = Scale(scale);
+            }
             return Ok(());
         }
 
@@ -767,6 +851,14 @@ impl WlClient {
             return Ok(());
         }
 
+        if sender == self.xdg_toplevel_id && opcode == 2 {
+            // xdg_toplevel::configure_bounds(width, height): what fits on the screen; 0 if that is not known
+            self.bounds = Self::read_u32(payload, 0)
+                .zip(Self::read_u32(payload, 4))
+                .filter(|&(width, height)| width > 0 && height > 0);
+            return Ok(());
+        }
+
         if sender == self.seat_id && self.seat_id != 0 && opcode == 0 {
             // wl_seat::capabilities(caps)
             if let Some(caps) = Self::read_u32(payload, 0) {
@@ -789,14 +881,14 @@ impl WlClient {
                 0 if payload.len() >= 16 => {
                     // wl_pointer::enter(serial, surface, x_fixed, y_fixed)
                     self.entered = Self::read_u32(payload, 0);
-                    self.pointer_x = Self::read_u32(payload, 8).unwrap_or(0) as i32 >> 8;
-                    self.pointer_y = Self::read_u32(payload, 12).unwrap_or(0) as i32 >> 8;
+                    self.pointer_x = self.scale.place(Self::read_u32(payload, 8).unwrap_or(0));
+                    self.pointer_y = self.scale.place(Self::read_u32(payload, 12).unwrap_or(0));
                     self.push_mouse_move();
                 }
                 2 if payload.len() >= 12 => {
                     // wl_pointer::motion(time, x_fixed, y_fixed)
-                    self.pointer_x = Self::read_u32(payload, 4).unwrap_or(0) as i32 >> 8;
-                    self.pointer_y = Self::read_u32(payload, 8).unwrap_or(0) as i32 >> 8;
+                    self.pointer_x = self.scale.place(Self::read_u32(payload, 4).unwrap_or(0));
+                    self.pointer_y = self.scale.place(Self::read_u32(payload, 8).unwrap_or(0));
                     self.push_mouse_move();
                 }
                 3 if payload.len() >= 16 => {
@@ -903,9 +995,9 @@ impl WlClient {
         Ok(())
     }
 
-    fn init_window(&mut self, title: &str, w: u32, h: u32) -> Result<(), String> {
-        self.fb_width = w.max(1);
-        self.fb_height = h.max(1);
+    /// `screen`: how many dots Windows' screen has
+    fn init_window(&mut self, title: &str, screen: (u32, u32)) -> Result<(), String> {
+        (self.fb_width, self.fb_height) = screen;
         self.registry_id = self.alloc_id();
         self.send_msg(WL_DISPLAY_ID, 1, &[self.registry_id], None)?;
         self.roundtrip()?;
@@ -918,6 +1010,17 @@ impl WlClient {
 
         self.surface_id = self.alloc_id();
         self.send_msg(self.compositor_id, 0, &[self.surface_id], None)?;
+        if self.viewporter_id != 0 && self.scale_mgr_id != 0 {
+            self.viewport_id = self.new_viewport(self.surface_id)?;
+            self.scale_id = self.alloc_id();
+            // wp_fractional_scale_manager_v1::get_fractional_scale(id, surface)
+            self.send_msg(
+                self.scale_mgr_id,
+                1,
+                &[self.scale_id, self.surface_id],
+                None,
+            )?;
+        }
 
         self.xdg_surface_id = self.alloc_id();
         self.send_msg(
@@ -938,8 +1041,7 @@ impl WlClient {
         Self::push_str(&mut ap, "dev.renner.glassbone.display");
         self.send_msg(self.xdg_toplevel_id, 3, &ap, None)?;
 
-        let smallest = [GB_SCREEN_MIN_WIDTH, GB_SCREEN_MIN_HEIGHT];
-        self.send_msg(self.xdg_toplevel_id, 8, &smallest, None)?;
+        self.tell_smallest()?;
 
         if self.deco_mgr_id != 0 {
             let deco_id = self.alloc_id();
@@ -958,6 +1060,33 @@ impl WlClient {
             self.poll_and_dispatch(remaining_ms(deadline)?)?;
         }
         Ok(())
+    }
+
+    /// wp_viewporter::get_viewport(id, surface): its picture can have another size than the surface
+    fn new_viewport(&mut self, surface: u32) -> Result<u32, String> {
+        let id = self.alloc_id();
+        self.send_msg(self.viewporter_id, 1, &[id, surface], None)?;
+        Ok(id)
+    }
+
+    fn tell_smallest(&self) -> Result<(), String> {
+        let smallest = [GB_SCREEN_MIN_WIDTH, GB_SCREEN_MIN_HEIGHT].map(|n| self.scale.to_units(n));
+        // xdg_toplevel::set_min_size(width, height)
+        self.send_msg(self.xdg_toplevel_id, 8, &smallest, None)
+    }
+
+    /// The window has this size in units of the compositor. How many dots it has then
+    fn set_size(&mut self, window: (u32, u32)) -> Result<(u32, u32), String> {
+        let before = self.scale;
+        self.scale = self.wanted_scale.for_window(window);
+        if self.viewport_id != 0 {
+            // wp_viewport::set_destination(width, height)
+            self.send_msg(self.viewport_id, 2, &[window.0, window.1], None)?;
+        }
+        if self.scale != before {
+            self.tell_smallest()?;
+        }
+        Ok(self.scale.size(window))
     }
 
     fn create_shm_buffer(
@@ -994,6 +1123,9 @@ impl WlClient {
         if self.pointer_surface_id == 0 {
             self.pointer_surface_id = self.alloc_id();
             self.send_msg(self.compositor_id, 0, &[self.pointer_surface_id], None)?;
+            if self.viewport_id != 0 {
+                self.pointer_viewport_id = self.new_viewport(self.pointer_surface_id)?;
+            }
         }
         let mut slot = ShmSlot::new(shape.pixels.len())?;
         slot.as_mut_slice().copy_from_slice(&shape.pixels);
@@ -1002,8 +1134,16 @@ impl WlClient {
         // wl_surface::attach, damage, commit
         self.send_msg(surface, 1, &[slot.buffer_id, 0, 0], None)?;
         self.send_msg(surface, 2, &[0, 0, shape.width, shape.height], None)?;
+        let (mut x, mut y) = shape.hot;
+        if self.pointer_viewport_id != 0 {
+            let size = [shape.width, shape.height].map(|n| self.scale.to_units(n));
+            self.send_msg(self.pointer_viewport_id, 2, &size, None)?;
+            (x, y) = (
+                x * Scale::ONE.0 / self.scale.0,
+                y * Scale::ONE.0 / self.scale.0,
+            );
+        }
         self.send_msg(surface, 6, &[], None)?;
-        let (x, y) = shape.hot;
         self.send_msg(
             self.pointer_id,
             0,
@@ -1379,10 +1519,20 @@ fn run_desktop(
     /// While somebody drags the edge of the window, Windows does not switch for every step.
     const SETTLED: Duration = Duration::from_millis(250);
     let mut wl = WlClient::connect()?;
-    let mut window = (fb.info.width, fb.info.height);
-    wl.init_window(title, window.0, window.1)?;
-    let mut slots = new_slots(&mut wl, window)?;
-    let mut resized: Option<Instant> = None;
+    // In units of the compositor. A window that is opened again has the size it had.
+    let scale_before = Scale::of_dpi(fb.info.dpi);
+    let mut window = (
+        scale_before.to_units(fb.info.width),
+        scale_before.to_units(fb.info.height),
+    );
+    wl.init_window(title, (fb.info.width, fb.info.height))?;
+    if let Some(most) = wl.bounds {
+        window = (window.0.min(most.0), window.1.min(most.1));
+    }
+    let mut dots = wl.set_size(window)?;
+    let mut slots = new_slots(&mut wl, dots)?;
+    let mut resized =
+        (dots != (fb.info.width, fb.info.height) || wl.scale != scale_before).then(Instant::now);
     let mut pointer = Pointer::default();
     let mut shown = None; // the number of the picture in the window
 
@@ -1407,30 +1557,31 @@ fn run_desktop(
             view = view_of(&fb);
             shown = None;
         }
-        if let Some(size) = wl.wanted.take()
-            && size != window
-        {
+        let size = wl.wanted.take().unwrap_or(window);
+        let rescaled = wl.wanted_scale.for_window(size) != wl.scale;
+        if size != window || rescaled {
             for slot in &slots {
                 wl.destroy_shm_buffer(slot)?;
             }
             window = size;
-            slots = new_slots(&mut wl, window)?;
+            dots = wl.set_size(window)?;
+            slots = new_slots(&mut wl, dots)?;
             shown = None;
             resized = Some(Instant::now());
         }
         if resized.is_some_and(|at| at.elapsed() >= SETTLED) {
             resized = None;
-            fb.ask_for_size(window)?;
+            fb.ask_for_size(dots, wl.scale.dpi())?;
         }
         wl.origin = (
-            placed(window.0, fb.info.width).0 as i32,
-            placed(window.1, fb.info.height).0 as i32,
+            placed(dots.0, fb.info.width).0 as i32,
+            placed(dots.1, fb.info.height).0 as i32,
         );
         let entered = wl.entered.take();
         if let Some(serial) = entered {
             wl.enter_serial = serial;
         }
-        if (pointer.look(&fb.file)? || entered.is_some()) && pointer.is_known() {
+        if (pointer.look(&fb.file)? || entered.is_some() || rescaled) && pointer.is_known() {
             wl.show_pointer(pointer.shown())?;
         }
         if events.check(&fb, 0, once)? {
@@ -1464,17 +1615,17 @@ fn run_desktop(
             let buf_id = slot.buffer_id;
             slot.busy = true;
             let pixels = slot.as_mut_slice();
-            if window == (fb.info.width, fb.info.height) {
+            if dots == (fb.info.width, fb.info.height) {
                 copy_bgrx_opaque(pixels, fb.bytes());
             } else {
-                copy_placed(pixels, window, fb.bytes(), &fb.info);
+                copy_placed(pixels, dots, fb.bytes(), &fb.info);
             }
             if events.enabled() {
                 view.nonzero_pixels = fb.count_nonzero_pixels() as u64;
             }
             frames.observe(events, view)?;
-            wl.present(buf_id, window.0, window.1)?;
-            frames.submit(events, pixels, window.0 as usize * 4);
+            wl.present(buf_id, dots.0, dots.1)?;
+            frames.submit(events, pixels, dots.0 as usize * 4);
         }
         wl.poll_and_dispatch(frame_ms)?;
     }
@@ -1490,6 +1641,28 @@ fn run_desktop(
 #[cfg(test)]
 mod placing_tests {
     use super::*;
+
+    #[test]
+    fn a_window_has_the_dots_of_the_screen() {
+        let one_and_a_half = Scale(180);
+        assert_eq!(one_and_a_half.size((1280, 720)), (1920, 1080));
+        assert_eq!(one_and_a_half.dpi(), 144);
+        assert_eq!(Scale::of_dpi(144), one_and_a_half);
+        assert_eq!(Scale::of_dpi(0), Scale::ONE);
+        assert_eq!(one_and_a_half.place(100 * 256 + 128), 150);
+        assert_eq!(one_and_a_half.place((-2i32 * 256) as u32), -3);
+        assert_eq!(one_and_a_half.to_units(GB_SCREEN_MIN_WIDTH), 534);
+        assert_eq!(Scale(150).size((1001, 3)), (1251, 4), "rounded");
+    }
+
+    #[test]
+    fn a_window_has_no_more_dots_than_windows_can_draw() {
+        let double = Scale(240);
+        assert_eq!(double.for_window((1920, 1080)), double);
+        let less = double.for_window((2560, 1440));
+        assert_eq!(less.size((2560, 1440)), (3840, 2160));
+        assert_eq!(double.for_window((5120, 2880)), Scale::ONE);
+    }
 
     #[test]
     fn a_screen_lies_in_the_middle_of_its_window() {

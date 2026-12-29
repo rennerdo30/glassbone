@@ -333,6 +333,9 @@ pub struct GbFbInfo {
     pub active: u32,
     /// Another number for every new picture
     pub picture: u32,
+    /// Dots per inch that Windows was told last
+    pub dpi: u32,
+    pub reserved: u32,
 }
 
 /// The size of the window that shows Windows' desktop
@@ -341,6 +344,8 @@ pub struct GbFbInfo {
 pub struct GbScreenSize {
     pub width: u32,
     pub height: u32,
+    pub dpi: u32,
+    pub reserved: u32,
 }
 
 pub const GLASSBONE_IOC_SET_SCREEN_SIZE: u64 =
@@ -958,7 +963,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbImageLayout>(), 56);
         assert_eq!(GLASSBONE_IOC_IMAGE_LAYOUT, 0xc0384717);
         assert_eq!(GLASSBONE_IOC_SYSTEM_DATA, 0xc0104718);
-        assert_eq!(GLASSBONE_IOC_SET_SCREEN_SIZE, 0x40084719);
+        assert_eq!(GLASSBONE_IOC_SET_SCREEN_SIZE, 0x40104719);
         assert_eq!(GLASSBONE_IOC_GET_POINTER, 0xc028471a);
         assert_eq!(core::mem::size_of::<GbSound>(), 72);
         assert_eq!(GLASSBONE_IOC_READ_SOUND, 0xc048471b);
@@ -976,7 +981,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<GbUserApc>(), 48);
         assert_eq!(GLASSBONE_IOC_USER_APC, 0xc0304716);
         assert_eq!(core::mem::size_of::<GbBoot>(), 1040);
-        assert_eq!(core::mem::size_of::<GbFbInfo>(), 40);
+        assert_eq!(core::mem::size_of::<GbFbInfo>(), 48);
         assert_eq!(core::mem::size_of::<GbWmHeader>(), 256);
         assert_eq!(core::mem::size_of::<GbWmWindow>(), 256);
         assert_eq!(core::mem::size_of::<UnicodeString>(), 16);

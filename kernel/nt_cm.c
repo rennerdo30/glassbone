@@ -38,6 +38,7 @@
 #include "nt_codepage.h"
 #include "nt_etw.h"
 #include "nt_feature.h"
+#include "nt_file_attrs.h"
 #include "cm_hive.h"
 #include "cm_hive_write.h"
 #include "cm_journal.h"
@@ -3386,6 +3387,20 @@ static void gb_cm_unload_named_hive(u32 index)
 	gb_cm_remove_mount(index);
 }
 
+/* People see it next to the registry file otherwise. Windows hides the logs it has there. */
+static void gb_cm_hide_log(const char *name)
+{
+	const struct gb_file_dos hidden = { .attrs = GB_FILE_ATTR_HIDDEN | GB_FILE_ATTR_SYSTEM | GB_FILE_ATTR_ARCHIVE };
+	struct gb_file_dos has;
+	struct path path;
+
+	if (kern_path(name, 0, &path))
+		return;
+	if (!gb_file_dos_read(&path, &has) || has.attrs != hidden.attrs)
+		(void)gb_file_dos_write(&path, &hidden);
+	path_put(&path);
+}
+
 /* The new hive's log: what is in it already belongs to the hive. */
 static void gb_cm_start_log(struct gb_cm_mount *m)
 {
@@ -3394,6 +3409,8 @@ static void gb_cm_start_log(struct gb_cm_mount *m)
 	const int rc = path ? gb_cmo_attach_log(m->path, m->chars, path, &replayed) : -ENOMEM;
 
 	m->from->has_log = !rc;
+	if (!rc)
+		gb_cm_hide_log(path);
 	if (rc)
 		pr_warn("glassbone: a registry file has no log (%d)\n", rc);
 	else if (replayed)

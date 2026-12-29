@@ -18,7 +18,8 @@
 /* Register and start the clean-room Ring-0 WDDM GPU adapter with dxgkrnl.sys. */
 int  gb_wddm_register_gpu(void);
 /* The monitor of this size takes the place of the one before */
-void gb_wddm_connect_monitor(u32 width, u32 height);
+void gb_wddm_connect_monitor(u32 width, u32 height, u32 dpi);
+u32 gb_wddm_monitor_dpi(void);
 
 /* nt_pointer.c: DxgkDdiSetPointerShape, DxgkDdiSetPointerPosition, and who draws the pointer */
 NTSTATUS NTAPI gb_ddi_set_pointer_shape(PVOID adapter, PVOID argument);

@@ -487,20 +487,26 @@ struct gb_fb_info {
 	__u64 phys_addr;   /* out: virtual GOP physical address */
 	__u32 active;      /* out: 1 once backing framebuffer is allocated */
 	__u32 picture;     /* out: another number for every new picture */
+	__u32 dpi;         /* out: dots per inch that Windows was told last */
+	__u32 reserved;
 };
 
 /*
  * The size of the window or the screen that shows Windows' desktop. Windows is told that a monitor of this size is connected, and
- * switches to it. The size in struct gb_fb_info changes a moment later.
+ * switches to it. The size in struct gb_fb_info changes a moment later. How large it draws letters depends on how close the dots are.
  */
 #define GB_SCREEN_MIN_WIDTH   800U
 #define GB_SCREEN_MIN_HEIGHT  600U
 #define GB_SCREEN_MAX_WIDTH   3840U
 #define GB_SCREEN_MAX_HEIGHT  2400U
+#define GB_SCREEN_USUAL_DPI   96U
+#define GB_SCREEN_MAX_DPI     480U
 
 struct gb_screen_size {
 	__u32 width;  /* in: is brought between the limits */
 	__u32 height;
+	__u32 dpi;    /* in: dots per inch; 0: the usual ones */
+	__u32 reserved;
 };
 
 /*

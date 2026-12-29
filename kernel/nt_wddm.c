@@ -321,7 +321,9 @@ static const struct {
 
 #define GB_WDDM_HZ 60U
 
-static atomic64_t gb_wddm_monitor = ATOMIC64_INIT((u64)GB_BOOT_FB_WIDTH << 32 | GB_BOOT_FB_HEIGHT);
+/* The monitor: its size, and how close its dots are */
+#define GB_WDDM_MONITOR(width, height, dpi) ((u64)(dpi) << 32 | (u64)(width) << 16 | (height))
+static atomic64_t gb_wddm_monitor = ATOMIC64_INIT(GB_WDDM_MONITOR(GB_BOOT_FB_WIDTH, GB_BOOT_FB_HEIGHT, GB_SCREEN_USUAL_DPI));
 
 /* The timing of VESA CVT with reduced blanking: 160 pixels, and lines for 460 microseconds */
 static void gb_wddm_time_mode(struct gb_wddm_display_mode *m, u32 width, u32 height, bool preferred)
@@ -340,7 +342,7 @@ static void gb_wddm_time_mode(struct gb_wddm_display_mode *m, u32 width, u32 hei
 static bool gb_wddm_mode_at(size_t at, struct gb_wddm_display_mode *m)
 {
 	const u64 monitor = atomic64_read(&gb_wddm_monitor);
-	const u32 width = monitor >> 32, height = (u32)monitor;
+	const u32 width = (u16)(monitor >> 16), height = (u16)monitor;
 	size_t i;
 
 	if (!at) {
@@ -358,9 +360,31 @@ static bool gb_wddm_mode_at(size_t at, struct gb_wddm_display_mode *m)
 
 #define GB_EDID_BYTES 128U
 
+/* Dots per inch for the scales 125 % and 150 % */
+#define GB_WDDM_DPI_125 120U
+#define GB_WDDM_DPI_150 144U
+/* The diagonal from which Windows takes a monitor for a television, which is looked at from far away: 34 inches, in millimeters */
+#define GB_WDDM_TELEVISION 860U
+
 /*
- * What the monitor says of itself (VESA EDID 1.3): maker "GBN", its size as serial number, so that each size is another monitor for
- * Windows and gets settings of its own, and one timing. The size in millimeters is that of a screen with 96 dots per inch.
+ * The size of the monitor in millimeters. Windows finds out from it how close the dots are, and draws letters larger when they are close:
+ * 192 dots per inch are the scale 200 %. A monitor that does not know its size gets 100 %, a television 300 %.
+ */
+static void gb_wddm_monitor_size(const struct gb_wddm_display_mode *m, u32 dpi, u32 *wide, u32 *high)
+{
+	*wide = m->width * 254U / (dpi * 10U);
+	*high = m->height * 254U / (dpi * 10U);
+	if (dpi < GB_WDDM_DPI_125) {
+		*wide = 0;
+		*high = 0;
+	} else if (dpi < GB_WDDM_DPI_150 && *wide * *wide + *high * *high >= GB_WDDM_TELEVISION * GB_WDDM_TELEVISION) {
+		gb_wddm_monitor_size(m, GB_WDDM_DPI_150, wide, high); /* what Windows recommends for a large one with so many dots */
+	}
+}
+
+/*
+ * What the monitor says of itself (VESA EDID 1.3): maker "GBN", a serial number made of its size, so that each size is another monitor
+ * for Windows and gets settings of its own, and one timing.
  */
 static void gb_wddm_make_edid(u8 edid[GB_EDID_BYTES])
 {
@@ -375,19 +399,17 @@ static void gb_wddm_make_edid(u8 edid[GB_EDID_BYTES])
 		0x00, 0xfc, 0x00, 'G', 'l', 'a', 's', 's', 'b', 'o', 'n', 'e', 0x0a, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10,
 	};
 	struct gb_wddm_display_mode m;
-	u32 clock, hblank, vblank, mm_wide, mm_high, i;
+	const u32 dpi = gb_wddm_monitor_dpi();
+	u32 clock, hblank, vblank, mm_wide, mm_high, serial, i;
 	u8 *t = edid + sizeof(head), sum = 0;
 
 	gb_wddm_mode_at(0, &m);
 	memset(edid, 0, GB_EDID_BYTES);
 	memcpy(edid, head, sizeof(head));
 	memcpy(edid + 72, tail, sizeof(tail));
-	edid[12] = m.height;
-	edid[13] = m.height >> 8;
-	edid[14] = m.width;
-	edid[15] = m.width >> 8;
-	mm_wide = m.width * 254U / 960U;
-	mm_high = m.height * 254U / 960U;
+	serial = m.height | m.width << 12 | dpi / 4U << 24;
+	memcpy(edid + 12, &serial, sizeof(serial));
+	gb_wddm_monitor_size(&m, dpi, &mm_wide, &mm_high);
 	edid[21] = mm_wide / 10U;
 	edid[22] = mm_high / 10U;
 	clock = (u32)((u64)m.htotal * m.vtotal * m.vsync_hz / 10000U);
@@ -4344,10 +4366,16 @@ static void gb_wddm_plug(void *arg)
 	pr_info("glassbone: gbwddm: the monitor is another one: %08x, %08x\n", (u32)out, (u32)in);
 }
 
-void gb_wddm_connect_monitor(u32 width, u32 height)
+u32 gb_wddm_monitor_dpi(void)
 {
-	const u64 size = (u64)(clamp(width, GB_SCREEN_MIN_WIDTH, GB_SCREEN_MAX_WIDTH) & ~1U) << 32 |
-			 clamp(height, GB_SCREEN_MIN_HEIGHT, GB_SCREEN_MAX_HEIGHT);
+	return atomic64_read(&gb_wddm_monitor) >> 32;
+}
+
+void gb_wddm_connect_monitor(u32 width, u32 height, u32 dpi)
+{
+	const u64 size = GB_WDDM_MONITOR(clamp(width, GB_SCREEN_MIN_WIDTH, GB_SCREEN_MAX_WIDTH) & ~1U,
+					 clamp(height, GB_SCREEN_MIN_HEIGHT, GB_SCREEN_MAX_HEIGHT),
+					 clamp(dpi ?: GB_SCREEN_USUAL_DPI, GB_SCREEN_USUAL_DPI, GB_SCREEN_MAX_DPI));
 
 	if (atomic64_xchg(&gb_wddm_monitor, size) == size)
 		return;

@@ -623,6 +623,7 @@ static long gb_ioctl_get_fb_info(unsigned long arg)
 	struct gb_fb_info info;
 
 	gb_nt_boot_fb_info(&info);
+	info.dpi = gb_wddm_monitor_dpi();
 	if (copy_to_user((void __user *)arg, &info, sizeof(info)))
 		return -EFAULT;
 	return 0;
@@ -636,7 +637,7 @@ static long gb_ioctl_set_screen_size(unsigned long arg)
 		return -EFAULT;
 	if (!size.width || !size.height)
 		return -EINVAL;
-	gb_wddm_connect_monitor(size.width, size.height);
+	gb_wddm_connect_monitor(size.width, size.height, size.dpi);
 	return 0;
 }
 

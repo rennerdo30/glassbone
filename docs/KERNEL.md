@@ -383,13 +383,18 @@ monitor was pulled out and another one plugged in; Windows reads its description
 serial number of the monitor, so Windows keeps settings for each size, as for monitors that are used in turns. Other modes, chosen in the
 Settings, work as well; the window shows them in its middle.
 
+On a screen with high resolution the window has the dots of the screen and not what Linux enlarges (`wp_fractional_scale_v1` and
+`wp_viewporter` in `gbctl display`). The monitor's description then says how close the dots are, and Windows chooses the scale: 144 dots
+per inch are 150 %, 192 are 200 %. Two rules of Windows matter there. A monitor of 34 inches and more counts as a television and gets
+300 %, so a window at 100 % does not tell its size. And a scale that leaves too little room is not offered: a window with 1708 x 1200
+dots gets 150 % at most. Not done: the scale for programs in windows of their own (`gbctl display` without `--desktop`).
+
 The picture (`nt_boot_screen.c`) is memory of the kernel that `gbctl` maps. It has the size of the current mode
 (`GLASSBONE_IOC_GET_FB_INFO`) and is another piece of memory after a switch. Windows tells the driver whenever it changes the
 surface that is shown or shows another one, so the picture is copied then and never by the clock. Each new picture has a new number;
 the window takes only those. The mouse pointer is not in it: Windows gives its shape to
 the driver (`nt_pointer.c`), and `gbctl` makes it the pointer of its window (`GLASSBONE_IOC_GET_POINTER`), so it moves without delay.
-Pixels that invert the screen are black with a white edge there. Not done: a program that moves the pointer by itself, and more than 96
-dots per inch.
+Pixels that invert the screen are black with a white edge there. Not done: a program that moves the pointer by itself.
 
 ### Functions for drivers
 
