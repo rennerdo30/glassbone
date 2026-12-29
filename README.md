@@ -59,8 +59,9 @@ curl -fsSL https://raw.githubusercontent.com/rennerdo30/glassbone/main/install.s
 
 | Option | What it does |
 | --- | --- |
-| `--iso FILE` | Import `System32` from your Windows ISO or `install.wim` into `/usr/local/share/glassbone/sysroot` |
-| `--full-sysroot` | With `--iso`: import every `System32` DLL instead of the core set |
+| `--iso FILE` | Install Windows 11 from your own ISO or `install.wim` into `/usr/local/share/glassbone/sysroot`. It takes about 20 GB, and 10 more have to be free |
+| `--edition NAME` | With `--iso`: which edition, as `gbctl editions FILE` lists them (default: Pro) |
+| `--user NAME` | With `--iso`: the user in Windows (default: your name in Linux) |
 | `--prefix DIR` | Install prefix (default `/usr/local`) |
 | `--src DIR` | Where to clone the source (default `/opt/glassbone`) |
 | `--ref REF` | Branch or tag to install (default `main`) |
@@ -81,9 +82,12 @@ From a clone, run `./install.sh [options]` instead; it builds that checkout.
 ## Quick start
 
 ```sh
-# With a full installation, start Windows first: its services, the sign-in and the desktop, up to the point where programs run.
-# The installation stays as it is; what programs change is kept in /var/lib/glassbone/changes, or in the folder of --changes
-sudo systemctl start glassbone          # or: sudo gbctl start /usr/local/share/glassbone/sysroot/Windows
+# Windows on its desktop, in a window: also "Windows" in the app menu. The first time, Windows sets itself up like on a new PC.
+# That takes some minutes. The user, the region, the keyboard and the time zone are those of your Linux.
+gbctl open
+# Without the window. The installation stays as it is; what Windows and programs change is kept in /var/lib/glassbone/changes
+sudo systemctl start glassbone
+sudo systemctl stop glassbone           # shuts Windows down in order
 # Run Windows programs straight from the shell (binfmt_misc) or explicitly
 ./hello.exe
 gbexec app.exe
@@ -96,11 +100,10 @@ sudo gbctl load /opt/glassbone/samples/hello_drv/hello_drv.sys
 gbctl list
 /opt/glassbone/samples/hello_app/hello_nt.exe     # NtDeviceIoControlFile -> hello_drv.sys
 
-# Import Windows DLLs later
-sudo gbctl import-iso Win11.iso /usr/local/share/glassbone/sysroot/Windows
-# Or the whole image. Its registry was made on a drive X:; this also rewrites it to C:, as Windows Setup does.
-# For an image that was applied in another way: gbctl set-system-drive <its Windows folder>, before the first boot
-sudo gbctl import-iso Win11.iso /usr/local/share/glassbone/sysroot --image
+# Install Windows later: run the installer again with --iso. By hand into another folder, and started from there:
+gbctl editions Win11.iso
+sudo gbctl import-iso Win11.iso /srv/windows --edition Home --user anna
+sudo gbctl start /srv/windows/Windows --changes /srv/windows-changes
 
 # Or do all of it from the desktop
 glassbone-ui

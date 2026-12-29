@@ -94,7 +94,8 @@ An installation from `install.wim` is set up by Windows itself, as on a new PC: 
 `windeploy.exe` and `setup.exe` prepare devices, services and packages ("Getting ready"), Windows restarts, and `msoobe.exe` creates
 the account and signs in for the first time. Nothing of that is ours. What it needs from around it:
 
-- An answer file (`C:\Windows\Panther\unattend.xml`) says what a person would be asked. It has to skip the welcome pages
+- An answer file (`C:\Windows\Panther\unattend.xml`) says what a person would be asked. `gbctl import-iso` writes it: the user, the
+  region, the keyboard and the time zone are those of Linux. It has to skip the welcome pages
   (`SkipMachineOOBE`, `SkipUserOOBE`): they are an app like those from the Store, which does not start here (see
   `NtQueryLicenseValue` below). Without these two lines Setup tries it twice, and shows "Why did my PC restart?" then.
 - The files to start a computer from, and the list of what can be started (the BCD store). Usually the installation program makes

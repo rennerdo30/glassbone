@@ -8,7 +8,7 @@
 //! database of them with these times, and reads thousands of files again when one is another. That takes minutes.
 
 use crate::drive::c_path;
-use crate::wim;
+use crate::wim::{Entry, Wim};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs;
 use std::io;
@@ -57,7 +57,7 @@ fn unusual(attributes: u32) -> Option<u32> {
 }
 
 /// What has to be stored with a file: its attributes, and when it was made; 0 stands for what Linux says
-fn remembered(entry: &wim::Entry) -> Option<(u32, u64)> {
+fn remembered(entry: &Entry) -> Option<(u32, u64)> {
     let attributes = unusual(entry.attributes).unwrap_or(0);
     let is_catalog = entry.attributes & FOLDER == 0 && entry.path.starts_with(CATALOGS);
     let created = if is_catalog { entry.created } else { 0 };
@@ -125,9 +125,9 @@ fn stored_form(attributes: u32, created: u64) -> [u8; 16] {
 }
 
 /// Gives the files below `root` the attributes they have in the image; how many are unusual.
-pub fn apply(wim: &Path, index: &str, root: &Path) -> Result<usize, String> {
+pub fn apply(wim: &Wim, image: u32, root: &Path) -> Result<usize, String> {
     let mut list: Vec<(PathBuf, u32, u64)> = Vec::new();
-    wim::for_each(wim, index, &mut |entry| {
+    wim.for_each(image, &mut |entry| {
         if let Some((attributes, created)) = remembered(&entry) {
             list.push((entry.path.to_path_buf(), attributes, created));
         }
@@ -154,7 +154,7 @@ mod tests {
     use super::*;
 
     fn stored(path: &str, attributes: u32) -> Option<(u32, u64)> {
-        remembered(&wim::Entry {
+        remembered(&Entry {
             path: Path::new(path),
             attributes,
             created: 77,

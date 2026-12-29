@@ -60,8 +60,10 @@ usage: install.sh [options]
                     (default: ${GB_DEFAULT_SRC})
   --ref REF         git branch or tag to install (default: ${GB_DEFAULT_REF})
   --kernel KVER     build the module for this kernel (default: running kernel)
-  --iso FILE        import System32 DLLs from your own Windows ISO or install.wim
-  --full-sysroot    with --iso: import every System32 DLL, not just the core set
+  --iso FILE        install Windows 11 from your own ISO or install.wim (takes about
+                    20 GB; Windows then sets itself up at its first start)
+  --edition NAME    with --iso: which one, as in 'gbctl editions FILE' (default: Pro)
+  --user NAME       with --iso: the user in Windows (default: your name in Linux)
   --with-scmd       also enable the gbscmd service (lets every local user load
                     Ring-0 drivers through a 0666 socket; only on trusted machines)
   --no-deps         do not install distro packages (you provide the toolchain)
@@ -83,7 +85,8 @@ SRC=""
 REF="$GB_DEFAULT_REF"
 KVER="$(uname -r)"
 ISO=""
-FULL_SYSROOT=0
+EDITION=""
+WINDOWS_USER=""
 WITH_SCMD=0
 DO_DEPS=1
 USE_DKMS=1
@@ -116,7 +119,8 @@ parse_args() {
             --ref) REF="${2:?--ref needs a branch or tag}"; shift ;;
             --kernel) KVER="${2:?--kernel needs a kernel release}"; shift ;;
             --iso) ISO="${2:?--iso needs a file}"; shift ;;
-            --full-sysroot) FULL_SYSROOT=1 ;;
+            --edition) EDITION="${2:?--edition needs a name}"; shift ;;
+            --user) WINDOWS_USER="${2:?--user needs a name}"; shift ;;
             --with-scmd) WITH_SCMD=1 ;;
             --no-deps) DO_DEPS=0 ;;
             --no-dkms) USE_DKMS=0 ;;
@@ -616,7 +620,8 @@ install_binfmt() {
     fi
 }
 
-sysroot_dir() { echo "$PREFIX/share/glassbone/sysroot/Windows"; }
+# Drive C: as it comes from the medium
+drive_dir() { echo "$PREFIX/share/glassbone/sysroot"; }
 
 # A Windows folder with registry hives is an installation. A service starts it: gbctl puts drive
 # C: together from it and from what programs change, which is kept in /var/lib/glassbone/changes,
@@ -630,31 +635,33 @@ install_windows_service() {
             "$SRC/packaging/glassbone.service" \
             | as_root tee "$GB_WINDOWS_UNIT" >/dev/null
         as_root systemctl daemon-reload
-        info "Start Windows:   sudo systemctl start glassbone   (enable it to have it always)"
+        as_root install -Dm644 "$SRC/crates/gbgui/data/glassbone.svg" "$PREFIX/share/icons/hicolor/scalable/apps/glassbone.svg"
+        as_root install -d "$PREFIX/share/applications"
+        sed "s#/usr/local/bin/gbctl#$PREFIX/bin/gbctl#" "$SRC/packaging/glassbone-windows.desktop" \
+            | as_root tee "$PREFIX/share/applications/glassbone-windows.desktop" >/dev/null
+        info "Start Windows:   gbctl open   (or 'Windows' in your app menu)"
+        info "                 The first start takes some minutes, and Windows restarts once or twice."
+        info "With Linux:      sudo systemctl enable glassbone"
     else
         info "Start Windows:   sudo gbctl start \"$win\""
     fi
 }
 
-install_sysroot() {
-    local root
-    root="$(sysroot_dir)"
-    if [ -n "$ISO" ]; then
-        step "Importing System32 from your Windows image"
-        have wimextract || die "wimextract not found: install wimlib (wimtools / wimlib-utils) to use --iso"
+install_windows() {
+    local drive
+    drive="$(drive_dir)"
+    if [ -n "$ISO" ] && [ -f "$drive/Windows/System32/config/SYSTEM" ]; then
+        info "Windows is in $drive already and stays as it is"
+    elif [ -n "$ISO" ]; then
+        step "Installing Windows from your medium"
+        have wimapply || die "wimapply not found: install wimlib (wimtools / wimlib-utils) to use --iso"
         local extra=()
-        [ "$FULL_SYSROOT" -eq 1 ] && extra=(--full)
-        as_root "$PREFIX/bin/gbctl" import-iso "$ISO" "$root" ${extra[@]+"${extra[@]}"}
+        [ -n "$EDITION" ] && extra+=(--edition "$EDITION")
+        [ -n "$WINDOWS_USER" ] && extra+=(--user "$WINDOWS_USER")
+        as_root "$PREFIX/bin/gbctl" import-iso "$ISO" "$drive" ${extra[@]+"${extra[@]}"} || die "Windows could not be installed"
     fi
-    if [ -f "$root/System32/config/SYSTEM" ]; then
-        install_windows_service "$root"
-    elif [ -d "$root/System32" ]; then
-        # shellcheck disable=SC2016 # expanded later by the login shell, not here
-        printf '[ -n "${GLASSBONE_SYSROOT:-}" ] || export GLASSBONE_SYSROOT="%s"\n' "$root/System32" \
-            | as_root tee "$GB_PROFILE_FILE" >/dev/null
-        as_root install -d "$(dirname "$GB_ENVD_FILE")"
-        printf 'GLASSBONE_SYSROOT=%s\n' "$root/System32" | as_root tee "$GB_ENVD_FILE" >/dev/null
-        info "GLASSBONE_SYSROOT=$root/System32 (for new login sessions)"
+    if [ -f "$drive/Windows/System32/config/SYSTEM" ]; then
+        install_windows_service "$drive/Windows"
     fi
 }
 
@@ -702,9 +709,8 @@ summary() {
     fi
     info "Run a program:   ./program.exe   or   gbexec program.exe"
     info "Load a driver:   sudo gbctl load driver.sys"
-    if [ ! -d "$(sysroot_dir)/System32" ]; then
-        info "Real Windows DLLs: re-run with --iso /path/to/Windows.iso, or"
-        info "                   sudo gbctl import-iso Windows.iso $(sysroot_dir)"
+    if [ ! -d "$(drive_dir)/Windows/System32" ]; then
+        info "Windows itself:  re-run with --iso /path/to/Windows11.iso"
     fi
     info "Uninstall:       glassbone-uninstall"
 }
@@ -719,7 +725,7 @@ main() {
     install_tools
     install_module
     install_binfmt
-    install_sysroot
+    install_windows
     install_scmd
     write_conf
     summary

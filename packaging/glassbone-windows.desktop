@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Windows
+Comment=The desktop of Windows, on Glassbone
+Exec=/usr/local/bin/gbctl open
+Icon=glassbone
+Terminal=false
+Categories=System;

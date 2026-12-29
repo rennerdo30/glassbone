@@ -1,10 +1,12 @@
 //! `gbctl`: Rust control CLI for Glassbone (`/dev/glassbone` + `binfmt_misc`).
 
+mod answers;
 mod attributes;
 mod display;
 mod drive;
 mod firstboot;
 mod hives;
+mod import;
 mod module;
 mod network;
 mod presenter;
@@ -25,7 +27,7 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 unsafe extern "C" {
     fn ioctl(fd: i32, request: u64, ...) -> i32;
@@ -39,14 +41,15 @@ fn usage(prog: &str) {
          \x20 {prog} list\n\
          \x20 {prog} start <Windows-dir> [--user <Linux-user>] [--changes <dir>]\n\
          \x20 {prog} stop\n\
+         \x20 {prog} open\n\
          \x20 {prog} boot <Windows-dir> [--changes <dir>] [--import-journal <user_reg.bin>] [--drivers]\n\
          \x20 {prog} mount <Windows-dir> [--changes <dir>]\n\
          \x20 {prog} unmount\n\
          \x20 {prog} network\n\
          \x20 {prog} ioctl <device-name> <hex-code> [payload]\n\
-         \x20 {prog} import-iso <windows.iso|install.wim> <dest-sysroot> [--index N] [--full]\n\
-         \x20 {prog} import-iso <windows.iso|install.wim> <dest-drive-root> --image [--index N]\n\
-         \x20 {prog} import-attributes <windows.iso|install.wim> <drive-root> [--index N]\n\
+         \x20 {prog} editions <windows.iso|install.wim>\n\
+         \x20 {prog} import-iso <windows.iso|install.wim> <drive-folder> [--edition <name>] [--user <name>]\n\
+         \x20 {prog} import-attributes <windows.iso|install.wim> <drive-folder> [--edition <name>]\n\
          \x20 {prog} set-system-drive <Windows-dir>\n\
          \x20 {prog} load-system-image <System32-dir> <image.sys> [--with <runtime-loaded.sys>]...\n\
          \x20 {prog} init-gpu\n\
@@ -384,155 +387,7 @@ fn cmd_ioctl(device: &str, code_str: &str, payload: Option<&str>) -> Result<(), 
     Ok(())
 }
 
-/// `import-iso`: take Windows from the user's own installation media.
-///
-/// Default: the System32 DLLs (core set, or every DLL with `--full`) into `<dest>/System32`.
-/// `--image`: apply the complete Windows image (the whole drive: Windows with its setup
-/// programs and registry hives, Program Files, ProgramData, Users) into `<dest>`, so the
-/// image can finish its own setup under glassbone. The sysroot is then `<dest>/Windows`.
-fn cmd_import_iso(src: &str, dest: &str, extra: &[String]) -> Result<(), String> {
-    let mut index = "1".to_string();
-    let mut full = false;
-    let mut image = false;
-    let mut i = 0;
-    while i < extra.len() {
-        match extra[i].as_str() {
-            "--index" if i + 1 < extra.len() => {
-                index = extra[i + 1].clone();
-                i += 2;
-            }
-            "--full" => {
-                full = true;
-                i += 1;
-            }
-            "--image" => {
-                image = true;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-
-    let src_path = Path::new(src);
-    if !src_path.exists() {
-        return Err(format!("source not found: {src}"));
-    }
-    let out_sys32 = Path::new(dest).join("System32");
-    let out_dir = if image {
-        PathBuf::from(dest)
-    } else {
-        out_sys32.clone()
-    };
-    fs::create_dir_all(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
-
-    with_wim(src_path, |wim_path| {
-        let tool = if image { "wimapply" } else { "wimextract" };
-        let mut cmd = Command::new(tool);
-        cmd.arg(wim_path).arg(&index);
-        if image {
-            // The whole image, as Windows setup lays it onto the system drive.
-            cmd.arg(&out_dir).arg("--no-acls");
-        } else {
-            if full {
-                cmd.arg("/Windows/System32/*.dll");
-            } else {
-                cmd.args([
-                    "/Windows/System32/ntdll.dll",
-                    "/Windows/System32/kernelbase.dll",
-                    "/Windows/System32/KernelBase.dll",
-                    "/Windows/System32/kernel32.dll",
-                    "/Windows/System32/ucrtbase.dll",
-                    "/Windows/System32/msvcrt.dll",
-                ]);
-            }
-            cmd.arg(format!("--dest-dir={}", out_dir.display()))
-                .arg("--no-acls")
-                .arg("--nullglob");
-        }
-        let status = cmd
-            .status()
-            .map_err(|e| format!("failed to run {tool} (install wimlib): {e}"))?;
-        if !status.success() {
-            return Err(format!("{tool} exited with {status}"));
-        }
-        if image {
-            attributes::apply(wim_path, &index, &out_dir)?;
-        }
-        Ok(())
-    })?;
-
-    if image {
-        hives::set_system_drive(&out_dir.join("Windows"))?;
-        let sysroot = out_dir.join("Windows").join("System32");
-        println!(
-            "applied the Windows image -> {} (use GLASSBONE_SYSROOT={})",
-            out_dir.display(),
-            sysroot.display()
-        );
-    } else {
-        println!(
-            "imported Windows System32 DLLs -> {} (use GLASSBONE_SYSROOT={})",
-            out_sys32.display(),
-            out_sys32.display()
-        );
-    }
-    Ok(())
-}
-
-/// Runs `work` with the image file, which can be on an installation medium.
-fn with_wim<T>(source: &Path, work: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
-    let is_iso = source
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("iso"));
-    if !is_iso {
-        return work(source);
-    }
-    let mnt = PathBuf::from(format!("/tmp/gb-iso-{}", std::process::id()));
-    fs::create_dir_all(&mnt).map_err(|e| format!("create mountpoint: {e}"))?;
-    let mounted = Command::new("mount")
-        .args(["-o", "loop,ro"])
-        .arg(source)
-        .arg(&mnt)
-        .status()
-        .map_err(|e| format!("mount ISO failed: {e}"));
-    let result = match mounted {
-        Ok(status) if status.success() => {
-            let result = [
-                "sources/install.wim",
-                "sources/install.esd",
-                "SOURCES/INSTALL.WIM",
-                "SOURCES/INSTALL.ESD",
-            ]
-            .iter()
-            .map(|name| mnt.join(name))
-            .find(|p| p.exists())
-            .ok_or_else(|| "no sources/install.wim or install.esd found inside ISO".to_string())
-            .and_then(|wim| work(&wim));
-            let _ = Command::new("umount").arg(&mnt).status();
-            result
-        }
-        Ok(_) => Err("mount -o loop,ro failed (run as root)".into()),
-        Err(e) => Err(e),
-    };
-    let _ = fs::remove_dir(&mnt);
-    result
-}
-
-/// The attributes of the files in an image that was applied without `import-iso --image`. The module must not run yet.
-fn cmd_import_attributes(src: &str, root: &str, extra: &[String]) -> Result<(), String> {
-    let index = match extra {
-        [option, n, ..] if option == "--index" => n.as_str(),
-        _ => "1",
-    };
-    let found = with_wim(Path::new(src), |wim| {
-        attributes::apply(wim, index, Path::new(root))
-    })?;
-    println!("{found} files and folders have their attributes");
-    Ok(())
-}
-
-/// The registry of an image that was applied without `import-iso --image`
+/// The registry of an image that was unpacked without `import-iso`
 fn cmd_set_system_drive(windows_dir: &str) -> Result<(), String> {
     let changed = hives::set_system_drive(Path::new(windows_dir))?;
     println!("{changed} paths in the registry now name drive C:");
@@ -590,15 +445,17 @@ fn main() -> ExitCode {
         "boot" if args.len() >= 3 => cmd_boot(&args[2], &args[3..]).map(drop),
         "start" if args.len() >= 3 => cmd_start(&args[2], &args[3..]),
         "stop" => session::stop(),
+        "open" => session::open(),
         "mount" if args.len() >= 3 => cmd_mount(&args[2], &args[3..]),
         "unmount" => drive::unmount(),
         "network" => open_gb().and_then(|device| network::enter_name_servers(&device)),
         "ioctl" if args.len() >= 4 => {
             cmd_ioctl(&args[2], &args[3], args.get(4).map(String::as_str))
         }
-        "import-iso" if args.len() >= 4 => cmd_import_iso(&args[2], &args[3], &args[4..]),
+        "editions" if args.len() >= 3 => import::list(&args[2]),
+        "import-iso" if args.len() >= 4 => import::import(&args[2], &args[3], &args[4..]),
         "import-attributes" if args.len() >= 4 => {
-            cmd_import_attributes(&args[2], &args[3], &args[4..])
+            import::import_attributes(&args[2], &args[3], &args[4..])
         }
         "load-system-image" if args.len() >= 4 => {
             sysimage::cmd_load_system_image(&args[2], &args[3], &args[4..])

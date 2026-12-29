@@ -199,6 +199,18 @@ pub fn unmount() -> Result<(), String> {
     Ok(())
 }
 
+/// How much fits into a folder still
+pub fn free_room(folder: &Path) -> Result<u64, String> {
+    const BLOCK_SIZE: usize = 1;
+    const FREE_BLOCKS: usize = 4;
+    let mut answer = [0; 15];
+    let path = c_path(folder).map_err(say("look at", folder))?;
+    if unsafe { statfs(path.as_ptr(), &mut answer) } != 0 {
+        return Err(say("look at", folder)(io::Error::last_os_error()));
+    }
+    Ok(answer[BLOCK_SIZE] * answer[FREE_BLOCKS])
+}
+
 /// Whether drive C: has this file
 pub fn has(path: &str) -> bool {
     spelled_path(Path::new(DRIVE), path).is_file()

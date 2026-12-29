@@ -114,7 +114,7 @@ main() {
     for f in gbctl gbexec gbscmd glassbone-ui; do
         [ -e "$prefix/bin/$f" ] && as_root rm -f "$prefix/bin/$f" && info "removed $prefix/bin/$f"
     done
-    as_root rm -f "$prefix/share/applications/glassbone-ui.desktop" \
+    as_root rm -f "$prefix/share/applications/glassbone-ui.desktop" "$prefix/share/applications/glassbone-windows.desktop" \
         "$prefix/share/icons/hicolor/scalable/apps/glassbone.svg"
     for f in "${GB_SYSTEM_FILES[@]}"; do
         [ -e "$f" ] && as_root rm -f "$f" && info "removed $f"

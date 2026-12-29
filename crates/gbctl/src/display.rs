@@ -1056,7 +1056,7 @@ pub fn cmd_display(args: &[String]) -> Result<(), String> {
     let mut log_events = false;
     let mut stop_on_eof = false;
     let mut dump_ppm: Option<String> = None;
-    let mut fps: u32 = 60;
+    let mut fps = USUAL_FPS;
     let mut title = "Glassbone Display".to_string();
 
     let mut i = 0;
@@ -1153,11 +1153,13 @@ pub fn cmd_display(args: &[String]) -> Result<(), String> {
     result
 }
 
+pub const USUAL_FPS: u32 = 60;
+
 /// How long Windows takes at most from its end until it shows something again
 const TIME_TO_RESTART: Duration = Duration::from_secs(120);
 
 /// The screen for a person: it stays when Windows restarts, and goes with Windows.
-fn show(desktop_mode: bool, stop_on_eof: bool, fps: u32, title: &str) -> Result<(), String> {
+pub fn show(desktop_mode: bool, stop_on_eof: bool, fps: u32, title: &str) -> Result<(), String> {
     loop {
         // The window keeps the kernel module from being unloaded only while it is open.
         let result = {
@@ -1181,7 +1183,7 @@ fn show(desktop_mode: bool, stop_on_eof: bool, fps: u32, title: &str) -> Result<
     }
 }
 
-fn wait_for_windows() -> Result<(), String> {
+pub fn wait_for_windows() -> Result<(), String> {
     const STEP: Duration = Duration::from_millis(200);
     let until = Instant::now() + TIME_TO_RESTART;
     while module::windows() != Ok(Some(Windows::Running)) {

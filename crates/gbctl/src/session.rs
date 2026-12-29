@@ -3,7 +3,7 @@
 //! The kernel starts one program, the session manager `smss.exe`. It starts everything else: `csrss.exe`, the services, the
 //! sign-in and the desktop. `gbctl` waits for its end, so a service manager of Linux sees Windows as one service.
 
-use crate::{drive, module};
+use crate::{display, drive, module};
 use std::env;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -114,6 +114,23 @@ pub fn stop() -> Result<(), String> {
         sleep(STEP);
     }
     Ok(())
+}
+
+/// The desktop of Windows in a window, for the menu of the Linux desktop. Starts Windows if it does not run yet: the service asks
+/// for the rights that this takes.
+pub fn open() -> Result<(), String> {
+    const SERVICE: &str = "glassbone.service";
+    if module::windows()? != Some(module::Windows::Running) {
+        let status = Command::new("systemctl")
+            .args(["start", SERVICE])
+            .status()
+            .map_err(|e| format!("systemctl does not start: {e}"))?;
+        if !status.success() {
+            return Err(format!("{SERVICE} does not start: {status}"));
+        }
+        display::wait_for_windows()?;
+    }
+    display::show(true, false, display::USUAL_FPS, "Windows")
 }
 
 #[cfg(test)]
