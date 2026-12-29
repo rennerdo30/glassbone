@@ -486,7 +486,7 @@ struct gb_fb_info {
 	__u64 size;        /* out: total mapped framebuffer bytes */
 	__u64 phys_addr;   /* out: virtual GOP physical address */
 	__u32 active;      /* out: 1 once backing framebuffer is allocated */
-	__u32 reserved;
+	__u32 picture;     /* out: another number for every new picture */
 };
 
 /*

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * NtQueryObject for the name of an object, with buffers that are too small. A file answers differently from others: programs
- * ask for the size that way and count on it. The same source runs on Windows 11 and printed object_names.expected; against
+ * ask for the size that way and count on it. Devices have names of their own, also those that the kernel serves itself: Cygwin
+ * finds /dev/null by the error for opening \Device\Null as a link. The same source runs on Windows 11 and printed object_names.expected; against
  * glassbone.ko it has to print the same.
  *
  * Windows: cl /O2 object_names.c, then object_names.exe > object_names.expected
@@ -51,6 +52,35 @@ static void ask(const char *what, uint64_t h)
 	}
 }
 
+static void devices(void)
+{
+	static const uint16_t *const names[] = {
+		u"\\Device\\Null", u"\\Device\\NamedPipe", u"\\Device\\Mailslot", u"\\Device\\Afd", u"\\Device\\Nsi",
+		u"\\Device\\ConDrv", u"\\Device\\MountPointManager", u"\\Device\\DeviceApi", u"\\Device\\HarddiskVolume1",
+		u"\\Device\\no such device", u"\\GLOBAL??\\C:",
+	};
+	size_t i, k;
+
+	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		const size_t bytes = 2 * units(names[i]);
+		const struct nt_text text = { (uint16_t)bytes, (uint16_t)(bytes + 2), 0, PTR(names[i]) };
+		const struct nt_object_attributes attributes = { sizeof(attributes), 0, 0, PTR(&text), 0x40, 0, 0, 0 };
+		uint64_t link = 0, folder = 0;
+		const uint32_t as_link = CALL("NtOpenSymbolicLinkObject", PTR(&link), 1, PTR(&attributes));
+		const uint32_t as_folder = CALL("NtOpenDirectoryObject", PTR(&folder), 1, PTR(&attributes));
+		char shown[64];
+
+		for (k = 0; k < bytes / 2 && k < sizeof(shown) - 1; k++)
+			shown[k] = (char)names[i][k];
+		shown[k] = 0;
+		say("%s: as a link %08x, as a folder %08x", shown, as_link, as_folder);
+		if (link)
+			CALL("NtClose", link);
+		if (folder)
+			CALL("NtClose", folder);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	uint64_t file, event = 0;
@@ -70,5 +100,6 @@ int main(int argc, char **argv)
 	CALL("NtCreateEvent", PTR(&event), 0x1F0003, 0, 0, 0);
 	ask("an event without a name", event);
 	CALL("NtClose", event);
+	devices();
 	return end_test("object_names");
 }

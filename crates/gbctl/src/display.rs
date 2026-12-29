@@ -1383,6 +1383,7 @@ fn run_desktop(
     let mut slots = new_slots(&mut wl, window)?;
     let mut resized: Option<Instant> = None;
     let mut pointer = Pointer::default();
+    let mut shown = None; // the number of the picture in the window
 
     let frame_ms = (1000 / fps).max(1) as c_int;
     let mut frames = Frames::default();
@@ -1403,6 +1404,7 @@ fn run_desktop(
             fb = MappedFb::open()?;
             (wl.fb_width, wl.fb_height) = (fb.info.width, fb.info.height);
             view = view_of(&fb);
+            shown = None;
         }
         if let Some(size) = wl.wanted.take()
             && size != window
@@ -1412,6 +1414,7 @@ fn run_desktop(
             }
             window = size;
             slots = new_slots(&mut wl, window)?;
+            shown = None;
             resized = Some(Instant::now());
         }
         if resized.is_some_and(|at| at.elapsed() >= SETTLED) {
@@ -1451,9 +1454,12 @@ fn run_desktop(
                 }
             }
         }
+        // Who reads the events counts frames, also of a picture that stays the same.
         if !wl.frame_pending
+            && (shown != Some(now.picture) || events.enabled())
             && let Some(slot) = slots.iter_mut().find(|s| !s.busy)
         {
+            shown = Some(now.picture);
             let buf_id = slot.buffer_id;
             slot.busy = true;
             let pixels = slot.as_mut_slice();

@@ -12,6 +12,7 @@
 #include "nt_exports_internal.h"
 #include "nt_ex_lock.h"
 #include "nt_ke_dpc.h"
+#include "nt_worker.h"
 
 #define IPI_LEVEL            14
 #define DPC_OBJECT           19 /* KDPC.Type */
@@ -56,7 +57,7 @@ static unsigned int cpu_of(u32 number)
 
 /* ---- Affinity ---- */
 
-/* A thread of a program never comes here itself. A worker stands for it, and is allowed everywhere otherwise. */
+/* A thread of a program never comes here itself. A worker stands for it, and has a processor of its own otherwise. */
 static void move_to(u64 affinity)
 {
 	unsigned int cpu, first = nr_cpu_ids;
@@ -66,7 +67,7 @@ static void move_to(u64 affinity)
 	if (!(current->flags & PF_KTHREAD) || (current->flags & PF_NO_SETAFFINITY))
 		return;
 	if (!affinity) {
-		set_cpus_allowed_ptr(current, cpu_possible_mask);
+		set_cpus_allowed_ptr(current, gb_worker_cpus());
 		return;
 	}
 	if (!zalloc_cpumask_var(&set, GFP_KERNEL)) {

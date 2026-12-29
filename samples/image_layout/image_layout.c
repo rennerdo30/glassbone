@@ -22,7 +22,7 @@
 #define CALL(name, ...) service(name, (struct gb_service_call){ .args = { __VA_ARGS__ } })
 #define SELF UINT64_MAX
 #define MEM_IMAGE 0x01000000U
-#define BAD_IMAGE ((int32_t)0xc000007bU)
+#define NOT_A_PROGRAM ((int32_t)0xc000012fU)
 
 #define PREFERRED 0x180000000ULL
 #define IMAGE_SIZE 0x5000U
@@ -233,7 +233,7 @@ static void test_fixed(void)
 	check(a.fd == -1, "without a descriptor");
 	close(file);
 	file = open("/proc/self/exe", O_RDONLY);
-	check(layout_of(file, 0).status == BAD_IMAGE, "a Linux program is not an image");
+	check(layout_of(file, 0).status == NOT_A_PROGRAM, "a Linux program is not an image");
 	close(file);
 	check(layout_of(-1, 0).status < 0, "no file, no layout");
 	check(layout_of(dev, 0).status < 0, "a device is not a file");

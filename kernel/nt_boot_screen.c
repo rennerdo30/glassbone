@@ -23,6 +23,8 @@ static DEFINE_MUTEX(gb_boot_fb_lock);
 static DEFINE_SPINLOCK(screen_lock);
 static struct screen *screen; /* what is shown now */
 static struct workqueue_struct *screen_queue;
+static atomic_t pictures = ATOMIC_INIT(0);
+static bool driver_shows; /* before that drivers write to the boot screen, and nobody knows when */
 
 void *gb_boot_fb;
 
@@ -135,6 +137,7 @@ void gb_nt_boot_fb_info(struct gb_fb_info *out)
 	out->size = (u64)out->stride * out->height;
 	out->phys_addr = GB_BOOT_FB_PHYS;
 	out->active = s && !gb_windows_ended();
+	out->picture = (u32)(READ_ONCE(driver_shows) ? atomic_read(&pictures) : atomic_inc_return(&pictures));
 	screen_put(s);
 }
 
@@ -158,12 +161,14 @@ void gb_nt_boot_fb_present(const void *src, u32 width, u32 height, u32 pitch)
 	row_bytes = copy_w * 4U;
 	if (row_bytes > pitch)
 		goto out;
-	if (row_bytes == stride && pitch == stride) {
+	if (row_bytes == stride && pitch == stride)
 		memcpy(s->pixels, src, (size_t)copy_h * row_bytes);
-		goto out;
-	}
-	for (y = 0; y < copy_h; y++)
-		memcpy((u8 *)s->pixels + (size_t)y * stride, (const u8 *)src + (size_t)y * pitch, row_bytes);
+	else
+		for (y = 0; y < copy_h; y++)
+			memcpy((u8 *)s->pixels + (size_t)y * stride, (const u8 *)src + (size_t)y * pitch, row_bytes);
+	smp_mb__before_atomic(); /* a new number comes after its picture */
+	atomic_inc(&pictures);
+	WRITE_ONCE(driver_shows, true);
 out:
 	screen_put(s);
 }

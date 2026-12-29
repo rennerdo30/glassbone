@@ -1660,6 +1660,7 @@ static void events(void)
 	enumerate("told once", a, event, event);
 	send_text(b, 0, "abcdef", 0);
 	until(a, READABLE);
+	wait_event(event, SECONDS(1) / 20);
 	enumerate("data", a, event, event);
 	send_text(b, 0, "ghi", 0);
 	wait_event(event, SECONDS(1) / 20);

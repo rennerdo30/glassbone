@@ -38,6 +38,9 @@
 
 #define GB_STATUS_INVALID_FILE_SEC   ((NTSTATUS)0xC0000020L)
 #define GB_STATUS_INVALID_IMAGE      ((NTSTATUS)0xC000007BL)
+#define GB_STATUS_NOT_A_PROGRAM      ((NTSTATUS)0xC000012FL) /* STATUS_INVALID_IMAGE_NOT_MZ */
+#define GB_STATUS_NOT_FOR_WINDOWS    ((NTSTATUS)0xC0000130L) /* STATUS_INVALID_IMAGE_PROTECT */
+#define GB_DISK_SECTOR               512U
 
 #define GB_FILE_READ_DATA            0x01U
 #define GB_FILE_EXECUTE              0x20U
@@ -92,16 +95,18 @@ static NTSTATUS gb_image_validate(struct gb_image *out, const u8 *headers, u32 h
 	const struct pe_section_header *rows;
 	struct gb_sec_image_info *info = &out->info;
 	const u8 *p = (const u8 *)opt;
-	u32 sa, fa, img, entry, dirs, first_dir, last_rva, last_file;
-	u64 preferred;
-	bool pe32, has_entry = false;
+	u32 sa, fa, entry, first_dir;
+	u64 preferred, img, next;
 	unsigned int i;
+	bool pe32;
 
-	/* The caller captured through SizeOfHeaders, including the COFF header. */
+	/* The caller captured the headers through the last section's row. */
 	if (get_unaligned_le16(headers) != PE_DOS_SIGNATURE ||
-	    get_unaligned_le32(headers + 0x3c) != nt_off ||
-	    get_unaligned_le32(headers + nt_off) != PE_NT_SIGNATURE ||
-	    !(fh->Characteristics & 2) || !fh->NumberOfSections || fh->NumberOfSections > 96 ||
+	    get_unaligned_le32(headers + 0x3c) != nt_off)
+		return GB_STATUS_INVALID_IMAGE;
+	if (get_unaligned_le32(headers + nt_off) != PE_NT_SIGNATURE)
+		return GB_STATUS_NOT_FOR_WINDOWS;
+	if (!(fh->Characteristics & 2) || !fh->NumberOfSections || fh->NumberOfSections > 96 ||
 	    nt_off + 24U + fh->SizeOfOptionalHeader +
 		    fh->NumberOfSections * sizeof(*rows) > hdr_size)
 		return GB_STATUS_INVALID_IMAGE;
@@ -112,55 +117,40 @@ static NTSTATUS gb_image_validate(struct gb_image *out, const u8 *headers, u32 h
 	first_dir = pe32 ? 96 : 112;
 	if (fh->SizeOfOptionalHeader < first_dir)
 		return GB_STATUS_INVALID_IMAGE;
-	dirs = get_unaligned_le32(p + first_dir - 4);
-	if (dirs > 16 || first_dir + dirs * sizeof(struct pe_data_directory) > fh->SizeOfOptionalHeader)
-		return GB_STATUS_INVALID_IMAGE;
-
-	img = opt->SizeOfImage;
 	sa = opt->SectionAlignment;
 	fa = opt->FileAlignment;
 	entry = opt->AddressOfEntryPoint;
 	preferred = pe32 ? get_unaligned_le32(p + 28) : opt->ImageBase;
-	if (!is_power_of_2(sa) || !is_power_of_2(fa) || fa > SZ_64K || fa > sa ||
-	    opt->SizeOfHeaders != hdr_size || !IS_ALIGNED(hdr_size, fa) ||
-	    img < hdr_size || !IS_ALIGNED(img, sa) || entry >= img ||
-	    !IS_ALIGNED(preferred, GB_IMAGE_ALIGNMENT) ||
-	    preferred > (pe32 ? 1ULL << 32 : 1ULL << 47) - img)
+	if (!is_power_of_2(sa) || !is_power_of_2(fa) || fa > sa || !IS_ALIGNED(preferred, GB_IMAGE_ALIGNMENT))
 		return GB_STATUS_INVALID_IMAGE;
-	if (sa < PAGE_SIZE || fa < 512 || img > GB_IMAGE_MAX_SIZE)
+	if (sa < PAGE_SIZE && sa == fa)
+		return STATUS_NOT_SUPPORTED; /* one piece, as some drivers are */
+	if (sa < PAGE_SIZE || fa < GB_DISK_SECTOR)
+		return GB_STATUS_INVALID_IMAGE;
+	img = ALIGN((u64)opt->SizeOfImage, sa);
+	if (img > GB_IMAGE_MAX_SIZE)
 		return STATUS_NOT_SUPPORTED;
-	for (i = 0; i < dirs; i++) {
-		const struct pe_data_directory *dir = (const void *)(p + first_dir + 8 * i);
-		u32 limit = i == 4 ? file_size : img; /* Certificates use raw offsets. */
 
-		if (dir->Size && (dir->VirtualAddress >= limit ||
-				  dir->Size > limit - dir->VirtualAddress))
-			return GB_STATUS_INVALID_IMAGE;
-	}
-
+	/*
+	 * Windows is strict about the memory, where one section follows the other without a gap, and lenient about the file: a place is
+	 * rounded down to a sector, and data may be shared and come in any order. It does not look at the entry point and the
+	 * directories. samples/image_rules has it all.
+	 */
 	rows = (const void *)(p + fh->SizeOfOptionalHeader);
-	last_rva = last_file = hdr_size;
+	next = ALIGN((u64)opt->SizeOfHeaders, sa);
 	for (i = 0; i < fh->NumberOfSections; i++) {
 		const struct pe_section_header *s = &rows[i];
-		u32 va = s->VirtualAddress, off = s->PointerToRawData;
-		u32 raw = s->SizeOfRawData, size = s->VirtualSize ?: raw;
+		const u32 raw = s->SizeOfRawData, size = s->VirtualSize ?: raw;
 
-		if (!IS_ALIGNED(va, sa) || va < last_rva || va >= img || size > img - va)
+		if (!size || s->VirtualAddress != next)
 			return GB_STATUS_INVALID_IMAGE;
-		last_rva = va + size;
-		if (raw) {
-			if (!IS_ALIGNED(off, fa) || !IS_ALIGNED(raw, fa) ||
-			    off < last_file || off > file_size || raw > file_size - off)
-				return GB_STATUS_INVALID_IMAGE;
-			last_file = off + raw;
-		}
-		if ((s->Characteristics & PE_SCN_MEM_EXECUTE) && raw) {
+		next = ALIGN(next + size, sa);
+		if (raw && (s->PointerToRawData > file_size || raw > file_size - s->PointerToRawData))
+			return GB_STATUS_INVALID_IMAGE;
+		if ((s->Characteristics & PE_SCN_MEM_EXECUTE) && raw)
 			info->contains_code = 1;
-			if (entry >= va && entry - va < min(raw, size))
-				has_entry = true;
-		}
 	}
-	if (entry && !has_entry)
+	if (next > img)
 		return GB_STATUS_INVALID_IMAGE;
 
 	out->size = img;
@@ -330,7 +320,7 @@ static NTSTATUS gb_image_move(struct gb_image *out, struct gb_image_plan *plan, 
 	    !(out->info.dll_characteristics & GB_IMAGE_DYNAMIC_BASE))
 		return STATUS_SUCCESS;
 	dirs = get_unaligned_le32(opt + directories - 4);
-	if (dirs > PE_DIR_BASERELOC) {
+	if (dirs > PE_DIR_BASERELOC && fh->SizeOfOptionalHeader >= directories + 8 * (PE_DIR_BASERELOC + 1)) {
 		rva = get_unaligned_le32(opt + directories + 8 * PE_DIR_BASERELOC);
 		bytes = get_unaligned_le32(opt + directories + 8 * PE_DIR_BASERELOC + 4);
 	}
@@ -357,9 +347,11 @@ static NTSTATUS gb_image_build(struct file *source, enum gb_image_place place, s
 {
 	const struct pe_section_header *table;
 	struct gb_image_plan plan = { };
+	const struct pe_file_header *fh;
 	struct pe_dos_header dos;
+	u8 head[24 + 64]; /* the mark, the COFF header, and the start of the optional one */
 	loff_t size = i_size_read(file_inode(source));
-	u32 nt, hdr_size;
+	u32 nt, hdr_size, file_align;
 	u16 count;
 	unsigned int i;
 	struct file *image;
@@ -370,21 +362,25 @@ static NTSTATUS gb_image_build(struct file *source, enum gb_image_place place, s
 		return GB_STATUS_INVALID_FILE_SEC;
 	if (size > U32_MAX)
 		return STATUS_NOT_SUPPORTED;
-	if (size < sizeof(dos))
-		return GB_STATUS_INVALID_IMAGE;
-	st = gb_image_read(source, 0, (u8 *)&dos, sizeof(dos));
+	memset(&dos, 0, sizeof(dos));
+	st = gb_image_read(source, 0, (u8 *)&dos, min_t(u32, sizeof(dos), size));
 	if (!NT_SUCCESS(st))
 		return st;
 	nt = dos.e_lfanew;
-	if (dos.e_magic != PE_DOS_SIGNATURE || nt < sizeof(dos) || (u64)nt + 24 + 64 > size)
-		return GB_STATUS_INVALID_IMAGE;
-	st = gb_image_read(source, (loff_t)nt + 24 + 60, (u8 *)&hdr_size, sizeof(hdr_size));
+	if (dos.e_magic != PE_DOS_SIGNATURE)
+		return GB_STATUS_NOT_A_PROGRAM;
+	if (nt < sizeof(dos) || (u64)nt + 24 + 64 > size)
+		return GB_STATUS_NOT_FOR_WINDOWS;
+	st = gb_image_read(source, nt, head, sizeof(head));
 	if (!NT_SUCCESS(st))
 		return st;
-	if (hdr_size > size || (u64)nt + 24 + 64 > hdr_size)
-		return GB_STATUS_INVALID_IMAGE;
+	fh = (const void *)(head + 4);
+	file_align = max(get_unaligned_le32(head + 24 + 36), 1U);
+	hdr_size = max(get_unaligned_le32(head + 24 + 60),
+		       (u32)(nt + 24 + fh->SizeOfOptionalHeader + fh->NumberOfSections * sizeof(*table)));
 	if (hdr_size > SZ_1M)
-		return STATUS_NOT_SUPPORTED;
+		return GB_STATUS_INVALID_IMAGE;
+	hdr_size = min_t(u32, hdr_size, size);
 	/* Parse and expose the very same header bytes. Recheck the size and NT
 	 * offset in that copy, since the two sizing reads above can race a writer.
 	 */
@@ -405,15 +401,17 @@ static NTSTATUS gb_image_build(struct file *source, enum gb_image_place place, s
 		st = STATUS_NO_MEMORY;
 		goto failed;
 	}
-	/* What no part covers is zero: virtual tails, BSS and gaps. */
+	/* What no part covers is zero: virtual tails and BSS. A page that has data has all that is in the file there. */
 	for (i = 0; i < count; i++) {
 		const struct pe_section_header *s = &table[i];
+		const u32 raw = round_down(s->PointerToRawData, GB_DISK_SECTOR), pages = PAGE_ALIGN(s->VirtualSize ?: s->SizeOfRawData);
+		const u64 bytes = ALIGN((u64)s->SizeOfRawData, file_align);
 
-		if (s->SizeOfRawData)
+		if (raw && bytes)
 			plan.parts[plan.part_count++] = (struct gb_image_part){
 				.rva = s->VirtualAddress,
-				.raw = s->PointerToRawData,
-				.bytes = min(s->SizeOfRawData, s->VirtualSize ?: s->SizeOfRawData),
+				.raw = raw,
+				.bytes = min3(bytes, (u64)pages, (u64)size - raw),
 			};
 	}
 	if (place != GB_IMAGE_AS_ASKED)

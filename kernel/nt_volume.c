@@ -2,7 +2,8 @@
 /*
  * The devices under the files: drivers find a file's volume in its File object, ask for the drive's
  * letter and tell a network drive from a disk by the device's type. Files themselves are served by
- * nt_file.c; nothing is ever sent to these devices.
+ * nt_file.c; nothing is ever sent to these devices. The other devices that nt_file.c serves are here
+ * too, because programs look for them by name: Cygwin asks whether \Device\Null is there and not a link.
  *
  * Both volumes are partitions of one disk, and the names are there as on Windows: bcd.dll goes through \Device for the disks,
  * and through each disk's folder for its partitions.
@@ -16,7 +17,14 @@
 #include "nt_volume.h"
 
 #define IO_TYPE_DRIVER        4
-#define DEVICE_TYPE_DISK      0x07U /* FILE_DEVICE_DISK */
+/* FILE_DEVICE_x */
+#define DEVICE_TYPE_DISK      0x07U
+#define DEVICE_TYPE_MAILSLOT  0x0cU
+#define DEVICE_TYPE_PIPE      0x11U
+#define DEVICE_TYPE_NETWORK   0x12U
+#define DEVICE_TYPE_NULL      0x15U
+#define DEVICE_TYPE_UNKNOWN   0x22U
+#define DEVICE_TYPE_CONSOLE   0x50U
 #define DEVICE_INITIALIZING   0x80U
 
 const struct gb_volume gb_volumes[GB_VOLUMES] = {
@@ -27,13 +35,22 @@ const struct gb_volume gb_volumes[GB_VOLUMES] = {
 };
 
 static struct {
-	const char letter; /* 0: the disk */
+	const char letter; /* 0: not a drive */
+	const u32 type;
 	const WCHAR *name;
 	PDEVICE_OBJECT device;
 } volumes[] = {
-	{ 'C', L"\\Device\\HarddiskVolume1" },
-	{ 'Z', L"\\Device\\HarddiskVolume2" },
-	{ 0, L"\\Device\\Harddisk0\\DR0" },
+	{ 'C', DEVICE_TYPE_DISK, L"\\Device\\HarddiskVolume1" },
+	{ 'Z', DEVICE_TYPE_DISK, L"\\Device\\HarddiskVolume2" },
+	{ 0, DEVICE_TYPE_DISK, L"\\Device\\Harddisk0\\DR0" },
+	{ 0, DEVICE_TYPE_NULL, L"\\Device\\Null" },
+	{ 0, DEVICE_TYPE_PIPE, L"\\Device\\NamedPipe" },
+	{ 0, DEVICE_TYPE_MAILSLOT, L"\\Device\\Mailslot" },
+	{ 0, DEVICE_TYPE_PIPE, L"\\Device\\Afd" },
+	{ 0, DEVICE_TYPE_NETWORK, L"\\Device\\Nsi" },
+	{ 0, DEVICE_TYPE_CONSOLE, L"\\Device\\ConDrv" },
+	{ 0, DEVICE_TYPE_UNKNOWN, L"\\Device\\MountPointManager" },
+	{ 0, DEVICE_TYPE_UNKNOWN, L"\\Device\\DeviceApi" },
 };
 
 static PDRIVER_OBJECT volume_driver;
@@ -170,7 +187,7 @@ int gb_volume_init(void)
 		while (name.Buffer[name.Length / sizeof(WCHAR)])
 			name.Length += sizeof(WCHAR);
 		name.MaximumLength = name.Length + sizeof(WCHAR);
-		if (!NT_SUCCESS(gb_host_register_device(volume_driver, 0, &name, DEVICE_TYPE_DISK, 0, 0, &volumes[i].device))) {
+		if (!NT_SUCCESS(gb_host_register_device(volume_driver, 0, &name, volumes[i].type, 0, 0, &volumes[i].device))) {
 			volumes[i].device = NULL;
 			gb_volume_exit();
 			return -ENOMEM;

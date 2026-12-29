@@ -890,7 +890,9 @@ static NTSTATUS gb_ob_link_name(struct gb_ob_object *o, struct gb_ob_object *dir
 	u32 session = U32_MAX;
 
 	/* Creating a section or symbolic link in a different session's namespace
-	 * needs SeCreateGlobalPrivilege. Opening an existing name does not.
+	 * needs SeCreateGlobalPrivilege. Opening an existing name does not. A directory
+	 * belongs to the session of who made it: programs of Cygwin make one among the
+	 * global names, and their sections in it.
 	 * Resolve the token before entering the namespace spinlock.
 	 */
 	if (!(o->attributes & GB_OBJ_KERNEL_HANDLE) &&
@@ -924,7 +926,7 @@ static NTSTATUS gb_ob_link_name(struct gb_ob_object *o, struct gb_ob_object *dir
 				continue;
 			if (d->session_id != session) {
 				spin_unlock_irqrestore(&gb_ob_lock, flags);
-				return STATUS_PRIVILEGE_NOT_HELD;
+				return STATUS_ACCESS_DENIED;
 			}
 			break;
 		}
@@ -3136,6 +3138,7 @@ int gb_ob_init(void)
 	    gb_ob_make_link(L"\\GLOBAL??\\Volume{4742564f-0000-4000-8000-000000000002}",
 			    L"\\Device\\HarddiskVolume2") ||
 	    gb_ob_make_link(L"\\Device\\Harddisk0\\Partition0", L"\\Device\\Harddisk0\\DR0") ||
+	    gb_ob_make_link(L"\\GLOBAL??\\PhysicalDrive0", L"\\Device\\Harddisk0\\DR0") ||
 	    gb_ob_make_link(L"\\Device\\Harddisk0\\Partition1", L"\\Device\\HarddiskVolume1") ||
 	    gb_ob_make_link(L"\\Device\\Harddisk0\\Partition2", L"\\Device\\HarddiskVolume2") ||
 	    gb_ob_make_link(L"\\ArcName\\" GB_ARC_DISK, L"\\Device\\Harddisk0\\Partition0") ||
@@ -3380,6 +3383,7 @@ static void gb_ob_init_dir_body(PVOID body, const void *ctx)
 	struct gb_ob_object *shadow = (struct gb_ob_object *)ctx;
 
 	gb_ob_dir_init(body);
+	d->session_id = gb_ps_process_session_id(gb_ps_current_process());
 	if (shadow) {
 		gb_ob_reference(shadow->body);
 		d->shadow = shadow;
@@ -4929,6 +4933,7 @@ NTSTATUS gb_svc_NtCreatePrivateNamespace(const u64 *a)
 		goto log_out;
 	}
 	gb_ob_dir_init(body);
+	((struct gb_ob_dir *)body)->session_id = session_id;
 
 	{
 		unsigned long irq_flags;

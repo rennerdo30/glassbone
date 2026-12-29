@@ -24,3 +24,14 @@ an event without a name: 00000000, a name 0, needs 0 more than it
   needed -2 bytes: c0000004, told 0, nothing written 1
   needed -1 bytes: c0000004, told 0, nothing written 1
   needed 0 bytes: 00000000, told 0, 0 less of the name, room for 0 more, the same 1, ends 1
+\Device\Null: as a link c0000024, as a folder c0000024
+\Device\NamedPipe: as a link c0000024, as a folder c0000024
+\Device\Mailslot: as a link c0000024, as a folder c0000024
+\Device\Afd: as a link c0000024, as a folder c0000024
+\Device\Nsi: as a link c0000024, as a folder c0000024
+\Device\ConDrv: as a link c0000024, as a folder c0000024
+\Device\MountPointManager: as a link c0000024, as a folder c0000024
+\Device\DeviceApi: as a link c0000024, as a folder c0000024
+\Device\HarddiskVolume1: as a link c0000024, as a folder c0000024
+\Device\no such device: as a link c0000034, as a folder c0000034
+\GLOBAL??\C:: as a link 00000000, as a folder c0000024

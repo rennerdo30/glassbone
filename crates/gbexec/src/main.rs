@@ -3048,6 +3048,28 @@ fn shared_u32(offset: usize) -> u32 {
     unsafe { ptr::read_volatile((KUSER_SHARED_DATA_ADDR + offset) as *const u32) }
 }
 
+/// GLASSBONE_WIN_CMDLINE: the whole command line, for what Windows starts in its own way
+fn own_command_line() -> String {
+    if let Ok(line) = env::var("GLASSBONE_WIN_CMDLINE")
+        && !line.is_empty()
+    {
+        return line;
+    }
+    let arguments = PROCESS_ARGS
+        .lock()
+        .map(|args| args.clone())
+        .unwrap_or_default();
+    let Some((program, rest)) = arguments.split_first() else {
+        return String::new();
+    };
+    let program = if program.starts_with('/') {
+        nt_syscalls::host_path_to_windows_dos(program)
+    } else {
+        program.clone()
+    };
+    terminal::command_of(&program, rest)
+}
+
 fn setup_early_teb_peb(
     detached: bool,
     user_environment: Option<&[u16]>,
@@ -3114,31 +3136,7 @@ fn setup_early_teb_peb(
             .lock()
             .map(|s| nt_syscalls::host_path_to_windows_dos(&s))
             .unwrap_or_else(|_| "Z:\\app.exe".into());
-        let cmdline = if let Ok(raw_cmd) = env::var("GLASSBONE_WIN_CMDLINE")
-            && !raw_cmd.is_empty()
-        {
-            raw_cmd
-        } else {
-            PROCESS_ARGS
-                .lock()
-                .map(|v| {
-                    v.iter()
-                        .enumerate()
-                        .map(|(idx, a)| {
-                            if idx == 0 && a.starts_with('/') {
-                                let w = nt_syscalls::host_path_to_windows_dos(a);
-                                format!("\"{w}\"")
-                            } else if a.contains(' ') && !a.contains('"') {
-                                format!("\"{a}\"")
-                            } else {
-                                a.clone()
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .unwrap_or_else(|_| exe_win.clone())
-        };
+        let cmdline = own_command_line();
         let cwd_win = env::current_dir()
             .ok()
             .and_then(|p| {
@@ -4533,11 +4531,7 @@ fn main() -> ExitCode {
                 };
                 let nt_img_path = nt_syscalls::nt_image_path_for_host(&exe);
                 glassbone_uapi::copy_str_to_fixed(&mut reg.image_path, &nt_img_path);
-                let cmdline_str = PROCESS_ARGS
-                    .lock()
-                    .map(|g| g.join(" "))
-                    .unwrap_or_else(|_| exe.clone());
-                glassbone_uapi::copy_str_to_fixed(&mut reg.command_line, &cmdline_str);
+                glassbone_uapi::copy_str_to_fixed(&mut reg.command_line, &own_command_line());
                 if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
                     eprintln!(
                         "[gbexec-proc] registering session={sid} suspended={}",

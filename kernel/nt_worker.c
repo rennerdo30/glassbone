@@ -3,6 +3,7 @@
  * The threads that drivers run on, see nt_worker.h.
  */
 #include <linux/completion.h>
+#include <linux/cpumask.h>
 #include <linux/jiffies.h>
 #include <linux/kthread.h>
 #include <linux/mm.h>
@@ -24,15 +25,20 @@
 #include "nt_worker.h"
 #include "win_fpu.h"
 
-#define SPARE_WORKERS  16U /* idle ones that stay */
+#define SPARE_PER_CPU  4U  /* idle ones that stay */
 #define IDLE_SECONDS   30U /* then the others end */
 #define LONG_CALL_MS   15000U
 #define RETRY_MS       20U /* when there is no memory for another worker */
 #define WAITS_FOR_CALL (TASK_KILLABLE | TASK_NOLOAD)
 
+/*
+ * A worker stays on the processor of those it works for. Its caller sleeps meanwhile, so the call and the return are switches
+ * between two threads there, and no other processor has to be woken up: an eighth of the time.
+ */
 struct worker {
 	struct list_head node, idle_node;
 	struct task_struct *task;
+	unsigned int cpu;
 	struct completion wake;
 	struct gb_call *call;
 	unsigned long idle_since;
@@ -124,7 +130,7 @@ static void become_idle(struct worker *w)
 	w->idle_since = jiffies;
 	if (!w->ending) {
 		list_add(&w->idle_node, &idle_workers);
-		if (++idle_count > SPARE_WORKERS && !gb_ke_is_unloading())
+		if (++idle_count > SPARE_PER_CPU * num_online_cpus() && !gb_ke_is_unloading())
 			queue_delayed_work(unbound_queue(), &spare_work, IDLE_SECONDS * HZ);
 	}
 	mutex_unlock(&pool_lock);
@@ -134,6 +140,8 @@ static int worker_main(void *data)
 {
 	struct worker *w = data;
 
+	/* Only here: Linux gives a new thread its processors when it starts. Not possible: it works everywhere. */
+	set_cpus_allowed_ptr(current, cpumask_of(w->cpu));
 	for (;;) {
 		struct gb_call *call;
 
@@ -162,9 +170,16 @@ struct gb_wfpu_thread *gb_worker_wfpu(void)
 	return w ? &w->wfpu : NULL;
 }
 
+const struct cpumask *gb_worker_cpus(void)
+{
+	const struct worker *w = current_worker();
+
+	return w && cpu_online(w->cpu) ? cpumask_of(w->cpu) : cpu_possible_mask;
+}
+
 /* ---- The pool ---- */
 
-static struct worker *new_worker(void)
+static struct worker *new_worker(unsigned int cpu)
 {
 	struct worker *w = kzalloc(sizeof(*w), GFP_KERNEL);
 
@@ -176,6 +191,7 @@ static struct worker *new_worker(void)
 		w->task = kthread_create(worker_main, w, "gb_driver/%d", atomic_inc_return(&worker_number));
 		if (!IS_ERR(w->task)) {
 			get_task_struct(w->task);
+			w->cpu = cpu;
 			mutex_lock(&pool_lock);
 			list_add_tail(&w->node, &workers);
 			mutex_unlock(&pool_lock);
@@ -190,6 +206,7 @@ static struct worker *new_worker(void)
 
 struct making {
 	struct work_struct work;
+	unsigned int cpu;
 	struct worker *w;
 };
 
@@ -197,25 +214,34 @@ static void make_worker(struct work_struct *work)
 {
 	struct making *m = container_of(work, struct making, work);
 
-	m->w = new_worker();
+	m->w = new_worker(m->cpu);
+}
+
+static struct worker *get_idle_worker(unsigned int cpu)
+{
+	struct worker *w, *found = NULL;
+
+	mutex_lock(&pool_lock);
+	list_for_each_entry(w, &idle_workers, idle_node) {
+		if (w->cpu == cpu) {
+			list_del_init(&w->idle_node);
+			idle_count--;
+			found = w;
+			break;
+		}
+	}
+	mutex_unlock(&pool_lock);
+	return found;
 }
 
 static struct worker *get_worker(void)
 {
-	struct worker *w;
+	const unsigned int cpu = raw_smp_processor_id();
 
 	for (;;) {
-		struct making m = { };
+		struct making m = { .cpu = cpu };
+		struct worker *w = get_idle_worker(cpu) ?: new_worker(cpu);
 
-		mutex_lock(&pool_lock);
-		w = list_first_entry_or_null(&idle_workers, struct worker, idle_node);
-		if (w) {
-			list_del_init(&w->idle_node);
-			idle_count--;
-		}
-		mutex_unlock(&pool_lock);
-		if (!w)
-			w = new_worker();
 		if (w)
 			return w;
 		/* Linux makes no thread for a program that is being killed. */
@@ -245,7 +271,7 @@ static void end_spare_workers(struct work_struct *work)
 	LIST_HEAD(ending);
 
 	mutex_lock(&pool_lock);
-	while (idle_count > SPARE_WORKERS) {
+	while (idle_count > SPARE_PER_CPU * num_online_cpus()) {
 		w = list_last_entry(&idle_workers, struct worker, idle_node);
 		if (time_before(jiffies, w->idle_since + IDLE_SECONDS * HZ)) {
 			queue_delayed_work(unbound_queue(), &spare_work, IDLE_SECONDS * HZ);

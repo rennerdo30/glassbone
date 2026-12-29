@@ -482,7 +482,6 @@ struct gb_wddm_adapter {
 	u32                     primary_segment;
 	u64                     primary_addr;
 	PVOID                   primary_alloc;
-	bool                    source_visible;
 	bool                    vsync_enabled;
 	bool                    started;
 };
@@ -1074,7 +1073,6 @@ static NTSTATUS NTAPI gb_ddi_add_device(PDEVICE_OBJECT pdo, PVOID *miniport_ctx)
 	adp->cur_vtotal = first.vtotal;
 	adp->cur_format = 21U; /* D3DDDIFMT_A8R8G8B8 */
 	adp->primary_addr = GB_WDDM_SEG1_BASE_ADDR;
-	adp->source_visible = true;
 	*miniport_ctx = adp;
 	gb_wddm_cur_adapter = adp;
 	pr_info("glassbone: gbwddm: DxgkDdiAddDevice(pdo=%px) -> ctx=%px\n", pdo, adp);
@@ -2440,6 +2438,7 @@ static NTSTATUS NTAPI gb_ddi_build_paging_buffer(PVOID miniport_ctx, PVOID p_arg
 	void *mapping = NULL;
 	struct gb_wddm_alloc *al;
 	size_t page, pages, len = 0;
+	bool shown;
 	u32 op;
 	PVOID handle;
 	unsigned long flags;
@@ -2469,6 +2468,7 @@ static NTSTATUS NTAPI gb_ddi_build_paging_buffer(PVOID miniport_ctx, PVOID p_arg
 			u8 *dst = al->surface.kva;
 
 			al->users++;
+			shown = al == adp->primary_alloc;
 			spin_unlock_irqrestore(&adp->lock, flags);
 			if (pat == 0U) {
 				memset(dst, 0, fill_sz);
@@ -2483,6 +2483,8 @@ static NTSTATUS NTAPI gb_ddi_build_paging_buffer(PVOID miniport_ctx, PVOID p_arg
 			al->users--;
 			spin_unlock_irqrestore(&adp->lock, flags);
 			wake_up_all(&adp->idle);
+			if (shown)
+				gb_wddm_scanout_present(adp, al);
 		} else {
 			spin_unlock_irqrestore(&adp->lock, flags);
 		}
@@ -2594,6 +2596,10 @@ done:
 	return status;
 }
 
+/*
+ * Copies the shown surface to the screen. Whoever changes the surface, or shows another one, calls this: Windows does not
+ * write to the surface it shows without telling the driver.
+ */
 static void gb_wddm_scanout_present(struct gb_wddm_adapter *adp, PVOID expected_alloc)
 {
 	struct gb_wddm_alloc *al;
@@ -2954,9 +2960,6 @@ static void gb_wddm_vsync_work_fn(struct work_struct *work)
 		return;
 	if (!adp->pfn_synchronize || !adp->dxgk_device_handle)
 		return;
-
-	if (READ_ONCE(adp->source_visible))
-		gb_wddm_scanout_present(adp, NULL);
 
 	phys = READ_ONCE(adp->primary_addr);
 	if (!phys)
@@ -3827,7 +3830,8 @@ static NTSTATUS NTAPI gb_ddi_set_vidpn_source_visibility(PVOID miniport_ctx, PVO
 		return STATUS_INVALID_PARAMETER;
 	if (*(u32 *)(arg + 0x00) != GB_WDDM_VIDPN_SOURCE_ID)
 		return STATUS_INVALID_PARAMETER;
-	WRITE_ONCE(adp->source_visible, arg[0x04] != 0);
+	if (arg[0x04])
+		gb_wddm_scanout_present(adp, NULL);
 	if (gb_wddm_trace_take())
 		pr_info("glassbone[wddm]: SetVidPnSourceVisibility src=%u vis=%u\n",
 			*(u32 *)(arg + 0x00), (u32)arg[0x04]);

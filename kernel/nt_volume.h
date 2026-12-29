@@ -11,7 +11,7 @@ void gb_volume_exit(void);
 PDEVICE_OBJECT gb_volume_device(char letter);
 /* The letter of such a device, 0 for any other */
 char gb_volume_letter(const DEVICE_OBJECT *device);
-/* Whether it is one of those, or the disk below them */
+/* Whether it is one of those, the disk below them or another device whose files nt_file.c serves */
 bool gb_volume_is_ours(const DEVICE_OBJECT *device);
 
 #define GB_VOLUME_PREFIX "\\Device\\HarddiskVolume"

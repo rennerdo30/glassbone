@@ -192,13 +192,28 @@ fn quoted(argument: &str) -> String {
     out
 }
 
+/// The command line of a program. `cmd.exe` reads its own as typed text, in which quotes stay as they are.
+pub fn command_of(program: &str, arguments: &[String]) -> String {
+    let is_cmd = program
+        .rsplit('\\')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe"));
+    std::iter::once(format!("\"{program}\""))
+        .chain(arguments.iter().map(|argument| {
+            if is_cmd && argument.contains('"') {
+                argument.clone()
+            } else {
+                quoted(argument)
+            }
+        }))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// `cmd.exe` in place of the program, with what it is to start in its environment. `None`: the command is too long for it.
 pub fn starter(program: &str, arguments: &[String]) -> Option<[&'static str; 5]> {
     const MOST_CHARACTERS: usize = 8191;
-    let command = std::iter::once(format!("\"{program}\""))
-        .chain(arguments.iter().map(|argument| quoted(argument)))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let command = command_of(program, arguments);
     if command.encode_utf16().count() > MOST_CHARACTERS {
         return None;
     }
@@ -586,6 +601,15 @@ mod tests {
         ] {
             assert_eq!(quoted(argument), line);
         }
+        let typed = [r#"dir "C:\my dir""#.to_string(), "two words".to_string()];
+        assert_eq!(
+            command_of(r"C:\Windows\System32\CMD.exe", &typed),
+            r#""C:\Windows\System32\CMD.exe" dir "C:\my dir" "two words""#
+        );
+        assert_eq!(
+            command_of(r"C:\tool.exe", &typed),
+            r#""C:\tool.exe" "dir \"C:\my dir\"" "two words""#
+        );
     }
 
     #[test]

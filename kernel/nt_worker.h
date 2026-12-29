@@ -20,6 +20,7 @@
 #include <linux/wait.h>
 #include "nt_abi.h"
 
+struct cpumask;
 struct mm_struct;
 struct task_struct;
 struct gb_wfpu_thread;
@@ -68,6 +69,8 @@ u64 gb_win64_call_uac_on_worker(void *fn, const u64 *args, u32 nargs);
 void gb_on_system_worker(void (*fn)(void *arg), void *arg);
 
 struct gb_wfpu_thread *gb_worker_wfpu(void);
+/* Where the calling thread may run while no driver wants anything else */
+const struct cpumask *gb_worker_cpus(void);
 void gb_workers_shutdown(void);
 
 #endif /* _GLASSBONE_NT_WORKER_H */

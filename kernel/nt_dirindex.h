@@ -15,7 +15,9 @@ enum gb_dirindex_answer { GB_DIRINDEX_UNKNOWN, GB_DIRINDEX_MISSING, GB_DIRINDEX_
 enum gb_dirindex_answer gb_dirindex_find(const struct path *dir, const char *name, size_t len, char *match, size_t room,
 					 bool read);
 
-/* Forgets everything: the module goes away, or the table of upper and lower case has changed. */
+/* Forgets everything: the table of upper and lower case has changed. */
 void gb_dirindex_forget(void);
+/* The module goes away. fsnotify_wait_marks_destroyed() comes after it. */
+void gb_dirindex_exit(void);
 
 #endif

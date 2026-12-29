@@ -7780,7 +7780,7 @@ void gb_file_exit(void)
 
 	gb_parked_requests_sweep();
 	gb_ob_delete_left(gb_io_file_object_type);
-	gb_dirindex_forget();
+	gb_dirindex_exit();
 	gb_file_attrs_forget();
 	gb_reparse_index_forget();
 	gb_pipe_exit();

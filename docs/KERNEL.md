@@ -71,7 +71,8 @@ afterwards. win32k's table of activation objects depends on it.
 All of them are done. Each one moved one area into the kernel.
 
 1. **K1: object manager.** Object headers, types, reference counts, handle tables per
-   process, the namespace (directories, symbolic links, `\??`, `\Sessions\<n>`),
+   process, the namespace (directories, symbolic links, `\??`, `\Sessions\<n>`; a directory belongs to the session of who
+   made it, and only who has `SeCreateGlobalPrivilege` makes sections and links in those of another session),
    `NtClose`/`NtDuplicateObject`/`NtQueryObject`, `Ob*` exports.
 2. **K2: dispatcher objects and waits.** Events, mutants, semaphores, timers, keyed events,
    `NtWaitFor*Object(s)`, `NtSignalAndWaitForSingleObject`, APC delivery.
@@ -168,6 +169,9 @@ program, and its memory is there.
   often on the driver's stack.
 - There is no limit to the number of calls. A window call can last as long as its program, because it waits for messages.
 - Each worker has a stack of 96 KB. So do the threads that drivers make themselves, and work items run on workers, too.
+- A worker belongs to one processor, and a call takes a worker of the processor it is made on. The caller sleeps meanwhile, so the
+  call and its return are two switches between threads there. With a worker anywhere, each of them woke up another processor: a
+  small window call took 130 microseconds in a virtual machine and takes 10 now. Installers make such calls for every file.
 - Drivers start and end on a thread of the system process. win32k's start for a new session is in the name of its first program.
 - A window call is special: win32k can call a function of the program in the middle, and the program can end there
   (see "The end of a program with windows").
@@ -353,7 +357,9 @@ serial number of the monitor, so Windows keeps settings for each size, as for mo
 Settings, work as well; the window shows them in its middle.
 
 The picture (`nt_boot_screen.c`) is memory of the kernel that `gbctl` maps. It has the size of the current mode
-(`GLASSBONE_IOC_GET_FB_INFO`) and is another piece of memory after a switch. The mouse pointer is not in it: Windows gives its shape to
+(`GLASSBONE_IOC_GET_FB_INFO`) and is another piece of memory after a switch. Windows tells the driver whenever it changes the
+surface that is shown or shows another one, so the picture is copied then and never by the clock. Each new picture has a new number;
+the window takes only those. The mouse pointer is not in it: Windows gives its shape to
 the driver (`nt_pointer.c`), and `gbctl` makes it the pointer of its window (`GLASSBONE_IOC_GET_POINTER`), so it moves without delay.
 Pixels that invert the screen are black with a white edge there. Not done: a program that moves the pointer by itself, and more than 96
 dots per inch.
@@ -859,7 +865,9 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
   (over kernel shmem `shmem_file_setup` with automatic unlink when the last handle closes so
   leftover shared sections such as `rpcss`'s ROT hint table never leak across runs), and
   file-backed data sections (over real K7b kernel `File` handles). Exposes
-  `NtCreateSection[Ex]`, `NtOpenSection`, `NtMapViewOfSection[Ex]` (64KB allocation
+  `NtCreateSection[Ex]` (what may be a program file is in `nt_image.c`: measured with the broken files of
+  `samples/image_rules`; sections follow each other in memory without gaps, their places in the file are rounded down to
+  512 bytes, and sizes need not be a multiple of the alignment), `NtOpenSection`, `NtMapViewOfSection[Ex]` (64KB allocation
   granularity via `vm_mmap`/`vm_munmap`, `PAGE_WRITECOPY` via `MAP_PRIVATE`),
   `NtUnmapViewOfSection[Ex]` (including `MEM_PRESERVE_PLACEHOLDER` and interior-address
   unmap; a view for a 32-bit program is below 4 GB, also that of a 64-bit program file), `NtQuerySection`, `NtExtendSection` (`vfs_truncate`), `NtAreMappedFilesTheSame`,
@@ -932,7 +940,8 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
   A name is followed folder by folder, never as a path of Linux from the top. First the letters, `\SystemRoot` and other links
   of the object namespace are replaced, then each name is looked up in its folder. Names are case-insensitive: an index of
   the folder's names (`nt_dirindex.c`) knows how a name is spelled, and that there is none, which is what programs ask for
-  most of the time. It is made once and holds as long as the folder does not change.
+  most of the time. It is made once and follows the changes that Linux tells about (fsnotify). Only on file systems that others
+  change too it holds as long as the times of the folder are the same.
   `samples/image_files` changes, deletes and moves files of the installation. Things of overlayfs that matter here:
   - Memory that maps a file belongs to the file underneath, `vma->vm_file` is not the one that was opened
     (`gb_sec_is_mapped`).
@@ -1047,6 +1056,7 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
   - The server's process is the one that hands over the event, not the one that made the file. csrss compares the
     two before it does anything about Ctrl+C.
   - The server waits for its next message at the file itself. Requests that are over at once do not signal it.
+  - 32-bit programs describe their buffers as 64-bit programs do. The upper half of a size can be anything.
   - When the last reference and connection are gone, the server gets the messages that are left and then
     STATUS_PIPE_DISCONNECTED. That is how `conhost.exe` learns that it can go. Handles for input and output do not
     count, and nobody can connect to such a server again.

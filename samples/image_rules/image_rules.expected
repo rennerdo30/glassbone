@@ -1,0 +1,108 @@
+as it should be: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+length of the data is not aligned: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+length of the last data is not aligned: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+place of the data is not aligned: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+data in another order: 00000000
+  in memory: 4000 bytes, first section 8000 and a000, second 4000, 6000 and 6440, third c000 and c990
+two sections with the same data: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 4000, 6000 and 6440, third c000 and c990
+data in the headers: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 0000, 0000 and 0000, third c000 and c990
+data from the start of the file: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 0000, 0000 and 0000, third c000 and c990
+place of data without a length: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 0000, 0000 and 0000, third c000 and c990
+place outside of the file without a length: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 0000, 0000 and 0000, third c000 and c990
+file ends in the last data: c000007b
+file ends where the unaligned data does: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and 0000
+file ends in the middle data: c000007b
+file ends before the last data: c000007b
+data behind the file: c000007b
+more data than room: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+no size in memory: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+no size at all: c000007b
+a gap between sections: c000007b
+sections overlap: c000007b
+sections in another order: c000007b
+section is not aligned: c000007b
+first section is not behind the headers: c000007b
+last section ends behind the image: c000007b
+image is larger than its sections: 00000000
+  in memory: 6000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+image is smaller than its sections: c000007b
+image is not aligned: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+no sections: c000007b
+no sections, small image: c000007b
+begins nowhere: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+begins in the headers: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+begins in the data: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+begins behind the data of its section: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+begins at the end of the image: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+begins far away: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+nothing can be run: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+file aligned to 0x1000: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+file aligned to 0x10: c000007b
+file aligned to 0x300: c000007b
+file aligned to nothing: c000007b
+sections aligned to 0x2000: c000007b
+sections aligned to 0x800: c000007b
+sections aligned to less than the file: c000007b
+headers are longer: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+headers are not aligned: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+headers are too short: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+headers of no length: c000007b
+headers as long as the image: c000007b
+17 directories: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+many directories: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+2 directories: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+a directory outside of the image: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+a directory that is too long: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+relocations outside of the image: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+certificates outside of the file: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+shorter optional header: c000007b
+base is not aligned: c000007b
+base is zero: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+base in the kernel: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+for 32-bit processors: c000007b
+for an unknown processor: c000007b
+not marked as executable: c000007b
+unknown kind of optional header: c000007b
+a wrong mark: c0000130
+not a program at all: c000012f
+headers far away: c0000130
+headers at the end of the file: c0000130
+a very short file: c0000130
+a file without its headers: c0000130
+for systems of the future: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990
+for no subsystem: 00000000
+  in memory: 4000 bytes, first section 4000 and 6000, second 8000, a000 and a440, third c000 and c990

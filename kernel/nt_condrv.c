@@ -631,6 +631,8 @@ static struct gb_condrv_handle *con_of_caller(PVOID *file)
 	return NULL;
 }
 
+#define CON_USER_HEADER 16U /* of a console function's description: the client's handle and two counts */
+
 /* What a request of a client's handle is about */
 struct con_target {
 	struct con_server *server;
@@ -654,22 +656,23 @@ static bool con_target(const struct gb_condrv_handle *h, struct con_target *t)
 	return true;
 }
 
-/* ISSUE_USER_IO: a console function. The buffers of its input and then those of its answer */
+/*
+ * ISSUE_USER_IO: a console function. The buffers of its input and then those of its answer. 32-bit programs send the same
+ * 64-bit description, where the upper half of a size can be anything.
+ */
 static NTSTATUS con_user_request(struct con_target *t, u64 in, u32 in_size, struct gb_condrv_request *r)
 {
-	const bool narrow = gb_wow64_caller();
-	const u32 header = narrow ? 12 : 16, each = narrow ? 8 : 16;
-	struct { u64 client; u32 in, out; } q = {};
+	const u32 header = CON_USER_HEADER, each = 16;
+	struct { u64 client; u32 in, out; } q;
 	struct con_piece *pieces = NULL;
 	struct con_message *m;
 	u64 total_in = 0, total_out = 0;
-	u32 counts[3], i, at = 0;
+	u32 i, at = 0;
 	NTSTATUS st = STATUS_ACCESS_VIOLATION;
 
-	if (copy_from_user(counts, u64_to_user_ptr(in + header - 8), 8))
+	BUILD_BUG_ON(sizeof(q) != CON_USER_HEADER);
+	if (copy_from_user(&q, u64_to_user_ptr(in), sizeof(q)))
 		return st;
-	q.in = counts[0];
-	q.out = counts[1];
 	if ((u64)q.in + q.out > (in_size - header) / each)
 		return CON_WRONG_SIZE;
 	if (q.in + q.out) {
@@ -679,14 +682,10 @@ static NTSTATUS con_user_request(struct con_target *t, u64 in, u32 in_size, stru
 	}
 	for (i = 0; i < q.in + q.out; i++) {
 		const u64 place = in + header + i * each;
-		u32 low = 0;
 
 		if (get_user(pieces[i].size, (const u32 __user *)u64_to_user_ptr(place)) ||
-		    (narrow ? get_user(low, (const u32 __user *)u64_to_user_ptr(place + 4)) :
-			      get_user(pieces[i].user, (const u64 __user *)u64_to_user_ptr(place + 8))))
+		    get_user(pieces[i].user, (const u64 __user *)u64_to_user_ptr(place + 8)))
 			goto out;
-		if (narrow)
-			pieces[i].user = low;
 		if (i < q.in)
 			total_in += pieces[i].size;
 		else
@@ -718,18 +717,17 @@ out:
 /* A request at a connection names the object it is about, or none. */
 static NTSTATUS con_connection_request(struct gb_condrv_handle *h, u64 in, u32 in_size, struct gb_condrv_request *r)
 {
-	const bool narrow = gb_wow64_caller();
 	struct con_target t = { .server = h->server, .process = h->process };
 	const struct gb_condrv_handle *client;
 	PVOID file = NULL;
 	u64 object = 0;
 	NTSTATUS st;
 
-	if (in_size < (narrow ? 12 : 16))
+	if (in_size < CON_USER_HEADER)
 		return CON_WRONG_SIZE;
 	if (h->owner != task_tgid_nr(current))
 		return STATUS_ACCESS_DENIED;
-	if (copy_from_user(&object, u64_to_user_ptr(in), narrow ? sizeof(u32) : sizeof(object)))
+	if (copy_from_user(&object, u64_to_user_ptr(in), sizeof(object)))
 		return STATUS_ACCESS_VIOLATION;
 	if (object) {
 		struct con_target own;
@@ -1136,8 +1134,6 @@ bool gb_condrv_is_immediate(const struct gb_condrv_handle *h, u32 code)
 NTSTATUS gb_condrv_control(struct gb_condrv_handle *h, u32 code, u64 in, u32 in_size, u64 out, u32 out_size,
 			   struct gb_condrv_request *r, u64 *info)
 {
-	const bool narrow = gb_wow64_caller();
-	const u32 pointer = narrow ? sizeof(u32) : sizeof(u64);
 	struct con_target t;
 	NTSTATUS st;
 
@@ -1149,16 +1145,16 @@ NTSTATUS gb_condrv_control(struct gb_condrv_handle *h, u32 code, u64 in, u32 in_
 		return code == CON_LAUNCH_SERVER ? STATUS_SUCCESS :
 						   con_server_request(h->server, code, in, in_size, out, out_size, r, info);
 	if (h->kind == CON_CONNECTION && code == CON_GET_SERVER_PID) {
-		if (out_size != pointer)
+		if (out_size != sizeof(h->server->pid))
 			return CON_WRONG_SIZE;
-		return copy_to_user(u64_to_user_ptr(out), &h->server->pid, pointer) ? STATUS_ACCESS_VIOLATION :
-										     STATUS_SUCCESS;
+		return copy_to_user(u64_to_user_ptr(out), &h->server->pid, sizeof(h->server->pid)) ? STATUS_ACCESS_VIOLATION :
+												    STATUS_SUCCESS;
 	}
 	if (code != CON_ISSUE_USER_IO || (h->kind != CON_CONNECTION && h->kind != CON_CLIENT))
 		return CON_NO_REQUEST;
 	if (h->kind == CON_CONNECTION)
 		return con_connection_request(h, in, in_size, r);
-	if (in_size < (narrow ? 12 : 16))
+	if (in_size < CON_USER_HEADER)
 		return CON_WRONG_SIZE;
 	if (!con_target(h, &t))
 		return STATUS_INVALID_HANDLE;

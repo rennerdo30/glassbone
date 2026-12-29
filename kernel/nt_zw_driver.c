@@ -375,6 +375,10 @@ NTSTATUS gb_open_driver_file(const char *name, ACCESS_MASK access, ULONG share,
 
 		if (!base)
 			return STATUS_OBJECT_NAME_NOT_FOUND;
+		if (gb_volume_is_ours(base)) { /* nt_file.c opens it */
+			gb_ob_dereference(base);
+			return STATUS_OBJECT_NAME_NOT_FOUND;
+		}
 		top = gb_host_reference_stack(base, false);
 		gb_ob_dereference(base);
 		if (!top)

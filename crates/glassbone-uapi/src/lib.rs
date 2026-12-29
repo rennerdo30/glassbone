@@ -331,7 +331,8 @@ pub struct GbFbInfo {
     pub size: u64,
     pub phys_addr: u64,
     pub active: u32,
-    pub reserved: u32,
+    /// Another number for every new picture
+    pub picture: u32,
 }
 
 /// The size of the window that shows Windows' desktop
