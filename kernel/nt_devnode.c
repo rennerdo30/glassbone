@@ -313,6 +313,11 @@ NTSTATUS gb_devnode_make_own(PDEVICE_OBJECT device, const struct gb_devnode_own 
 	return st;
 }
 
+void gb_devnode_forget_own(PDEVICE_OBJECT device, const struct gb_devnode_own *own)
+{
+	end_interfaces(device, own);
+}
+
 void gb_devnode_end_own(PDEVICE_OBJECT device, const struct gb_devnode_own *own)
 {
 	end_interfaces(device, own);

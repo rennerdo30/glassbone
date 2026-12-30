@@ -9,6 +9,8 @@ int gb_volume_init(void);
 void gb_volume_exit(void);
 /* The device of a drive, for File objects. It lives as long as the module. */
 PDEVICE_OBJECT gb_volume_device(char letter);
+/* Makes the device of a whole disk; for gb_host_unregister_device */
+PDEVICE_OBJECT gb_volume_disk_device(u32 number);
 /* The letter of such a device, 0 for any other */
 char gb_volume_letter(const DEVICE_OBJECT *device);
 /* Whether it is one of those, the disk below them or another device whose files nt_file.c serves */
@@ -26,7 +28,7 @@ struct gb_volume {
 	char letter;
 	u32 number;       /* behind GB_VOLUME_PREFIX */
 	const char *guid; /* in \\?\Volume{} */
-	u8 id[16];        /* what the mount manager knows it by */
+	u8 id[24];        /* what the mount manager knows it by */
 };
 
 extern const struct gb_volume gb_volumes[GB_VOLUMES];

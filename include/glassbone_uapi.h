@@ -510,6 +510,56 @@ struct gb_screen_size {
 };
 
 /*
+ * A disk of the computer, as Linux knows it. gbctl tells about each of them before it starts Windows; number 0 begins a new list.
+ * Windows only hears about them and reads files through the Linux file system: nothing here gives access to what is on a disk.
+ */
+#define GB_DISKS_MOST           16U
+#define GB_DISK_PARTITIONS_MOST 128U
+#define GB_DISK_NAME            32U
+
+/* flags */
+#define GB_DISK_ROTATES    0x1U
+#define GB_DISK_REMOVABLE  0x2U /* the medium */
+#define GB_DISK_UNPLUGGED  0x4U /* the device can be pulled out while it runs */
+#define GB_DISK_READ_ONLY  0x8U
+#define GB_DISK_TRIMS      0x10U
+#define GB_DISK_CACHES     0x20U /* writes are not on the medium at once */
+
+/* style, as PARTITION_STYLE */
+#define GB_DISK_MBR 0U
+#define GB_DISK_GPT 1U
+#define GB_DISK_RAW 2U
+
+struct gb_disk_partition {
+	__u64 start, length;  /* bytes */
+	__u64 attributes;     /* GPT */
+	__u8  type[16];       /* a GUID as it is on the disk; MBR: the first byte */
+	__u8  id[16];
+	__u16 name[36];
+};
+
+struct gb_disk_info {
+	__u32 number;         /* in: 0, 1, ... */
+	__u32 bus;            /* in: STORAGE_BUS_TYPE */
+	__u32 flags;          /* in: GB_DISK_* */
+	__u32 style;
+	__u64 bytes;
+	__u32 sector, physical_sector;
+	__u32 most_transfer;  /* bytes in one request */
+	__u32 partitions;     /* in: how many are at partition_list */
+	__u64 partition_list; /* in: struct gb_disk_partition[] */
+	__u64 first_usable, usable; /* GPT, bytes */
+	__u32 most_partitions;
+	__u32 drive_c;        /* in: the partition with drive C:, from 1; 0: it is on another disk */
+	__u8  id[16];         /* GPT: a GUID as it is on the disk; MBR: the signature */
+	char  linux_name[GB_DISK_NAME]; /* "nvme0n1" */
+	char  vendor[16];
+	char  product[64];
+	char  revision[16];
+	char  serial[64];
+};
+
+/*
  * The mouse pointer that Windows wants to have. Who shows the desktop draws it.
  */
 #define GB_POINTER_MONOCHROME 1U /* two planes with a bit for each pixel: what stays of the screen, and what is turned */
@@ -643,5 +693,6 @@ struct gb_image_layout {
 #define GLASSBONE_IOC_SET_SCREEN_SIZE     _IOW(GLASSBONE_IOC_MAGIC,  25, struct gb_screen_size)
 #define GLASSBONE_IOC_GET_POINTER         _IOWR(GLASSBONE_IOC_MAGIC, 26, struct gb_pointer)
 #define GLASSBONE_IOC_READ_SOUND          _IOWR(GLASSBONE_IOC_MAGIC, 27, struct gb_sound)
+#define GLASSBONE_IOC_SET_DISK            _IOW(GLASSBONE_IOC_MAGIC,  28, struct gb_disk_info)
 
 #endif /* _GLASSBONE_UAPI_H */

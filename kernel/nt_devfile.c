@@ -16,6 +16,7 @@
 #include "driver_host.h"
 #include "nt_abi.h"
 #include "nt_devfile.h"
+#include "nt_disk.h"
 #include "nt_exports.h"
 #include "nt_file.h"
 #include "nt_ob.h"
@@ -349,6 +350,23 @@ static PDEVICE_OBJECT find_device(const char *name, const char **rest)
 	if (device)
 		*rest = name + strlen(name) - strlen(*rest);
 	return device;
+}
+
+bool gb_devfile_is_storage(const char *name, u32 *disk, char *letter)
+{
+	const char *rest = "";
+	PDEVICE_OBJECT device = find_device(name, &rest);
+	bool found = false;
+
+	*letter = 0;
+	if (!device)
+		return false;
+	if (!*rest) {
+		*letter = gb_volume_letter(device);
+		found = *letter || gb_disk_number_of(device, disk);
+	}
+	gb_ob_dereference(device);
+	return found;
 }
 
 NTSTATUS gb_devfile_open(const char *name, ACCESS_MASK access, ULONG share, ULONG options, ULONG disposition,

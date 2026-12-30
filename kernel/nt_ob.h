@@ -230,4 +230,6 @@ extern POBJECT_TYPE gb_ob_type_type;
 /* Ensures \KernelObjects\Session<id> exists as a permanent Session object. */
 NTSTATUS gb_ob_ensure_session_object(u32 session_id);
 
+NTSTATUS gb_ob_make_disk_folder(u32 number);
+
 #endif /* _GLASSBONE_NT_OB_H */

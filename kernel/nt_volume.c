@@ -5,7 +5,7 @@
  * nt_file.c; nothing is ever sent to these devices. The other devices that nt_file.c serves are here
  * too, because programs look for them by name: Cygwin asks whether \Device\Null is there and not a link.
  *
- * Both volumes are partitions of one disk, and the names are there as on Windows: bcd.dll goes through \Device for the disks,
+ * The disks (nt_disk.c) have their devices here as well. The names are there as on Windows: bcd.dll goes through \Device for the disks,
  * and through each disk's folder for its partitions.
  */
 #include <linux/ctype.h>
@@ -15,6 +15,7 @@
 #include "driver_host.h"
 #include "nt_condrv.h"
 #include "nt_exports.h"
+#include "nt_ob.h"
 #include "nt_volume.h"
 
 #define IO_TYPE_DRIVER        4
@@ -29,9 +30,9 @@
 
 const struct gb_volume gb_volumes[GB_VOLUMES] = {
 	{ 'C', 1, "4742564f-0000-4000-8000-000000000001",
-	  { 0x47, 0x42, 0x56, 0x4f, 0, 0, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1 } },
+	  { 'D', 'M', 'I', 'O', ':', 'I', 'D', ':', 0x4f, 0x56, 0x42, 0x47, 0, 0, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1 } },
 	{ 'Z', 2, "4742564f-0000-4000-8000-000000000002",
-	  { 0x47, 0x42, 0x56, 0x4f, 0, 0, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 2 } },
+	  { 'D', 'M', 'I', 'O', ':', 'I', 'D', ':', 0x4f, 0x56, 0x42, 0x47, 0, 0, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 2 } },
 };
 
 static struct {
@@ -42,7 +43,6 @@ static struct {
 } volumes[] = {
 	{ 'C', DEVICE_TYPE_DISK, L"\\Device\\HarddiskVolume1" },
 	{ 'Z', DEVICE_TYPE_DISK, L"\\Device\\HarddiskVolume2" },
-	{ 0, DEVICE_TYPE_DISK, L"\\Device\\Harddisk0\\DR0" },
 	{ 0, DEVICE_TYPE_NULL, L"\\Device\\Null" },
 	{ 0, DEVICE_TYPE_PIPE, L"\\Device\\NamedPipe" },
 	{ 0, DEVICE_TYPE_MAILSLOT, L"\\Device\\Mailslot" },
@@ -140,6 +140,23 @@ PDEVICE_OBJECT gb_volume_device(char letter)
 		if (volumes[i].letter == letter)
 			return volumes[i].device;
 	return NULL;
+}
+
+PDEVICE_OBJECT gb_volume_disk_device(u32 number)
+{
+	WCHAR wide[48];
+	UNICODE_STRING name = { .Buffer = wide };
+	PDEVICE_OBJECT device;
+	char text[48];
+
+	snprintf(text, sizeof(text), "\\Device\\Harddisk%u\\DR%u", number, number);
+	name.Length = (USHORT)(gb_ascii_to_utf16(text, wide, ARRAY_SIZE(wide)) * sizeof(WCHAR));
+	name.MaximumLength = name.Length;
+	if (!volume_driver || !NT_SUCCESS(gb_ob_make_disk_folder(number)) ||
+	    !NT_SUCCESS(gb_host_register_device(volume_driver, 0, &name, DEVICE_TYPE_DISK, 0, 0, &device)))
+		return NULL;
+	device->Flags &= ~DEVICE_INITIALIZING;
+	return device;
 }
 
 bool gb_volume_is_ours(const DEVICE_OBJECT *device)

@@ -58,6 +58,7 @@
 #include "nt_cmapi.h"
 #include "nt_cmnotify.h"
 #include "nt_dirindex.h"
+#include "nt_disk.h"
 #include "nt_rename.h"
 #include "nt_condrv.h"
 #include "nt_cm.h"
@@ -173,26 +174,11 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 #define GB_CMNOTIFY_PATH "\\Device\\DeviceApi\\CMNotify"
 
 /* Standard WDK storage / disk / volume / mountmgr device IOCTLs */
-#define GB_IOCTL_DISK_GET_DRIVE_GEOMETRY      0x00070000U
-#define GB_IOCTL_DISK_IS_WRITABLE             0x00070024U
-#define GB_IOCTL_DISK_GET_PARTITION_INFO_EX   0x00070048U
-#define GB_IOCTL_DISK_GET_DRIVE_LAYOUT_EX     0x00070050U
-#define GB_IOCTL_DISK_GET_DRIVE_GEOMETRY_EX   0x000700A0U
-#define GB_IOCTL_DISK_GET_PERFORMANCE_INFO    0x00070224U
-#define GB_IOCTL_DISK_GET_LENGTH_INFO         0x0007405CU
-#define GB_IOCTL_STORAGE_CHECK_VERIFY2        0x002D0800U
-#define GB_IOCTL_STORAGE_GET_MEDIA_TYPES_EX   0x002D0C00U
-#define GB_IOCTL_STORAGE_GET_DEVICE_NUMBER    0x002D1080U
-#define GB_IOCTL_STORAGE_QUERY_PROPERTY       0x002D1400U
-#define GB_IOCTL_VOLUME_GET_DISK_EXTENTS      0x00560000U
-#define GB_IOCTL_VOLUME_IS_PARTITION          0x00560028U
-#define GB_IOCTL_MOUNTDEV_QUERY_DEVICE_NAME   0x004D0008U
 #define GB_FSCTL_SET_REPARSE_POINT            0x000900A4U
 #define GB_FSCTL_GET_REPARSE_POINT            0x000900A8U
 #define GB_FSCTL_DELETE_REPARSE_POINT         0x000900ACU
 #define GB_FSCTL_READ_FILE_USN_DATA           0x000900EBU
 #define GB_FSCTL_WRITE_USN_CLOSE_RECORD       0x000900EFU
-#define GB_MOUNTDEV_NAME_MIN                  4U /* sizeof(MOUNTDEV_NAME) */
 
 POBJECT_TYPE gb_io_file_object_type;
 
@@ -274,7 +260,6 @@ struct gb_file {
 	bool is_volume;
 	bool vol_is_raw_disk;
 	u32 vol_disk_num;
-	u32 vol_part_num;
 	bool delete_on_close;
 	bool delete_posix;                /* its name goes with this handle, whoever has it open */
 	bool archived;                    /* written: the archive attribute is there */
@@ -411,31 +396,6 @@ void gb_file_unlink(const char *linux_path)
 	path_put(&p);
 }
 
-struct gb_storage_dev_info {
-	u32 disk_num;
-	u32 part_num;
-	bool is_raw_disk;
-};
-
-static bool gb_file_parse_u32_exact(const char *s, u32 *out)
-{
-	u64 val = 0;
-
-	if (!s || !isdigit((unsigned char)s[0]))
-		return false;
-	while (*s) {
-		if (!isdigit((unsigned char)*s))
-			return false;
-		val = val * 10ULL + (u64)(*s - '0');
-		if (val > U32_MAX)
-			return false;
-		s++;
-	}
-	if (out)
-		*out = (u32)val;
-	return true;
-}
-
 /*
  * Strip standard Windows NT \??\GLOBALROOT (and \Global??\GLOBALROOT,
  * \DosDevices\GLOBALROOT, \\?\GLOBALROOT) symlink prefixes that map to "\".
@@ -461,46 +421,6 @@ static const char *gb_file_strip_globalroot(const char *p)
 			return "\\";
 	}
 	return p;
-}
-
-/* Names of whole disks and of partitions by their number. Volumes are the tops of drives, see nt_lookup.c. */
-static bool gb_file_parse_storage_device_path(HANDLE root_h, const char *nt_path,
-					      struct gb_storage_dev_info *info)
-{
-	static const char * const prefixes[] = { "\\??\\", "\\\\?\\", "\\DosDevices\\", "\\Global??\\" };
-	const char *p = gb_file_strip_globalroot(nt_path), *slash;
-	bool has_dos_prefix = false;
-	char number[16];
-	size_t i;
-
-	if (root_h || !p || !p[0])
-		return false;
-	for (i = 0; i < ARRAY_SIZE(prefixes) && !has_dos_prefix; i++) {
-		has_dos_prefix = !strncasecmp(p, prefixes[i], strlen(prefixes[i]));
-		if (has_dos_prefix)
-			p += strlen(prefixes[i]);
-	}
-	*info = (struct gb_storage_dev_info){ .is_raw_disk = true };
-	if (has_dos_prefix)
-		return !strncasecmp(p, "PhysicalDrive", 13) && gb_file_parse_u32_exact(p + 13, &info->disk_num);
-
-	/* \Device\Harddisk<N>\DR<M> and ...\Partition<M> */
-	if (strncasecmp(p, "\\Device\\Harddisk", 16))
-		return false;
-	p += 16;
-	slash = strchr(p, '\\');
-	if (!slash || slash - p >= sizeof(number))
-		return false;
-	memcpy(number, p, slash - p);
-	number[slash - p] = '\0';
-	if (!gb_file_parse_u32_exact(number, &info->disk_num))
-		return false;
-	if (!strncasecmp(slash + 1, "DR", 2))
-		return gb_file_parse_u32_exact(slash + 3, &info->part_num);
-	if (strncasecmp(slash + 1, "Partition", 9) || !gb_file_parse_u32_exact(slash + 10, &info->part_num))
-		return false;
-	info->is_raw_disk = !info->part_num;
-	return true;
 }
 
 /* The place that a request names: a full name, or one in the open folder @root. For other devices STATUS_NOT_SUPPORTED */
@@ -2259,7 +2179,7 @@ static NTSTATUS gb_open_object(struct file *filp, const struct gb_volume *volume
 }
 
 /* A volume itself, or a whole disk: for requests to the device, not for files */
-static NTSTATUS gb_file_open_volume(const struct gb_volume *volume, const struct gb_storage_dev_info *disk, const struct gb_open *o,
+static NTSTATUS gb_file_open_volume(const struct gb_volume *volume, const u32 *disk, const struct gb_open *o,
 				    ULONG oa_attrs, HANDLE *out_handle)
 {
 	struct gb_place top;
@@ -2286,10 +2206,9 @@ static NTSTATUS gb_file_open_volume(const struct gb_volume *volume, const struct
 	f->is_dir = false;
 	f->is_volume = true;
 	f->vol_is_raw_disk = disk;
-	f->vol_disk_num = disk ? disk->disk_num : 0;
-	f->vol_part_num = disk ? 0 : volume->number;
+	f->vol_disk_num = disk ? *disk : 0;
 	if (disk)
-		snprintf(name, sizeof(name), "\\Device\\Harddisk%u\\DR%u", disk->disk_num, disk->disk_num);
+		snprintf(name, sizeof(name), "\\Device\\Harddisk%u\\DR%u", *disk, *disk);
 	else
 		name[strlen(name) - 1] = '\0';
 	f->nt_name = kstrdup(name, GFP_KERNEL);
@@ -2681,12 +2600,12 @@ device_fail:
 			.access = desired_access, .share = share_mode, .disposition = create_disp, .options = create_opts,
 			.attrs = file_attrs,
 		};
-		struct gb_storage_dev_info disk;
+		char letter;
+		u32 disk;
 
-		if (gb_file_parse_storage_device_path(root_h, nt_raw, &disk)) {
-			const u32 partition = clamp_t(u32, disk.part_num, 1, GB_VOLUMES);
-
-			st = gb_file_open_volume(&gb_volumes[partition - 1], disk.is_raw_disk ? &disk : NULL, &o, oa_attrs, out_handle);
+		if (!root_h && gb_devfile_is_storage(gb_file_strip_globalroot(nt_raw), &disk, &letter)) {
+			/* A disk has no files. Its File object borrows the top of drive C: for what each one has. */
+			st = gb_file_open_volume(&gb_volumes[letter == 'Z'], letter ? NULL : &disk, &o, oa_attrs, out_handle);
 			if (NT_SUCCESS(st) && out_info)
 				*out_info = GB_FILE_OPENED;
 		} else {
@@ -5412,454 +5331,33 @@ static NTSTATUS gb_file_device_ioctl(struct gb_file *f, ACCESS_MASK grant, const
 	return st;
 }
 
-static u64 gb_file_volume_bytes(struct gb_file *f)
+/* The most that a program can hear about a disk or a volume at once: its partitions */
+#define GB_DISK_ANSWER_MOST 0x10000U
+#define GB_DISK_QUESTION_MOST 0x1000U
+
+static NTSTATUS gb_file_volume_ioctl(struct gb_file *f, ACCESS_MASK granted, u32 code, u64 in_ptr, u32 in_len, u64 out_ptr, u32 out_len, u64 *info)
 {
-	struct kstatfs stfs;
+	const struct gb_disk_asked asked = { .volume = f->vol_is_raw_disk ? NULL : f->volume, .disk = f->vol_disk_num };
+	const u32 room = min(out_len, GB_DISK_ANSWER_MOST);
+	void *in = NULL, *out = NULL;
+	u32 told = 0;
+	NTSTATUS st;
 
-	if (f && f->filp && vfs_statfs(&f->filp->f_path, &stfs) == 0 &&
-	    stfs.f_bsize > 0 && stfs.f_blocks > 0)
-		return (u64)stfs.f_blocks * (u64)stfs.f_bsize;
-	return 64ULL * 1024ULL * 1024ULL * 1024ULL;
-}
-
-/* Exact Windows x64 PARTITION_INFORMATION_EX (ntdddisk.h, 144 bytes) */
-struct gb_partition_info_ex {
-	u32 partition_style;      /* 0x00: PARTITION_STYLE_GPT (1) */
-	u32 _pad0;                /* 0x04 */
-	s64 starting_offset;      /* 0x08 */
-	s64 partition_length;     /* 0x10 */
-	u32 partition_number;     /* 0x18 */
-	u8  rewrite_partition;    /* 0x1C */
-	u8  is_service_partition; /* 0x1D */
-	u8  _pad1[2];             /* 0x1E */
-	u8  partition_type[16];   /* 0x20: GPT PartitionType GUID */
-	u8  partition_id[16];     /* 0x30: GPT PartitionId GUID */
-	u64 attributes;           /* 0x40: GPT Attributes */
-	u16 name[36];             /* 0x48: GPT Name (UTF-16LE) */
-};
-_Static_assert(sizeof(struct gb_partition_info_ex) == 144, "PARTITION_INFORMATION_EX size");
-
-/* Exact Windows x64 DRIVE_LAYOUT_INFORMATION_EX with 1 GPT entry (192 bytes) */
-struct gb_drive_layout_info_ex {
-	u32 partition_style;         /* 0x00: PARTITION_STYLE_GPT (1) */
-	u32 partition_count;         /* 0x04: 1 */
-	u8  disk_id[16];             /* 0x08: GPT DiskId GUID */
-	s64 starting_usable_offset;  /* 0x18 */
-	s64 usable_length;           /* 0x20 */
-	u32 max_partition_count;     /* 0x28 */
-	u32 _pad0;                   /* 0x2C */
-	struct gb_partition_info_ex entry[1]; /* 0x30..0xBF */
-};
-_Static_assert(sizeof(struct gb_drive_layout_info_ex) == 192, "DRIVE_LAYOUT_INFORMATION_EX size");
-
-static void gb_file_fill_partition_info_ex(struct gb_file *f,
-					   struct gb_partition_info_ex *pinfo,
-					   bool force_part1)
-{
-	/* PARTITION_BASIC_DATA_GUID {ebd0a0a2-b9e5-4433-87c0-68b6b72699c7} */
-	static const u8 basic_data_guid[16] = {
-		0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44,
-		0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7
-	};
-	static const char part_name[] = "Basic data partition";
-	bool raw_disk = !force_part1 && f->vol_is_raw_disk;
-	u32 part_num = raw_disk ? 0U :
-		       ((!force_part1 && f->vol_part_num) ? f->vol_part_num : 1U);
-	size_t i;
-
-	memset(pinfo, 0, sizeof(*pinfo));
-	pinfo->partition_style = 1U; /* PARTITION_STYLE_GPT */
-	pinfo->starting_offset = raw_disk ? 0LL : 0x00100000LL;
-	pinfo->partition_length = (s64)gb_file_volume_bytes(f);
-	pinfo->partition_number = part_num;
-	memcpy(pinfo->partition_type, basic_data_guid, sizeof(basic_data_guid));
-	pinfo->partition_id[0] = 0x47;
-	pinfo->partition_id[1] = 0x42;
-	pinfo->partition_id[2] = 0x56;
-	pinfo->partition_id[3] = 0x4f;
-	pinfo->partition_id[4] = (u8)(f->vol_disk_num & 0xffU);
-	pinfo->partition_id[7] = 0x40;
-	pinfo->partition_id[8] = 0x80;
-	pinfo->partition_id[14] = (u8)((part_num / 256U) & 0xffU);
-	pinfo->partition_id[15] = (u8)(part_num & 0xffU);
-	for (i = 0; i < sizeof(part_name) - 1 && i < 35; i++)
-		pinfo->name[i] = (u16)(unsigned char)part_name[i];
-}
-
-static NTSTATUS gb_file_volume_ioctl(struct gb_file *f, u32 ioctl_code,
-				     u64 in_ptr, u32 in_len,
-				     u64 out_ptr, u32 out_len, u64 *out_info)
-{
-	switch (ioctl_code) {
-	case GB_IOCTL_STORAGE_QUERY_PROPERTY: {
-		u32 query[2];
-		u32 prop_id, query_type;
-		u8 desc[128] __aligned(8);
-		u32 full_size = 0, copy_len;
-
-		if (!in_ptr || in_len < sizeof(query))
-			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(query, u64_to_user_ptr(in_ptr), sizeof(query)))
-			return STATUS_ACCESS_VIOLATION;
-		prop_id = query[0];
-		query_type = query[1];
-
-		if (query_type == 1U) { /* PropertyExistsQuery */
-			switch (prop_id) {
-			case 0U: /* StorageDeviceProperty */
-			case 1U: /* StorageAdapterProperty */
-			case 4U: /* StorageDeviceWriteCacheProperty */
-			case 6U: /* StorageAccessAlignmentProperty */
-			case 7U: /* StorageDeviceSeekPenaltyProperty */
-			case 8U: /* StorageDeviceTrimProperty */
-			case 55U: /* StorageDeviceAttributesProperty */
-				*out_info = 0;
-				return STATUS_SUCCESS;
-			default:
-				if (unlikely(gb_trace_session))
-					pr_info_ratelimited("glassbone[file]: unhandled storage exists prop id=%u\n",
-							    prop_id);
-				return STATUS_NOT_SUPPORTED;
-			}
-		}
-		if (query_type != 0U) { /* PropertyStandardQuery */
-			if (unlikely(gb_trace_session))
-				pr_info_ratelimited("glassbone[file]: unhandled storage query_type=%u prop_id=%u\n",
-						    query_type, prop_id);
-			return STATUS_INVALID_PARAMETER;
-		}
-
-		memset(desc, 0, sizeof(desc));
-		switch (prop_id) {
-		case 0U: { /* StorageDeviceProperty -> STORAGE_DEVICE_DESCRIPTOR */
-			static const char vendor[] = "Glassbone";
-			static const char product[] = "VirtualDisk";
-			static const char rev[] = "1.0";
-			static const char serial[] = "GBVOL0001";
-			u32 pos = 40U;
-			u32 v_off = pos;
-			u32 p_off, r_off, s_off;
-
-			memcpy(desc + pos, vendor, sizeof(vendor));
-			pos += sizeof(vendor);
-			p_off = pos;
-			memcpy(desc + pos, product, sizeof(product));
-			pos += sizeof(product);
-			r_off = pos;
-			memcpy(desc + pos, rev, sizeof(rev));
-			pos += sizeof(rev);
-			s_off = pos;
-			memcpy(desc + pos, serial, sizeof(serial));
-			pos += sizeof(serial);
-			full_size = pos;
-
-			*(u32 *)(desc + 0x00) = 40U;       /* Version */
-			*(u32 *)(desc + 0x04) = full_size; /* Size */
-			desc[0x08] = 0U;                   /* DIRECT_ACCESS_DEVICE */
-			desc[0x09] = 0U;                   /* DeviceTypeModifier */
-			desc[0x0A] = 0U;                   /* RemovableMedia = FALSE */
-			desc[0x0B] = 1U;                   /* CommandQueueing = TRUE */
-			*(u32 *)(desc + 0x0C) = v_off;
-			*(u32 *)(desc + 0x10) = p_off;
-			*(u32 *)(desc + 0x14) = r_off;
-			*(u32 *)(desc + 0x18) = s_off;
-			*(u32 *)(desc + 0x1C) = 0x11U;     /* BusTypeNvme */
-			*(u32 *)(desc + 0x20) = 0U;        /* RawPropertiesLength */
-			break;
-		}
-		case 1U: /* StorageAdapterProperty -> STORAGE_ADAPTER_DESCRIPTOR (32B) */
-			full_size = 32U;
-			*(u32 *)(desc + 0x00) = 32U;             /* Version */
-			*(u32 *)(desc + 0x04) = 32U;             /* Size */
-			*(u32 *)(desc + 0x08) = 1024U * 1024U;   /* MaximumTransferLength */
-			*(u32 *)(desc + 0x0C) = 256U;            /* MaximumPhysicalPages */
-			*(u32 *)(desc + 0x10) = 0U;              /* AlignmentMask */
-			desc[0x16] = 1U;                         /* CommandQueueing */
-			desc[0x17] = 1U;                         /* AcceleratedTransfer */
-			desc[0x18] = 0x11U;                      /* BusTypeNvme */
-			*(u16 *)(desc + 0x1A) = 2U;              /* BusMajorVersion */
-			desc[0x1E] = 1U;                         /* SRB_TYPE_STORAGE_REQUEST_BLOCK */
-			break;
-		case 4U: /* StorageDeviceWriteCacheProperty -> STORAGE_WRITE_CACHE_DESCRIPTOR (28B) */
-			full_size = 28U;
-			*(u32 *)(desc + 0x00) = 28U; /* Version */
-			*(u32 *)(desc + 0x04) = 28U; /* Size */
-			*(u32 *)(desc + 0x08) = 2U;  /* WriteCacheTypeWriteBack */
-			*(u32 *)(desc + 0x0C) = 2U;  /* WriteCacheEnabled */
-			*(u32 *)(desc + 0x10) = 1U;  /* WriteCacheNotChangeable */
-			*(u32 *)(desc + 0x14) = 2U;  /* WriteThroughSupported */
-			desc[0x18] = 1U;             /* FlushCacheSupported = TRUE */
-			break;
-		case 6U: /* StorageAccessAlignmentProperty (28B) */
-			full_size = 28U;
-			*(u32 *)(desc + 0x00) = 28U;   /* Version */
-			*(u32 *)(desc + 0x04) = 28U;   /* Size */
-			*(u32 *)(desc + 0x08) = 64U;   /* BytesPerCacheLine */
-			*(u32 *)(desc + 0x0C) = 0U;    /* BytesOffsetForCacheAlignment */
-			*(u32 *)(desc + 0x10) = 512U;  /* BytesPerLogicalSector */
-			*(u32 *)(desc + 0x14) = 4096U; /* BytesPerPhysicalSector */
-			*(u32 *)(desc + 0x18) = 0U;    /* BytesOffsetForSectorAlignment */
-			break;
-		case 7U: /* StorageDeviceSeekPenaltyProperty (12B) */
-			full_size = 12U;
-			*(u32 *)(desc + 0x00) = 12U; /* Version */
-			*(u32 *)(desc + 0x04) = 12U; /* Size */
-			desc[0x08] = 0U;             /* IncursSeekPenalty = FALSE (SSD) */
-			break;
-		case 8U: /* StorageDeviceTrimProperty (12B) */
-			full_size = 12U;
-			*(u32 *)(desc + 0x00) = 12U; /* Version */
-			*(u32 *)(desc + 0x04) = 12U; /* Size */
-			desc[0x08] = 1U;             /* TrimEnabled = TRUE */
-			break;
-		case 55U: /* StorageDeviceAttributesProperty (16B) */
-			full_size = 16U;
-			*(u32 *)(desc + 0x00) = 16U; /* Version */
-			*(u32 *)(desc + 0x04) = 16U; /* Size */
-			*(u64 *)(desc + 0x08) = 0ULL; /* Attributes */
-			break;
-		default:
-			if (unlikely(gb_trace_session))
-				pr_info_ratelimited("glassbone[file]: unhandled storage property id=%u query=%u out=%u\n",
-						    prop_id, query_type, out_len);
-			return GB_STATUS_INVALID_DEV_REQ;
-		}
-
-		if (!out_ptr || out_len < 8U)
-			return STATUS_BUFFER_TOO_SMALL;
-		copy_len = min_t(u32, out_len, full_size);
-		if (copy_to_user(u64_to_user_ptr(out_ptr), desc, copy_len))
-			return STATUS_ACCESS_VIOLATION;
-		*out_info = copy_len;
-		return STATUS_SUCCESS;
+	if (in_len > GB_DISK_QUESTION_MOST)
+		return STATUS_INVALID_PARAMETER;
+	if (in_len) {
+		in = memdup_user(u64_to_user_ptr(in_ptr), in_len);
+		if (IS_ERR(in))
+			return PTR_ERR(in) == -EFAULT ? STATUS_ACCESS_VIOLATION : STATUS_INSUFFICIENT_RESOURCES;
 	}
-	case GB_IOCTL_MOUNTDEV_QUERY_DEVICE_NAME: {
-		/* MOUNTDEV_NAME: a length in bytes, then the device name without a terminator */
-		struct {
-			u16 bytes;
-			WCHAR name[48];
-		} __packed reply;
-		char name[ARRAY_SIZE(reply.name)];
-		u32 chars, total, copied, i;
-
-		if (!out_ptr || out_len < GB_MOUNTDEV_NAME_MIN)
-			return STATUS_INVALID_PARAMETER;
-		if (f->vol_is_raw_disk)
-			chars = scnprintf(name, sizeof(name), "\\Device\\Harddisk%u\\DR%u",
-					  f->vol_disk_num, f->vol_disk_num);
-		else
-			chars = scnprintf(name, sizeof(name), "\\Device\\HarddiskVolume%u",
-					  f->vol_part_num);
-		for (i = 0; i < chars; i++)
-			reply.name[i] = (WCHAR)(unsigned char)name[i];
-		reply.bytes = (u16)(chars * sizeof(WCHAR));
-		total = sizeof(reply.bytes) + reply.bytes;
-		/* A buffer that is too small gets the length only. */
-		copied = out_len < total ? (u32)sizeof(reply.bytes) : total;
-		if (copy_to_user(u64_to_user_ptr(out_ptr), &reply, copied))
-			return STATUS_ACCESS_VIOLATION;
-		*out_info = copied;
-		return copied == total ? STATUS_SUCCESS : GB_STATUS_BUFFER_OVERFLOW;
-	}
-	case GB_IOCTL_STORAGE_GET_DEVICE_NUMBER: {
-		u32 num[3] = {
-			7U /* FILE_DEVICE_DISK */,
-			f->vol_disk_num,
-			f->vol_is_raw_disk ? 0U : f->vol_part_num
-		};
-
-		if (!out_ptr || out_len < sizeof(num))
-			return STATUS_BUFFER_TOO_SMALL;
-		if (copy_to_user(u64_to_user_ptr(out_ptr), num, sizeof(num)))
-			return STATUS_ACCESS_VIOLATION;
-		*out_info = sizeof(num);
-		return STATUS_SUCCESS;
-	}
-	case GB_IOCTL_VOLUME_GET_DISK_EXTENTS: {
-		u8 ext[32] __aligned(8);
-
-		if (!out_ptr || out_len < 8U)
-			return STATUS_BUFFER_TOO_SMALL;
-		memset(ext, 0, sizeof(ext));
-		*(u32 *)(ext + 0x00) = 1U; /* NumberOfDiskExtents */
-		*(u32 *)(ext + 0x08) = f->vol_disk_num; /* DiskNumber */
-		*(s64 *)(ext + 0x10) = f->vol_is_raw_disk ? 0LL : 0x00100000LL; /* StartingOffset */
-		*(s64 *)(ext + 0x18) = (s64)gb_file_volume_bytes(f);
-		if (out_len < sizeof(ext)) {
-			if (copy_to_user(u64_to_user_ptr(out_ptr), ext, 8U))
-				return STATUS_ACCESS_VIOLATION;
-			*out_info = 8U;
-			return GB_STATUS_BUFFER_OVERFLOW;
-		}
-		if (copy_to_user(u64_to_user_ptr(out_ptr), ext, sizeof(ext)))
-			return STATUS_ACCESS_VIOLATION;
-		*out_info = sizeof(ext);
-		return STATUS_SUCCESS;
-	}
-	case GB_IOCTL_VOLUME_IS_PARTITION: /* of one disk, as opposed to a set of several; yes or an error */
-		*out_info = 0;
-		return f->vol_is_raw_disk ? STATUS_INVALID_DEVICE_REQUEST : STATUS_SUCCESS;
-	case GB_IOCTL_DISK_IS_WRITABLE:
-		*out_info = 0;
-		return STATUS_SUCCESS;
-	case GB_IOCTL_STORAGE_CHECK_VERIFY2: {
-		u32 change_cnt = 1U;
-
-		if (out_ptr && out_len >= sizeof(change_cnt)) {
-			if (copy_to_user(u64_to_user_ptr(out_ptr), &change_cnt,
-					 sizeof(change_cnt)))
-				return STATUS_ACCESS_VIOLATION;
-			*out_info = sizeof(change_cnt);
-		} else {
-			*out_info = 0;
-		}
-		return STATUS_SUCCESS;
-	}
-	case GB_IOCTL_STORAGE_GET_MEDIA_TYPES_EX: {
-		/* Exact x64 GET_MEDIA_TYPES + 1 DEVICE_MEDIA_INFO (40 bytes) */
-		u8 mt[40] __aligned(8);
-		u64 vol_bytes = gb_file_volume_bytes(f);
-		u64 cyls = div_u64(vol_bytes, 255U * 63U * 512U);
-
-		if (!out_ptr || out_len < sizeof(mt))
-			return STATUS_BUFFER_TOO_SMALL;
-		memset(mt, 0, sizeof(mt));
-		*(u32 *)(mt + 0x00) = 7U;                        /* FILE_DEVICE_DISK */
-		*(u32 *)(mt + 0x04) = 1U;                        /* MediaInfoCount */
-		*(s64 *)(mt + 0x08) = (s64)(cyls ? cyls : 1ULL); /* Cylinders */
-		*(u32 *)(mt + 0x10) = 12U;                       /* FixedMedia */
-		*(u32 *)(mt + 0x14) = 255U;                      /* TracksPerCylinder */
-		*(u32 *)(mt + 0x18) = 63U;                       /* SectorsPerTrack */
-		*(u32 *)(mt + 0x1C) = 512U;                      /* BytesPerSector */
-		*(u32 *)(mt + 0x20) = 1U;                        /* NumberMediaSides */
-		*(u32 *)(mt + 0x24) = 0x80000008U; /* MEDIA_CURRENTLY_MOUNTED | MEDIA_READ_WRITE */
-		if (copy_to_user(u64_to_user_ptr(out_ptr), mt, sizeof(mt)))
-			return STATUS_ACCESS_VIOLATION;
-		*out_info = sizeof(mt);
-		return STATUS_SUCCESS;
-	}
-	case GB_IOCTL_DISK_GET_PARTITION_INFO_EX: {
-		struct gb_partition_info_ex pinfo;
-
-		if (!out_ptr || out_len < sizeof(pinfo))
-			return STATUS_BUFFER_TOO_SMALL;
-		gb_file_fill_partition_info_ex(f, &pinfo, false);
-		if (copy_to_user(u64_to_user_ptr(out_ptr), &pinfo, sizeof(pinfo)))
-			return STATUS_ACCESS_VIOLATION;
-		*out_info = sizeof(pinfo);
-		return STATUS_SUCCESS;
-	}
-	case GB_IOCTL_DISK_GET_DRIVE_LAYOUT_EX: {
-		struct gb_drive_layout_info_ex layout;
-		u64 vol_bytes = gb_file_volume_bytes(f);
-
-		if (!out_ptr || out_len < sizeof(layout))
-			return STATUS_BUFFER_TOO_SMALL;
-		memset(&layout, 0, sizeof(layout));
-		layout.partition_style = 1U; /* PARTITION_STYLE_GPT */
-		layout.partition_count = 1U;
-		layout.disk_id[0] = 0x47;
-		layout.disk_id[1] = 0x42;
-		layout.disk_id[2] = 0x44;
-		layout.disk_id[3] = 0x4b;
-		layout.disk_id[4] = (u8)(f->vol_disk_num & 0xffU);
-		layout.disk_id[7] = 0x40;
-		layout.disk_id[8] = 0x80;
-		layout.disk_id[15] = 0x01;
-		layout.starting_usable_offset = 0x00004400LL; /* LBA 34 */
-		layout.usable_length = (s64)vol_bytes;
-		layout.max_partition_count = 128U;
-		gb_file_fill_partition_info_ex(f, &layout.entry[0], true);
-		if (copy_to_user(u64_to_user_ptr(out_ptr), &layout, sizeof(layout)))
-			return STATUS_ACCESS_VIOLATION;
-		*out_info = sizeof(layout);
-		return STATUS_SUCCESS;
-	}
-	case GB_IOCTL_DISK_GET_DRIVE_GEOMETRY:
-	case GB_IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: {
-		u8 geom[40] __aligned(8);
-		u64 vol_bytes = gb_file_volume_bytes(f);
-		u64 cyls = div_u64(vol_bytes, 255U * 63U * 512U);
-		bool is_ex = (ioctl_code == GB_IOCTL_DISK_GET_DRIVE_GEOMETRY_EX);
-		u32 min_need = is_ex ? 32U : 24U;
-		u32 copy_len;
-
-		if (!out_ptr || out_len < min_need)
-			return STATUS_BUFFER_TOO_SMALL;
-		memset(geom, 0, sizeof(geom));
-		*(s64 *)(geom + 0x00) = (s64)(cyls ? cyls : 1ULL);
-		*(u32 *)(geom + 0x08) = 12U;  /* FixedMedia */
-		*(u32 *)(geom + 0x0C) = 255U; /* TracksPerCylinder */
-		*(u32 *)(geom + 0x10) = 63U;  /* SectorsPerTrack */
-		*(u32 *)(geom + 0x14) = 512U; /* BytesPerSector */
-		*(s64 *)(geom + 0x18) = (s64)vol_bytes;
-		copy_len = is_ex ? min_t(u32, out_len, (u32)sizeof(geom)) : 24U;
-		if (copy_to_user(u64_to_user_ptr(out_ptr), geom, copy_len))
-			return STATUS_ACCESS_VIOLATION;
-		*out_info = copy_len;
-		return STATUS_SUCCESS;
-	}
-	case GB_IOCTL_DISK_GET_LENGTH_INFO: {
-		s64 vol_bytes = (s64)gb_file_volume_bytes(f);
-
-		if (!out_ptr || out_len < sizeof(vol_bytes))
-			return STATUS_BUFFER_TOO_SMALL;
-		if (copy_to_user(u64_to_user_ptr(out_ptr), &vol_bytes, sizeof(vol_bytes)))
-			return STATUS_ACCESS_VIOLATION;
-		*out_info = sizeof(vol_bytes);
-		return STATUS_SUCCESS;
-	}
-	case GB_IOCTL_DISK_GET_PERFORMANCE_INFO: {
-		/* Exact WDK ntdddisk.h DISK_PERFORMANCE_PARAMETERS (8B) -> DISK_PERFORMANCE_INFO (88B) */
-		u32 params[2];
-		struct {
-			u32 version;       /* 0x00: sizeof(DISK_PERFORMANCE_INFO) = 88 */
-			u32 type;          /* 0x04: DISK_PERFORMANCE_TYPE */
-			s64 query_time;    /* 0x08: FILETIME (100ns ticks since 1601) */
-			s64 bytes_read;    /* 0x10 */
-			s64 bytes_written; /* 0x18 */
-			s64 read_time;     /* 0x20 */
-			s64 write_time;    /* 0x28 */
-			s64 flush_time;    /* 0x30 */
-			s64 idle_time;     /* 0x38 */
-			u32 read_count;    /* 0x40 */
-			u32 write_count;   /* 0x44 */
-			u32 flush_count;   /* 0x48 */
-			u32 queue_depth;   /* 0x4C */
-			u32 split_count;   /* 0x50 */
-			u32 _pad;          /* 0x54 */
-		} perf;
-		struct timespec64 ts;
-
-		BUILD_BUG_ON(sizeof(perf) != 88);
-		if (!in_ptr || in_len < sizeof(params))
-			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(params, u64_to_user_ptr(in_ptr), sizeof(params)))
-			return STATUS_ACCESS_VIOLATION;
-		if (params[0] != sizeof(params) || params[1] >= 2U)
-			return STATUS_INVALID_PARAMETER;
-		if (!out_ptr || out_len < sizeof(perf))
-			return STATUS_BUFFER_TOO_SMALL;
-
-		ktime_get_real_ts64(&ts);
-		memset(&perf, 0, sizeof(perf));
-		perf.version = (u32)sizeof(perf);
-		perf.type = params[1];
-		perf.query_time = (s64)gb_ts_to_filetime(ts);
-		perf.idle_time = (s64)div_u64(ktime_get_ns(), 100U);
-		if (copy_to_user(u64_to_user_ptr(out_ptr), &perf, sizeof(perf)))
-			return STATUS_ACCESS_VIOLATION;
-		*out_info = sizeof(perf);
-		return STATUS_SUCCESS;
-	}
-	default:
-		if (unlikely(gb_trace_session))
-			pr_info_ratelimited("glassbone[file]: unhandled vol ioctl=0x%08x in=%u out=%u raw=%d name=%s\n",
-					    ioctl_code, in_len, out_len,
-					    f->vol_is_raw_disk ? 1 : 0,
-					    f->nt_name ? f->nt_name : "?");
-		return GB_STATUS_INVALID_DEV_REQ;
-	}
+	out = kvzalloc(max(room, 1U), GFP_KERNEL);
+	st = out ? gb_disk_control(&asked, granted, code, in, in_len, out, room, &told) : STATUS_INSUFFICIENT_RESOURCES;
+	if (told && copy_to_user(u64_to_user_ptr(out_ptr), out, told))
+		st = STATUS_ACCESS_VIOLATION;
+	*info = told;
+	kfree(in);
+	kvfree(out);
+	return st;
 }
 
 /*
@@ -5951,7 +5449,7 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 		st = gb_nsi_cancels(ioctl_code) ? gb_file_nsi_cancel(f, in_ptr, in_len) :
 		     gb_nsi_ioctl(f, ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
 	} else if (f->is_volume) {
-		st = gb_file_volume_ioctl(f, ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
+		st = gb_file_volume_ioctl(f, grant, ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
 	} else if (f->filp && f->dev_kind == GB_FILE_DEV_NONE) {
 		st = STATUS_INVALID_PARAMETER; /* NTFS: device requests are for the volume */
 	} else {

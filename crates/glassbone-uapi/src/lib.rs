@@ -338,6 +338,64 @@ pub struct GbFbInfo {
     pub reserved: u32,
 }
 
+pub const GB_DISKS_MOST: u32 = 16;
+pub const GB_DISK_PARTITIONS_MOST: u32 = 128;
+pub const GB_DISK_ROTATES: u32 = 0x1;
+pub const GB_DISK_REMOVABLE: u32 = 0x2;
+pub const GB_DISK_UNPLUGGED: u32 = 0x4;
+pub const GB_DISK_READ_ONLY: u32 = 0x8;
+pub const GB_DISK_TRIMS: u32 = 0x10;
+pub const GB_DISK_CACHES: u32 = 0x20;
+pub const GB_DISK_MBR: u32 = 0;
+pub const GB_DISK_GPT: u32 = 1;
+pub const GB_DISK_RAW: u32 = 2;
+
+/// A piece of a disk
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbDiskPartition {
+    pub start: u64,
+    pub length: u64,
+    pub attributes: u64,
+    /// `type` in C
+    pub kind: [u8; 16],
+    pub id: [u8; 16],
+    pub name: [u16; 36],
+}
+
+/// A disk of the computer, as Linux knows it
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GbDiskInfo {
+    pub number: u32,
+    pub bus: u32,
+    pub flags: u32,
+    pub style: u32,
+    pub bytes: u64,
+    pub sector: u32,
+    pub physical_sector: u32,
+    pub most_transfer: u32,
+    pub partitions: u32,
+    pub partition_list: u64,
+    pub first_usable: u64,
+    pub usable: u64,
+    pub most_partitions: u32,
+    pub drive_c: u32,
+    pub id: [u8; 16],
+    pub linux_name: [u8; 32],
+    pub vendor: [u8; 16],
+    pub product: [u8; 64],
+    pub revision: [u8; 16],
+    pub serial: [u8; 64],
+}
+
+impl Default for GbDiskInfo {
+    fn default() -> Self {
+        // Only numbers, for which 0 is a value
+        unsafe { core::mem::zeroed() }
+    }
+}
+
 /// The size of the window that shows Windows' desktop
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -457,6 +515,9 @@ pub struct GbInputEvent {
     pub dy: i32,
     pub delivered: u32,
 }
+
+pub const GLASSBONE_IOC_SET_DISK: u64 =
+    ioc(IOC_WRITE, b'G', 28, core::mem::size_of::<GbDiskInfo>());
 
 pub const GLASSBONE_IOC_GET_FB_INFO: u64 =
     ioc(IOC_READ, b'G', 14, core::mem::size_of::<GbFbInfo>());
@@ -982,6 +1043,8 @@ mod tests {
         assert_eq!(GLASSBONE_IOC_USER_APC, 0xc0304716);
         assert_eq!(core::mem::size_of::<GbBoot>(), 1040);
         assert_eq!(core::mem::size_of::<GbFbInfo>(), 48);
+        assert_eq!(core::mem::size_of::<GbDiskPartition>(), 128);
+        assert_eq!(core::mem::size_of::<GbDiskInfo>(), 280);
         assert_eq!(core::mem::size_of::<GbWmHeader>(), 256);
         assert_eq!(core::mem::size_of::<GbWmWindow>(), 256);
         assert_eq!(core::mem::size_of::<UnicodeString>(), 16);

@@ -1,0 +1,425 @@
+open \??\PhysicalDrive0: 00000000
+geometry: 00000000, 24
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+  room 16: c0000023, told nothing, begins the same 0
+geometry, extended: 00000000, much
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+  room 16: c0000023, told nothing, begins the same 0
+  room 24: c0000023, told nothing, begins the same 0
+  room 31: c0000023, told nothing, begins the same 0
+  room 32: 00000000, told 32, begins the same 1
+  room 33: 00000000, told 33, begins the same 1
+  room 40: 00000000, told 40, begins the same 1
+  room 48: 00000000, told 40, begins the same 1
+  room 56: 00000000, told 56, begins the same 1
+  room 100: 00000000, told 56, begins the same 1
+  one byte less: 00000000, told 56
+partition: 00000000, much
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+  room 16: c0000023, told nothing, begins the same 0
+  room 24: c0000023, told nothing, begins the same 0
+  room 31: c0000023, told nothing, begins the same 0
+  room 32: c0000023, told nothing, begins the same 0
+  room 33: c0000023, told nothing, begins the same 0
+  room 40: c0000023, told nothing, begins the same 0
+  room 48: c0000023, told nothing, begins the same 0
+  room 56: c0000023, told nothing, begins the same 0
+  room 100: c0000023, told nothing, begins the same 0
+  one byte less: c0000023, told nothing
+layout: 00000000, much
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+  room 16: c0000023, told nothing, begins the same 0
+  room 24: c0000023, told nothing, begins the same 0
+  room 31: c0000023, told nothing, begins the same 0
+  room 32: c0000023, told nothing, begins the same 0
+  room 33: c0000023, told nothing, begins the same 0
+  room 40: c0000023, told nothing, begins the same 0
+  room 48: c0000023, told nothing, begins the same 0
+  room 56: c0000023, told nothing, begins the same 0
+  room 100: c0000023, told nothing, begins the same 0
+  one byte less: c0000023, told nothing
+performance: 00000000, much
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+  room 16: c0000023, told nothing, begins the same 0
+  room 24: c0000023, told nothing, begins the same 0
+  room 31: c0000023, told nothing, begins the same 0
+  room 32: c0000023, told nothing, begins the same 0
+  room 33: c0000023, told nothing, begins the same 0
+  room 40: c0000023, told nothing, begins the same 0
+  room 48: c0000023, told nothing, begins the same 0
+  room 56: c0000023, told nothing, begins the same 0
+  one byte less: c0000023, told nothing
+is writable: 00000000, 0
+length: c0000022
+disk attributes: 00000000, 16
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+is on a cluster: 00000000, 1
+  room 0: c0000023, told nothing, begins the same 0
+update what is known: 00000000, 0
+device number: 00000000, 12
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+device number, extended: 00000000, 40
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+  room 16: c0000023, told nothing, begins the same 0
+  room 24: c0000023, told nothing, begins the same 0
+  room 31: c0000023, told nothing, begins the same 0
+  room 32: c0000023, told nothing, begins the same 0
+  room 33: c0000023, told nothing, begins the same 0
+media types, the old way: c0000010
+media types: 00000000, 40
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+  room 16: c0000023, told nothing, begins the same 0
+  room 24: c0000023, told nothing, begins the same 0
+  room 31: c0000023, told nothing, begins the same 0
+  room 32: c0000023, told nothing, begins the same 0
+  room 33: c0000023, told nothing, begins the same 0
+check, without a lock: 00000000, 4
+  room 0: 00000000, told 0, begins the same 1
+  room 1: c0000023, told nothing, begins the same 0
+check: c0000022
+hotplug: 00000000, 8
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+predict failure: c0000022
+extents: c0000010
+is a partition: c0000010
+gpt attributes: c0000010
+device name: 00000000, 44
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: 80000005, told 4, begins the same 0
+  room 8: 80000005, told 4, begins the same 0
+  room 16: 80000005, told 4, begins the same 0
+  room 24: 80000005, told 4, begins the same 0
+  room 31: 80000005, told 4, begins the same 0
+  room 32: 80000005, told 4, begins the same 0
+  room 33: 80000005, told 4, begins the same 0
+  room 40: 80000005, told 4, begins the same 0
+  one byte less: 80000005, told 4
+stable name: c0000010
+unique id: c000000d
+an unknown one: c0000022
+property 0 exists: 00000000, told 0
+property 0: 00000000, much
+  room 0: 00000000, told 0, begins the same 1
+  room 1: 00000000, told 1, begins the same 1
+  room 4: 00000000, told 4, begins the same 1
+  room 8: 00000000, told 8, begins the same 1
+  room 16: 00000000, told 16, begins the same 1
+  room 24: 00000000, told 24, begins the same 1
+  room 31: 00000000, told 31, begins the same 1
+  room 32: 00000000, told 32, begins the same 1
+  room 33: 00000000, told 33, begins the same 1
+  room 40: 00000000, told 40, begins the same 1
+  one byte less: 00000000, told that
+  a shorter question: c0000004
+  version 40, says its size 1
+property 1 exists: 00000000, told 0
+property 1: 00000000, 32
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: 00000000, told 8, begins the same 1
+  room 16: 00000000, told 8, begins the same 1
+  room 24: 00000000, told 8, begins the same 1
+  room 31: 00000000, told 30, begins the same 0
+  a shorter question: c0000004
+  version 32, says its size 1
+property 4 exists: 00000000, told 0
+property 4: 00000000, 28
+  room 0: c0000004, told nothing, begins the same 0
+  room 1: c0000004, told nothing, begins the same 0
+  room 4: c0000004, told nothing, begins the same 0
+  room 8: 00000000, told 8, begins the same 1
+  room 16: 00000000, told 8, begins the same 1
+  room 24: 00000000, told 8, begins the same 1
+  a shorter question: c0000004
+  version 28, says its size 1
+property 6 exists: 00000000, told 0
+property 6: 00000000, 28
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: 00000000, told 8, begins the same 1
+  room 16: 00000000, told 8, begins the same 1
+  room 24: 00000000, told 8, begins the same 1
+  a shorter question: c0000004
+  version 28, says its size 1
+property 7 exists: 00000000, told 0
+property 7: 00000000, 12
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: 00000000, told 8, begins the same 1
+  a shorter question: c0000004
+  version 12, says its size 1
+property 8 exists: 00000000, told 0
+property 8: 00000000, 12
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: 00000000, told 8, begins the same 1
+  a shorter question: c0000004
+  version 12, says its size 1
+property 9 exists: c0000010, told nothing
+property 9: c0000010
+property 55 exists: c0000010, told nothing
+property 55: c0000010
+property 9999 exists: c0000010, told nothing
+property 9999: c0000010
+device type 7, partition none
+geometry: media 12, 255 tracks, 63 sectors, whole cylinders 1, multiple of a sector 1
+layout: style 1, size 1, in order 1, on the disk 1, numbered 1
+partition: style 1, starts at 0 1, number 0, as the device number 1
+open \??\C:: 00000000
+geometry: 00000000, 24
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+  room 16: c0000023, told nothing, begins the same 0
+geometry, extended: 00000000, much
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+  room 16: c0000023, told nothing, begins the same 0
+  room 24: c0000023, told nothing, begins the same 0
+  room 31: c0000023, told nothing, begins the same 0
+  room 32: 00000000, told 32, begins the same 1
+  room 33: 00000000, told 33, begins the same 1
+  room 40: 00000000, told 40, begins the same 1
+  room 48: 00000000, told 40, begins the same 1
+  room 56: 00000000, told 56, begins the same 1
+  room 100: 00000000, told 56, begins the same 1
+  one byte less: 00000000, told 56
+partition: 00000000, much
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+  room 16: c0000023, told nothing, begins the same 0
+  room 24: c0000023, told nothing, begins the same 0
+  room 31: c0000023, told nothing, begins the same 0
+  room 32: c0000023, told nothing, begins the same 0
+  room 33: c0000023, told nothing, begins the same 0
+  room 40: c0000023, told nothing, begins the same 0
+  room 48: c0000023, told nothing, begins the same 0
+  room 56: c0000023, told nothing, begins the same 0
+  room 100: c0000023, told nothing, begins the same 0
+  one byte less: c0000023, told nothing
+layout: 00000000, much
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+  room 16: c0000023, told nothing, begins the same 0
+  room 24: c0000023, told nothing, begins the same 0
+  room 31: c0000023, told nothing, begins the same 0
+  room 32: c0000023, told nothing, begins the same 0
+  room 33: c0000023, told nothing, begins the same 0
+  room 40: c0000023, told nothing, begins the same 0
+  room 48: c0000023, told nothing, begins the same 0
+  room 56: c0000023, told nothing, begins the same 0
+  room 100: c0000023, told nothing, begins the same 0
+  one byte less: c0000023, told nothing
+performance: 00000000, much
+  room 0: c000000d, told nothing, begins the same 0
+  room 1: c000000d, told nothing, begins the same 0
+  room 4: c000000d, told nothing, begins the same 0
+  room 8: c000000d, told nothing, begins the same 0
+  room 16: c000000d, told nothing, begins the same 0
+  room 24: c000000d, told nothing, begins the same 0
+  room 31: c000000d, told nothing, begins the same 0
+  room 32: c000000d, told nothing, begins the same 0
+  room 33: c000000d, told nothing, begins the same 0
+  room 40: c000000d, told nothing, begins the same 0
+  room 48: c000000d, told nothing, begins the same 0
+  room 56: c000000d, told nothing, begins the same 0
+  one byte less: c000000d, told nothing
+is writable: 00000000, 0
+length: c0000022
+disk attributes: 00000000, 16
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+is on a cluster: 00000000, 1
+  room 0: c0000023, told nothing, begins the same 0
+update what is known: 00000000, 0
+device number: 00000000, 12
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+device number, extended: 00000000, 40
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+  room 16: c0000023, told nothing, begins the same 0
+  room 24: c0000023, told nothing, begins the same 0
+  room 31: c0000023, told nothing, begins the same 0
+  room 32: c0000023, told nothing, begins the same 0
+  room 33: c0000023, told nothing, begins the same 0
+media types, the old way: c0000010
+media types: 00000000, 40
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+  room 16: c0000023, told nothing, begins the same 0
+  room 24: c0000023, told nothing, begins the same 0
+  room 31: c0000023, told nothing, begins the same 0
+  room 32: c0000023, told nothing, begins the same 0
+  room 33: c0000023, told nothing, begins the same 0
+check, without a lock: 00000000, 4
+  room 0: 00000000, told 0, begins the same 1
+  room 1: c0000023, told nothing, begins the same 0
+check: c0000022
+hotplug: 00000000, 8
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+predict failure: c0000022
+extents: 00000000, 32
+  room 0: c000000d, told nothing, begins the same 0
+  room 1: c000000d, told nothing, begins the same 0
+  room 4: c000000d, told nothing, begins the same 0
+  room 8: c000000d, told nothing, begins the same 0
+  room 16: c000000d, told nothing, begins the same 0
+  room 24: c000000d, told nothing, begins the same 0
+  room 31: c000000d, told nothing, begins the same 0
+is a partition: 00000000, 0
+gpt attributes: 00000000, 8
+  room 0: c000000d, told nothing, begins the same 0
+  room 1: c000000d, told nothing, begins the same 0
+  room 4: c000000d, told nothing, begins the same 0
+device name: 00000000, 48
+  room 0: c000000d, told nothing, begins the same 0
+  room 1: c000000d, told nothing, begins the same 0
+  room 4: 80000005, told 2, begins the same 1
+  room 8: 80000005, told 2, begins the same 1
+  room 16: 80000005, told 2, begins the same 1
+  room 24: 80000005, told 2, begins the same 1
+  room 31: 80000005, told 2, begins the same 1
+  room 32: 80000005, told 2, begins the same 1
+  room 33: 80000005, told 2, begins the same 1
+  room 40: 80000005, told 2, begins the same 1
+  one byte less: 80000005, told 2
+stable name: 00000000, 16
+  room 0: c000000d, told nothing, begins the same 0
+  room 1: c000000d, told nothing, begins the same 0
+  room 4: c000000d, told nothing, begins the same 0
+  room 8: c000000d, told nothing, begins the same 0
+unique id: 00000000, 26
+  room 0: c000000d, told nothing, begins the same 0
+  room 1: c000000d, told nothing, begins the same 0
+  room 4: 80000005, told 2, begins the same 1
+  room 8: 80000005, told 2, begins the same 1
+  room 16: 80000005, told 2, begins the same 1
+  room 24: 80000005, told 2, begins the same 1
+an unknown one: c0000022
+property 0 exists: 00000000, told 0
+property 0: 00000000, much
+  room 0: 00000000, told 0, begins the same 1
+  room 1: 00000000, told 1, begins the same 1
+  room 4: 00000000, told 4, begins the same 1
+  room 8: 00000000, told 8, begins the same 1
+  room 16: 00000000, told 16, begins the same 1
+  room 24: 00000000, told 24, begins the same 1
+  room 31: 00000000, told 31, begins the same 1
+  room 32: 00000000, told 32, begins the same 1
+  room 33: 00000000, told 33, begins the same 1
+  room 40: 00000000, told 40, begins the same 1
+  one byte less: 00000000, told that
+  a shorter question: c0000004
+  version 40, says its size 1
+property 1 exists: 00000000, told 0
+property 1: 00000000, 32
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: 00000000, told 8, begins the same 1
+  room 16: 00000000, told 8, begins the same 1
+  room 24: 00000000, told 8, begins the same 1
+  room 31: 00000000, told 30, begins the same 0
+  a shorter question: c0000004
+  version 32, says its size 1
+property 4 exists: 00000000, told 0
+property 4: 00000000, 28
+  room 0: c0000004, told nothing, begins the same 0
+  room 1: c0000004, told nothing, begins the same 0
+  room 4: c0000004, told nothing, begins the same 0
+  room 8: 00000000, told 8, begins the same 1
+  room 16: 00000000, told 8, begins the same 1
+  room 24: 00000000, told 8, begins the same 1
+  a shorter question: c0000004
+  version 28, says its size 1
+property 6 exists: 00000000, told 0
+property 6: 00000000, 28
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: 00000000, told 8, begins the same 1
+  room 16: 00000000, told 8, begins the same 1
+  room 24: 00000000, told 8, begins the same 1
+  a shorter question: c0000004
+  version 28, says its size 1
+property 7 exists: 00000000, told 0
+property 7: 00000000, 12
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: 00000000, told 8, begins the same 1
+  a shorter question: c0000004
+  version 12, says its size 1
+property 8 exists: 00000000, told 0
+property 8: 00000000, 12
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: 00000000, told 8, begins the same 1
+  a shorter question: c0000004
+  version 12, says its size 1
+property 9 exists: c0000010, told nothing
+property 9: c0000010
+property 55 exists: c0000010, told nothing
+property 55: c0000010
+property 9999 exists: c0000010, told nothing
+property 9999: c0000010
+device type 7, partition a number
+geometry: media 12, 255 tracks, 63 sectors, whole cylinders 1, multiple of a sector 1
+layout: style 1, size 1, in order 1, on the disk 1, numbered 1
+partition: style 1, starts at 0 0, number yes, as the device number 1
+extents: 1, the same disk 1, the same start 1, the same length 1
+open \??\PhysicalDrive77: c0000034
+open \Device\Harddisk0\Partition0: 00000000

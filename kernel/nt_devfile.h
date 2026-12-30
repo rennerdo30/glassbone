@@ -24,6 +24,9 @@ struct gb_device_request {
 	void (*done)(struct gb_device_request *r, NTSTATUS st, u64 info);
 };
 
+/* Whether a name leads to a whole disk or to a volume itself, by whatever links: the disk's number, or the letter of the volume and else 0 */
+bool gb_devfile_is_storage(const char *name, u32 *disk, char *letter);
+
 /*
  * STATUS_OBJECT_NAME_NOT_FOUND when no driver has a device of this name. The caller owns the File object. @extras are the
  * extended attributes in the program's memory: for many drivers they say what the file is to be.

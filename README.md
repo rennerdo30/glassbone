@@ -167,18 +167,26 @@ object and syscall implementations that must move to the module. See the
 
 ## Status
 
+Tried with Windows 11 (build 26300) in a virtual machine with a real graphics card behind it. It has not run on many computers yet.
+
 | Area | State |
 | --- | --- |
-| Ring-0 PE64 `.sys` loader: relocations, imports, `ms_abi`, W^X, pool tracking, WDM IRP `CREATE`/`CLOSE`/`READ`/`WRITE`/`DEVICE_CONTROL` | ✅ working |
-| User-mode PE64 runner (`gbexec`): `binfmt_misc`, TEB/PEB, real `ntdll.dll` with syscall stubs scanned at load time, API Sets, SEH/VEH, APCs | ✅ working |
-| Imported applications | Require an actual Windows installation and the necessary system processes. A missing endpoint is an error. |
-| Desktop | Windows session startup, DWM composition and interactive input remain under test. |
-| WoW64 | The loader maps the original Windows components. End-to-end 32-bit startup remains unverified. |
-| Graphics | Glassbone WDDM drivers target the Windows runtime. D3D11 uses runtime callbacks. D3D9 presentation is incomplete. |
-| Sound | What Windows programs play is heard through PipeWire or PulseAudio, with the volume control of Windows. Tried with VLC, .NET and WASAPI programs. No microphone yet. |
-| Networking, TLS, credentials | Require the original Windows libraries, services and corresponding drivers. Previous substitute-based tests do not establish compatibility. |
-| Service Control Manager | The Windows SCM is services.exe. The Linux helper gbscmd handles privileged driver operations. |
-| USB/HID IRP and URB bridge to Linux `usbcore`/`hid` for Windows-only peripherals | 🗺️ next |
+| Installation | `install.sh --iso` unpacks Windows from its ISO, and the first start sets it up without questions. Restart and shutdown work. |
+| Desktop | Explorer, taskbar, Start menu, notifications, calendar, quick settings, Settings, Task Manager and most administrative tools. The window can have any size and is sharp at scales such as 150 %. |
+| Programs | Tried: Firefox, Edge, LibreOffice, VLC, 7-Zip, Notepad++, Git for Windows, Python. Steam starts up to its sign-in window. |
+| 32-bit programs | Run with Windows' own WoW64 libraries. |
+| Graphics | Direct3D 9 to 11 on the graphics card, through OpenGL of Mesa. No Direct3D 12. |
+| Sound | What programs play, through PipeWire or PulseAudio, with the volume control of Windows. No microphone. |
+| Network | Connections of programs use Linux' network. Windows shows it as connected. |
+| Services | Windows' own service manager starts them. They run in the original program files. |
+| Drivers | Many of Windows' own kernel drivers run inside `glassbone.ko`, for example `win32k` and `dxgkrnl`. Drivers for USB and HID devices are not connected to Linux yet. |
+
+What does not work:
+
+- Apps from the Microsoft Store, activation, and what depends on them: the search of the taskbar and the new context menu of the desktop. Their
+  checks go through an encrypted interface of Windows' kernel, which Glassbone does not imitate.
+- Shared folders of Windows (SMB) from inside of Windows programs. Folders that Linux has mounted are on drive Z:.
+- Games with an anti-cheat driver, and whatever else wants to look into the kernel.
 
 Application and game compatibility is experimental.
 

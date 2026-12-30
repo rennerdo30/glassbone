@@ -2,6 +2,7 @@
 
 mod answers;
 mod attributes;
+mod disks;
 mod display;
 mod drive;
 mod firstboot;
@@ -216,6 +217,7 @@ fn cmd_boot(windows_dir: &str, args: &[String]) -> Result<PathBuf, String> {
         copy_str_to_fixed(&mut req.import_journal, j);
     }
     let file = open_gb()?;
+    disks::tell(&file, &drive::changes_folder(changes.map(Path::new)))?;
     let rc = unsafe { ioctl(file.as_raw_fd(), GLASSBONE_IOC_BOOT, &mut req) };
     if rc < 0 {
         return Err(format!("boot failed: {}", std::io::Error::last_os_error()));

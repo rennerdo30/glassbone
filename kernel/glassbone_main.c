@@ -17,6 +17,7 @@
 #include "../include/glassbone_uapi.h"
 #include "driver_host.h"
 #include "nt_wmi.h"
+#include "nt_disk.h"
 #include "nt_netcard.h"
 #include "nt_power_settings.h"
 #include "nt_sound.h"
@@ -529,6 +530,7 @@ static long gb_ioctl_boot(unsigned long arg)
 		gb_power_say_states();
 		gb_wmi_start();
 		gb_netcards_start();
+		gb_disks_start();
 		gb_windows_started();
 	}
 	kfree(req);
@@ -629,6 +631,17 @@ static long gb_ioctl_get_fb_info(unsigned long arg)
 	return 0;
 }
 
+static long gb_ioctl_set_disk(unsigned long arg)
+{
+	struct gb_disk_info info;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (copy_from_user(&info, (void __user *)arg, sizeof(info)))
+		return -EFAULT;
+	return gb_disk_set(&info, u64_to_user_ptr(info.partition_list));
+}
+
 static long gb_ioctl_set_screen_size(unsigned long arg)
 {
 	struct gb_screen_size size;
@@ -715,6 +728,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_get_pointer(arg);
 	case GLASSBONE_IOC_READ_SOUND:
 		return gb_sound_read(filp, arg);
+	case GLASSBONE_IOC_SET_DISK:
+		return gb_ioctl_set_disk(arg);
 	case GLASSBONE_IOC_SET_SCREEN_SIZE:
 		return gb_ioctl_set_screen_size(arg);
 	case GLASSBONE_IOC_INJECT_INPUT:
@@ -809,6 +824,7 @@ static void __exit glassbone_exit(void)
 {
 	misc_deregister(&gb_misc_dev);
 	gb_netcards_stop();
+	gb_disks_exit();
 	gb_audio_exit();
 	gb_battery_exit();
 	gb_input_exit();

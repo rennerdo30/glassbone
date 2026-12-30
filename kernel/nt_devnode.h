@@ -55,6 +55,8 @@ struct gb_devnode_own {
 /* Gives the device everything that programs ask about it, and its interfaces, which are links to it */
 NTSTATUS gb_devnode_make_own(PDEVICE_OBJECT device, const struct gb_devnode_own *own);
 void gb_devnode_end_own(PDEVICE_OBJECT device, const struct gb_devnode_own *own);
+/* The same for a device that goes on without a place in the tree */
+void gb_devnode_forget_own(PDEVICE_OBJECT device, const struct gb_devnode_own *own);
 
 NTSTATUS gb_devnode_root_property(const void *key, void *out, u32 room, u32 *bytes, u32 *type);
 NTSTATUS gb_devnode_status_of(const char *instance, u32 *status);

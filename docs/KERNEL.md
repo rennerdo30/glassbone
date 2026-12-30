@@ -354,6 +354,18 @@ the Windows Driver Kit describes them. Most drivers let the original `WMILIB.SYS
 SMBIOS from `/sys/firmware/dmi`. The kernel describes the processors and the kind of the computer in
 `HARDWARE\DESCRIPTION\System` at the start. Not done: the memory of a BIOS (`FIRM`) and the table of tables (`XSDT`).
 
+### Disks
+
+`gbctl boot` looks at the disks of Linux (`disks.rs`: sysfs and the table of partitions) and tells the kernel (`GLASSBONE_IOC_SET_DISK`).
+`nt_disk.c` makes a device of each: `\\.\PhysicalDrive0` with the class "DiskDrive" and the interface that programs look for. Drive C: is
+a volume on the partition with the changes, found through encryption and LVM. Drive Z: is all of Linux and says that it is on no disk, like a
+volume on dynamic disks.
+
+- Each question has its sizes and errors from Windows 11 (`samples/disk_queries`). What is read and written comes from Linux at the
+  moment of the question.
+- Nobody gets at the sectors: opening a disk is for questions only. Tools that divide or format disks cannot do that here.
+- Not done: disks that are plugged in later, names by the pages of the manufacturer (properties 2, 3 and 5), and the health of a disk.
+
 ### Performance counters
 
 The original `pcw.sys` runs in the driver host and does the work: queries, instances, and the counters that

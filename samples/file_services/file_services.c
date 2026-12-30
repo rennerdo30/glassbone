@@ -446,10 +446,11 @@ static void test_mount_queries(void)
 			memset(&reply, 0xa5, sizeof(reply));
 			args[9] = 4;
 			st = svc_call(s_ioctl, args);
-			check(st == 0x80000005U && io.info == 2 && reply.bytes == bytes &&
-			      reply.name[0] == 0xa5a5, "a small buffer gets the length only");
+			/* A disk and a volume differ in what they say then. */
+			check(st == 0x80000005U && io.info == (strstr(cases[i].device, "DR") ? 4 : 2) && reply.bytes == bytes &&
+			      reply.name[0] == (strstr(cases[i].device, "DR") ? 0 : 0xa5a5), "a small buffer gets the length only");
 			args[9] = 2;
-			check(svc_call(s_ioctl, args) == 0xC000000DU,
+			check(svc_call(s_ioctl, args) == (strstr(cases[i].device, "DR") ? 0xC0000023U : 0xC000000DU),
 			      "a buffer below the smallest reply is refused");
 		}
 
@@ -3351,6 +3352,8 @@ int main(void)
 
 	/* 10. Volume device opens (\??\C:, \GLOBAL??\C:, \Device\HarddiskVolume1) vs root dir (\??\C:\) */
 	{
+		uint32_t c_disk = 0, c_partition = 0;
+		char partition[64];
 		int32_t s_ioctl = svc_lookup("NtDeviceIoControlFile");
 		uint16_t path_w[128];
 		struct ustr path_us;
@@ -3394,8 +3397,8 @@ int main(void)
 			check(st == STATUS_SUCCESS && io.info == 12U &&
 			      *(uint32_t *)(out_buf + 0) == 12U &&
 			      *(uint32_t *)(out_buf + 4) == 12U &&
-			      out_buf[8] == 0U,
-			      "IOCTL_STORAGE_QUERY_PROPERTY SeekPenalty reports non-rotational SSD");
+			      out_buf[8] <= 1U,
+			      "IOCTL_STORAGE_QUERY_PROPERTY SeekPenalty says whether it rotates");
 
 			/* StorageDeviceProperty: 8B header probe then full fetch */
 			query[0] = 0U; /* StorageDeviceProperty */
@@ -3421,9 +3424,8 @@ int main(void)
 				check(st == STATUS_SUCCESS && io.info == need &&
 				      *(uint32_t *)(out_buf + 0) == 40U &&
 				      *(uint32_t *)(out_buf + 4) == need &&
-				      out_buf[10] == 0U && /* RemovableMedia == FALSE */
-				      *(uint32_t *)(out_buf + 28) == 0x11U, /* BusTypeNvme */
-				      "IOCTL_STORAGE_QUERY_PROPERTY DeviceProperty returns full NVMe descriptor");
+				      *(uint32_t *)(out_buf + 28) != 0, /* how it is connected */
+				      "IOCTL_STORAGE_QUERY_PROPERTY DeviceProperty returns the whole descriptor");
 			}
 
 			/* StorageAccessAlignmentProperty + StorageDeviceTrimProperty */
@@ -3433,9 +3435,9 @@ int main(void)
 			args[9] = 28U;
 			st = svc_call(s_ioctl, args);
 			check(st == STATUS_SUCCESS && io.info == 28U &&
-			      *(uint32_t *)(out_buf + 16) == 512U &&
-			      *(uint32_t *)(out_buf + 20) == 4096U,
-			      "IOCTL_STORAGE_QUERY_PROPERTY AccessAlignment reports 512/4096 sectors");
+			      *(uint32_t *)(out_buf + 16) >= 512U &&
+			      *(uint32_t *)(out_buf + 20) >= *(uint32_t *)(out_buf + 16),
+			      "IOCTL_STORAGE_QUERY_PROPERTY AccessAlignment reports the sectors");
 
 			query[0] = 8U;
 			memset(out_buf, 0, sizeof(out_buf));
@@ -3471,11 +3473,11 @@ int main(void)
 				args[9] = sizeof(pinfo);
 				st = svc_call(s_ioctl, args);
 				check(st == STATUS_SUCCESS && io.info == 144U &&
-				      *(uint32_t *)(pinfo + 0x00) == 1U && /* PARTITION_STYLE_GPT */
-				      *(int64_t *)(pinfo + 0x08) == 0x00100000LL &&
+				      *(uint32_t *)(pinfo + 0x00) <= 1U && /* MBR or GPT */
+				      *(int64_t *)(pinfo + 0x08) > 0 &&
 				      *(int64_t *)(pinfo + 0x10) > 0 &&
-				      *(uint32_t *)(pinfo + 0x18) == 1U, /* PartitionNumber */
-				      "IOCTL_DISK_GET_PARTITION_INFO_EX returns 144B GPT info on \\??\\C:");
+				      *(uint32_t *)(pinfo + 0x18) != 0, /* PartitionNumber */
+				      "IOCTL_DISK_GET_PARTITION_INFO_EX says where \\??\\C: is");
 			}
 
 			close_handle(vh);
@@ -3523,8 +3525,10 @@ int main(void)
 			args[9] = sizeof(dev_num);
 			st = svc_call(s_ioctl, args);
 			check(st == STATUS_SUCCESS && io.info == sizeof(dev_num) &&
-			      dev_num[0] == 7U && dev_num[2] == 1U,
+			      dev_num[0] == 7U && dev_num[2] != 0,
 			      "IOCTL_STORAGE_GET_DEVICE_NUMBER succeeds on HarddiskVolume1 handle");
+			c_disk = dev_num[1];
+			c_partition = dev_num[2];
 			close_handle(vh);
 			vh = 0;
 		}
@@ -3584,8 +3588,8 @@ int main(void)
 			args[8] = (uintptr_t)out_buf;
 			args[9] = 12U;
 			st = svc_call(s_ioctl, args);
-			check(st == STATUS_SUCCESS && io.info == 12U && out_buf[8] == 0U,
-			      "PhysicalDrive0 StorageDeviceSeekPenaltyProperty returns SSD");
+			check(st == STATUS_SUCCESS && io.info == 12U && out_buf[8] <= 1U,
+			      "PhysicalDrive0 StorageDeviceSeekPenaltyProperty says whether it rotates");
 
 			/* StorageDeviceProperty */
 			query[0] = 0U;
@@ -3595,8 +3599,8 @@ int main(void)
 			st = svc_call(s_ioctl, args);
 			check(st == STATUS_SUCCESS && io.info >= 40U &&
 			      *(uint32_t *)(out_buf + 0) == 40U &&
-			      *(uint32_t *)(out_buf + 28) == 0x11U, /* BusTypeNvme */
-			      "PhysicalDrive0 StorageDeviceProperty returns NVMe descriptor");
+			      *(uint32_t *)(out_buf + 28) != 0,
+			      "PhysicalDrive0 StorageDeviceProperty returns a descriptor");
 
 			/* IOCTL_STORAGE_GET_DEVICE_NUMBER -> Disk 0, Partition 0 */
 			memset(&io, 0, sizeof(io));
@@ -3667,20 +3671,20 @@ int main(void)
 			/* IOCTL_STORAGE_GET_MEDIA_TYPES_EX */
 			memset(out_buf, 0, sizeof(out_buf));
 			memset(&io, 0, sizeof(io));
-			args[5] = 0x002D0C00U;
+			args[5] = 0x002D0C04U;
 			args[8] = (uintptr_t)out_buf;
 			args[9] = 40U;
 			st = svc_call(s_ioctl, args);
 			check(st == STATUS_SUCCESS && io.info == 40U &&
 			      *(uint32_t *)(out_buf + 0x00) == 7U &&
 			      *(uint32_t *)(out_buf + 0x04) == 1U &&
-			      *(uint32_t *)(out_buf + 0x10) == 12U && /* FixedMedia */
-			      *(uint32_t *)(out_buf + 0x1C) == 512U,
-			      "PhysicalDrive0 IOCTL_STORAGE_GET_MEDIA_TYPES_EX returns FixedMedia");
+			      *(uint32_t *)(out_buf + 0x10) >= 11U && /* RemovableMedia or FixedMedia */
+			      *(uint32_t *)(out_buf + 0x1C) >= 512U,
+			      "PhysicalDrive0 IOCTL_STORAGE_GET_MEDIA_TYPES_EX returns its medium");
 
-			/* IOCTL_DISK_GET_DRIVE_LAYOUT_EX (192B GPT layout with 1 partition) */
+			/* IOCTL_DISK_GET_DRIVE_LAYOUT_EX */
 			{
-				_Alignas(8) uint8_t layout[192];
+				static _Alignas(8) uint8_t layout[48 + 128 * 144];
 
 				memset(layout, 0, sizeof(layout));
 				memset(&io, 0, sizeof(io));
@@ -3688,13 +3692,9 @@ int main(void)
 				args[8] = (uintptr_t)layout;
 				args[9] = sizeof(layout);
 				st = svc_call(s_ioctl, args);
-				check(st == STATUS_SUCCESS && io.info == 192U &&
-				      *(uint32_t *)(layout + 0x00) == 1U && /* PARTITION_STYLE_GPT */
-				      *(uint32_t *)(layout + 0x04) == 1U && /* PartitionCount */
-				      *(uint32_t *)(layout + 0x30) == 1U && /* Entry[0].PartitionStyle */
-				      *(uint32_t *)(layout + 0x48) == 1U && /* Entry[0].PartitionNumber */
-				      *(int64_t *)(layout + 0x40) > 0,
-				      "PhysicalDrive0 IOCTL_DISK_GET_DRIVE_LAYOUT_EX returns 192B GPT layout");
+				check(st == STATUS_SUCCESS && io.info == 48 + 144ULL * *(uint32_t *)(layout + 0x04) &&
+				      (io.info == 48 || (*(uint32_t *)(layout + 0x48) == 1U && *(int64_t *)(layout + 0x40) > 0)),
+				      "PhysicalDrive0 IOCTL_DISK_GET_DRIVE_LAYOUT_EX has all partitions");
 			}
 
 			/* IOCTL_DISK_GET_PERFORMANCE_INFO (0x00070224, in=8 -> out=88) */
@@ -3771,8 +3771,9 @@ int main(void)
 			vh = 0;
 		}
 
-		/* 10g. \Device\Harddisk0\Partition1 reports Partition=1 and GPT partition info */
-		make_ustr(&path_us, path_w, "\\Device\\Harddisk0\\Partition1");
+		/* 10g. The partition of drive C: by its number */
+		snprintf(partition, sizeof(partition), "\\Device\\Harddisk%u\\Partition%u", c_disk, c_partition);
+		make_ustr(&path_us, path_w, partition);
 		memset(&io, 0, sizeof(io));
 		memset(args, 0, sizeof(args));
 		args[0] = (uintptr_t)&vh;
@@ -3784,7 +3785,7 @@ int main(void)
 		args[8] = FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE;
 		st = svc_call(s_create, args);
 		check(st == STATUS_SUCCESS && vh != 0,
-		      "NtCreateFile('\\Device\\Harddisk0\\Partition1', FILE_NON_DIRECTORY_FILE) opens partition");
+		      "NtCreateFile on the partition of drive C: by its number");
 		if (vh) {
 			uint32_t dev_num[3] = { 0, 99U, 0 };
 			_Alignas(8) uint8_t pinfo[144];
@@ -3798,8 +3799,8 @@ int main(void)
 			args[9] = sizeof(dev_num);
 			st = svc_call(s_ioctl, args);
 			check(st == STATUS_SUCCESS && io.info == sizeof(dev_num) &&
-			      dev_num[0] == 7U && dev_num[1] == 0U && dev_num[2] == 1U,
-			      "Harddisk0\\Partition1 IOCTL_STORAGE_GET_DEVICE_NUMBER reports Disk=0 Partition=1");
+			      dev_num[0] == 7U && dev_num[1] == c_disk && dev_num[2] == c_partition,
+			      "IOCTL_STORAGE_GET_DEVICE_NUMBER has the same numbers there");
 
 			memset(pinfo, 0, sizeof(pinfo));
 			memset(&io, 0, sizeof(io));
@@ -3808,10 +3809,10 @@ int main(void)
 			args[9] = sizeof(pinfo);
 			st = svc_call(s_ioctl, args);
 			check(st == STATUS_SUCCESS && io.info == 144U &&
-			      *(uint32_t *)(pinfo + 0x00) == 1U &&
-			      *(uint32_t *)(pinfo + 0x18) == 1U &&
-			      *(int64_t *)(pinfo + 0x10) > 0,
-			      "Harddisk0\\Partition1 IOCTL_DISK_GET_PARTITION_INFO_EX succeeds");
+			      *(uint32_t *)(pinfo + 0x00) <= 1U &&
+			      *(uint32_t *)(pinfo + 0x18) == c_partition &&
+			      *(int64_t *)(pinfo + 0x10) > 0 && *(int64_t *)(pinfo + 0x08) > 0,
+			      "IOCTL_DISK_GET_PARTITION_INFO_EX says where it is");
 
 			close_handle(vh);
 			vh = 0;
@@ -4253,9 +4254,7 @@ int main(void)
 				args[8] = (uintptr_t)out55;
 				args[9] = sizeof(out55);
 				st = svc_call(s_ioctl, args);
-				check(st == STATUS_SUCCESS && io.info == 16U &&
-				      out55[0] == 16U && out55[1] == 16U,
-				      "IOCTL_STORAGE_QUERY_PROPERTY(55) returns 16B descriptor");
+				check((uint32_t)st == 0xC0000010U && !out55[0], "a property that disks do not have");
 				close_handle(h);
 				h = 0;
 			}

@@ -226,6 +226,22 @@ pub fn program(path: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// Where drive C: keeps what Windows writes: the folder that somebody named, or that of the drive that is there already
+pub fn changes_folder(named: Option<&Path>) -> PathBuf {
+    let mounts = fs::read_to_string(MOUNTS).unwrap_or_default();
+    named
+        .map(Path::to_path_buf)
+        .or_else(|| upper_folder(&mounts))
+        .unwrap_or_else(|| CHANGES.into())
+}
+
+fn upper_folder(mounts: &str) -> Option<PathBuf> {
+    mounted(mounts, DRIVE)?
+        .split(',')
+        .find_map(|option| option.strip_prefix("upperdir="))
+        .map(PathBuf::from)
+}
+
 /// Puts drive C: together. `windows` is the Windows folder of the installation; the answer is the one to boot on.
 pub fn put_together(windows: &Path, changes: Option<&Path>) -> Result<PathBuf, String> {
     let windows = windows
@@ -278,6 +294,14 @@ pub(crate) fn c_path(path: &Path) -> io::Result<CString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drive_says_where_its_changes_are() {
+        let mounts = "tmpfs /run tmpfs rw 0 0\n\
+                      overlay /run/glassbone/c overlay rw,lowerdir=/a:/b,upperdir=/home/tom/c,workdir=/w 0 0\n";
+        assert_eq!(upper_folder(mounts), Some("/home/tom/c".into()));
+        assert_eq!(upper_folder("tmpfs /run tmpfs rw 0 0"), None);
+    }
 
     #[test]
     fn layers_with_special_characters_stay_apart() {
