@@ -9,6 +9,9 @@
  * endpoint and unmodified AudioSrv + audiodg.exe + AudioSes.dll open shared
  * or exclusive WASAPI render streams backed by a cyclic Linux shmem buffer.
  * nt_sound.c takes what has been played to Linux.
+ *
+ * The microphone is a second pair of filters on the same device. On every filter pin 0 takes sound in and pin 1 gives it out. So Windows
+ * plays into pin 0 of the one wave filter and records from pin 1 of the other one.
  */
 #include <linux/kernel.h>
 #include <linux/slab.h>
@@ -100,19 +103,21 @@
 #define GB_KSSTRING_PIN                 "{146F1A80-4791-11D0-A5D6-28DB04C10000}"
 #define GB_KSSTRING_PIN_CHARS           38U
 
-/* Device interface symbolic links (NT \??\ form for PnP registration) */
-#define GB_AUDIO_LINK_WAVE_AUDIO \
-	"\\??\\ROOT#GBAUDIO#0001#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\\WaveSpeaker"
-#define GB_AUDIO_LINK_WAVE_RENDER \
-	"\\??\\ROOT#GBAUDIO#0001#{65e8773e-8f56-11d0-a3b9-00a0c9223196}\\WaveSpeaker"
-#define GB_AUDIO_LINK_WAVE_REALTIME \
-	"\\??\\ROOT#GBAUDIO#0001#{eb115ffc-10c8-4964-831d-6dcb02e6f23f}\\WaveSpeaker"
-#define GB_AUDIO_LINK_WAVE_AUDIODEV \
-	"\\??\\ROOT#GBAUDIO#0001#{fbf6f530-07b9-11d2-a71e-0000f8004788}\\WaveSpeaker"
-#define GB_AUDIO_LINK_TOPO_AUDIO \
-	"\\??\\ROOT#GBAUDIO#0001#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\\TopologySpeaker"
-#define GB_AUDIO_LINK_TOPO_TOPO \
-	"\\??\\ROOT#GBAUDIO#0001#{dda54a40-1e4c-11d1-a050-405705c10000}\\TopologySpeaker"
+/* The name of the card. Windows shows "Speakers (Glassbone Audio)". */
+#define GB_AUDIO_NAME                   "Glassbone Audio"
+
+/* What the names of the filters end with: the device interfaces and the paths that programs open */
+#define GB_AUDIO_WAVE_SPEAKER           "WaveSpeaker"
+#define GB_AUDIO_TOPO_SPEAKER           "TopologySpeaker"
+#define GB_AUDIO_WAVE_MIC               "WaveMicrophone"
+#define GB_AUDIO_TOPO_MIC               "TopologyMicrophone"
+#define GB_AUDIO_LINK(category, filter) "\\??\\ROOT#GBAUDIO#0001#" category "\\" filter
+#define GB_KSCAT_AUDIO                  "{6994ad04-93ef-11d0-a3cc-00a0c9223196}"
+#define GB_KSCAT_RENDER                 "{65e8773e-8f56-11d0-a3b9-00a0c9223196}"
+#define GB_KSCAT_CAPTURE                "{65e8773d-8f56-11d0-a3b9-00a0c9223196}"
+#define GB_KSCAT_REALTIME               "{eb115ffc-10c8-4964-831d-6dcb02e6f23f}"
+#define GB_KSCAT_AUDIO_DEVICE           "{fbf6f530-07b9-11d2-a71e-0000f8004788}"
+#define GB_KSCAT_TOPOLOGY               "{dda54a40-1e4c-11d1-a050-405705c10000}"
 
 /* ---------------- Standard WDK KS GUIDs (ks.h / ksmedia.h) ---------------- */
 
@@ -122,6 +127,10 @@ static const GUID kscat_audio = {
 };
 static const GUID kscat_render = {
 	0x65e8773eU, 0x8f56U, 0x11d0U,
+	{ 0xa3, 0xb9, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96 }
+};
+static const GUID kscat_capture = {
+	0x65e8773dU, 0x8f56U, 0x11d0U,
 	{ 0xa3, 0xb9, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96 }
 };
 static const GUID kscat_realtime = {
@@ -201,6 +210,14 @@ static const GUID gb_audio_container_id = {
 static const GUID ksnode_speaker = {
 	0xdff21ce1U, 0xf70fU, 0x11d0U,
 	{ 0xb9, 0x17, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96 }
+};
+static const GUID ksnode_microphone = {
+	0xdff21be1U, 0xf70fU, 0x11d0U,
+	{ 0xb9, 0x17, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96 }
+};
+static const GUID ksnode_adc = {
+	0x4d837fe0U, 0xc555U, 0x11d0U,
+	{ 0x8a, 0x2b, 0x00, 0xa0, 0xc9, 0x25, 0x5a, 0xc1 }
 };
 static const GUID ksnode_dac = {
 	0x507ae360U, 0xc554U, 0x11d0U,
@@ -438,11 +455,48 @@ struct gb_ks_componentid {
 	ULONG Revision;
 };
 
+/* Every interface of the device: the audio service looks for the filters by them */
+static const struct gb_audio_interface {
+	const GUID *category;
+	const char *category_text;
+	const char *link;
+	const char *filter;
+	const char *mixer;  /* only a topology filter: its name */
+	u32 form;           /* EndpointFormFactor */
+} gb_audio_interfaces[] = {
+#define WAVE(guid, text, filter) { guid, text, GB_AUDIO_LINK(text, filter), filter, NULL, 0 }
+#define TOPO(guid, text, filter, name, form) { guid, text, GB_AUDIO_LINK(text, filter), filter, "Glassbone " name " Mixer", form }
+	WAVE(&kscat_audio, GB_KSCAT_AUDIO, GB_AUDIO_WAVE_SPEAKER),
+	WAVE(&kscat_render, GB_KSCAT_RENDER, GB_AUDIO_WAVE_SPEAKER),
+	WAVE(&kscat_realtime, GB_KSCAT_REALTIME, GB_AUDIO_WAVE_SPEAKER),
+	WAVE(&kscat_audio_device, GB_KSCAT_AUDIO_DEVICE, GB_AUDIO_WAVE_SPEAKER),
+	TOPO(&kscat_audio, GB_KSCAT_AUDIO, GB_AUDIO_TOPO_SPEAKER, "Speakers", 1),
+	TOPO(&kscat_topology, GB_KSCAT_TOPOLOGY, GB_AUDIO_TOPO_SPEAKER, "Speakers", 1),
+	WAVE(&kscat_audio, GB_KSCAT_AUDIO, GB_AUDIO_WAVE_MIC),
+	WAVE(&kscat_capture, GB_KSCAT_CAPTURE, GB_AUDIO_WAVE_MIC),
+	WAVE(&kscat_realtime, GB_KSCAT_REALTIME, GB_AUDIO_WAVE_MIC),
+	WAVE(&kscat_audio_device, GB_KSCAT_AUDIO_DEVICE, GB_AUDIO_WAVE_MIC),
+	TOPO(&kscat_audio, GB_KSCAT_AUDIO, GB_AUDIO_TOPO_MIC, "Microphone", 4),
+	TOPO(&kscat_topology, GB_KSCAT_TOPOLOGY, GB_AUDIO_TOPO_MIC, "Microphone", 4),
+#undef WAVE
+#undef TOPO
+};
+
+/* KSRTAUDIO_GETREADPACKET_INFO */
+struct gb_ksrt_getreadpacket_info {
+	ULONG packet;
+	ULONG flags;
+	u64   counter;
+	ULONG more;
+	ULONG pad;
+};
+
 /* ---------------- Ring-0 State & Per-Handle Objects ---------------- */
 
 struct gb_audio_handle {
 	struct list_head link;
 	u8 kind; /* GB_AUDIO_KIND_WAVE / TOPO / PIN */
+	bool mic; /* else the loudspeakers */
 
 	/* Active format & state for WaveRT pin instances */
 	struct mutex lock;
@@ -468,7 +522,8 @@ struct gb_audio_handle {
 	u64 period_bytes; /* the program wants to be told after each */
 	u64 period;       /* the one that plays */
 	u64 told_ns;      /* when the program was told that the one before was over */
-	bool numbers;     /* the program says which pieces it has written: last_write_packet */
+	bool numbers;     /* the program says which pieces it has written: last_write_packet; or asks for those to read: next_read */
+	u64 next_read;    /* microphone: the first piece that the program has not asked for */
 	void *ring;       /* the buffer for the kernel */
 	struct page **ring_pages;
 	u64 write_pos_bytes;
@@ -488,26 +543,20 @@ static LIST_HEAD(gb_audio_handles);
 static DRIVER_OBJECT *gb_audio_drv;
 static DEVICE_OBJECT *gb_audio_dev;
 static bool gb_audio_ready;
-static atomic_t gb_audio_pin_instances = ATOMIC_INIT(0);
+static atomic_t gb_audio_pin_instances[2]; /* of the loudspeakers and of the microphone */
 static atomic_t gb_audio_reg_seeded = ATOMIC_INIT(0);
 static atomic_t gb_audio_trace_count = ATOMIC_INIT(0);
 static atomic_t gb_audio_trace_pin_count = ATOMIC_INIT(0);
 /* Reserved for audio diagnostics */
-static s32 gb_audio_volume_db[2]; /* L/R in fixed-point 1/65536 dB (0 dB default) */
-static u32 gb_audio_muted[2];     /* L/R mute state */
+/* Of the loudspeakers and of the microphone */
+static s32 gb_audio_volume_db[2][2]; /* L/R in fixed-point 1/65536 dB (0 dB default) */
+static u32 gb_audio_muted[2][2];     /* L/R mute state */
 
 /* ---------------- Helper Functions ---------------- */
 
 static inline bool gb_guid_eq(const GUID *a, const GUID *b)
 {
 	return memcmp(a, b, sizeof(GUID)) == 0;
-}
-
-static bool gb_audio_suffix_ci(const char *s, const char *suffix)
-{
-	size_t sl = strlen(s), xl = strlen(suffix);
-
-	return sl >= xl && strcasecmp(s + sl - xl, suffix) == 0;
 }
 
 bool gb_audio_is_device(PDEVICE_OBJECT dev)
@@ -569,31 +618,39 @@ static bool gb_audio_find_pin_payload(const u8 *raw, size_t raw_len, size_t *out
 	return false;
 }
 
+static u8 gb_audio_kind_of(const char *path)
+{
+	if (gb_audio_contains_ci(path, GB_KSSTRING_PIN))
+		return GB_AUDIO_KIND_PIN;
+	return gb_audio_contains_ci(path, "\\Topology") ? GB_AUDIO_KIND_TOPO : GB_AUDIO_KIND_WAVE;
+}
+
+/* The pin of a wave filter that programs stream through, and the pin of a topology filter that is the jack */
+static bool gb_audio_is_stream_pin(const struct gb_audio_handle *h, u32 pin)
+{
+	return h->kind == GB_AUDIO_KIND_WAVE && pin == (h->mic ? 1U : 0U);
+}
+
+static bool gb_audio_is_jack_pin(const struct gb_audio_handle *h, u32 pin)
+{
+	return h->kind == GB_AUDIO_KIND_TOPO && pin == (h->mic ? 0U : 1U);
+}
+
 bool gb_audio_match_path(const char *nt_path, u8 *out_kind)
 {
 	if (!READ_ONCE(gb_audio_ready) || !nt_path)
 		return false;
 	if (strncasecmp(nt_path, "\\Device\\GbAudio", 15) == 0) {
-		if (out_kind) {
-			if (gb_audio_contains_ci(nt_path, GB_KSSTRING_PIN))
-				*out_kind = GB_AUDIO_KIND_PIN;
-			else
-				*out_kind = gb_audio_suffix_ci(nt_path, "TopologySpeaker")
-					    ? GB_AUDIO_KIND_TOPO : GB_AUDIO_KIND_WAVE;
-		}
+		if (out_kind)
+			*out_kind = gb_audio_kind_of(nt_path);
 		return true;
 	}
 	if (strncasecmp(nt_path, "\\??\\ROOT#GBAUDIO#0001#", 22) == 0 ||
 	    strncasecmp(nt_path, "\\\\?\\ROOT#GBAUDIO#0001#", 22) == 0 ||
 	    strncasecmp(nt_path, "\\GLOBAL??\\ROOT#GBAUDIO#0001#", 28) == 0 ||
 	    strncasecmp(nt_path, "\\DosDevices\\ROOT#GBAUDIO#0001#", 30) == 0) {
-		if (out_kind) {
-			if (gb_audio_contains_ci(nt_path, GB_KSSTRING_PIN))
-				*out_kind = GB_AUDIO_KIND_PIN;
-			else
-				*out_kind = gb_audio_suffix_ci(nt_path, "\\TopologySpeaker")
-					    ? GB_AUDIO_KIND_TOPO : GB_AUDIO_KIND_WAVE;
-		}
+		if (out_kind)
+			*out_kind = gb_audio_kind_of(nt_path);
 		return true;
 	}
 	return false;
@@ -631,13 +688,15 @@ static u64 gb_audio_clock(const struct gb_audio_handle *h, u64 now)
  * What has been played. This card is patient: a piece is only over when the program has been told so, and the next one only begins
  * when it has been written. When the timer or the program comes late, on a busy computer or in a virtual machine, a real card
  * would play old samples again. Here the pieces follow each other faster until the clock is right again, and the queue in front
- * of the real card covers the time. Under ev_lock
+ * of the real card covers the time. Of a microphone the pieces count that are complete. Under ev_lock
  */
 static u64 gb_audio_played(const struct gb_audio_handle *h, u64 now)
 {
 	const u64 clock = gb_audio_clock(h, now);
 
-	return h->state == KSSTATE_RUN ? min(clock, (h->period + 1) * h->period_bytes) : clock;
+	if (h->state != KSSTATE_RUN)
+		return clock;
+	return h->mic ? h->period * h->period_bytes : min(clock, (h->period + 1) * h->period_bytes);
 }
 
 static u64 gb_audio_current_play_bytes_locked(struct gb_audio_handle *h)
@@ -649,6 +708,12 @@ static u64 gb_audio_current_play_bytes_locked(struct gb_audio_handle *h)
 	played = gb_audio_played(h, ktime_get_ns());
 	spin_unlock_irqrestore(&h->ev_lock, flags);
 	return played;
+}
+
+/* When gb_audio_played() was right */
+static u64 gb_audio_played_at(const struct gb_audio_handle *h)
+{
+	return h->mic && h->state == KSSTATE_RUN ? READ_ONCE(h->told_ns) : ktime_get_ns();
 }
 
 /* Gives Linux what is in the buffer up to a place, and has not been given yet. Under ev_lock */
@@ -673,6 +738,78 @@ static void gb_audio_hand_on(struct gb_audio_handle *h, u64 played)
 	}
 }
 
+/* The next piece of the recording is there: from Linux, or silence. Under ev_lock */
+static void gb_audio_record(struct gb_audio_handle *h, u64 now)
+{
+	u32 first, i;
+	u64 at;
+
+	div64_u64_rem(h->period * h->period_bytes, h->buffer_bytes, &at);
+	first = min_t(u64, h->period_bytes, h->buffer_bytes - at);
+	gb_mic_take(h, h->ring + at, first);
+	if (first < h->period_bytes)
+		gb_mic_take(h, h->ring, h->period_bytes - first);
+	h->period++;
+	h->told_ns = now;
+	for (i = 0; i < h->notif_event_cnt; i++)
+		if (h->notif_events[i])
+			gb_ke_set_event((PKEVENT)h->notif_events[i]);
+}
+
+/*
+ * The microphone is as patient as the loudspeakers: a piece is complete when its time has come and its samples have. When they come late
+ * the next pieces follow each other faster. Only when Linux gives nothing at all, there is silence in time.
+ */
+#define GB_AUDIO_MIC_LATE_NS (60U * NSEC_PER_MSEC)
+
+static enum hrtimer_restart gb_audio_mic_timer(struct gb_audio_handle *h)
+{
+	u64 now, clock, end, wait, piece;
+	bool gives, busy;
+	unsigned long flags;
+	u32 ready;
+	s32 pace;
+
+	spin_lock_irqsave(&h->ev_lock, flags);
+	if (!h->timer_armed || !h->ring) {
+		spin_unlock_irqrestore(&h->ev_lock, flags);
+		return HRTIMER_NORESTART;
+	}
+	now = ktime_get_ns();
+	clock = gb_audio_clock(h, now);
+	end = (h->period + 1) * h->period_bytes;
+	piece = mul_u64_u64_div_u64(h->period_bytes, NSEC_PER_SEC, gb_audio_bytes_per_second(h));
+	if (clock >= end) {
+		ready = gb_mic_ready(h, &gives);
+		/* A program that asks for each piece has not read the last ones yet: they stay a moment longer. */
+		busy = h->numbers && h->period - h->next_read >= max(h->notif_count, 2U) - 1 && now - h->told_ns < GB_AUDIO_PATIENCE_NS;
+		if (!busy && (ready >= h->period_bytes || !gives || now - h->told_ns > piece + GB_AUDIO_MIC_LATE_NS)) {
+			gb_audio_record(h, now);
+			if (gives && ready < h->period_bytes) { /* it was too late: from here on in time again */
+				h->base_play_bytes = end;
+				h->run_start_ns = now;
+			}
+			pace = gb_mic_pace();
+			if (pace != h->pace) {
+				h->base_play_bytes = gb_audio_clock(h, now);
+				h->run_start_ns = now;
+				h->pace = pace;
+			}
+			clock = gb_audio_clock(h, now);
+			end += h->period_bytes;
+			wait = piece / 4;
+		} else {
+			wait = NSEC_PER_MSEC;
+		}
+	}
+	if (clock < end)
+		wait = mul_u64_u64_div_u64(end - clock, NSEC_PER_SEC, gb_audio_bytes_per_second(h)) + 1;
+	spin_unlock_irqrestore(&h->ev_lock, flags);
+
+	hrtimer_set_expires(&h->timer, ns_to_ktime(now + clamp_t(u64, wait, 50U * NSEC_PER_USEC, GB_AUDIO_STEP_NS)));
+	return HRTIMER_RESTART;
+}
+
 static enum hrtimer_restart gb_audio_timer_cb(struct hrtimer *t)
 {
 	struct gb_audio_handle *h = container_of(t, struct gb_audio_handle, timer);
@@ -682,6 +819,8 @@ static enum hrtimer_restart gb_audio_timer_cb(struct hrtimer *t)
 	bool wait_for_next;
 	u32 i;
 
+	if (h->mic)
+		return gb_audio_mic_timer(h);
 	spin_lock_irqsave(&h->ev_lock, flags);
 	if (!h->timer_armed) {
 		spin_unlock_irqrestore(&h->ev_lock, flags);
@@ -739,14 +878,20 @@ static void gb_audio_start_timer_locked(struct gb_audio_handle *h)
 
 	if (!second)
 		return;
-	gb_sound_begin(h, &format);
+	if (h->mic)
+		gb_mic_begin(h, &format);
+	else
+		gb_sound_begin(h, &format);
 	spin_lock_irqsave(&h->ev_lock, flags);
 	h->period_bytes = h->buffer_bytes ? h->buffer_bytes / max(h->notif_count, 1U) : div_u64(second, 100U);
+	if (h->mic && h->notif_count < 2) /* a program that looks at the position by itself */
+		h->period_bytes = h->sample_rate / 100U * h->block_align;
 	h->period = div64_u64(h->base_play_bytes, h->period_bytes);
 	h->heard = max(h->heard, h->base_play_bytes);
 	h->run_start_ns = ktime_get_ns();
-	h->pace = gb_sound_pace();
+	h->pace = h->mic ? 0 : gb_sound_pace();
 	h->numbers = false;
+	h->next_read = h->period;
 	h->told_ns = h->run_start_ns;
 	h->state = KSSTATE_RUN;
 	h->timer_armed = true;
@@ -762,7 +907,7 @@ static void gb_audio_halt_locked(struct gb_audio_handle *h, u32 state)
 	gb_audio_stop_timer(h);
 	spin_lock_irqsave(&h->ev_lock, flags);
 	h->base_play_bytes = gb_audio_played(h, ktime_get_ns());
-	if (h->state == KSSTATE_RUN && !h->numbers)
+	if (h->state == KSSTATE_RUN && !h->numbers && !h->mic)
 		gb_audio_hand_on(h, h->base_play_bytes);
 	h->state = state;
 	if (state == KSSTATE_STOP) {
@@ -773,6 +918,7 @@ static void gb_audio_halt_locked(struct gb_audio_handle *h, u32 state)
 	}
 	spin_unlock_irqrestore(&h->ev_lock, flags);
 	gb_sound_end(h);
+	gb_mic_end(h);
 }
 
 static void gb_audio_unmap_ring(struct gb_audio_handle *h)
@@ -811,11 +957,11 @@ static bool gb_audio_map_ring(struct gb_audio_handle *h)
 	return h->ring;
 }
 
-void gb_audio_levels(s32 volume[2], u32 *muted)
+void gb_audio_levels(bool mic, s32 volume[2], u32 *muted)
 {
-	volume[0] = READ_ONCE(gb_audio_volume_db[0]);
-	volume[1] = READ_ONCE(gb_audio_volume_db[1]);
-	*muted = (READ_ONCE(gb_audio_muted[0]) ? 1U : 0U) | (READ_ONCE(gb_audio_muted[1]) ? 2U : 0U);
+	volume[0] = READ_ONCE(gb_audio_volume_db[mic][0]);
+	volume[1] = READ_ONCE(gb_audio_volume_db[mic][1]);
+	*muted = (READ_ONCE(gb_audio_muted[mic][0]) ? 1U : 0U) | (READ_ONCE(gb_audio_muted[mic][1]) ? 2U : 0U);
 }
 
 static void gb_audio_fill_wfext(struct gb_ks_dataformat_wfext *out,
@@ -978,9 +1124,10 @@ static void gb_audio_reg_set_multi2(HANDLE h, const char *name, const char *s1, 
 			(const u8 *)wval, (ULONG)(pos * sizeof(WCHAR)));
 }
 
-static void gb_audio_seed_iface_class(const char *cls_guid, const char *ref_name,
-				      const char *friendly, bool with_ep)
+static void gb_audio_seed_iface_class(const struct gb_audio_interface *of)
 {
+	const char *cls_guid = of->category_text, *ref_name = of->filter;
+	const char *friendly = of->mixer ?: GB_AUDIO_NAME;
 	char *path;
 	HANDLE kh = NULL;
 
@@ -1020,7 +1167,7 @@ static void gb_audio_seed_iface_class(const char *cls_guid, const char *ref_name
 		gb_ob_close_handle(kh);
 	}
 
-	if (with_ep) {
+	if (of->mixer) {
 		snprintf(path, 384,
 			 "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\DeviceClasses\\%s\\##?#ROOT#GBAUDIO#0001#%s\\#%s\\Device Parameters\\EP\\0",
 			 cls_guid, cls_guid, ref_name);
@@ -1050,11 +1197,11 @@ static void gb_audio_seed_iface_class(const char *cls_guid, const char *ref_name
 			dev_fmt.wf.dwChannelMask = 0x00000003U; /* SPEAKER_FRONT_LEFT | RIGHT */
 			dev_fmt.wf.SubFormat = ksfmt_sub_pcm;
 
-			/* PKEY_AudioEndpoint_FormFactor (1 = Speakers),
+			/* PKEY_AudioEndpoint_FormFactor,
 			 * PKEY_AudioEndpoint_Association (GUID_NULL = all pins),
 			 * PKEY_AudioEngine_DeviceFormat, and
 			 * PKEY_AudioEndpoint_Supports_EventDriven_Mode = 1 */
-			gb_audio_reg_set_dword(kh, "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},0", 1U);
+			gb_audio_reg_set_dword(kh, "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},0", of->form);
 			gb_audio_reg_set_sz(kh, "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},2",
 					    "{00000000-0000-0000-0000-000000000000}", false);
 			gb_audio_reg_set_bin(kh, "{E4870E26-3CC5-4CD2-BA46-CA0A9A70ED04},3",
@@ -1072,6 +1219,7 @@ void gb_audio_seed_registry(void)
 	static const WCHAR probe_key[] =
 		u"\\Registry\\Machine\\System\\CurrentControlSet\\Control";
 	HANDLE kh = NULL;
+	u32 i;
 
 	if (atomic_read(&gb_audio_reg_seeded))
 		return;
@@ -1092,7 +1240,7 @@ void gb_audio_seed_registry(void)
 			"\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\ROOT\\GBAUDIO\\0001",
 			&kh))) {
 		gb_audio_reg_set_sz(kh, "DeviceDesc", "Glassbone Audio Device", false);
-		gb_audio_reg_set_sz(kh, "FriendlyName", "Glassbone Speakers", false);
+		gb_audio_reg_set_sz(kh, "FriendlyName", GB_AUDIO_NAME, false);
 		gb_audio_reg_set_sz(kh, "Mfg", "Glassbone", false);
 		gb_audio_reg_set_sz(kh, "Service", "gbaudio", false);
 		gb_audio_reg_set_sz(kh, "Class", "MEDIA", false);
@@ -1181,18 +1329,8 @@ void gb_audio_seed_registry(void)
 		gb_ob_close_handle(kh);
 	}
 
-	gb_audio_seed_iface_class("{6994ad04-93ef-11d0-a3cc-00a0c9223196}",
-				  "WaveSpeaker", "Glassbone Speakers", false);
-	gb_audio_seed_iface_class("{6994ad04-93ef-11d0-a3cc-00a0c9223196}",
-				  "TopologySpeaker", "Glassbone Speakers Mixer", true);
-	gb_audio_seed_iface_class("{65e8773e-8f56-11d0-a3b9-00a0c9223196}",
-				  "WaveSpeaker", "Glassbone Speakers", false);
-	gb_audio_seed_iface_class("{eb115ffc-10c8-4964-831d-6dcb02e6f23f}",
-				  "WaveSpeaker", "Glassbone Speakers", false);
-	gb_audio_seed_iface_class("{fbf6f530-07b9-11d2-a71e-0000f8004788}",
-				  "WaveSpeaker", "Glassbone Speakers", false);
-	gb_audio_seed_iface_class("{dda54a40-1e4c-11d1-a050-405705c10000}",
-				  "TopologySpeaker", "Glassbone Speakers Mixer", true);
+	for (i = 0; i < ARRAY_SIZE(gb_audio_interfaces); i++)
+		gb_audio_seed_iface_class(&gb_audio_interfaces[i]);
 
 	atomic_set(&gb_audio_reg_seeded, 1);
 	mutex_unlock(&gb_audio_seed_lock);
@@ -1240,6 +1378,7 @@ NTSTATUS gb_audio_open(struct gb_audio_handle **out,
 	h->timer.function = gb_audio_timer_cb;
 #endif
 	h->kind = kind;
+	h->mic = parent ? parent->mic : gb_audio_contains_ci(nt_path, GB_AUDIO_WAVE_MIC) || gb_audio_contains_ci(nt_path, GB_AUDIO_TOPO_MIC);
 	h->state = KSSTATE_STOP;
 	h->sample_rate = GB_AUDIO_DEFAULT_RATE;
 	h->channels = GB_AUDIO_DEFAULT_CHANNELS;
@@ -1259,7 +1398,7 @@ NTSTATUS gb_audio_open(struct gb_audio_handle **out,
 			size_t rem = raw_name_len - payload_off;
 			const struct gb_ks_pin_connect *conn = (const struct gb_ks_pin_connect *)p;
 
-			if (conn->PinId != 0U) {
+			if (conn->PinId != (h->mic ? 1U : 0U)) {
 				kfree(h);
 				return STATUS_INVALID_PARAMETER;
 			}
@@ -1285,7 +1424,7 @@ NTSTATUS gb_audio_open(struct gb_audio_handle **out,
 				}
 			}
 		}
-		atomic_inc(&gb_audio_pin_instances);
+		atomic_inc(&gb_audio_pin_instances[h->mic]);
 	}
 
 	mutex_lock(&gb_audio_global_lock);
@@ -1312,13 +1451,14 @@ void gb_audio_close(struct gb_audio_handle *h)
 
 	gb_audio_stop_timer(h);
 	gb_sound_end(h);
+	gb_mic_end(h);
 
 	mutex_lock(&gb_audio_global_lock);
 	list_del_init(&h->link);
 	mutex_unlock(&gb_audio_global_lock);
 
 	if (h->kind == GB_AUDIO_KIND_PIN)
-		atomic_dec(&gb_audio_pin_instances);
+		atomic_dec(&gb_audio_pin_instances[h->mic]);
 
 	spin_lock_irqsave(&h->ev_lock, flags);
 	cnt = h->notif_event_cnt;
@@ -1490,14 +1630,13 @@ static NTSTATUS gb_audio_prop_general(struct gb_audio_handle *h,
 {
 	struct gb_ks_componentid cid;
 
-	(void)h;
 	if (prop->Id != 0U /* KSPROPERTY_GENERAL_COMPONENTID */)
 		return STATUS_NOT_FOUND;
 	if (prop->Flags & KSPROPERTY_TYPE_BASICSUPPORT)
 		return gb_audio_basic_support(KSPROPERTY_SUPPORT_GET, out_ptr, out_len, info);
 	memset(&cid, 0, sizeof(cid));
 	cid.Component = kscat_audio;
-	cid.Name = ksnode_speaker;
+	cid.Name = h->mic ? ksnode_microphone : ksnode_speaker;
 	cid.Version = 1U;
 	cid.Revision = 0U;
 	return gb_audio_copy_out(out_ptr, out_len, &cid, sizeof(cid), info);
@@ -1525,7 +1664,7 @@ static NTSTATUS gb_audio_prop_sigproc(struct gb_audio_handle *h,
 	if (in_len >= sizeof(struct gb_ksp_pin)) {
 		const struct gb_ksp_pin *ksp = (const struct gb_ksp_pin *)in_buf;
 
-		if (ksp->PinId != 0U)
+		if (ksp->PinId != (h->mic ? 1U : 0U))
 			return STATUS_NOT_SUPPORTED;
 	}
 	return gb_audio_copy_out(out_ptr, out_len, &m, sizeof(m), info);
@@ -1538,14 +1677,15 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 {
 	const struct gb_ks_identifier *prop = (const struct gb_ks_identifier *)in_buf;
 	const struct gb_ksp_pin *ksp = (const struct gb_ksp_pin *)in_buf;
-	bool is_wave = (h->kind == GB_AUDIO_KIND_WAVE);
+	const bool is_wave = h->kind == GB_AUDIO_KIND_WAVE;
+	bool streams, is_jack;
 	u32 pin_id = 0;
 
 	if (prop->Flags & KSPROPERTY_TYPE_BASICSUPPORT) {
 		u32 acc;
 
 		if ((prop->Id == 14U || prop->Id == 15U) &&
-		    (!is_wave || (in_len >= sizeof(*ksp) && ksp->PinId != 0U)))
+		    (!is_wave || (in_len >= sizeof(*ksp) && !gb_audio_is_stream_pin(h, ksp->PinId))))
 			return STATUS_NOT_SUPPORTED;
 		if (prop->Id > 15U)
 			return STATUS_NOT_FOUND;
@@ -1565,14 +1705,15 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 	pin_id = ksp->PinId;
 	if (pin_id >= 2U)
 		return STATUS_INVALID_PARAMETER;
+	streams = gb_audio_is_stream_pin(h, pin_id);
+	is_jack = gb_audio_is_jack_pin(h, pin_id);
 
 	switch (prop->Id) {
 	case 0U: /* KSPROPERTY_PIN_CINSTANCES */
 	case 8U: /* KSPROPERTY_PIN_GLOBALCINSTANCES */ {
 		struct gb_ks_pin_cinstances ci = {
-			.PossibleCount = (is_wave && pin_id == 0U) ? 4U : 0U,
-			.CurrentCount = (is_wave && pin_id == 0U) ?
-					(u32)max(0, atomic_read(&gb_audio_pin_instances)) : 0U,
+			.PossibleCount = streams ? 4U : 0U,
+			.CurrentCount = streams ? (u32)max(0, atomic_read(&gb_audio_pin_instances[h->mic])) : 0U,
 		};
 
 		return gb_audio_copy_out(out_ptr, out_len, &ci, sizeof(ci), info);
@@ -1590,7 +1731,7 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 		} ranges;
 
 		memset(&ranges, 0, sizeof(ranges));
-		if (is_wave && pin_id == 0U) {
+		if (streams) {
 			ranges.hdr.Size = sizeof(ranges);
 			ranges.hdr.Count = 2U;
 
@@ -1638,7 +1779,7 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 		struct gb_ks_dataformat_wfext fmt;
 		NTSTATUS st;
 
-		if (!is_wave || pin_id != 0U)
+		if (!streams)
 			return STATUS_NO_MATCH;
 		st = gb_audio_intersect_ranges(in_buf, in_len, &fmt);
 		if (!NT_SUCCESS(st)) {
@@ -1665,7 +1806,7 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 		return gb_audio_copy_out(out_ptr, out_len, &fmt, sizeof(fmt), info);
 	}
 	case 5U: /* KSPROPERTY_PIN_INTERFACES */ {
-		if (is_wave && pin_id == 0U) {
+		if (streams) {
 			struct {
 				struct gb_ks_multiple_item hdr;
 				struct gb_ks_identifier ifaces[2];
@@ -1708,8 +1849,7 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 		return gb_audio_copy_out(out_ptr, out_len, &m, sizeof(m), info);
 	}
 	case 7U: /* KSPROPERTY_PIN_COMMUNICATION */ {
-		u32 comm = (is_wave && pin_id == 0U)
-			   ? KSPIN_COMMUNICATION_SINK : KSPIN_COMMUNICATION_NONE;
+		u32 comm = streams ? KSPIN_COMMUNICATION_SINK : KSPIN_COMMUNICATION_NONE;
 
 		return gb_audio_copy_out(out_ptr, out_len, &comm, sizeof(comm), info);
 	}
@@ -1730,12 +1870,12 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 		size_t need;
 
 		/* Match live Win11 portcls/hdaudio: NT \??\ prefix + KSCATEGORY_AUDIO GUID on both sides. */
-		if (is_wave && pin_id == 1U) {
-			peer = GB_AUDIO_LINK_TOPO_AUDIO;
-			peer_pin = 0U;
-		} else if (!is_wave && pin_id == 0U) {
-			peer = GB_AUDIO_LINK_WAVE_AUDIO;
-			peer_pin = 1U;
+		if (!streams && !is_jack) {
+			if (is_wave)
+				peer = h->mic ? GB_AUDIO_LINK(GB_KSCAT_AUDIO, GB_AUDIO_TOPO_MIC) : GB_AUDIO_LINK(GB_KSCAT_AUDIO, GB_AUDIO_TOPO_SPEAKER);
+			else
+				peer = h->mic ? GB_AUDIO_LINK(GB_KSCAT_AUDIO, GB_AUDIO_WAVE_MIC) : GB_AUDIO_LINK(GB_KSCAT_AUDIO, GB_AUDIO_WAVE_SPEAKER);
+			peer_pin = pin_id ? 0U : 1U; /* what one gives the other takes */
 		} else {
 			return STATUS_NOT_FOUND;
 		}
@@ -1750,7 +1890,7 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 		return gb_audio_copy_out(out_ptr, out_len, &pc, need, info);
 	}
 	case 11U: /* KSPROPERTY_PIN_CATEGORY */ {
-		const GUID *cat = (!is_wave && pin_id == 1U) ? &ksnode_speaker : &kscat_audio;
+		const GUID *cat = !is_jack ? &kscat_audio : h->mic ? &ksnode_microphone : &ksnode_speaker;
 
 		return gb_audio_copy_out(out_ptr, out_len, cat, sizeof(*cat), info);
 	}
@@ -1760,9 +1900,12 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 		int n;
 
 		/* Internal bridge pins have no custom pin name on live Win11 PortCls filters. */
-		if ((is_wave && pin_id == 1U) || (!is_wave && pin_id == 0U))
+		if (!streams && !is_jack)
 			return STATUS_NOT_FOUND;
-		ascii = (!is_wave && pin_id == 1U) ? "Speakers" : "WaveRender";
+		if (h->mic)
+			ascii = is_jack ? "Microphone" : "WaveCapture";
+		else
+			ascii = is_jack ? "Speakers" : "WaveRender";
 		n = gb_ascii_to_utf16(ascii, name, ARRAY_SIZE(name) - 1);
 		if (n < 0)
 			n = 0;
@@ -1770,7 +1913,7 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 		return gb_audio_copy_out(out_ptr, out_len, name, (size_t)(n + 1) * sizeof(WCHAR), info);
 	}
 	case 14U: /* KSPROPERTY_PIN_PROPOSEDATAFORMAT */ {
-		if (!is_wave || pin_id != 0U)
+		if (!streams)
 			return STATUS_NO_MATCH;
 		if (prop->Flags & KSPROPERTY_TYPE_SET) {
 			u8 fbuf[128];
@@ -1840,7 +1983,7 @@ static NTSTATUS gb_audio_prop_pin(struct gb_audio_handle *h,
 		const GUID *req_mode = NULL;
 
 		BUILD_BUG_ON(sizeof(out) != 152);
-		if (!is_wave || pin_id != 0U)
+		if (!streams)
 			return STATUS_NOT_SUPPORTED;
 		if (prop->Flags & KSPROPERTY_TYPE_SET)
 			return STATUS_NOT_SUPPORTED;
@@ -1903,7 +2046,7 @@ static NTSTATUS gb_audio_prop_topology(struct gb_audio_handle *h,
 				GUID cats[3];
 			} c = {
 				.hdr = { sizeof(c), 3U },
-				.cats = { kscat_audio, kscat_render, kscat_realtime },
+				.cats = { kscat_audio, h->mic ? kscat_capture : kscat_render, kscat_realtime },
 			};
 			return gb_audio_copy_out(out_ptr, out_len, &c, sizeof(c), info);
 		} else {
@@ -1924,7 +2067,7 @@ static NTSTATUS gb_audio_prop_topology(struct gb_audio_handle *h,
 				GUID nodes[1];
 			} n = {
 				.hdr = { sizeof(n), 1U },
-				.nodes = { ksnode_dac },
+				.nodes = { h->mic ? ksnode_adc : ksnode_dac },
 			};
 			return gb_audio_copy_out(out_ptr, out_len, &n, sizeof(n), info);
 		} else {
@@ -1968,7 +2111,7 @@ static NTSTATUS gb_audio_prop_topology(struct gb_audio_handle *h,
 	}
 	case 3U: /* KSPROPERTY_TOPOLOGY_NAME */ {
 		WCHAR name[32];
-		const char *label = is_wave ? "DAC" : "MasterVolume";
+		const char *label = !is_wave ? "MasterVolume" : h->mic ? "ADC" : "DAC";
 		int n;
 
 		if (!is_wave && in_len >= sizeof(struct gb_ksp_node)) {
@@ -1998,8 +2141,7 @@ static NTSTATUS gb_audio_prop_jack(struct gb_audio_handle *h,
 	if (in_len >= sizeof(struct gb_ksp_pin)) {
 		const struct gb_ksp_pin *ksp = (const struct gb_ksp_pin *)in_buf;
 
-		/* Only external Speaker bridge pin (PinId == 1) exposes a jack description. */
-		if (ksp->PinId != 1U)
+		if (!gb_audio_is_jack_pin(h, ksp->PinId))
 			return STATUS_NOT_FOUND;
 	}
 	if (prop->Id != 1U && prop->Id != 2U && prop->Id != 4U && prop->Id != 5U)
@@ -2014,7 +2156,7 @@ static NTSTATUS gb_audio_prop_jack(struct gb_audio_handle *h,
 			.hdr = { sizeof(jd), 1U },
 			.desc = {
 				.ChannelMapping = 0x00000003U, /* SPEAKER_FRONT_LEFT | RIGHT */
-				.Color = 0x0000FF00U,
+				.Color = h->mic ? 0x00FF80C0U : 0x0000FF00U, /* pink and green, as on every card */
 				.ConnectionType = 1U,          /* eConnType3Point5mm */
 				.GeoLocation = 1U,             /* eGeoLocRear */
 				.GenLocation = 0U,             /* eGenLocPrimaryBox */
@@ -2213,8 +2355,10 @@ static NTSTATUS gb_audio_prop_rtaudio(struct gb_audio_handle *h,
 		case 6U: case 7U:
 			return gb_audio_basic_support(KSPROPERTY_SUPPORT_GET | KSPROPERTY_SUPPORT_SET,
 						      out_ptr, out_len, info);
+		case 11U:
+			return h->mic ? gb_audio_basic_support(KSPROPERTY_SUPPORT_GET, out_ptr, out_len, info) : STATUS_NOT_SUPPORTED;
 		case 12U:
-			return gb_audio_basic_support(KSPROPERTY_SUPPORT_SET, out_ptr, out_len, info);
+			return h->mic ? STATUS_NOT_SUPPORTED : gb_audio_basic_support(KSPROPERTY_SUPPORT_SET, out_ptr, out_len, info);
 		default:
 			return STATUS_NOT_SUPPORTED;
 		}
@@ -2315,7 +2459,6 @@ static NTSTATUS gb_audio_prop_rtaudio(struct gb_audio_handle *h,
 	}
 	case 3U:  /* KSPROPERTY_RTAUDIO_POSITIONREGISTER */
 	case 4U:  /* KSPROPERTY_RTAUDIO_CLOCKREGISTER */
-	case 11U: /* KSPROPERTY_RTAUDIO_GETREADPACKET (capture only) */
 	case 13U: /* KSPROPERTY_RTAUDIO_PACKETVREGISTER */
 		/* Standard WaveRT fallback: audiodg.exe uses KSPROPERTY_AUDIO_POSITION + QPC. */
 		return STATUS_NOT_SUPPORTED;
@@ -2409,14 +2552,42 @@ static NTSTATUS gb_audio_prop_rtaudio(struct gb_audio_handle *h,
 		mutex_lock(&h->lock);
 		play_bytes = gb_audio_current_play_bytes_locked(h);
 		pp.u64PositionInBlocks = h->block_align ? div_u64(play_bytes, h->block_align) : 0;
-		pp.u64QPCPosition = div_u64(ktime_get_ns(), 100U); /* 10 MHz QPC ticks */
+		pp.u64QPCPosition = div_u64(gb_audio_played_at(h), 100U); /* 10 MHz QPC ticks */
 		mutex_unlock(&h->lock);
 		return gb_audio_copy_out(out_ptr, out_len, &pp, sizeof(pp), info);
+	}
+	case 11U: /* KSPROPERTY_RTAUDIO_GETREADPACKET */ {
+		struct gb_ksrt_getreadpacket_info rp = { };
+		unsigned long flags;
+		u64 oldest, piece;
+		bool ready;
+
+		BUILD_BUG_ON(sizeof(rp) != 24);
+		if (!h->mic)
+			return STATUS_NOT_SUPPORTED;
+		mutex_lock(&h->lock);
+		spin_lock_irqsave(&h->ev_lock, flags);
+		h->numbers = true;
+		oldest = h->period - min_t(u64, h->period, max(h->notif_count, 2U) - 1);
+		h->next_read = max(h->next_read, oldest); /* the ones before have been written over */
+		ready = h->state >= KSSTATE_PAUSE && h->next_read < h->period;
+		if (ready) {
+			piece = mul_u64_u64_div_u64(h->period_bytes, NSEC_PER_SEC, gb_audio_bytes_per_second(h));
+			rp.packet = (u32)h->next_read;
+			rp.counter = div_u64(h->told_ns - (h->period - h->next_read) * piece, 100U); /* of its first sample */
+			h->next_read++;
+			rp.more = h->next_read < h->period;
+		}
+		spin_unlock_irqrestore(&h->ev_lock, flags);
+		mutex_unlock(&h->lock);
+		return ready ? gb_audio_copy_out(out_ptr, out_len, &rp, sizeof(rp), info) : STATUS_DEVICE_NOT_READY;
 	}
 	case 12U: /* KSPROPERTY_RTAUDIO_SETWRITEPACKET */ {
 		struct gb_ksrt_setwritepacket_info wp;
 		unsigned long flags;
 
+		if (h->mic)
+			return STATUS_NOT_SUPPORTED;
 		if (!out_ptr || out_len < sizeof(wp))
 			return STATUS_INVALID_PARAMETER;
 		if (copy_from_user(&wp, u64_to_user_ptr(out_ptr), sizeof(wp)))
@@ -2578,16 +2749,16 @@ static NTSTATUS gb_audio_prop_audio(struct gb_audio_handle *h,
 			if (copy_from_user(&v, u64_to_user_ptr(out_ptr), sizeof(v)))
 				return STATUS_ACCESS_VIOLATION;
 			if (ch == 0 || ch == 1) {
-				WRITE_ONCE(gb_audio_volume_db[ch], v);
+				WRITE_ONCE(gb_audio_volume_db[h->mic][ch], v);
 			} else {
-				WRITE_ONCE(gb_audio_volume_db[0], v);
-				WRITE_ONCE(gb_audio_volume_db[1], v);
+				WRITE_ONCE(gb_audio_volume_db[h->mic][0], v);
+				WRITE_ONCE(gb_audio_volume_db[h->mic][1], v);
 			}
 			*info = sizeof(v);
 			return STATUS_SUCCESS;
 		}
 		{
-			s32 v = READ_ONCE(gb_audio_volume_db[(ch == 1) ? 1 : 0]);
+			s32 v = READ_ONCE(gb_audio_volume_db[h->mic][(ch == 1) ? 1 : 0]);
 
 			return gb_audio_copy_out(out_ptr, out_len, &v, sizeof(v), info);
 		}
@@ -2657,16 +2828,16 @@ static NTSTATUS gb_audio_prop_audio(struct gb_audio_handle *h,
 			if (copy_from_user(&v, u64_to_user_ptr(out_ptr), sizeof(v)))
 				return STATUS_ACCESS_VIOLATION;
 			if (ch == 0 || ch == 1) {
-				WRITE_ONCE(gb_audio_muted[ch], v ? 1U : 0U);
+				WRITE_ONCE(gb_audio_muted[h->mic][ch], v ? 1U : 0U);
 			} else {
-				WRITE_ONCE(gb_audio_muted[0], v ? 1U : 0U);
-				WRITE_ONCE(gb_audio_muted[1], v ? 1U : 0U);
+				WRITE_ONCE(gb_audio_muted[h->mic][0], v ? 1U : 0U);
+				WRITE_ONCE(gb_audio_muted[h->mic][1], v ? 1U : 0U);
 			}
 			*info = sizeof(v);
 			return STATUS_SUCCESS;
 		}
 		{
-			u32 v = READ_ONCE(gb_audio_muted[(ch == 1) ? 1 : 0]);
+			u32 v = READ_ONCE(gb_audio_muted[h->mic][(ch == 1) ? 1 : 0]);
 
 			return gb_audio_copy_out(out_ptr, out_len, &v, sizeof(v), info);
 		}
@@ -2682,7 +2853,7 @@ static NTSTATUS gb_audio_prop_audio(struct gb_audio_handle *h,
 		s64 ts;
 
 		mutex_lock(&h->lock);
-		ts = (s64)div_u64(ktime_get_ns(), 100U); /* 10 MHz QPC ticks */
+		ts = (s64)div_u64(gb_audio_played_at(h), 100U); /* 10 MHz QPC ticks */
 		play = gb_audio_current_play_bytes_locked(h);
 		if (h->block_align) {
 			u64 rem = 0;
@@ -2711,7 +2882,7 @@ static NTSTATUS gb_audio_prop_audio(struct gb_audio_handle *h,
 		mutex_lock(&h->lock);
 		play_bytes = gb_audio_current_play_bytes_locked(h);
 		pp.u64PositionInBlocks = h->block_align ? div_u64(play_bytes, h->block_align) : 0;
-		pp.u64QPCPosition = div_u64(ktime_get_ns(), 100U);
+		pp.u64QPCPosition = div_u64(gb_audio_played_at(h), 100U);
 		mutex_unlock(&h->lock);
 		return gb_audio_copy_out(out_ptr, out_len, &pp, sizeof(pp), info);
 	}
@@ -2990,9 +3161,10 @@ static void gb_audio_set_dev_str(PDEVICE_OBJECT dev, const GUID *fmtid, ULONG pi
 	}
 }
 
-static void gb_audio_set_iface_props(const char *link_a, const GUID *cls_guid,
-				     const char *friendly, const char *ref_str)
+static void gb_audio_set_iface_props(const struct gb_audio_interface *of)
 {
+	const char *link_a = of->link, *friendly = GB_AUDIO_NAME, *ref_str = of->filter;
+	const GUID *cls_guid = of->category;
 	/* DEVPKEY_DeviceInterface_FriendlyName/Enabled/ClassGuid/ReferenceString:
 	 * {026e516e-b814-414b-83cd-856d6fef4822} */
 	static const GUID fmt_if = {
@@ -3180,7 +3352,7 @@ int gb_audio_init(void)
 	gb_audio_set_dev_str(gb_audio_dev, &fmt_dev, 11U, 0x12U,
 			     "{4d36e96c-e325-11ce-bfc1-08002be10318}\\0000", false);
 	gb_audio_set_dev_str(gb_audio_dev, &fmt_dev, 13U, 0x12U, "Glassbone", false);
-	gb_audio_set_dev_str(gb_audio_dev, &fmt_dev, 14U, 0x12U, "Glassbone Speakers", false);
+	gb_audio_set_dev_str(gb_audio_dev, &fmt_dev, 14U, 0x12U, GB_AUDIO_NAME, false);
 	gb_audio_set_dev_str(gb_audio_dev, &fmt_dev, 16U, 0x12U, "\\Device\\GbAudio", false);
 	gb_pnp_set_dev_prop(gb_audio_dev, &k_bus, 0x0DU, sizeof(bus_internal), (PVOID)&bus_internal);
 	gb_audio_set_dev_str(gb_audio_dev, &fmt_dev, 24U, 0x12U, "ROOT", false);
@@ -3202,7 +3374,7 @@ int gb_audio_init(void)
 			    sizeof(install_ft), &install_ft);
 	gb_pnp_set_dev_prop(gb_audio_dev, &k_last_arr, 0x10U /* FILETIME */,
 			    sizeof(install_ft), &install_ft);
-	gb_audio_set_dev_str(gb_audio_dev, &fmt_name, 10U, 0x12U, "Glassbone Speakers", false);
+	gb_audio_set_dev_str(gb_audio_dev, &fmt_name, 10U, 0x12U, GB_AUDIO_NAME, false);
 	gb_pnp_set_dev_prop(gb_audio_dev, &k_drv_date, 0x10U /* FILETIME */,
 			    sizeof(install_ft), &install_ft);
 	gb_audio_set_dev_str(gb_audio_dev, &fmt_drv, 3U, 0x12U, "10.0.22621.1", false);
@@ -3216,20 +3388,14 @@ int gb_audio_init(void)
 			     false);
 
 	/* Populate interface properties before registration so listeners see complete state */
-	gb_audio_set_iface_props(GB_AUDIO_LINK_WAVE_AUDIO, &kscat_audio, "Speakers", "WaveSpeaker");
-	gb_audio_set_iface_props(GB_AUDIO_LINK_WAVE_RENDER, &kscat_render, "Speakers", "WaveSpeaker");
-	gb_audio_set_iface_props(GB_AUDIO_LINK_WAVE_REALTIME, &kscat_realtime, "Speakers", "WaveSpeaker");
-	gb_audio_set_iface_props(GB_AUDIO_LINK_WAVE_AUDIODEV, &kscat_audio_device, "Speakers", "WaveSpeaker");
-	gb_audio_set_iface_props(GB_AUDIO_LINK_TOPO_AUDIO, &kscat_audio, "Speakers", "TopologySpeaker");
-	gb_audio_set_iface_props(GB_AUDIO_LINK_TOPO_TOPO, &kscat_topology, "Speakers", "TopologySpeaker");
+	for (i = 0; i < ARRAY_SIZE(gb_audio_interfaces); i++)
+		gb_audio_set_iface_props(&gb_audio_interfaces[i]);
 
 	/* Register WaveRT + Topology KS PnP device interfaces */
-	if (!NT_SUCCESS(gb_dev_iface_register_builtin(gb_audio_dev, &kscat_audio, GB_AUDIO_LINK_WAVE_AUDIO)) ||
-	    !NT_SUCCESS(gb_dev_iface_register_builtin(gb_audio_dev, &kscat_render, GB_AUDIO_LINK_WAVE_RENDER)) ||
-	    !NT_SUCCESS(gb_dev_iface_register_builtin(gb_audio_dev, &kscat_realtime, GB_AUDIO_LINK_WAVE_REALTIME)) ||
-	    !NT_SUCCESS(gb_dev_iface_register_builtin(gb_audio_dev, &kscat_audio_device, GB_AUDIO_LINK_WAVE_AUDIODEV)) ||
-	    !NT_SUCCESS(gb_dev_iface_register_builtin(gb_audio_dev, &kscat_audio, GB_AUDIO_LINK_TOPO_AUDIO)) ||
-	    !NT_SUCCESS(gb_dev_iface_register_builtin(gb_audio_dev, &kscat_topology, GB_AUDIO_LINK_TOPO_TOPO))) {
+	st = STATUS_SUCCESS;
+	for (i = 0; i < ARRAY_SIZE(gb_audio_interfaces) && NT_SUCCESS(st); i++)
+		st = gb_dev_iface_register_builtin(gb_audio_dev, gb_audio_interfaces[i].category, gb_audio_interfaces[i].link);
+	if (!NT_SUCCESS(st)) {
 		gb_dev_iface_unregister_pdo(gb_audio_dev);
 		gb_host_unregister_device(gb_audio_dev);
 		gb_audio_dev = NULL;
@@ -3256,10 +3422,8 @@ void gb_audio_exit(void)
 	atomic_set(&gb_audio_reg_seeded, 0);
 	atomic_set(&gb_audio_trace_count, 0);
 	atomic_set(&gb_audio_trace_pin_count, 0);
-	WRITE_ONCE(gb_audio_volume_db[0], 0);
-	WRITE_ONCE(gb_audio_volume_db[1], 0);
-	WRITE_ONCE(gb_audio_muted[0], 0U);
-	WRITE_ONCE(gb_audio_muted[1], 0U);
+	memset(gb_audio_volume_db, 0, sizeof(gb_audio_volume_db));
+	memset(gb_audio_muted, 0, sizeof(gb_audio_muted));
 
 	mutex_lock(&gb_audio_global_lock);
 	list_splice_init(&gb_audio_handles, &leftovers);

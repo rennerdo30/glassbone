@@ -172,11 +172,11 @@ Tried with Windows 11 (build 26300) in a virtual machine with a real graphics ca
 | Area | State |
 | --- | --- |
 | Installation | `install.sh --iso` unpacks Windows from its ISO, and the first start sets it up without questions. Restart and shutdown work. |
-| Desktop | Explorer, taskbar, Start menu, notifications, calendar, quick settings, Settings, Task Manager and most administrative tools. The window can have any size and is sharp at scales such as 150 %. |
+| Desktop | Explorer, taskbar, Start menu, notifications, calendar, quick settings, Settings, Task Manager, Disk Management and most administrative tools. The window can have any size and is sharp at scales such as 150 %. |
 | Programs | Tried: Firefox, Edge, LibreOffice, VLC, 7-Zip, Notepad++, Git for Windows, Python. Steam starts up to its sign-in window. |
 | 32-bit programs | Run with Windows' own WoW64 libraries. |
 | Graphics | Direct3D 9 to 11 on the graphics card, through OpenGL of Mesa. No Direct3D 12. |
-| Sound | What programs play, through PipeWire or PulseAudio, with the volume control of Windows. No microphone. |
+| Sound | Loudspeakers and microphone, through PipeWire or PulseAudio, with the volume controls of Windows. Linux records only while a program in Windows listens. |
 | Network | Connections of programs use Linux' network. Windows shows it as connected. |
 | Services | Windows' own service manager starts them. They run in the original program files. |
 | Drivers | Many of Windows' own kernel drivers run inside `glassbone.ko`, for example `win32k` and `dxgkrnl`. Drivers for USB and HID devices are not connected to Linux yet. |

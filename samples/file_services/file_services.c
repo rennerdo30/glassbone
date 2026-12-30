@@ -3072,8 +3072,8 @@ int main(void)
 				st = cmapi_call(s_ioctl, cma_h, 0x00470813U,
 						req48, sizeof(req48), big_out, sizeof(big_out), &io);
 				check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS &&
-				      utf16_eq_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], "Glassbone Speakers"),
-				      "CMApi 0x470813 returns DevNode FriendlyName = Glassbone Speakers");
+				      utf16_eq_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], "Glassbone Audio"),
+				      "CMApi 0x470813 returns DevNode FriendlyName = Glassbone Audio");
 
 				memcpy(req48 + 0x1C, pk_dev_pdo, 20);
 				memset(big_out, 0, sizeof(big_out));

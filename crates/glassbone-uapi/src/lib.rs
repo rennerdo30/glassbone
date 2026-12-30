@@ -464,6 +464,31 @@ pub const GLASSBONE_IOC_READ_SOUND: u64 = ioc(
     core::mem::size_of::<GbSound>(),
 );
 
+/// What Windows records, on its way from the session of the user
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GbSoundIn {
+    pub buffer: u64,
+    pub length: u32,
+    pub wait_ms: u32,
+    pub stream: u32,
+    pub rate: u32,
+    pub channels: u32,
+    pub bits: u32,
+    pub is_float: u32,
+    pub records: u32,
+    pub volume: [i32; 2],
+    pub muted: u32,
+    pub reserved: u32,
+}
+
+pub const GLASSBONE_IOC_GIVE_SOUND: u64 = ioc(
+    IOC_READ | IOC_WRITE,
+    b'G',
+    29,
+    core::mem::size_of::<GbSoundIn>(),
+);
+
 pub const GLASSBONE_IOC_W32_SYSCALL: u64 = ioc(
     IOC_READ | IOC_WRITE,
     b'G',
@@ -1028,6 +1053,7 @@ mod tests {
         assert_eq!(GLASSBONE_IOC_GET_POINTER, 0xc028471a);
         assert_eq!(core::mem::size_of::<GbSound>(), 72);
         assert_eq!(GLASSBONE_IOC_READ_SOUND, 0xc048471b);
+        assert_eq!(GLASSBONE_IOC_GIVE_SOUND, 0xc038471d);
         assert_eq!(core::mem::size_of::<GbWorkerStart>(), 48);
         assert_eq!(GLASSBONE_IOC_WORKER_START, 0xc0304714);
         assert_eq!(core::mem::size_of::<GbRegisterStart>(), 1072);

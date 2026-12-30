@@ -728,6 +728,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_ioctl_get_pointer(arg);
 	case GLASSBONE_IOC_READ_SOUND:
 		return gb_sound_read(filp, arg);
+	case GLASSBONE_IOC_GIVE_SOUND:
+		return gb_mic_give(filp, arg);
 	case GLASSBONE_IOC_SET_DISK:
 		return gb_ioctl_set_disk(arg);
 	case GLASSBONE_IOC_SET_SCREEN_SIZE:

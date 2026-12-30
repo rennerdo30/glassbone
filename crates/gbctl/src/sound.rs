@@ -16,6 +16,7 @@ use std::time::Duration;
 const LIBRARY: &CStr = c"libpulse-simple.so.0";
 const LOAD_NOW: c_int = 2;
 const PLAYBACK: c_int = 1;
+const RECORD: c_int = 2;
 const FLOAT32LE: c_int = 5;
 const EINTR: i32 = 4;
 const EBUSY: i32 = 16;
@@ -33,11 +34,11 @@ const PACE_MOST: f64 = 5000.0;
 /// How long nothing has to play before the stream is closed, so that the sound card can sleep
 const QUIET_MS: u32 = 3000;
 const WAIT_MS: u32 = 500;
-const RETRY: Duration = Duration::from_secs(2);
+pub const RETRY: Duration = Duration::from_secs(2);
 /// The volume control ends here, below it is silence.
 const LEAST_VOLUME: i32 = -96 * 65536;
 
-type Simple = c_void;
+pub type Simple = c_void;
 type New = unsafe extern "C" fn(
     *const c_char,
     *const c_char,
@@ -50,6 +51,7 @@ type New = unsafe extern "C" fn(
     *mut c_int,
 ) -> *mut Simple;
 type Write = unsafe extern "C" fn(*mut Simple, *const c_void, usize, *mut c_int) -> c_int;
+type Read = unsafe extern "C" fn(*mut Simple, *mut c_void, usize, *mut c_int) -> c_int;
 type Latency = unsafe extern "C" fn(*mut Simple, *mut c_int) -> u64;
 type Drain = unsafe extern "C" fn(*mut Simple, *mut c_int) -> c_int;
 type Free = unsafe extern "C" fn(*mut Simple);
@@ -74,16 +76,24 @@ struct BufferAttributes {
 unsafe extern "C" {
     fn dlopen(name: *const c_char, mode: c_int) -> *mut c_void;
     fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
-    fn ioctl(fd: c_int, request: u64, ...) -> c_int;
+    pub fn ioctl(fd: c_int, request: u64, ...) -> c_int;
 }
 
+/// Which way the sound goes, and in what portions of bytes a recording comes
+pub enum Stream {
+    Play,
+    Record { portion: u32 },
+}
+
+/// The library, which works for every session of the user
 #[derive(Clone, Copy)]
-struct Pulse {
+pub struct Pulse {
     new: New,
     write: Write,
+    pub read: Read,
     latency: Latency,
     drain: Drain,
-    free: Free,
+    pub free: Free,
     error_text: ErrorText,
 }
 
@@ -106,6 +116,7 @@ impl Pulse {
             Ok(Self {
                 new: function(library, c"pa_simple_new")?,
                 write: function(library, c"pa_simple_write")?,
+                read: function(library, c"pa_simple_read")?,
                 latency: function(library, c"pa_simple_get_latency")?,
                 drain: function(library, c"pa_simple_drain")?,
                 free: function(library, c"pa_simple_free")?,
@@ -114,7 +125,7 @@ impl Pulse {
         }
     }
 
-    fn error(self, code: c_int) -> String {
+    pub fn error(self, code: c_int) -> String {
         let text = unsafe { (self.error_text)(code) };
         if text.is_null() {
             return format!("error {code}");
@@ -122,6 +133,61 @@ impl Pulse {
         unsafe { CStr::from_ptr(text) }
             .to_string_lossy()
             .into_owned()
+    }
+
+    /// Samples are numbers from -1 to 1 here.
+    pub fn open(self, stream: Stream, rate: u32, channels: u32) -> Result<*mut Simple, String> {
+        let spec = SampleSpec {
+            format: FLOAT32LE,
+            rate,
+            channels: u8::try_from(channels).map_err(|e| e.to_string())?,
+        };
+        let queue = |ms: f64| (f64::from(rate) * ms / 1000.0) as u32 * channels * 4;
+        let (direction, attributes) = match stream {
+            Stream::Play => (
+                PLAYBACK,
+                BufferAttributes {
+                    most: u32::MAX,
+                    target: queue(ROOM_MS),
+                    before_start: queue(QUEUE_MS),
+                    least_request: queue(PORTION_MS),
+                    fragment: u32::MAX,
+                },
+            ),
+            Stream::Record { portion } => (
+                RECORD,
+                BufferAttributes {
+                    most: u32::MAX,
+                    target: u32::MAX,
+                    before_start: u32::MAX,
+                    least_request: u32::MAX,
+                    fragment: portion,
+                },
+            ),
+        };
+        let mut code = 0;
+        let opened = unsafe {
+            (self.new)(
+                null(),
+                c"Windows".as_ptr(),
+                direction,
+                null(),
+                c"Glassbone".as_ptr(),
+                &raw const spec,
+                null(),
+                &raw const attributes,
+                &raw mut code,
+            )
+        };
+        if opened.is_null() {
+            let what = if direction == RECORD {
+                "microphone"
+            } else {
+                "sound"
+            };
+            return Err(format!("no {what}: {}", self.error(code)));
+        }
+        Ok(opened)
     }
 }
 
@@ -134,36 +200,7 @@ struct Player {
 
 impl Player {
     fn open(pulse: Pulse, rate: u32, channels: u32) -> Result<Self, String> {
-        let spec = SampleSpec {
-            format: FLOAT32LE,
-            rate,
-            channels: u8::try_from(channels).map_err(|e| e.to_string())?,
-        };
-        let queue = |ms: f64| (f64::from(rate) * ms / 1000.0) as u32 * channels * 4;
-        let attributes = BufferAttributes {
-            most: u32::MAX,
-            target: queue(ROOM_MS),
-            before_start: queue(QUEUE_MS),
-            least_request: queue(PORTION_MS),
-            fragment: u32::MAX,
-        };
-        let mut code = 0;
-        let stream = unsafe {
-            (pulse.new)(
-                null(),
-                c"Windows".as_ptr(),
-                PLAYBACK,
-                null(),
-                c"Glassbone".as_ptr(),
-                &raw const spec,
-                null(),
-                &raw const attributes,
-                &raw mut code,
-            )
-        };
-        if stream.is_null() {
-            return Err(format!("no sound: {}", pulse.error(code)));
-        }
+        let stream = pulse.open(Stream::Play, rate, channels)?;
         Ok(Self {
             pulse,
             stream,
@@ -236,7 +273,7 @@ impl Pace {
     }
 }
 
-fn gain(volume: i32, muted: bool) -> f32 {
+pub fn gain(volume: i32, muted: bool) -> f32 {
     if muted || volume <= LEAST_VOLUME {
         return 0.0;
     }
@@ -335,7 +372,7 @@ fn listen(pulse: Pulse, device: &File) -> Result<(), String> {
     }
 }
 
-/// Plays what Windows plays, for as long as this program runs.
+/// Plays what Windows plays, and records for it, for as long as this program runs.
 pub fn start() {
     std::thread::spawn(|| {
         let pulse = match Pulse::load() {
@@ -345,6 +382,7 @@ pub fn start() {
                 return;
             }
         };
+        crate::microphone::start(pulse);
         let mut said = String::new();
         loop {
             std::thread::sleep(RETRY);

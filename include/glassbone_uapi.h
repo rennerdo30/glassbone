@@ -602,6 +602,25 @@ struct gb_sound {
 };
 
 /*
+ * What Windows records: it comes from the session of the user, too. Whoever shows Windows asks with @length 0 until a program in Windows
+ * listens, and only then records and gives what it has. As soon as @records is 0 nobody listens any more, and the recording has to end.
+ */
+struct gb_sound_in {
+	__u64 buffer;   /* in: samples in the format of the last answer */
+	__u32 length;   /* in: bytes of them; 0 only asks */
+	__u32 wait_ms;  /* in: how long to wait for a program that listens */
+	__u32 stream;   /* in and out: another number when another recording begins; what belongs to an old one is thrown away */
+	__u32 rate;     /* out, as in struct gb_sound */
+	__u32 channels; /* out */
+	__u32 bits;     /* out */
+	__u32 is_float; /* out */
+	__u32 records;  /* out: 0 when nobody listens */
+	__s32 volume[2]; /* out: left and right, 1/65536 dB */
+	__u32 muted;    /* out: bit 0 left, bit 1 right */
+	__u32 reserved;
+};
+
+/*
  * Input event injected from a host presenter (e.g. Wayland wl_seat in
  * `gbctl display`) into glassbone.ko's Ring-0 PointerClass0 / KeyboardClass0
  * NT devices, which deliver authentic MOUSE_INPUT_DATA / KEYBOARD_INPUT_DATA
@@ -694,5 +713,6 @@ struct gb_image_layout {
 #define GLASSBONE_IOC_GET_POINTER         _IOWR(GLASSBONE_IOC_MAGIC, 26, struct gb_pointer)
 #define GLASSBONE_IOC_READ_SOUND          _IOWR(GLASSBONE_IOC_MAGIC, 27, struct gb_sound)
 #define GLASSBONE_IOC_SET_DISK            _IOW(GLASSBONE_IOC_MAGIC,  28, struct gb_disk_info)
+#define GLASSBONE_IOC_GIVE_SOUND          _IOWR(GLASSBONE_IOC_MAGIC, 29, struct gb_sound_in)
 
 #endif /* _GLASSBONE_UAPI_H */

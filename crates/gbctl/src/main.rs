@@ -9,6 +9,7 @@ mod firstboot;
 mod hives;
 mod import;
 mod links;
+mod microphone;
 mod module;
 mod network;
 mod pointer;

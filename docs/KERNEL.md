@@ -478,7 +478,13 @@ by piece, and tells the number of each piece that is ready (`KSPROPERTY_RTAUDIO_
 - `mmcss.sys`, the original, raises the threads of sound and video. A program opens `\Device\MMCSS\MmThread` for that: a driver can
   have names below its device, and finds the rest of the name in the file object. What a program sends along as extended attributes
   is the driver's business, only file systems look at the names in there.
-- Not done: microphones, more than two channels, and a card of its own for each program.
+- The microphone is a second pair of filters on the same card and the same thing in the other direction. `gbctl display` records from the
+  microphone that is chosen in the session (`microphone.rs`) and gives it to the kernel (`GLASSBONE_IOC_GIVE_SOUND`). It records only
+  while a program in Windows listens, and the desktop of Linux shows that somebody does. A piece is complete when its time has come and
+  its samples have; without any there is silence in time.
+- `samples/sound_card` is Windows and Linux at the same time and has a number in every sample: none is lost, in both directions, also
+  when one side is busy for a moment.
+- Not done: more than two channels, and a card of its own for each program.
 
 ### What every program gets from the system
 

@@ -698,7 +698,7 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 		break;
 	case 9: /* DevicePropertyFriendlyName */
 		if (gb_audio_is_device(dev))
-			str = "Glassbone Speakers";
+			str = "Glassbone Audio";
 		else if (gb_wddm_is_gpu_pdo(dev))
 			str = "Glassbone VirtIO-GPU";
 		else {

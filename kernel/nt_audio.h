@@ -3,12 +3,13 @@
  * Clean-room Ring-0 Kernel Streaming (KS) WaveRT + Topology Audio Driver
  * (\Driver\gbaudio, \Device\GbAudio) for Glassbone.
  *
- * Exposes authentic PnP KSCATEGORY_AUDIO / KSCATEGORY_RENDER /
+ * Exposes authentic PnP KSCATEGORY_AUDIO / KSCATEGORY_RENDER / KSCATEGORY_CAPTURE /
  * KSCATEGORY_REALTIME / KSCATEGORY_TOPOLOGY device interfaces and handles
  * IOCTL_KS_PROPERTY for Pin, Topology, Jack, Connection, Audio, and RtAudio
  * (WaveRT cyclic shmem buffer + hrtimer notification events) so unmodified
  * Windows 11 AudioEndpointBuilder, AudioSrv, audiodg.exe, MMDevApi.dll, and
- * AudioSes.dll discover and stream to a native Speakers render endpoint.
+ * AudioSes.dll discover a native Speakers endpoint and a native Microphone
+ * endpoint and stream to and from them.
  */
 #ifndef _GLASSBONE_NT_AUDIO_H
 #define _GLASSBONE_NT_AUDIO_H
@@ -27,8 +28,8 @@ void gb_audio_exit(void);
  * call repeatedly (no-op before boot or after first successful seed). */
 void gb_audio_seed_registry(void);
 
-/* What the volume control of Windows says, left and right: 1/65536 dB, and a bit for each that is muted */
-void gb_audio_levels(s32 volume[2], u32 *muted);
+/* What the volume control of Windows says for the loudspeakers or the microphone, left and right: 1/65536 dB, a bit for each that is muted */
+void gb_audio_levels(bool mic, s32 volume[2], u32 *muted);
 
 /* Returns true if dev is the Ring-0 KS audio PDO (\Device\GbAudio). */
 bool gb_audio_is_device(PDEVICE_OBJECT dev);
