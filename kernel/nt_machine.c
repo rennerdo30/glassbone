@@ -41,13 +41,18 @@
 #define COMPONENT_BYTES       16U
 #define USUAL_MHZ             2400U
 
-/* The structure of the firmware in SMBIOS (DMTF DSP0134), and where its parts are */
+/* The structures of SMBIOS (DMTF DSP0134), and where their parts are */
 #define KIND_BIOS             0U
+#define KIND_SYSTEM           1U
+#define KIND_BOARD            2U
+#define KIND_ENCLOSURE        3U
 #define KIND_END              127U
 #define BIOS_VENDOR           0x04U
 #define BIOS_VERSION          0x05U
 #define RELEASE_MAJOR         0x14U
 #define RELEASE_MINOR         0x15U
+#define ENCLOSURE_TYPE        0x05U
+#define ENCLOSURE_HAS_LOCK    0x80U /* in the same byte */
 
 struct structure {
 	u8 kind, bytes;
@@ -284,6 +289,51 @@ static void describe_system(void)
 	describe_versions(fadt);
 }
 
+/* "System\BIOS": where programs look for the maker and the model, without asking WMI */
+static void describe_firmware(void)
+{
+	static const struct {
+		const char *name;
+		u8 kind, offset;
+		bool is_number;
+	} parts[] = {
+		{ "BiosMajorRelease", KIND_BIOS, RELEASE_MAJOR, true },
+		{ "BiosMinorRelease", KIND_BIOS, RELEASE_MINOR, true },
+		{ "ECFirmwareMajorRelease", KIND_BIOS, 0x16, true },
+		{ "ECFirmwareMinorRelease", KIND_BIOS, 0x17, true },
+		{ "BIOSVendor", KIND_BIOS, BIOS_VENDOR },
+		{ "BIOSVersion", KIND_BIOS, BIOS_VERSION },
+		{ "BIOSReleaseDate", KIND_BIOS, 0x08 },
+		{ "SystemManufacturer", KIND_SYSTEM, 0x04 },
+		{ "SystemProductName", KIND_SYSTEM, 0x05 },
+		{ "SystemVersion", KIND_SYSTEM, 0x06 },
+		{ "SystemSKU", KIND_SYSTEM, 0x19 },
+		{ "SystemFamily", KIND_SYSTEM, 0x1a },
+		{ "BaseBoardManufacturer", KIND_BOARD, 0x04 },
+		{ "BaseBoardProduct", KIND_BOARD, 0x05 },
+		{ "BaseBoardVersion", KIND_BOARD, 0x06 },
+	};
+	static const char key[] = SYSTEM_KEY "\\BIOS";
+	const struct structure *s;
+	char one[MOST_TEXT];
+	u32 value, i;
+
+	if (!smbios)
+		return;
+	for (i = 0; i < ARRAY_SIZE(parts); i++) {
+		s = find(parts[i].kind);
+		if (!s)
+			continue;
+		if (parts[i].is_number && number(s, parts[i].offset, &value))
+			put_number(key, parts[i].name, value);
+		else if (!parts[i].is_number && text(s, parts[i].offset, one))
+			put_text(key, parts[i].name, one);
+	}
+	s = find(KIND_ENCLOSURE);
+	if (s && number(s, ENCLOSURE_TYPE, &value))
+		put_number(key, "EnclosureType", value & ~ENCLOSURE_HAS_LOCK);
+}
+
 static void describe_processors(void)
 {
 	static const u8 component[COMPONENT_BYTES];
@@ -319,6 +369,7 @@ int gb_machine_start(void)
 	for (i = 0; i < ARRAY_SIZE(empty); i++)
 		gb_cm_put_hardware(empty[i], NULL, 0, NULL, 0);
 	describe_system();
+	describe_firmware();
 	describe_processors();
 	return 0;
 }

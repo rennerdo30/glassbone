@@ -106,8 +106,11 @@ the account and signs in for the first time. Nothing of that is ours. What it ne
 - Windows asks which entry of that list was started, and where from (`nt_bootcfg.c`). It is always the default one, and the disk is
   `multi(0)disk(0)rdisk(0)partition(1)`, which is a link to `\Device\HarddiskVolume1` in `\ArcName`. `\Device\Harddisk0` has the
   usual links, too. The boot entries of the real firmware are not shown, and cannot be changed: `bcdboot.exe` would correct them.
-- The driver database (`nt_driverdb.c`): the packages of drivers in the hives `SYSTEM` and `DRIVERS`, with their properties as
-  Windows gives them out (`samples/driver_database`). Only `cfgmgr32.dll`'s kinds "database" and "package" are there.
+- The driver database (`nt_driverdb.c`), in the hives `SYSTEM` and `DRIVERS`: packages of drivers, their INF files and other files, and the
+  ids of devices with the INF files that know them. Each has properties as Windows gives them out (`samples/driver_database`).
+  The installation of a driver writes them: the service `DeviceInstall` starts `drvinst.exe`, which makes the package, sets its properties
+  and publishes it. The print service installs "Microsoft Print to PDF" that way at the first start. Names of values that only this
+  database has, and that were not seen anywhere, are our own (`Property48`).
 - The list of all links of drive C:, `\$Extend\$Reparse` (`nt_reparse_index.c`). Linux has no such list, so it is made by going
   through all folders. `setupcl.exe` reads it once. That takes seconds, and more than a minute on a shared folder of a virtual machine.
 
@@ -344,7 +347,7 @@ the Windows Driver Kit describes them. Most drivers let the original `WMILIB.SYS
   `Winmgmt` needs that list, or it knows no class such as `WmiMonitorID`. Codes and layouts are measured on Windows 11.
 - A driver may register before it can answer. It is asked by a worker a little later, or when a program wants something first.
 - The kernel is such a driver itself (`nt_wmi_own.c`): it offers the SMBIOS table. The original `mssmbios.sys` reads it, writes
-  the hardware ids of the computer and describes the class for WMI. Not done: `HARDWARE\DESCRIPTION\System\BIOS`.
+  the hardware ids of the computer and describes the class for WMI.
 - `samples/machine_data` compares the questions with Windows 11, `samples/device_requests` has a driver with data.
 - Not done: telling programs that a driver with new classes has come.
 
@@ -352,7 +355,8 @@ the Windows Driver Kit describes them. Most drivers let the original `WMILIB.SYS
 
 `nt_machine.c` has what Windows knows about the computer. `GetSystemFirmwareTable` gives the tables of Linux: those of ACPI, and
 SMBIOS from `/sys/firmware/dmi`. The kernel describes the processors and the kind of the computer in
-`HARDWARE\DESCRIPTION\System` at the start. Not done: the memory of a BIOS (`FIRM`) and the table of tables (`XSDT`).
+`HARDWARE\DESCRIPTION\System` at the start, and in its key `BIOS` the makers and models that SMBIOS tells. Not done: the memory of a BIOS
+(`FIRM`) and the table of tables (`XSDT`).
 
 ### Disks
 

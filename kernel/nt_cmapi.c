@@ -36,6 +36,7 @@
 #define GB_IOCTL_DEVAPI_OPEN_DEV_KEY          0x0047085BU
 #define GB_IOCTL_DEVAPI_OPEN_CLASS_KEY        0x00470863U
 #define GB_IOCTL_DEVAPI_OPEN_OBJ_KEY          0x0047086BU
+#define GB_IOCTL_DEVAPI_DELETE_OBJ            0x00470873U
 #define GB_IOCTL_DEVAPI_LIST_DRIVER_DATABASE  0x00470877U
 
 static NTSTATUS gb_cmapi_read_user_str(u64 user_ptr, u32 byte_len,
@@ -842,7 +843,7 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		prop_type = *(const u32 *)(req + 0x30);
 		data_ptr = *(const u64 *)(req + 0x38);
 		data_size = *(const u32 *)(req + 0x40);
-		if (obj_type != 1U && obj_type != 4U)
+		if (obj_type != 1U && obj_type != 4U && !gb_driverdb_has_kind(obj_type))
 			return gb_cmapi_reply_status(out_ptr, out_len,
 						     STATUS_OBJECT_NAME_NOT_FOUND, out_info);
 		if (data_size > 65536U || (data_size > 0 && !data_ptr))
@@ -869,7 +870,9 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 				return STATUS_ACCESS_VIOLATION;
 			}
 		}
-		{
+		if (gb_driverdb_has_kind(obj_type)) {
+			inner = gb_driverdb_set_property(obj_type, name_a, req + 0x1C, prop_type, kdata, data_size);
+		} else {
 			bool prop_changed = true;
 			bool is_del = (prop_type == 0U || prop_type == 1U || data_size == 0U);
 			u8 old_small[64];
@@ -1173,7 +1176,8 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 	case GB_IOCTL_DEVAPI_OPEN_CLASS_KEY:
 	case GB_IOCTL_DEVAPI_OPEN_OBJ_KEY: {
 		u8 req[0x30];
-		u32 cm_flags, obj_type, name_len, disp;
+		u32 cm_flags, obj_type, name_len;
+		bool create;
 		u64 name_ptr;
 		char *name_a;
 		HANDLE reg_h = NULL;
@@ -1187,7 +1191,7 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		obj_type = *(const u32 *)(req + 0x08);
 		name_ptr = *(const u64 *)(req + 0x10);
 		name_len = *(const u32 *)(req + 0x18);
-		disp = *(const u32 *)(req + 0x20);
+		create = *(const u32 *)(req + 0x20) != 2U; /* as REG_OPENED_EXISTING_KEY; 1 is REG_CREATED_NEW_KEY */
 
 		name_a = kmalloc(GB_CMAPI_MAX_OBJ_NAME, GFP_KERNEL);
 		if (!name_a)
@@ -1199,33 +1203,55 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 			return st;
 		}
 		if (ioctl_code == GB_IOCTL_DEVAPI_OPEN_IFACE_KEY && obj_type == 4U) {
-			inner = gb_pnp_open_user_iface_key(name_a, disp == 0U, &reg_h);
+			inner = gb_pnp_open_user_iface_key(name_a, create, &reg_h);
 			if (inner == STATUS_OBJECT_NAME_NOT_FOUND)
 				inner = gb_swdevice_open_reg_key(true, name_a, cm_flags,
-								 disp == 0U, &reg_h);
+								 create, &reg_h);
 		} else if ((ioctl_code == GB_IOCTL_DEVAPI_OPEN_DEV_KEY ||
 			    ioctl_code == GB_IOCTL_DEVAPI_OPEN_OBJ_KEY) && obj_type == 1U) {
-			inner = gb_pnp_open_user_dev_key(name_a, cm_flags, disp == 0U, &reg_h);
+			inner = gb_pnp_open_user_dev_key(name_a, cm_flags, create, &reg_h);
 			if (inner == STATUS_OBJECT_NAME_NOT_FOUND)
 				inner = gb_swdevice_open_reg_key(false, name_a, cm_flags,
-								 disp == 0U, &reg_h);
+								 create, &reg_h);
 		} else if ((ioctl_code == GB_IOCTL_DEVAPI_OPEN_CLASS_KEY ||
 			    ioctl_code == GB_IOCTL_DEVAPI_OPEN_OBJ_KEY) &&
 			   (obj_type == 2U || obj_type == 3U)) {
 			inner = gb_pnp_open_user_class_key(obj_type == 3U, name_a,
-							   disp == 0U, &reg_h);
+							   create, &reg_h);
 		} else if (ioctl_code == GB_IOCTL_DEVAPI_OPEN_OBJ_KEY && gb_driverdb_has_kind(obj_type)) {
-			inner = gb_driverdb_open_key(obj_type, name_a, &reg_h);
+			inner = gb_driverdb_open_key(obj_type, name_a, *(const u32 *)(req + 0x1c), create, &reg_h);
 		} else if (ioctl_code == GB_IOCTL_DEVAPI_OPEN_OBJ_KEY && obj_type == 4U) {
-			inner = gb_pnp_open_user_iface_key(name_a, disp == 0U, &reg_h);
+			inner = gb_pnp_open_user_iface_key(name_a, create, &reg_h);
 			if (inner == STATUS_OBJECT_NAME_NOT_FOUND)
 				inner = gb_swdevice_open_reg_key(true, name_a, cm_flags,
-								 disp == 0U, &reg_h);
+								 create, &reg_h);
 		} else {
 			inner = STATUS_INVALID_PARAMETER;
 		}
 		kfree(name_a);
 		return gb_cmapi_reply_handle(out_ptr, out_len, inner, reg_h, out_info);
+	}
+	case GB_IOCTL_DEVAPI_DELETE_OBJ: {
+		struct {
+			u32 bytes, flags, kind, pad;
+			u64 name;
+			u32 name_bytes, rest[3];
+		} req;
+		char *name;
+
+		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 8U)
+			return STATUS_INVALID_PARAMETER;
+		if (copy_from_user(&req, u64_to_user_ptr(in_ptr), sizeof(req)))
+			return STATUS_ACCESS_VIOLATION;
+		name = kmalloc(GB_CMAPI_MAX_OBJ_NAME, GFP_KERNEL);
+		if (!name)
+			return STATUS_INSUFFICIENT_RESOURCES;
+		st = gb_cmapi_read_user_str(req.name, req.name_bytes, name, GB_CMAPI_MAX_OBJ_NAME, false);
+		if (NT_SUCCESS(st))
+			st = gb_cmapi_reply_status(out_ptr, out_len, gb_driverdb_has_kind(req.kind) ? gb_driverdb_delete(req.kind, name) :
+												      STATUS_NOT_SUPPORTED, out_info);
+		kfree(name);
+		return st;
 	}
 	case GB_IOCTL_DEVAPI_LIST_DRIVER_DATABASE: {
 		/* Size, flags, kind, 20 bytes that were always zero (a filter?), the size of the answer's head */

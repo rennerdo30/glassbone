@@ -2413,6 +2413,11 @@ NTSTATUS gb_cm_open_key(HANDLE root, const WCHAR *name, size_t chars, ULONG attr
 	return gb_cm_open_key_access(root, name, chars, 0x000F003FU, attributes, NULL, out);
 }
 
+NTSTATUS gb_cm_open_key_for_caller(HANDLE root, const WCHAR *name, size_t chars, ACCESS_MASK access, PHANDLE out)
+{
+	return gb_cm_open_key_access(root, name, chars, access, GB_OBJ_CASE_INSENSITIVE, NULL, out);
+}
+
 static NTSTATUS gb_cm_create_key_access(HANDLE root, const WCHAR *name, size_t chars,
 					ACCESS_MASK desired_access, ULONG attributes,
 					const u8 *class_data, u16 class_len, ULONG options,
