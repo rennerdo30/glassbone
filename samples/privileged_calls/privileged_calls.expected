@@ -3,6 +3,19 @@ change one: c0000061
 list them: c0000061
 log the use of a privilege: c0000061
 log it for an object: c0000061
+a client: 00000000
+acting for itself
+  check and log: c000005c, rights 55, answer 00000055, later 55
+  the same by type: c000005c, rights 55, answer 00000055, later 55
+  log that it was opened: c0000061, later 55
+  that it was closed: c0000061, nothing to log 00000000
+  that it was deleted: c0000061, nothing to log 00000000
+acting for a client
+  check and log: c0000061, rights 55, answer 00000055, later 55
+  the same by type: c0000061, rights 55, answer 00000055, later 55
+  log that it was opened: c0000061, later 55
+  that it was closed: c0000061, nothing to log 00000000
+  that it was deleted: c0000061, nothing to log 00000000
 draw text: c0000061
 display text: c0000061
 signing level of a file: c00000bb

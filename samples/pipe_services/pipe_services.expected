@@ -343,6 +343,15 @@ something new read: control 11001c with room for 0 00000103 block c000010d/0 pro
 the client has gone: control 110054 with room for 16 00000103 block 0/10 process 1
 disconnect: control 110004 00000103 block 0/0 event 1
 disconnected: control 110030 with room for 8 00000103 block c0000225/0 process 0
+== acting as an app in a container
+a token for the app: 00000000 00000000
+server: create 00000000 block 0/2
+app: open 00000000 block 0/1
+app: write 1 00000000 block 0/1 event 1
+server: read 1 00000000 block 0/1 event 1 'a'
+act as the app: yes
+open its token as the app, to look at it: 00000000
+with all rights: 00000000
 == a completion port
 server: create 00000000 block 0/2
 listen: 00000103

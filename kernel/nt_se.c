@@ -2745,7 +2745,16 @@ out_err:
 }
 
 static void gb_se_sid_summary(const struct gb_se_sid *sid, char *out, size_t cap);
-static struct gb_se_token *gb_se_ref_effective_token(void);
+
+static struct gb_se_token *gb_se_ref_effective_token(void)
+{
+	PVOID tok;
+
+	tok = gb_se_reference_impersonation_token(gb_ps_current_thread(), NULL, NULL, NULL);
+	if (!tok)
+		tok = gb_se_reference_primary_token(gb_ps_current_process());
+	return tok;
+}
 
 #define GB_SID_HEADER 8U /* revision, count, authority */
 
@@ -6881,14 +6890,36 @@ NTSTATUS gb_svc_NtAccessCheckByType(const u64 *a)
 	return st;
 }
 
-static struct gb_se_token *gb_se_ref_effective_token(void)
+/*
+ * Audits are written by servers, about the client they act for. Whether they may is asked of their process: the client
+ * itself has no such right.
+ */
+NTSTATUS gb_se_may_audit(void)
 {
-	PVOID tok;
+	struct gb_se_token *own = gb_se_reference_primary_token(gb_ps_current_process());
+	bool may;
 
-	tok = gb_se_reference_impersonation_token(gb_ps_current_thread(), NULL, NULL, NULL);
-	if (!tok)
-		tok = gb_se_reference_primary_token(gb_ps_current_process());
-	return tok;
+	if (!own)
+		return STATUS_NO_TOKEN;
+	down_read(&own->lock);
+	may = gb_se_token_has_priv_locked(own, GB_SE_AUDIT_PRIVILEGE);
+	up_read(&own->lock);
+	gb_se_dereference_token(own);
+	return may ? STATUS_SUCCESS : STATUS_PRIVILEGE_NOT_HELD;
+}
+
+/* The client that a check with an audit is about */
+static NTSTATUS gb_se_ref_audited_client(struct gb_se_token **tok)
+{
+	NTSTATUS st;
+
+	*tok = gb_se_reference_impersonation_token(gb_ps_current_thread(), NULL, NULL, NULL);
+	if (!*tok)
+		return STATUS_NO_IMPERSONATION_TOKEN;
+	st = (*tok)->impersonation_level == GB_SEC_ANONYMOUS ? STATUS_BAD_IMPERSONATION_LEVEL : gb_se_may_audit();
+	if (st)
+		gb_ob_dereference(*tok);
+	return st;
 }
 
 NTSTATUS gb_svc_NtAccessCheckAndAuditAlarm(const u64 *a)
@@ -6897,11 +6928,11 @@ NTSTATUS gb_svc_NtAccessCheckAndAuditAlarm(const u64 *a)
 	 * (SubsystemName, HandleId, ObjectTypeName, ObjectName, SD, DesiredAccess,
 	 *  GenericMapping, ObjectCreation, GrantedAccess, AccessStatus, GenerateOnClose)
 	 */
-	struct gb_se_token *tok = gb_se_ref_effective_token();
-	NTSTATUS st;
+	struct gb_se_token *tok;
+	NTSTATUS st = gb_se_ref_audited_client(&tok);
 
-	if (!tok)
-		return STATUS_NO_TOKEN;
+	if (st)
+		return st;
 	st = gb_se_access_check_user(a[4], 0, (u64)(uintptr_t)GB_CURRENT_EFFECTIVE_TOKEN_HANDLE,
 				     tok, (u32)a[5], a[6], false, 0, 0, a[8], a[9], a[10]);
 	gb_ob_dereference(tok);
@@ -6915,11 +6946,11 @@ NTSTATUS gb_svc_NtAccessCheckByTypeAndAuditAlarm(const u64 *a)
 	 *  DesiredAccess, AuditType, Flags, ObjTypeList, ObjTypeListLen, GenericMapping,
 	 *  ObjectCreation, GrantedAccess, AccessStatus, GenerateOnClose)
 	 */
-	struct gb_se_token *tok = gb_se_ref_effective_token();
-	NTSTATUS st;
+	struct gb_se_token *tok;
+	NTSTATUS st = gb_se_ref_audited_client(&tok);
 
-	if (!tok)
-		return STATUS_NO_TOKEN;
+	if (st)
+		return st;
 	st = gb_se_access_check_user(a[4], a[5], (u64)(uintptr_t)GB_CURRENT_EFFECTIVE_TOKEN_HANDLE,
 				     tok, (u32)a[6], a[11], false, 0, 0, a[13], a[14], a[15]);
 	gb_ob_dereference(tok);
@@ -7054,11 +7085,11 @@ NTSTATUS gb_svc_NtAccessCheckByTypeResultList(const u64 *a)
 
 NTSTATUS gb_svc_NtAccessCheckByTypeResultListAndAuditAlarm(const u64 *a)
 {
-	struct gb_se_token *tok = gb_se_ref_effective_token();
-	NTSTATUS st;
+	struct gb_se_token *tok;
+	NTSTATUS st = gb_se_ref_audited_client(&tok);
 
-	if (!tok)
-		return STATUS_NO_TOKEN;
+	if (st)
+		return st;
 	st = gb_se_access_check_result_list_user(a[4], a[5],
 						 (u64)(uintptr_t)GB_CURRENT_EFFECTIVE_TOKEN_HANDLE,
 						 tok, (u32)a[6], (u32)a[10],
@@ -7072,9 +7103,14 @@ NTSTATUS gb_svc_NtAccessCheckByTypeResultListAndAuditAlarmByHandle(const u64 *a)
 	struct gb_se_token *tok = NULL;
 	NTSTATUS st;
 
-	st = gb_se_ref_token_handle((HANDLE)(uintptr_t)a[2], &tok, NULL);
+	st = gb_se_ref_client_token(a[2], &tok);
 	if (!NT_SUCCESS(st))
 		return st;
+	st = gb_se_may_audit();
+	if (st) {
+		gb_ob_dereference(tok);
+		return st;
+	}
 	st = gb_se_access_check_result_list_user(a[5], a[6], a[2], tok, (u32)a[7], (u32)a[11],
 						 a[12], 0, 0, a[14], a[15], a[16]);
 	gb_ob_dereference(tok);
@@ -7085,7 +7121,7 @@ NTSTATUS gb_svc_NtAccessCheckByTypeResultListAndAuditAlarmByHandle(const u64 *a)
 NTSTATUS gb_svc_NtPrivilegedServiceAuditAlarm(const u64 *a)
 {
 	(void)a;
-	return gb_se_caller_has_priv(GB_SE_AUDIT_PRIVILEGE) ? STATUS_SUCCESS : STATUS_PRIVILEGE_NOT_HELD;
+	return gb_se_may_audit();
 }
 
 NTSTATUS gb_svc_NtPrivilegeObjectAuditAlarm(const u64 *a)
@@ -9543,13 +9579,14 @@ static struct gb_se_ace_spec gb_se_all_token_rights(const struct gb_se_sid *sid)
 
 /*
  * A thread that acts for a client and opens the client's token gets a token of its own each time. Everything with it
- * may do the server's user, the client, administrators and the system.
+ * may do the server's user, the client, administrators and the system. An app container needs a line of its own: without
+ * it a service that acts for an app cannot look at the app's token.
  */
 static NTSTATUS gb_se_copy_client_token(PETHREAD thread, PVOID *token)
 {
 	struct gb_se_token *client = *token, *own = NULL, *primary;
 	struct gb_se_sid server, app = { };
-	struct gb_se_ace_spec dacl[5];
+	struct gb_se_ace_spec dacl[6];
 	u32 len = 0, count = 4;
 	NTSTATUS st;
 	u8 *sd;
@@ -9572,8 +9609,10 @@ static NTSTATUS gb_se_copy_client_token(PETHREAD thread, PVOID *token)
 					   sizeof(gb_sid_administrators) };
 	dacl[3] = (struct gb_se_ace_spec){ GB_ACCESS_ALLOWED_ACE_TYPE, 0, GB_TOKEN_ALL_ACCESS, gb_sid_local_system,
 					   sizeof(gb_sid_local_system) };
-	if (app.len) /* An app that is the server has to be mentioned by itself. */
+	if (app.len) /* the server */
 		dacl[count++] = gb_se_all_token_rights(&app);
+	if (own->is_app_container && (own->app_container_sid.len != app.len || memcmp(own->app_container_sid.bytes, app.bytes, app.len)))
+		dacl[count++] = gb_se_all_token_rights(&own->app_container_sid);
 	sd = gb_se_pack_sd_specs(own->owner.bytes, own->owner.len, own->primary_group.bytes, own->primary_group.len, 0,
 				 dacl, count, NULL, 0, &len);
 	st = sd ? gb_ob_set_security_desc(own, sd, len) : STATUS_NO_MEMORY;

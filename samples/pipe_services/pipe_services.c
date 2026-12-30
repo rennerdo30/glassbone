@@ -950,6 +950,61 @@ static void test_client(void)
 	shut(&s);
 }
 
+static void act_as(uint64_t token)
+{
+	CALL("NtSetInformationThread", THIS_THREAD, 5, PTR(&token), sizeof(token));
+}
+
+/* A service acts for an app in a container and looks at the app's token, asking for it as the app. */
+static void test_container(void)
+{
+	static const uint32_t package[] = { 0x0801, 0x0f000000, 2, 11, 22, 33, 44, 55, 66, 77 };
+	/* Everything for everyone and for all apps */
+	static const uint32_t security[] = {
+		0x80040001, 0, 0, 0, 20, /* a list, and all in one piece */
+		0x00340002, 2,
+		0x00140000, 0x001F01FF, 0x0101, 0x01000000, 0,
+		0x00180000, 0x001F01FF, 0x0201, 0x0f000000, 2, 1,
+	};
+	const uint32_t all = 0x000F01FF;
+	struct { uint32_t length, level; uint8_t tracking, effective, pad[2]; } quality = { sizeof(quality), 2, 0, 0, { 0 } };
+	struct oattr oa = { .length = sizeof(oa) };
+	uint64_t own = 0, low = 0, acting = 0, t = 0, s, c;
+	const uint64_t before = g_security;
+	uint32_t st;
+
+	say("== acting as an app in a container");
+	CALL("NtOpenProcessToken", ~0ULL, all, PTR(&own));
+	st = CALL("NtCreateLowBoxToken", PTR(&low), own, all, PTR(&oa), PTR(package), 0, 0, 0, 0);
+	oa.qos = PTR(&quality);
+	say("a token for the app: %08x %08x", st, CALL("NtDuplicateToken", low, all, PTR(&oa), 0, 2, PTR(&acting)));
+	g_security = PTR(security);
+	s = create("server", "container", GENERIC_RW, 3, CREATE_, 0, byte_pipe);
+	g_security = before;
+	act_as(acting);
+	c = connect_as("app", "container", GENERIC_RW, 3, 0);
+	wr("app", c, 0, "a");
+	act_as(0);
+	rd("server", s, 0, 1);
+	{
+		struct iosb io = { UNTOUCHED, UNTOUCHED };
+
+		/* It can say that it is not over yet, and is done nevertheless. */
+		st = CALL("NtFsControlFile", s, 0, 0, 0, PTR(&io), FSCTL_IMPERSONATE, 0, 0, 0, 0);
+		say("act as the app: %s", st >> 31 ? "no" : "yes");
+	}
+	say("open its token as the app, to look at it: %08x", CALL("NtOpenThreadToken", THIS_THREAD, 0xe, 0, PTR(&t)));
+	shut(&t);
+	say("with all rights: %08x", CALL("NtOpenThreadToken", THIS_THREAD, all, 0, PTR(&t)));
+	shut(&t);
+	act_as(0);
+	shut(&c);
+	shut(&s);
+	shut(&acting);
+	shut(&low);
+	shut(&own);
+}
+
 static void packet(const char *what, uint64_t port)
 {
 	int64_t moment = -3000000; /* 300 ms */
@@ -1031,6 +1086,7 @@ int main(int argc, char **argv)
 	test_facts();
 	test_anonymous();
 	test_client();
+	test_container();
 	test_port();
 	if (!g_expected)
 		return 0;

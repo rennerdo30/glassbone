@@ -185,6 +185,7 @@ NTSTATUS gb_se_query_modified_id(PVOID token, u64 *modified_id);
 NTSTATUS gb_se_query_auth_id(PVOID token, u64 *auth_id);
 NTSTATUS gb_se_query_token_id(PVOID token, u64 *token_id);
 BOOLEAN  gb_se_single_privilege_check(u64 luid, u8 previous_mode);
+NTSTATUS gb_se_may_audit(void);
 BOOLEAN  gb_se_privilege_check_kernel(const void *required_privs,
 				      struct gb_se_subject_context *ctx,
 				      u8 access_mode);

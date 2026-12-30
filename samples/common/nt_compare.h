@@ -13,19 +13,21 @@
 #include <string.h>
 
 #define PTR(p)          ((uint64_t)(uintptr_t)(p))
-#define CALL(name, ...) call(name, (uint64_t[11]){ __VA_ARGS__ })
+#define MOST_ARGUMENTS  16
+#define CALL(name, ...) call(name, (uint64_t[MOST_ARGUMENTS]){ __VA_ARGS__ })
 
 #ifdef _WIN32
 #include <windows.h>
 
 typedef LONG(NTAPI *nt_call)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
-			     uint64_t);
+			     uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
 static uint32_t call(const char *name, const uint64_t *a)
 {
 	nt_call f = (nt_call)GetProcAddress(GetModuleHandleA("ntdll.dll"), name);
 
-	return f ? (uint32_t)f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]) : 0xC0000139U;
+	return f ? (uint32_t)f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12],
+			       a[13], a[14], a[15]) : 0xC0000139U;
 }
 
 static int start(void)
@@ -64,7 +66,7 @@ static uint32_t call(const char *name, const uint64_t *a)
 	if (ioctl(g_fd, GLASSBONE_IOC_SERVICE_LOOKUP, &lookup) || lookup.service < 0)
 		return 0xC0000139U;
 	request.service = (uint32_t)lookup.service;
-	memcpy(request.args, a, 11 * sizeof(*a));
+	memcpy(request.args, a, MOST_ARGUMENTS * sizeof(*a));
 	return ioctl(g_fd, GLASSBONE_IOC_SERVICE_CALL, &request) ? 0xC0000001U : (uint32_t)request.nt_status;
 }
 

@@ -829,8 +829,16 @@ A token is an object with a security descriptor of its own (`gb_se_secure_token`
   user can open its own token. Without a list of its own, administrators may always look at the token.
 - Opening the token of a process or thread is checked against that list, and so is a duplicate handle with more rights.
 - A thread that acts for a client gets a new copy each time it opens the client's token. Its own user, the client,
-  administrators and the system may do everything with it.
+  administrators and the system may do everything with it, and so may the package of a client in an app container: the
+  print dialog opens such a copy while it acts for the app (`samples/pipe_services`).
 - The access list of a program may have unused room behind its last entry. New entries go right behind the last one.
+
+#### Audits
+
+Services write audits about the clients they act for. Whether they may (`SeAuditPrivilege`) is asked of the *process*,
+never of the client (`gb_se_may_audit`). That holds for the calls that check and log in one, too, and these work only
+while the thread acts for somebody (`STATUS_NO_IMPERSONATION_TOKEN`). When the client was asked, the print spooler
+refused every printer to ordinary users. The log itself is not kept. `samples/privileged_calls`, `samples/se_services`.
 
 `NtQuerySecurityObject` and `NtSetSecurityObject` need the rights on the handle: READ_CONTROL to read, WRITE_DAC and
 WRITE_OWNER to change, ACCESS_SYSTEM_SECURITY for the audit list.
@@ -1368,7 +1376,9 @@ links the buffers it holds inside of their headers, so a page in use must never 
   either and callers use their defaults. That has consequences, and they stay: the deployment service asks there
   whether a package from the Store is intact before each start, takes the answer for a no, and marks the package
   (`RemediationReason` 6), so apps from the Store do not start. Packages of Windows itself, Settings for example, and
-  those that somebody signed himself are not asked about and run. "About Windows" has no logo, and `Win32_OperatingSystem`
+  those that somebody signed himself are not asked about and run. The print spooler asks there before each job
+(`StartDocPrinter`) and refuses it with error 13: printers and drivers can be installed, the print dialog lists them, but
+no page comes out. Programs that write PDF files by themselves are not affected. "About Windows" has no logo, and `Win32_OperatingSystem`
   no name. Explorer has a thread that ends then and is started again
   at once, 1500 times a second. Such a thread, and no other one, waits a second for the answer.
 - The power manager (`nt_power.c`, `samples/power_levels`) has one table of answers for programs and drivers. What it says comes from

@@ -1250,41 +1250,15 @@ static void test_access_check(void)
 		      st, acc_st, granted);
 	}
 
-	/* NtAccessCheckAndAuditAlarm (11 args) using impersonated thread token */
 	{
-		uint64_t aa[11];
 		uint64_t null_tok = 0;
-		uint8_t gen_on_close = 0xFF;
 
 		a[0] = CURRENT_THREAD;
 		a[1] = 5; /* ThreadImpersonationToken */
 		a[2] = (uint64_t)(uintptr_t)&tok;
 		a[3] = sizeof(tok);
 		st = svc_call("NtSetInformationThread", a, 4);
-		CHECK(st == STATUS_SUCCESS, "Impersonate for AuditAlarm: 0x%x", st);
-
-		memset(aa, 0, sizeof(aa));
-		aa[4] = (uint64_t)(uintptr_t)sd_buf;
-		aa[5] = 0x80000000U; /* GENERIC_READ -> 0x0001 ALLOWED */
-		aa[6] = (uint64_t)(uintptr_t)&map;
-		aa[8] = (uint64_t)(uintptr_t)&granted;
-		aa[9] = (uint64_t)(uintptr_t)&acc_st;
-		aa[10] = (uint64_t)(uintptr_t)&gen_on_close;
-		granted = 0;
-		acc_st = -1;
-		st = svc_call("NtAccessCheckAndAuditAlarm", aa, 11);
-		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_SUCCESS &&
-		      granted == 0x0001 && gen_on_close == 0,
-		      "AuditAlarm GENERIC_READ: st=0x%x acc=0x%x granted=0x%x goc=%u",
-		      st, acc_st, granted, gen_on_close);
-
-		aa[5] = 0x40000000U; /* GENERIC_WRITE -> DENIED */
-		gen_on_close = 0xFF;
-		st = svc_call("NtAccessCheckAndAuditAlarm", aa, 11);
-		CHECK(st == STATUS_SUCCESS && acc_st == STATUS_ACCESS_DENIED &&
-		      granted == 0 && gen_on_close == 0,
-		      "AuditAlarm GENERIC_WRITE expected DENIED: st=0x%x acc=0x%x granted=0x%x goc=%u",
-		      st, acc_st, granted, gen_on_close);
+		CHECK(st == STATUS_SUCCESS, "Impersonate: 0x%x", st);
 
 		/* NtAccessCheck PRIVILEGE_SET sizing (verified on Windows 11 x64):
 		 * < 20B -> STATUS_BUFFER_TOO_SMALL (writes required 20B, does not write granted/status);
@@ -2378,6 +2352,62 @@ static void test_system_privileges(void)
 	CHECK(result == 0, "the system token has the privileges of Windows: %d", result);
 }
 
+/*
+ * Checks with an audit are for services: the process needs the right to write audits, the client it acts for does not have
+ * it. An ordinary program is refused, which samples/privileged_calls has.
+ */
+static int check_audited(void)
+{
+	/* Everybody may read (1), nobody write (2) */
+	static const uint32_t security[] = { 0x80040001, 0, 0, 0, 20, 0x001C0002, 1, 0x00140000, 1, 0x0101, 0x01000000, 0 };
+	static const uint32_t map[4] = { 1, 2, 0, 3 };
+	static const struct {
+		uint32_t wanted, granted;
+		int32_t answer;
+	} steps[] = { { 0x80000000U, 1, STATUS_SUCCESS }, { 0x40000000U, 0, STATUS_ACCESS_DENIED } };
+	struct gb_handle_op op = { .op = GB_HANDLE_OP_SYSTEM_PROCESS };
+	uint64_t client = make_custom_token(TOKEN_IMPERSONATION, 0x3333ULL, 0);
+	uint64_t act[4] = { CURRENT_THREAD, 5 /* ThreadImpersonationToken */, (uint64_t)(uintptr_t)&client, sizeof(client) };
+	uint64_t opened[12] = { 0 };
+	uint32_t granted, i;
+	int32_t answer;
+	uint8_t later;
+
+	if (ioctl(g_fd, GLASSBONE_IOC_HANDLE, &op) || op.nt_status || svc_call("NtSetInformationThread", act, 4))
+		return 2;
+	for (i = 0; i < 2; i++) {
+		uint64_t a[11] = { [4] = (uint64_t)(uintptr_t)security, [5] = steps[i].wanted, [6] = (uint64_t)(uintptr_t)map,
+				   [8] = (uint64_t)(uintptr_t)&granted, [9] = (uint64_t)(uintptr_t)&answer,
+				   [10] = (uint64_t)(uintptr_t)&later };
+		int32_t st;
+
+		granted = 0x55;
+		answer = -1;
+		later = 0x55;
+		st = svc_call("NtAccessCheckAndAuditAlarm", a, 11);
+		if (st || answer != steps[i].answer || granted != steps[i].granted || later) {
+			fprintf(stderr, "audited check %u: st=0x%x answer=0x%x granted=0x%x later=%u\n", i, st, answer, granted, later);
+			return 3;
+		}
+	}
+	later = 0x55;
+	opened[4] = (uint64_t)(uintptr_t)security;
+	opened[5] = client;
+	opened[11] = (uint64_t)(uintptr_t)&later;
+	return svc_call("NtOpenObjectAuditAlarm", opened, 12) || later ? 4 : 0;
+}
+
+static void test_audited(void)
+{
+	int result = -1;
+	pid_t child = fork(); /* it becomes the system */
+
+	if (!child)
+		_exit(check_audited());
+	waitpid(child, &result, 0);
+	CHECK(result == 0, "checks with an audit in a service: %d", result);
+}
+
 /* ---- Security attributes: sizes and errors as measured on Windows 11 ---- */
 
 #define ATTR_CLASS         39U /* TokenSecurityAttributes */
@@ -2757,6 +2787,7 @@ int main(void)
 	test_creator_security_descriptor();
 	test_teb_is_impersonating();
 	test_system_privileges();
+	test_audited();
 	test_security_attributes(); /* makes this a system process, what follows as well */
 	test_linked_sign_ins();
 	test_labels();

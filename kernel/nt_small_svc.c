@@ -35,7 +35,6 @@
 
 #define SE_LOCK_MEMORY 4U
 #define SE_DEBUG       20U
-#define SE_AUDIT       21U
 
 static bool has_privilege(u32 privilege)
 {
@@ -355,7 +354,7 @@ NTSTATUS gb_svc_NtManageHotPatch(const u64 *a)
 static NTSTATUS audit(bool wanted)
 {
 	/* Nobody reads audits: only the right to write them is checked. */
-	return wanted && !has_privilege(SE_AUDIT) ? STATUS_PRIVILEGE_NOT_HELD : STATUS_SUCCESS;
+	return wanted ? gb_se_may_audit() : STATUS_SUCCESS;
 }
 
 /* NtCloseObjectAuditAlarm(PUNICODE_STRING Subsystem, PVOID HandleId, BOOLEAN GenerateOnClose), and the one for deleting */
