@@ -3035,7 +3035,7 @@ int main(void)
 				st = cmapi_call(s_ioctl, cma_h, 0x00470813U,
 						req48, sizeof(req48), big_out, 0x14U, &io);
 				check(st == STATUS_SUCCESS && bhdr[1] == 0xC0000023U &&
-				      bhdr[2] == 18U && bhdr[3] == 0x12U && io.info == 0x14U,
+				      bhdr[2] == 32U && bhdr[3] == 0x12U && io.info == 0x14U,
 				      "CMApi 0x470813 reports BUFFER_TOO_SMALL + size + type on short buffer");
 
 				memset(big_out, 0, sizeof(big_out));
@@ -3043,8 +3043,8 @@ int main(void)
 						req48, sizeof(req48), big_out, sizeof(big_out), &io);
 				check(st == STATUS_SUCCESS && bhdr[1] == STATUS_SUCCESS &&
 				      bhdr[3] == 0x12U &&
-				      utf16_eq_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], "Speakers"),
-				      "CMApi 0x470813 returns WaveSpeaker FriendlyName = Speakers");
+				      utf16_eq_ascii((const uint16_t *)(big_out + 0x10), bhdr[2], "Glassbone Audio"),
+				      "CMApi 0x470813 returns WaveSpeaker FriendlyName = Glassbone Audio");
 
 				memcpy(req48 + 0x1C, pk_iface_en, 20);
 				memset(big_out, 0, sizeof(big_out));
