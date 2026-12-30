@@ -1297,6 +1297,10 @@ flushed or ended, and after the flush time, one second for a session with reader
   written into it when the file is closed, also when Windows shuts down.
 - nowhere, if the session only collects. It keeps the newest ones and writes them into a file when it is told to.
 
+A session with a file can become one for readers. An update adds or takes away the readers; "convert to real time" also completes the
+file and lets go of it. Windows' telemetry service begins with a file, works off what older files have, and then converts. It ends
+itself when that is refused.
+
 An event is written the way the reader's libraries expect it (`nt_etw_event.c`): behind its header come what a TraceLogging provider
 says about its fields, the activity it belongs to, and what the session asked for in addition, such as the user and the Windows session.
 Events of the older kinds (`TraceEvent`, WPP) have headers of their own.

@@ -91,7 +91,7 @@ fn registry_value(name: &str, args: &Args, status: i32) -> Option<String> {
 /// The logger of a call about a trace session: its name, the GUID of the provider and the mode of the log file
 /// (`WMI_LOGGER_INFORMATION`, as sechost.dll fills it)
 fn event_logger(args: &Args) -> Option<String> {
-    const LOGGER_FUNCTIONS: std::ops::RangeInclusive<u64> = 1..=5;
+    const LOGGER_FUNCTIONS: std::ops::RangeInclusive<u64> = 1..=7;
     const SHORTEST: u64 = 0xa0;
     const GUID: u64 = 0x18;
     const LOG_FILE_MODE: u64 = 0x40;

@@ -23,6 +23,7 @@
 #define GB_ETW_GENERIC_ALL      0x00021effU
 
 /* EVENT_TRACE_..._MODE */
+#define ETW_MODE_SEQUENTIAL    0x00000001U
 #define ETW_MODE_CIRCULAR      0x00000002U
 #define ETW_MODE_APPEND        0x00000004U
 #define ETW_MODE_NEW_FILES     0x00000008U
@@ -33,6 +34,9 @@
 #define ETW_MODE_IN_MEMORY     0x00000400U
 #define ETW_MODE_KBYTES        0x00002000U
 #define ETW_MODE_ONE_STREAM    0x10000000U /* EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING */
+/* What is only about a log file */
+#define ETW_MODES_OF_FILES     (ETW_MODE_SEQUENTIAL | ETW_MODE_CIRCULAR | ETW_MODE_APPEND | ETW_MODE_NEW_FILES | ETW_MODE_ALL_AT_ONCE | \
+				ETW_MODE_OPEN_LATER | ETW_MODE_KBYTES)
 
 /* WNODE_HEADER.ClientContext: the clock of the events */
 #define ETW_CLOCK_COUNTER      1U
@@ -133,6 +137,8 @@ NTSTATUS gb_etw_collect_start(const struct gb_etw_rules *rules);
 /* It ends: everything goes to the readers and into the file. */
 void gb_etw_collect_stop(u16 session, struct gb_etw_numbers *numbers);
 void gb_etw_collect_change(u16 session, u32 mode, u32 flush_timer, u32 most_buffers);
+/* The same, and the log file is complete now: what comes from here on is only for readers. */
+void gb_etw_collect_leave_file(u16 session, u32 mode, u32 flush_timer, u32 most_buffers);
 /* Hands out what there is. @file: also writes everything that the session kept into this file */
 NTSTATUS gb_etw_collect_flush(u16 session, const WCHAR *file, u16 chars);
 /* Goes on with another log file; @file NULL: with the next one of a session that has many */

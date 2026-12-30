@@ -389,13 +389,10 @@ void gb_etw_collect_stop(u16 session, struct gb_etw_numbers *numbers)
 	gb_etw_collector_put(c);
 }
 
-void gb_etw_collect_change(u16 session, u32 mode, u32 flush_timer, u32 most_buffers)
+static void change(struct gb_etw_collector *c, u32 mode, u32 flush_timer, u32 most_buffers)
 {
-	struct gb_etw_collector *c = gb_etw_collector_get(session);
 	unsigned long flags;
 
-	if (!c)
-		return;
 	spin_lock_irqsave(&c->lock, flags);
 	WRITE_ONCE(c->rules.mode, mode);
 	WRITE_ONCE(c->rules.flush_timer, flush_timer);
@@ -405,6 +402,33 @@ void gb_etw_collect_change(u16 session, u32 mode, u32 flush_timer, u32 most_buff
 		mod_delayed_work(worker, &c->work, flush_after(c));
 	}
 	spin_unlock_irqrestore(&c->lock, flags);
+}
+
+void gb_etw_collect_change(u16 session, u32 mode, u32 flush_timer, u32 most_buffers)
+{
+	struct gb_etw_collector *c = gb_etw_collector_get(session);
+
+	if (c)
+		change(c, mode, flush_timer, most_buffers);
+	gb_etw_collector_put(c);
+}
+
+void gb_etw_collect_leave_file(u16 session, u32 mode, u32 flush_timer, u32 most_buffers)
+{
+	struct gb_etw_collector *c = gb_etw_collector_get(session);
+	struct gb_etw_numbers numbers;
+
+	if (!c)
+		return;
+	mutex_lock(&c->io);
+	(void)hand_out(c, true); /* still into the file */
+	read_numbers(c, &numbers);
+	gb_etw_log_close(c->log, &numbers);
+	c->log = NULL;
+	kfree(c->log_name);
+	c->log_name = NULL;
+	change(c, mode, flush_timer, most_buffers);
+	mutex_unlock(&c->io);
 	gb_etw_collector_put(c);
 }
 

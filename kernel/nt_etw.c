@@ -49,6 +49,7 @@
 #define GB_ETW_UPDATE_LOGGER           4
 #define GB_ETW_FLUSH_LOGGER            5
 #define GB_ETW_INCREMENT_LOGGER_FILE   6
+#define GB_ETW_CONVERT_TO_REALTIME     7
 #define GB_ETW_REALTIME_CONNECT        11
 #define GB_ETW_ACTIVITY_ID_CREATE      12
 #define GB_ETW_REALTIME_DISCONNECT     14
@@ -754,13 +755,16 @@ static NTSTATUS gb_etw_logger_control(u32 fn, u64 in, u32 in_len, u64 out, u32 o
 		gb_etw_take_numbers(s, &numbers);
 		tmp->snap = *s;
 		break;
+	case GB_ETW_CONVERT_TO_REALTIME:
 	case GB_ETW_UPDATE_LOGGER: {
 		u32 new_max_buf, new_flush, new_flags, new_mode;
 
 		s = gb_etw_find_session_locked(hist_ctx, tmp->name, name_chars, guid);
 		st = s ? gb_etw_check_session(s->guid, gb_etw_rights_for(s->log_file_mode, s->log_file_chars)) : STATUS_WMI_INSTANCE_NOT_FOUND;
+		if (NT_SUCCESS(st) && fn == GB_ETW_CONVERT_TO_REALTIME)
+			st = s->log_file_chars ? gb_etw_check_session(s->guid, TRACELOG_CREATE_REALTIME) : STATUS_INVALID_PARAMETER;
 		/* A new file comes first: when that does not work nothing changes. */
-		if (NT_SUCCESS(st) && file_chars && !gb_etw_name_eq(s->log_file, s->log_file_chars, tmp->log_file, file_chars))
+		else if (NT_SUCCESS(st) && file_chars && !gb_etw_name_eq(s->log_file, s->log_file_chars, tmp->log_file, file_chars))
 			st = gb_etw_collect_next_file(s->logger_id, tmp->log_file, file_chars);
 		if (!NT_SUCCESS(st)) {
 			mutex_unlock(&gb_etw_sessions_lock);
@@ -776,9 +780,16 @@ static NTSTATUS gb_etw_logger_control(u32 fn, u64 in, u32 in_len, u64 out, u32 o
 			s->flush_timer = new_flush;
 		if (new_flags)
 			s->enable_flags = new_flags;
-		if (new_mode)
-			s->log_file_mode = new_mode;
-		if (file_chars > 0) {
+		/* Only this mode can be switched. The unit of the timer comes with the timer. */
+		s->log_file_mode = (s->log_file_mode & ~ETW_MODE_REAL_TIME) | (new_mode & ETW_MODE_REAL_TIME);
+		if (new_flush)
+			s->log_file_mode = (s->log_file_mode & ~ETW_MODE_TIMER_IN_MS) | (new_mode & ETW_MODE_TIMER_IN_MS);
+		if (fn == GB_ETW_CONVERT_TO_REALTIME) {
+			s->log_file_mode = (s->log_file_mode & ~ETW_MODES_OF_FILES) | ETW_MODE_REAL_TIME;
+			s->log_file_chars = 0;
+			s->log_file[0] = 0;
+			gb_etw_collect_leave_file(s->logger_id, s->log_file_mode, s->flush_timer, s->max_buffers);
+		} else if (file_chars > 0) {
 			memcpy(s->log_file, tmp->log_file, (file_chars + 1) * sizeof(WCHAR));
 			s->log_file_chars = file_chars;
 		}
@@ -1751,6 +1762,7 @@ NTSTATUS gb_svc_NtTraceControl(const u64 *a)
 	case GB_ETW_UPDATE_LOGGER:
 	case GB_ETW_FLUSH_LOGGER:
 	case GB_ETW_INCREMENT_LOGGER_FILE:
+	case GB_ETW_CONVERT_TO_REALTIME:
 		st = gb_etw_logger_control(fn, a[1], in_len, a[3], out_len, &ret);
 		break;
 	case GB_ETW_REALTIME_CONNECT:

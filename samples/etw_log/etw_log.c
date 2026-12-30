@@ -10,12 +10,16 @@
 
 #define START              1U
 #define STOP               2U
+#define QUERY              3U
+#define UPDATE             4U
 #define FLUSH              5U
+#define TO_REAL_TIME       7U
 #define REGISTER           15U
 #define SEND_DATA_BLOCK    17U
 #define EVENT_OF_A_PROVIDER 0x300U
 #define TO_FILE            1U
 #define CIRCULAR           2U
+#define REAL_TIME          0x100U
 #define IN_MEMORY          0x400U
 #define SIZE_IN_KBYTES     0x2000U
 #define ONE_STREAM         0x10000000U
@@ -277,6 +281,48 @@ static void test_memory(uint64_t from)
 	remove_file(name);
 }
 
+/* As sechost.dll asks: the block has only what changes */
+static uint32_t change(struct session *s, uint32_t what, uint32_t mode)
+{
+	memset(s->block, 0, sizeof(s->block));
+	*(uint32_t *)s->block = sizeof(s->block);
+	*(uint64_t *)(s->block + 8) = s->id;
+	*(uint32_t *)(s->block + 0x40) = mode;
+	return control(what, s->block, sizeof(s->block), s->block, sizeof(s->block));
+}
+
+static uint32_t mode_of(struct session *s)
+{
+	return change(s, QUERY, 0) ? 0 : *(uint32_t *)(s->block + 0x40);
+}
+
+/* EVENT_TRACE_CONTROL_UPDATE switches real time on and off, EVENT_TRACE_CONTROL_CONVERT_TO_REALTIME also gives the file up. */
+static void test_to_real_time(uint64_t from)
+{
+	static const char name[] = "\\??\\C:\\gb_etw_change.etl";
+	const uint32_t to_file = TO_FILE | ONE_STREAM;
+	struct session s;
+	struct content c;
+	uint64_t h = 0;
+
+	remove_file(name);
+	check(!begin(&s, "GbLogChange", name + 4, TO_FILE, 0) && !enable(s.id), "a session with a file that will change");
+	check(!change(&s, UPDATE, REAL_TIME) && mode_of(&s) == (to_file | REAL_TIME), "readers can have it, too");
+	check(!change(&s, UPDATE, 0) && mode_of(&s) == to_file, "and not any more");
+	send(from, 1, 20);
+	check(!change(&s, TO_REAL_TIME, REAL_TIME), "from now on it is only for readers");
+	check(mode_of(&s) == (REAL_TIME | ONE_STREAM), "it says so");
+	send(from, 21, 20);
+	tell(&s, FLUSH, "");
+	c = look(read_file(name));
+	check(c.events == 20 && c.lowest == 1 && c.highest == 20, "the file has what came before");
+	remove_file(name);
+	check(open_file(name, 0x120089, 0x20, &h) == NO_SUCH_FILE, "nobody holds the file any more");
+	check(change(&s, TO_REAL_TIME, REAL_TIME), "it cannot change twice");
+	check(!tell(&s, STOP, ""), "it ends without a file");
+	check(open_file(name, 0x120089, 0x20, &h) == NO_SUCH_FILE, "and makes no new one");
+}
+
 int main(void)
 {
 	uint64_t from;
@@ -290,6 +336,7 @@ int main(void)
 	test_whole_file(from);
 	test_circular_file(from);
 	test_memory(from);
+	test_to_real_time(from);
 	printf("etw_log: %u failures\n", g_failures);
 	return g_failures != 0;
 }
