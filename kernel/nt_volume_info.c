@@ -11,6 +11,7 @@
 #include <linux/overflow.h>
 #include <linux/statfs.h>
 #include <linux/string.h>
+#include <linux/uaccess.h>
 
 #include "nt_exports.h"
 #include "nt_file.h"
@@ -105,6 +106,61 @@ static void read_machine(u32 *hash, s64 *made)
 static s64 to_units(u64 blocks, const struct kstatfs *fs)
 {
 	return (s64)mul_u64_u32_div(blocks, (u32)(fs->f_frsize ?: fs->f_bsize), UNIT);
+}
+
+/* The numbers in winioctl.h */
+#define GET_COMPRESSION    0x0009003CU
+#define IS_VOLUME_DIRTY    0x00090078U
+#define QUERY_STATE        0x0009023CU /* FSCTL_QUERY_PERSISTENT_VOLUME_STATE */
+#define STATE_VERSION      1U
+#define INVALID_USER_BUFFER ((NTSTATUS)0xC00000E8L)
+struct persistent_state {
+	u32 flags, mask, version, reserved;
+};
+
+/* Nothing is set: no repair is due, short names are as always, and nobody asked for a slower or a faster way */
+static NTSTATUS persistent_state(u64 in, u32 in_len, u64 out, u32 out_len, u64 *info)
+{
+	struct persistent_state s;
+
+	if (in_len < sizeof(s) || out_len < sizeof(s))
+		return STATUS_INVALID_BUFFER_SIZE;
+	if (copy_from_user(&s, u64_to_user_ptr(in), sizeof(s)))
+		return INVALID_USER_BUFFER;
+	if (s.version != STATE_VERSION)
+		return STATUS_NOT_SUPPORTED;
+	if (!s.mask)
+		return STATUS_INVALID_PARAMETER;
+	if (clear_user(u64_to_user_ptr(out), sizeof(s)))
+		return INVALID_USER_BUFFER;
+	*info = sizeof(s);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_volume_fs_control(bool whole, u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64 *info)
+{
+	u32 size;
+
+	switch (code) {
+	case GET_COMPRESSION: /* COMPRESSION_FORMAT_NONE; the volume itself has no such thing */
+		size = whole ? 0 : sizeof(u16);
+		break;
+	case IS_VOLUME_DIRTY: /* Linux looks after its file system; a file cannot tell */
+		size = whole ? sizeof(u32) : 0;
+		break;
+	case QUERY_STATE:
+		return persistent_state(in, in_len, out, out_len, info);
+	default:
+		return STATUS_NOT_IMPLEMENTED;
+	}
+	if (!out || !out_len)
+		return INVALID_USER_BUFFER;
+	if (!size || out_len < size)
+		return STATUS_INVALID_PARAMETER;
+	if (clear_user(u64_to_user_ptr(out), size))
+		return INVALID_USER_BUFFER;
+	*info = size;
+	return STATUS_SUCCESS;
 }
 
 u32 gb_volume_serial(char letter)

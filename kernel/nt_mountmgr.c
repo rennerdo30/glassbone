@@ -19,6 +19,7 @@
 #define QUERY_POINTS        0x006D0008U
 #define QUERY_DOS_PATH      0x006D0030U
 #define QUERY_DOS_PATHS     0x006D0034U
+#define QUERY_AUTO_MOUNT    0x006D003CU
 
 #define STATUS_MORE_DATA    ((NTSTATUS)0x80000005L) /* STATUS_BUFFER_OVERFLOW */
 #define MOST_INPUT          4096U
@@ -253,6 +254,19 @@ static NTSTATUS query_dos_path(u64 in, u32 in_len, u64 out, u32 out_len, u64 *in
 	return *info == sizeof(reply) ? STATUS_SUCCESS : STATUS_MORE_DATA;
 }
 
+/* Whether a new volume gets a letter by itself. Yes, that is how Windows is installed. */
+static NTSTATUS query_auto_mount(u64 out, u32 out_len, u64 *info)
+{
+	const u32 enabled = 1;
+
+	if (out_len < sizeof(enabled))
+		return STATUS_INVALID_PARAMETER;
+	if (copy_to_user(u64_to_user_ptr(out), &enabled, sizeof(enabled)))
+		return STATUS_ACCESS_VIOLATION;
+	*info = sizeof(enabled);
+	return STATUS_SUCCESS;
+}
+
 NTSTATUS gb_mountmgr_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64 *info)
 {
 	switch (code) {
@@ -261,6 +275,8 @@ NTSTATUS gb_mountmgr_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u
 	case QUERY_DOS_PATH:
 	case QUERY_DOS_PATHS:
 		return query_dos_path(in, in_len, out, out_len, info);
+	case QUERY_AUTO_MOUNT:
+		return query_auto_mount(out, out_len, info);
 	default:
 		return STATUS_INVALID_DEVICE_REQUEST;
 	}

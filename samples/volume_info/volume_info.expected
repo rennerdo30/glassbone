@@ -53,3 +53,111 @@ a folder
   kind 7 in 32 bytes: 00000000, status 0, 32 bytes, last 000000, next ee
   kind 11 in 27 bytes: c0000004, status 5555, 21845 bytes, last 000000, next ee
   kind 11 in 28 bytes: 00000000, status 0, 28 bytes, last 000000, next ee
+  extents, room 0: c000000d, told 0, begins eeee
+  can be off line, room 0: c000000d, told 0, begins eeee
+  a device request for writing, room 0: c0000022, told 0, begins eeee
+  is dirty, room 0: c00000e8, told 0, begins eeee
+  is dirty, room 1: c000000d, told 0, begins eeee
+  compression, room 0: c00000e8, told 0, begins eeee
+  compression, room 1: c000000d, told 0, begins eeee
+  compression, room 2: 00000000, told 2, begins 0000
+  state, room 0: c0000206, told 0, begins eeee
+  state, room 16: 00000000, told 16, begins 0000
+  state, short, room 0: c0000206, told 0, begins eeee
+  state, version 0, room 0: c0000206, told 0, begins eeee
+  state, version 0, room 16: c00000bb, told 0, begins eeee
+  state, version 2, room 0: c0000206, told 0, begins eeee
+  state, version 2, room 16: c00000bb, told 0, begins eeee
+  state, all, room 0: c0000206, told 0, begins eeee
+  state, all, room 16: 00000000, told 16, begins 0000
+  state, none, room 0: c0000206, told 0, begins eeee
+  state, none, room 16: c000000d, told 0, begins eeee
+  extents, room 0: c000000d, told 0, begins eeee
+  can be off line, room 0: c000000d, told 0, begins eeee
+  a device request for writing, room 0: c0000022, told 0, begins eeee
+  is dirty, room 0: c00000e8, told 0, begins eeee
+  is dirty, room 1: c000000d, told 0, begins eeee
+  compression, room 0: c00000e8, told 0, begins eeee
+  compression, room 1: c000000d, told 0, begins eeee
+  compression, room 2: 00000000, told 2, begins 0000
+  state, room 0: c0000206, told 0, begins eeee
+  state, room 16: 00000000, told 16, begins 0000
+  state, short, room 0: c0000206, told 0, begins eeee
+  state, version 0, room 0: c0000206, told 0, begins eeee
+  state, version 0, room 16: c00000bb, told 0, begins eeee
+  state, version 2, room 0: c0000206, told 0, begins eeee
+  state, version 2, room 16: c00000bb, told 0, begins eeee
+  state, all, room 0: c0000206, told 0, begins eeee
+  state, all, room 16: 00000000, told 16, begins 0000
+  state, none, room 0: c0000206, told 0, begins eeee
+  state, none, room 16: c000000d, told 0, begins eeee
+the volume with 00000080: 00000000
+  from kind 1: c0000010
+  from kind 4: 00000000
+  from kind 5: c0000010
+  extents, room 0: c000000d, told 0, begins eeee
+  extents, room 32: 00000000, told 32, begins 0100
+  can be off line, room 0: 00000000, told 0, begins eeee
+  a device request for writing, room 0: c0000022, told 0, begins eeee
+  is dirty, room 0: c0000010, told 0, begins eeee
+  compression, room 0: c0000010, told 0, begins eeee
+  state, room 0: c0000010, told 0, begins eeee
+  state, short, room 0: c0000010, told 0, begins eeee
+  state, version 0, room 0: c0000010, told 0, begins eeee
+  state, version 2, room 0: c0000010, told 0, begins eeee
+  state, all, room 0: c0000010, told 0, begins eeee
+  state, none, room 0: c0000010, told 0, begins eeee
+the volume with 00100080: 00000000
+  from kind 1: c0000010
+  from kind 4: 00000000
+  from kind 5: c0000010
+  extents, room 0: c000000d, told 0, begins eeee
+  extents, room 32: 00000000, told 32, begins 0100
+  can be off line, room 0: 00000000, told 0, begins eeee
+  a device request for writing, room 0: c0000022, told 0, begins eeee
+  is dirty, room 0: c0000010, told 0, begins eeee
+  compression, room 0: c0000010, told 0, begins eeee
+  state, room 0: c0000010, told 0, begins eeee
+  state, short, room 0: c0000010, told 0, begins eeee
+  state, version 0, room 0: c0000010, told 0, begins eeee
+  state, version 2, room 0: c0000010, told 0, begins eeee
+  state, all, room 0: c0000010, told 0, begins eeee
+  state, none, room 0: c0000010, told 0, begins eeee
+the volume with 00120080: 00000000
+  from kind 1: c0000010
+  from kind 4: 00000000
+  from kind 5: c0000010
+  extents, room 0: c000000d, told 0, begins eeee
+  extents, room 32: 00000000, told 32, begins 0100
+  can be off line, room 0: 00000000, told 0, begins eeee
+  a device request for writing, room 0: c0000022, told 0, begins eeee
+  is dirty, room 0: c0000010, told 0, begins eeee
+  compression, room 0: c0000010, told 0, begins eeee
+  state, room 0: c0000010, told 0, begins eeee
+  state, short, room 0: c0000010, told 0, begins eeee
+  state, version 0, room 0: c0000010, told 0, begins eeee
+  state, version 2, room 0: c0000010, told 0, begins eeee
+  state, all, room 0: c0000010, told 0, begins eeee
+  state, none, room 0: c0000010, told 0, begins eeee
+the volume with 001000a0: 00000000
+  from kind 1: 00000000
+  extents, room 0: c000000d, told 0, begins eeee
+  extents, room 32: 00000000, told 32, begins 0100
+  can be off line, room 0: 00000000, told 0, begins eeee
+  a device request for writing, room 0: c0000022, told 0, begins eeee
+  is dirty, room 0: c00000e8, told 0, begins eeee
+  is dirty, room 1: c000000d, told 0, begins eeee
+  is dirty, room 4: 00000000, told 4, begins 0000
+  compression, room 0: c00000e8, told 0, begins eeee
+  compression, room 1: c000000d, told 0, begins eeee
+  state, room 0: c0000206, told 0, begins eeee
+  state, room 16: 00000000, told 16, begins 0000
+  state, short, room 0: c0000206, told 0, begins eeee
+  state, version 0, room 0: c0000206, told 0, begins eeee
+  state, version 0, room 16: c00000bb, told 0, begins eeee
+  state, version 2, room 0: c0000206, told 0, begins eeee
+  state, version 2, room 16: c00000bb, told 0, begins eeee
+  state, all, room 0: c0000206, told 0, begins eeee
+  state, all, room 16: 00000000, told 16, begins 0000
+  state, none, room 0: c0000206, told 0, begins eeee
+  state, none, room 16: c000000d, told 0, begins eeee

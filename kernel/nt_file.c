@@ -947,6 +947,13 @@ static NTSTATUS gb_file_check_running(const struct inode *inode, ACCESS_MASK des
 	return supersede ? GB_STATUS_USER_MAPPED_FILE : STATUS_CANNOT_DELETE;
 }
 
+/* Who opens a volume only to ask the device about itself does not get to the file system on it, and a disk has none. */
+#define GB_ACCESS_ASKS (0x00100000U | 0x00020000U | 0x00000080U) /* SYNCHRONIZE | READ_CONTROL | FILE_READ_ATTRIBUTES */
+static bool gb_file_without_fs(const struct gb_file *f)
+{
+	return f->is_volume && (f->vol_is_raw_disk || !(f->granted_access & ~GB_ACCESS_ASKS));
+}
+
 static bool gb_file_on_volume(const struct gb_file *f)
 {
 	return f->volume && f->filp && !f->is_volume;
@@ -5451,7 +5458,8 @@ NTSTATUS gb_svc_NtDeviceIoControlFile(const u64 *a)
 	} else if (f->is_volume) {
 		st = gb_file_volume_ioctl(f, grant, ioctl_code, in_ptr, in_len, out_ptr, out_len, &info);
 	} else if (f->filp && f->dev_kind == GB_FILE_DEV_NONE) {
-		st = STATUS_INVALID_PARAMETER; /* NTFS: device requests are for the volume */
+		/* NTFS: device requests are for the volume. But first comes the right that the request takes. */
+		st = (ioctl_code >> 14 & 3U) & ~grant ? STATUS_ACCESS_DENIED : STATUS_INVALID_PARAMETER;
 	} else {
 		st = GB_STATUS_INVALID_DEV_REQ;
 	}
@@ -5556,6 +5564,38 @@ static NTSTATUS gb_file_close_change(struct gb_file *f, u64 out, u32 out_len, u6
 	return STATUS_SUCCESS;
 }
 
+/* A file, a folder or a volume */
+static NTSTATUS gb_file_fs_control(struct gb_file *f, ACCESS_MASK granted, const u64 *a, u64 *info)
+{
+	const u32 code = (u32)a[5], in_len = (u32)a[7], out_len = (u32)a[9];
+	NTSTATUS st;
+
+	if (f->dev_kind != GB_FILE_DEV_NONE || (!f->filp && !f->is_volume))
+		return GB_STATUS_INVALID_DEV_REQ;
+	if (!a[4])
+		return STATUS_ACCESS_VIOLATION;
+	if (gb_file_without_fs(f))
+		return GB_STATUS_INVALID_DEV_REQ;
+	st = gb_volume_fs_control(f->is_volume, code, a[6], in_len, a[8], out_len, info);
+	if (st != STATUS_NOT_IMPLEMENTED)
+		return st;
+	if (f->is_volume)
+		return GB_STATUS_INVALID_DEV_REQ;
+	switch (code) {
+	case GB_FSCTL_GET_REPARSE_POINT:
+		return gb_reparse_get(f, a[8], out_len, info);
+	case GB_FSCTL_SET_REPARSE_POINT:
+	case GB_FSCTL_DELETE_REPARSE_POINT:
+		return gb_reparse_change(f, granted, code == GB_FSCTL_DELETE_REPARSE_POINT, a[6], in_len);
+	case GB_FSCTL_READ_FILE_USN_DATA:
+		return gb_file_change_record(f, a[6], in_len, a[8], out_len, info);
+	case GB_FSCTL_WRITE_USN_CLOSE_RECORD:
+		return gb_file_close_change(f, a[8], out_len, info);
+	default:
+		return GB_STATUS_INVALID_DEV_REQ;
+	}
+}
+
 /*
  * NtFsControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FsControlCode,
  *                 InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength)
@@ -5584,25 +5624,7 @@ NTSTATUS gb_svc_NtFsControlFile(const u64 *a)
 		return gb_pipe_file_control(f, granted, a);
 	if (f->dev_kind == GB_FILE_DEV_PIPES || f->dev_kind == GB_FILE_DEV_NPFS_DIR)
 		return gb_pipes_folder_control(f, a);
-	if (f->dev_kind == GB_FILE_DEV_NULL)
-		st = GB_STATUS_INVALID_DEV_REQ;
-	else if (f->dev_kind != GB_FILE_DEV_NONE || (!f->filp && !f->is_volume))
-		st = GB_STATUS_INVALID_DEV_REQ;
-	else if (!a[4])
-		st = STATUS_ACCESS_VIOLATION;
-	else if (f->is_volume)
-		st = GB_STATUS_INVALID_DEV_REQ;
-	else if (code == GB_FSCTL_GET_REPARSE_POINT)
-		st = gb_reparse_get(f, a[8], out_len, &info);
-	else if (code == GB_FSCTL_SET_REPARSE_POINT || code == GB_FSCTL_DELETE_REPARSE_POINT)
-		st = gb_reparse_change(f, granted, code == GB_FSCTL_DELETE_REPARSE_POINT, a[6],
-				       (u32)a[7]);
-	else if (code == GB_FSCTL_READ_FILE_USN_DATA)
-		st = gb_file_change_record(f, a[6], (u32)a[7], a[8], out_len, &info);
-	else if (code == GB_FSCTL_WRITE_USN_CLOSE_RECORD)
-		st = gb_file_close_change(f, a[8], out_len, &info);
-	else
-		st = GB_STATUS_INVALID_DEV_REQ;
+	st = gb_file_fs_control(f, granted, a, &info);
 	if (NT_SUCCESS(st)) {
 		gb_file_write_iosb_user(a[4], st, info);
 		gb_file_complete_io(f, (HANDLE)(uintptr_t)a[1], a[2], a[3], a[4], st, info);
@@ -7191,6 +7213,8 @@ NTSTATUS gb_file_volume_information(PVOID object, u32 kind, void *buf, u32 len, 
 	    f->dev_kind == GB_FILE_DEV_HOST)
 		st = gb_file_device_volume(f, device, kind, &answer);
 	else if (f->dev_kind != GB_FILE_DEV_NONE)
+		return GB_STATUS_INVALID_DEV_REQ;
+	else if (gb_file_without_fs(f) && kind != GB_VOLUME_DEVICE)
 		return GB_STATUS_INVALID_DEV_REQ;
 	else if (f->volume && f->filp)
 		st = gb_volume_information(f->volume->letter, &f->filp->f_path, kind, &answer);

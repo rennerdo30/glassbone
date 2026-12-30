@@ -9,6 +9,7 @@
 #define _GLASSBONE_NT_ABI_H
 
 #ifdef __KERNEL__
+#include <linux/sizes.h> /* SZ_4K; which other headers bring it differs between kernel versions */
 #include <linux/types.h>
 #else
 #include <stdint.h>

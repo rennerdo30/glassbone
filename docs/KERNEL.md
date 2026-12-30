@@ -364,7 +364,14 @@ volume on dynamic disks.
 - Each question has its sizes and errors from Windows 11 (`samples/disk_queries`). What is read and written comes from Linux at the
   moment of the question.
 - Nobody gets at the sectors: opening a disk is for questions only. Tools that divide or format disks cannot do that here.
-- Not done: disks that are plugged in later, names by the pages of the manufacturer (properties 2, 3 and 5), and the health of a disk.
+- For Windows the partition of drive C: is one of its data partitions, whatever type Linux gave it. Windows makes no volume of any other
+  type, and Disk Management would show a drive C: that lies nowhere. The table on the disk stays as it is.
+- Windows' disk service (`vds.exe`, for Disk Management and `diskpart`) first asks `\Device\VolMgrControl` about sets of several disks. There
+  are none. Without that device it shows no disk at all.
+- Who opens a volume only for questions (attributes, waiting, reading the security) gets the device without its file system: size, label and
+  requests to the file system are refused, as on Windows (`samples/volume_info`).
+- Not done: disks that are plugged in later, names by the pages of the manufacturer (properties 2, 3 and 5), the health of a disk, and volumes
+  for the partitions that Windows does not use.
 
 ### Performance counters
 

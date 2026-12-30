@@ -7,6 +7,7 @@
  * Drive C: is an overlay of folders and lies on the partition that takes what Windows changes. Drive Z: is all of Linux, which can be on
  * many disks or on none: as a volume it says that it is on no disk, like a volume on dynamic disks. Nobody gets at the sectors here.
  */
+#include <linux/bits.h>
 #include <linux/err.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -28,7 +29,8 @@
 #include "nt_exports.h"
 #include "nt_volume.h"
 
-/* The questions, by their numbers in ntdddisk.h, ntddstor.h, ntddvol.h and mountdev.h */
+/* The questions, by their numbers in ntdddisk.h, ntddstor.h, ntddscsi.h, ntddvol.h and mountdev.h */
+#define SCSI_ADDRESS             0x00041018U
 #define DISK_GEOMETRY            0x00070000U
 #define DISK_PERFORMANCE         0x00070020U
 #define DISK_IS_WRITABLE         0x00070024U
@@ -38,6 +40,7 @@
 #define DISK_ATTRIBUTES          0x000700F0U
 #define DISK_IS_CLUSTERED        0x000700F8U
 #define DISK_UPDATE_PROPERTIES   0x00070140U
+#define DISK_CLUSTER_INFO        0x00070214U
 #define DISK_PERFORMANCE_INFO    0x00070224U
 #define DISK_LENGTH              0x0007405CU
 #define STORAGE_CHECK_VERIFY     0x002D4800U
@@ -48,12 +51,21 @@
 #define STORAGE_DEVICE_NUMBER_EX 0x002D1084U
 #define STORAGE_QUERY_PROPERTY   0x002D1400U
 #define VOLUME_EXTENTS           0x00560000U
-#define VOLUME_IS_ON_LINE        0x00560010U
+#define VOLUME_CAN_BE_OFF_LINE   0x00560004U
+#define VOLUME_IS_OFF_LINE       0x00560010U
+#define VOLUME_CAN_READ_WRITE    0x00560014U
+#define VOLUME_FAILOVER_SET      0x00560018U
+#define VOLUME_NUMBER            0x0056001CU
 #define VOLUME_IS_PARTITION      0x00560028U
+#define VOLUME_IS_CLUSTERED      0x00560030U
 #define VOLUME_GPT_ATTRIBUTES    0x00560038U
+#define VOLUME_IS_DYNAMIC        0x00560048U
+#define VOLUME_IS_CSV            0x00560060U
 #define MOUNTDEV_UNIQUE_ID       0x004D0000U
 #define MOUNTDEV_DEVICE_NAME     0x004D0008U
 #define MOUNTDEV_STABLE_GUID     0x004D0018U
+/* In no header. vds.exe asks each disk; Windows says the size and then only zeros. */
+#define PARTITION_MANAGER_STATE  0x00700010U
 
 /* The right that a request takes is in its number: any, read, write */
 #define RIGHTS_OF(code) ((code) >> 14 & 3U)
@@ -68,6 +80,8 @@
 #define QUERY_EXISTS          1U
 
 #define TYPE_OF_DISK   7U  /* FILE_DEVICE_DISK */
+#define TYPE_OF_MANAGER 0x22U /* FILE_DEVICE_UNKNOWN */
+#define DEVICE_INITIALIZING 0x80U
 #define FIXED_MEDIA    12U
 #define REMOVABLE_MEDIA 11U
 #define HEADS          255U
@@ -333,10 +347,26 @@ struct partition_info {
 };
 static_assert(sizeof(struct partition_info) == 144);
 
+/*
+ * Windows takes only a partition of its own kind for a volume. The one under drive C: has a type of Linux, but what Windows finds there is
+ * drive C: with NTFS. So for Windows it is one of its data partitions, and the attributes that Linux gives a meaning of its own are not told.
+ */
+#define MBR_DATA           0x07U              /* PARTITION_IFS */
+#define ATTRIBUTES_OF_ALL  GENMASK_ULL(47, 0) /* above: what the type makes of them */
+static const guid_t gpt_data = GUID_INIT(0xebd0a0a2, 0xb9e5, 0x4433, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7);
+
+static u64 attributes_of(const struct disk *d, u32 number)
+{
+	const u64 all = number ? d->partitions[number - 1].attributes : 0;
+
+	return number == d->info.drive_c ? all & ATTRIBUTES_OF_ALL : all;
+}
+
 /* @number from 1; 0: the whole disk */
 static void look_at_partition(const struct disk *d, u32 number, struct partition_info *p)
 {
 	const struct gb_disk_partition *of = number ? &d->partitions[number - 1] : NULL;
+	const bool has_c = number == d->info.drive_c;
 
 	*p = (struct partition_info){ .style = d->info.style, .length = (s64)d->info.bytes, .number = number };
 	if (!of)
@@ -344,12 +374,12 @@ static void look_at_partition(const struct disk *d, u32 number, struct partition
 	p->start = (s64)of->start;
 	p->length = (s64)of->length;
 	if (d->info.style == GB_DISK_GPT) {
-		memcpy(p->gpt.type, of->type, sizeof(of->type));
+		memcpy(p->gpt.type, has_c ? gpt_data.b : of->type, sizeof(of->type));
 		memcpy(p->gpt.id, of->id, sizeof(of->id));
-		p->gpt.attributes = of->attributes;
+		p->gpt.attributes = attributes_of(d, number);
 		memcpy(p->gpt.name, of->name, sizeof(of->name));
 	} else {
-		p->mbr.type = of->type[0];
+		p->mbr.type = has_c ? MBR_DATA : of->type[0];
 		p->mbr.recognized = 1;
 		p->mbr.hidden_sectors = (u32)div_u64(of->start, d->info.sector);
 	}
@@ -638,6 +668,28 @@ static NTSTATUS volume_control(const struct gb_disk_asked *asked, u32 code, stru
 	}
 	case DISK_IS_WRITABLE:
 		return STATUS_SUCCESS;
+	/* Yes and no are statuses here. */
+	case VOLUME_CAN_BE_OFF_LINE:
+	case VOLUME_CAN_READ_WRITE:
+		return volume ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_REQUEST;
+	case VOLUME_IS_OFF_LINE:
+		return volume ? STATUS_UNSUCCESSFUL : STATUS_INVALID_DEVICE_REQUEST;
+	case VOLUME_IS_CLUSTERED:
+		return STATUS_UNSUCCESSFUL;
+	case VOLUME_NUMBER: {
+		const struct {
+			u32 number;
+			WCHAR manager[8];
+		} n = { volume ? volume->number : 0, { 'V', 'O', 'L', 'M', 'G', 'R', ' ', ' ' } };
+
+		return volume ? whole(r, &n, sizeof(n), STATUS_INVALID_PARAMETER) : STATUS_INVALID_DEVICE_REQUEST;
+	}
+	case VOLUME_IS_DYNAMIC: /* one that the volume manager puts together from several disks */
+	case VOLUME_IS_CSV: {   /* one that a cluster shares */
+		const u8 no = 0;
+
+		return volume ? whole(r, &no, sizeof(no), STATUS_INVALID_PARAMETER) : STATUS_INVALID_DEVICE_REQUEST;
+	}
 	default:
 		return STATUS_NOT_SUPPORTED; /* a question about the disk */
 	}
@@ -678,6 +730,19 @@ static NTSTATUS disk_control(const struct disk *d, u32 partition, bool volume, u
 
 		return whole(r, &no, sizeof(no), STATUS_BUFFER_TOO_SMALL);
 	}
+	case DISK_CLUSTER_INFO: {
+		const u32 none[8] = { sizeof(none) }; /* no cluster owns it */
+
+		return whole(r, none, sizeof(none), STATUS_BUFFER_TOO_SMALL);
+	}
+	case SCSI_ADDRESS: {
+		const struct {
+			u32 size;
+			u8 port, path, target, unit;
+		} address = { sizeof(address), (u8)d->info.number }; /* each disk behind its own adapter */
+
+		return whole(r, &address, sizeof(address), STATUS_BUFFER_TOO_SMALL);
+	}
 	case DISK_UPDATE_PROPERTIES:
 		return STATUS_SUCCESS;
 	case DISK_LENGTH: {
@@ -701,8 +766,12 @@ static NTSTATUS disk_control(const struct disk *d, u32 partition, bool volume, u
 	case STORAGE_QUERY_PROPERTY:
 		return property(d, in, in_bytes, r);
 	}
-	if (!volume)
-		return STATUS_INVALID_DEVICE_REQUEST;
+	if (!volume) {
+		const u32 state[6] = { sizeof(state) };
+
+		return code == PARTITION_MANAGER_STATE ? whole(r, state, sizeof(state), STATUS_BUFFER_TOO_SMALL) :
+							 STATUS_INVALID_DEVICE_REQUEST;
+	}
 	switch (code) {
 	case VOLUME_EXTENTS: {
 		const struct {
@@ -715,10 +784,13 @@ static NTSTATUS disk_control(const struct disk *d, u32 partition, bool volume, u
 	}
 	case VOLUME_IS_PARTITION: /* of one disk, as opposed to a set of several */
 		return STATUS_SUCCESS;
-	case VOLUME_IS_ON_LINE:
-		return STATUS_SUCCESS;
+	case VOLUME_FAILOVER_SET: { /* the disks that can only change to another computer together */
+		const u32 set[] = { 1, d->info.number };
+
+		return whole(r, set, sizeof(set), STATUS_INVALID_PARAMETER);
+	}
 	case VOLUME_GPT_ATTRIBUTES: {
-		const u64 attributes = of ? of->attributes : 0;
+		const u64 attributes = attributes_of(d, partition);
 
 		return whole(r, &attributes, sizeof(attributes), STATUS_INVALID_PARAMETER);
 	}
@@ -759,6 +831,83 @@ static void as_id(char *out, size_t room, const char *from)
 	for (; *from && n + 1 < room; from++)
 		out[n++] = *from > ' ' && *from < 0x7f && *from != '\\' && *from != '#' && *from != '&' && *from != ',' ? *from : '_';
 	out[n] = 0;
+}
+
+/*
+ * \Device\VolMgrControl, where programs ask the volume manager about sets of several disks (dynamic disks). There are none, and
+ * none can be made. But Windows' disk service (vds.exe) wants to talk to it before it shows any disk.
+ */
+static struct {
+	PDRIVER_OBJECT driver;
+	PDEVICE_OBJECT device;
+} manager;
+
+static NTSTATUS manager_answer(PIRP irp, NTSTATUS st, u32 bytes)
+{
+	irp->IoStatus.Status = st;
+	irp->IoStatus.Information = bytes;
+	gb_nt_complete_irp(irp);
+	return st;
+}
+
+static NTSTATUS NTAPI manager_open_close(PDEVICE_OBJECT device, PIRP irp)
+{
+	return manager_answer(irp, STATUS_SUCCESS, 0);
+}
+
+static NTSTATUS NTAPI manager_refuse(PDEVICE_OBJECT device, PIRP irp)
+{
+	return manager_answer(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+}
+
+/* What it can do with sets of disks: three times yes or no. Windows 11 says yes, yes, no. */
+#define MANAGER_ABILITIES       0x00760320U
+#define MANAGER_ABILITIES_BYTES 3U
+
+static NTSTATUS NTAPI manager_control(PDEVICE_OBJECT device, PIRP irp)
+{
+	const IO_STACK_LOCATION *at = irp->Tail.CurrentStackLocation;
+
+	if (at->Parameters.DeviceIoControl.IoControlCode != MANAGER_ABILITIES)
+		return manager_refuse(device, irp);
+	if (at->Parameters.DeviceIoControl.OutputBufferLength < MANAGER_ABILITIES_BYTES || !irp->AssociatedIrp.SystemBuffer)
+		return manager_answer(irp, STATUS_INVALID_PARAMETER, 0);
+	memset(irp->AssociatedIrp.SystemBuffer, 0, MANAGER_ABILITIES_BYTES);
+	return manager_answer(irp, STATUS_SUCCESS, MANAGER_ABILITIES_BYTES);
+}
+
+static void make_manager(void)
+{
+	WCHAR wide[32];
+	UNICODE_STRING name = { .Buffer = wide };
+	size_t i;
+
+	manager.driver = kzalloc(sizeof(*manager.driver), GFP_KERNEL);
+	if (!manager.driver)
+		return;
+	manager.driver->Type = 4; /* IO_TYPE_DRIVER */
+	manager.driver->Size = sizeof(*manager.driver);
+	for (i = 0; i < ARRAY_SIZE(manager.driver->MajorFunction); i++)
+		manager.driver->MajorFunction[i] = (PVOID)manager_refuse;
+	manager.driver->MajorFunction[IRP_MJ_CREATE] = (PVOID)manager_open_close;
+	manager.driver->MajorFunction[IRP_MJ_CLEANUP] = (PVOID)manager_open_close;
+	manager.driver->MajorFunction[IRP_MJ_CLOSE] = (PVOID)manager_open_close;
+	manager.driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = (PVOID)manager_control;
+	name.Length = (USHORT)(gb_ascii_to_utf16("\\Device\\VolMgrControl", wide, ARRAY_SIZE(wide)) * sizeof(WCHAR));
+	name.MaximumLength = name.Length;
+	if (NT_SUCCESS(gb_host_register_device(manager.driver, 0, &name, TYPE_OF_MANAGER, 0, 0, &manager.device)))
+		manager.device->Flags &= ~DEVICE_INITIALIZING;
+	else
+		manager.device = NULL;
+}
+
+static void end_manager(void)
+{
+	if (manager.device)
+		gb_host_unregister_device(manager.device);
+	manager.device = NULL;
+	kfree(manager.driver);
+	manager.driver = NULL;
 }
 
 /* With disks_lock for writing */
@@ -846,6 +995,8 @@ void gb_disks_start(void)
 		if (disks[i]->device && disks[i]->info.drive_c)
 			make_volume(disks[i]);
 	}
+	if (!started)
+		make_manager();
 	started = true;
 	up_write(&disks_lock);
 }
@@ -854,6 +1005,7 @@ void gb_disks_exit(void)
 {
 	down_write(&disks_lock);
 	end_devices();
+	end_manager();
 	forget_disks();
 	started = false;
 	up_write(&disks_lock);

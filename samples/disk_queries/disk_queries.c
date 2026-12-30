@@ -120,6 +120,10 @@ static void device(const char *name, int is_volume)
 		{ 0x002D0800, "check, without a lock" }, { 0x002D4800, "check" }, { 0x002D0C14, "hotplug" }, { 0x002D5150, "predict failure" },
 		{ 0x00560000, "extents" }, { 0x00560028, "is a partition" }, { 0x00560038, "gpt attributes" }, { 0x004D0008, "device name" },
 		{ 0x004D0018, "stable name" }, { 0x004D0000, "unique id" }, { 0x00079999, "an unknown one" },
+		{ 0x00560048, "is dynamic" }, { 0x00560060, "is shared by a cluster" }, { 0x00070214, "cluster" }, { 0x00041018, "scsi address" },
+		{ 0x002D1480, "one that no driver knows" },
+		{ 0x00560004, "can be off line" }, { 0x00560010, "is off line" }, { 0x00560014, "can be read and written" },
+		{ 0x00560018, "disks that change together" }, { 0x0056001C, "number of the volume" }, { 0x00560030, "is on a cluster, the old way" },
 	};
 	uint64_t h = open_device(name), length = 0, start_at;
 	uint32_t i, told, number[3] = { 9, 9, 9 };
@@ -128,6 +132,8 @@ static void device(const char *name, int is_volume)
 		return;
 	for (i = 0; i < sizeof(plain) / sizeof(plain[0]); i++)
 		question(h, plain[i].what, plain[i].code, NULL, 0);
+	if (!is_volume)
+		question(h, "the partition manager", 0x00700010, NULL, 0);
 	/* 2, 3 and 5 are names that only some disks have */
 	for (i = 0; i < 10; i++)
 		if (i != 2 && i != 3 && i != 5)
@@ -182,5 +188,8 @@ int main(int argc, char **argv)
 	device("\\??\\C:", 1);
 	open_device("\\??\\PhysicalDrive77");
 	open_device("\\Device\\Harddisk0\\Partition0");
+	/* What the disk service asks before it shows any disk */
+	question(open_device("\\??\\MountPointManager"), "letters by themselves", 0x006D003C, NULL, 0);
+	question(open_device("\\Device\\VolMgrControl"), "the volume manager's abilities", 0x00760320, NULL, 0);
 	return end_test("disk_queries");
 }

@@ -73,5 +73,10 @@ u32 gb_volume_serial(char letter);
 /* About the volume with a drive letter; @where is on it (nt_volume_info.c). */
 struct path;
 NTSTATUS gb_volume_information(char letter, const struct path *where, u32 kind, struct gb_volume_answer *answer);
+/*
+ * What the file system says about itself when it is asked with NtFsControlFile through any of its files, or through the volume (@whole).
+ * STATUS_NOT_IMPLEMENTED: @code is none of these questions.
+ */
+NTSTATUS gb_volume_fs_control(bool whole, u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64 *info);
 
 #endif

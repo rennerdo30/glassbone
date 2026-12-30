@@ -104,6 +104,62 @@ static void little_room(uint64_t h)
 	}
 }
 
+/* The device and the file system about themselves: every room up to @most, and where the answer changes */
+static void control(uint64_t h, const char *what, int file_system, uint32_t code, const uint32_t *in, uint32_t in_bytes, uint32_t most)
+{
+	uint32_t room, st, before = 1;
+	struct nt_iosb io;
+
+	for (room = 0; room <= most; room++) {
+		memset(g_buffer, FILLED, sizeof(g_buffer));
+		io = (struct nt_iosb){ 0x5555, 0x5555 };
+		st = CALL(file_system ? "NtFsControlFile" : "NtDeviceIoControlFile", h, 0, 0, 0, PTR(&io), code, PTR(in), in_bytes, room ? PTR(g_buffer) : 0, room);
+		if (st != before)
+			say("  %s, room %u: %08x, told %u, begins %02x%02x", what, room, st, st ? 0 : (uint32_t)io.info, g_buffer[0],
+			    g_buffer[1]);
+		before = st;
+	}
+}
+
+static void about_itself(uint64_t h)
+{
+	static const uint32_t state[] = { 0, 0x60, 1, 0 }, old[] = { 0, 0x60, 0, 0 }, new[] = { 0, 0x60, 2, 0 }, all[] = { 0, 0xffffffffU, 1, 0 },
+			      none[] = { 0, 0, 1, 0 };
+
+	control(h, "extents", 0, 0x00560000, NULL, 0, 40);
+	control(h, "can be off line", 0, 0x00560004, NULL, 0, 4);
+	control(h, "a device request for writing", 0, 0x00079999, NULL, 0, 4);
+	control(h, "is dirty", 1, 0x00090078, NULL, 0, 8);
+	control(h, "compression", 1, 0x0009003C, NULL, 0, 8);
+	control(h, "state", 1, 0x0009023C, state, 16, 20);
+	control(h, "state, short", 1, 0x0009023C, state, 15, 20);
+	control(h, "state, version 0", 1, 0x0009023C, old, 16, 20);
+	control(h, "state, version 2", 1, 0x0009023C, new, 16, 20);
+	control(h, "state, all", 1, 0x0009023C, all, 16, 20);
+	control(h, "state, none", 1, 0x0009023C, none, 16, 20);
+}
+
+/* A volume that is opened only to ask the device has no file system behind it. */
+static void volume(uint32_t right, uint32_t options)
+{
+	uint32_t st, i, before = 1;
+	struct nt_iosb io;
+	uint64_t h = open_path(u"\\??\\C:", right, SHARE_ALL, OPEN_ONLY, options, &st);
+
+	say("the volume with %08x: %08x", right, st);
+	if (st)
+		return;
+	for (i = 1; i < 12; i++) {
+		st = ask(h, i == 2 || i == 6 || i == 9 || i == 10 ? 1 : i, sizeof(g_buffer), &io); /* those are not for asking */
+		st = st == 0x80000005U ? 0 : st;
+		if (st != before)
+			say("  from kind %u: %08x", i, st);
+		before = st;
+	}
+	about_itself(h);
+	CALL("NtClose", h);
+}
+
 int main(int argc, char **argv)
 {
 	uint64_t file, folder;
@@ -118,6 +174,12 @@ int main(int argc, char **argv)
 	say("open: %08x", st);
 	about("a folder", folder);
 	little_room(folder);
+	about_itself(file);
+	about_itself(folder);
+	volume(0x00000080U, 0);
+	volume(READ_ATTRIBUTES, SYNC_NONALERT);
+	volume(0x00120080U, SYNC_NONALERT);
+	volume(0x001000A0U, SYNC_NONALERT); /* one more right: FILE_EXECUTE */
 	CALL("NtClose", file);
 	CALL("NtClose", folder);
 	return end_test("volume_info");

@@ -127,6 +127,33 @@ device name: 00000000, 44
 stable name: c0000010
 unique id: c000000d
 an unknown one: c0000022
+is dynamic: c0000010
+is shared by a cluster: c0000010
+cluster: 00000000, 32
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+  room 16: c0000023, told nothing, begins the same 0
+  room 24: c0000023, told nothing, begins the same 0
+  room 31: c0000023, told nothing, begins the same 0
+scsi address: 00000000, 8
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+one that no driver knows: c0000010
+can be off line: c0000010
+is off line: c0000010
+can be read and written: c0000010
+disks that change together: c0000010
+number of the volume: c0000010
+is on a cluster, the old way: c0000001
+the partition manager: 00000000, 24
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+  room 16: c0000023, told nothing, begins the same 0
 property 0 exists: 00000000, told 0
 property 0: 00000000, much
   room 0: 00000000, told 0, begins the same 1
@@ -348,6 +375,37 @@ unique id: 00000000, 26
   room 16: 80000005, told 2, begins the same 1
   room 24: 80000005, told 2, begins the same 1
 an unknown one: c0000022
+is dynamic: 00000000, 1
+  room 0: c000000d, told nothing, begins the same 0
+is shared by a cluster: 00000000, 1
+  room 0: c000000d, told nothing, begins the same 0
+cluster: 00000000, 32
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+  room 8: c0000023, told nothing, begins the same 0
+  room 16: c0000023, told nothing, begins the same 0
+  room 24: c0000023, told nothing, begins the same 0
+  room 31: c0000023, told nothing, begins the same 0
+scsi address: 00000000, 8
+  room 0: c0000023, told nothing, begins the same 0
+  room 1: c0000023, told nothing, begins the same 0
+  room 4: c0000023, told nothing, begins the same 0
+one that no driver knows: c0000010
+can be off line: 00000000, 0
+is off line: c0000001
+can be read and written: 00000000, 0
+disks that change together: 00000000, 8
+  room 0: c000000d, told nothing, begins the same 0
+  room 1: c000000d, told nothing, begins the same 0
+  room 4: c000000d, told nothing, begins the same 0
+number of the volume: 00000000, 20
+  room 0: c000000d, told nothing, begins the same 0
+  room 1: c000000d, told nothing, begins the same 0
+  room 4: c000000d, told nothing, begins the same 0
+  room 8: c000000d, told nothing, begins the same 0
+  room 16: c000000d, told nothing, begins the same 0
+is on a cluster, the old way: c0000001
 property 0 exists: 00000000, told 0
 property 0: 00000000, much
   room 0: 00000000, told 0, begins the same 1
@@ -423,3 +481,11 @@ partition: style 1, starts at 0 0, number yes, as the device number 1
 extents: 1, the same disk 1, the same start 1, the same length 1
 open \??\PhysicalDrive77: c0000034
 open \Device\Harddisk0\Partition0: 00000000
+open \??\MountPointManager: 00000000
+letters by themselves: 00000000, 4
+  room 0: c000000d, told nothing, begins the same 0
+  room 1: c000000d, told nothing, begins the same 0
+open \Device\VolMgrControl: 00000000
+the volume manager's abilities: 00000000, 3
+  room 0: c000000d, told nothing, begins the same 0
+  room 1: c000000d, told nothing, begins the same 0
