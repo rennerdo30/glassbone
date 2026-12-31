@@ -6,3 +6,4 @@ Exec=/usr/local/bin/gbctl open
 Icon=glassbone
 Terminal=false
 Categories=System;
+StartupWMClass=dev.renner.glassbone.display

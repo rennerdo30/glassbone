@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 pub const VERSION: u32 = 8;
 
 /* Numbers of keys in Linux */
+const ENTER: u32 = 28;
 const LEFT_CTRL: u32 = 29;
 const LEFT_SHIFT: u32 = 42;
 const RIGHT_SHIFT: u32 = 54;
@@ -127,6 +128,7 @@ pub struct Keyboard {
     /// The locks of Linux as `GB_LOCK_*`, and since when Windows has had no chance to follow
     locks: u32,
     compare_from: Option<Instant>,
+    asked_for_full_screen: bool,
 }
 
 impl Keyboard {
@@ -173,7 +175,19 @@ impl Keyboard {
         self.down.iter().any(|key| keys.contains(key))
     }
 
+    /// Whether somebody pressed Ctrl+Alt+Enter since the last question
+    pub fn asks_for_full_screen(&mut self) -> bool {
+        std::mem::take(&mut self.asked_for_full_screen)
+    }
+
     fn press(&mut self, key: u32) -> Vec<GbInputEvent> {
+        if key == ENTER
+            && self.is_down(&[LEFT_CTRL, RIGHT_CTRL])
+            && self.is_down(&[LEFT_ALT, RIGHT_ALT])
+        {
+            self.asked_for_full_screen = true;
+            return Vec::new();
+        }
         if key == PAUSE {
             // It comes up at once. With Ctrl it is another key.
             return if self.is_down(&[LEFT_CTRL, RIGHT_CTRL]) {
@@ -382,6 +396,20 @@ mod tests {
         key(&mut k, LEFT_CTRL, true);
         let broken = [(0x46, GB_KEY_E0), (0x46, GB_KEY_E0 | GB_KEY_BREAK)];
         assert_eq!(key(&mut k, PAUSE, true), broken);
+    }
+
+    #[test]
+    fn ctrl_alt_enter_is_not_for_windows() {
+        let mut k = Keyboard::default();
+        assert_eq!(key(&mut k, ENTER, true), [(0x1C, GB_KEY_MAKE)]);
+        assert_eq!(key(&mut k, ENTER, false), [(0x1C, GB_KEY_BREAK)]);
+        key(&mut k, LEFT_CTRL, true);
+        key(&mut k, LEFT_ALT, true);
+        assert!(!k.asks_for_full_screen());
+        assert_eq!(key(&mut k, ENTER, true), []);
+        assert_eq!(key(&mut k, ENTER, false), []);
+        assert!(k.asks_for_full_screen());
+        assert!(!k.asks_for_full_screen(), "once");
     }
 
     #[test]

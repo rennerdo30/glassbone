@@ -149,7 +149,10 @@ static inline bool gb_alpc_kthread_stopping(void)
 #define GB_ALPC_PORFLG_ALLOW_LPC_REQUESTS      0x00020000U
 #define GB_ALPC_PORFLG_WAITABLE_PORT           0x00040000U
 #define GB_ALPC_PORFLG_ALLOW_MULTIHANDLE_ATTR   0x02000000U
-#define GB_ALPC_VIEWFLG_RELEASE_VIEW            0x00010000U
+/* The view that came with the message goes when the message is given back. */
+#define GB_ALPC_VIEWFLG_UNMAP_EXISTING          0x00010000U
+/* The sender is done with its view. */
+#define GB_ALPC_VIEWFLG_AUTO_RELEASE            0x00020000U
 #define GB_ALPC_MAX_ATTACHED_HANDLES            16U
 
 #define GB_ALPC_INFO_BASIC           0U
@@ -181,6 +184,7 @@ static inline bool gb_alpc_kthread_stopping(void)
 #define GB_STATUS_MESSAGE_RETRIEVED       ((NTSTATUS)0x4000002EL)
 #define GB_STATUS_REPLY_MESSAGE_MISMATCH  ((NTSTATUS)0xC000021FL)
 #define GB_STATUS_INVALID_VIEW_SIZE       ((NTSTATUS)0xC000001FL)
+#define GB_STATUS_INVALID_ADDRESS         ((NTSTATUS)0xC0000141L)
 #define GB_STATUS_SERVER_SID_MISMATCH     ((NTSTATUS)0xC00002A0L)
 
 #define GB_ALPC_MAX_SID_SUBAUTHS          15U
@@ -417,6 +421,7 @@ struct gb_alpc_conn {
 	u8 *connect_reply;
 	u32 connect_reply_len;
 	bool wants_client_view;
+	NTSTATUS client_view_status; /* set before connect_state */
 	u64 client_view_remote_base;
 	struct file *server_view_file;
 	u64 server_view_off;
@@ -562,10 +567,17 @@ struct gb_alpc_section {
 	u64 size;
 };
 
+/*
+ * A view belongs to the port at which its process made or received it, for a server mostly the listening port. It stays when
+ * the connection ends, until the process takes it away or closes that port. If it goes earlier, the next view gets its
+ * address, and csrss.exe, which takes the views of ended programs away some time later, hits that one. While the process has
+ * the message that brought a view, taking it away only marks it (samples/port_views).
+ */
 struct gb_alpc_view {
 	struct list_head node;
 	struct gb_alpc_owner owner;
-	u64 pending_conn; /* incoming client view before accept */
+	u32 msg_id;   /* of the message that brought it, 0 for none */
+	bool leaving; /* taken away, goes with that message */
 	bool is_kernel;
 	u64 base;
 	u64 size;
@@ -576,6 +588,9 @@ struct gb_alpc_view {
 	struct page **pages;
 	unsigned int npages;
 };
+
+/* How many views are marked, so that nobody looks for them in vain */
+static atomic_t gb_alpc_leaving = ATOMIC_INIT(0);
 
 static void *gb_alpc_map_kernel_view(struct file *file, u64 page_off, u64 map_len,
 				     struct page ***out_pages, unsigned int *out_npages)
@@ -653,6 +668,8 @@ static void gb_alpc_unmap_view_free(struct gb_alpc_view *v, bool unmap_user)
 
 	if (!v)
 		return;
+	if (v->leaving)
+		atomic_dec(&gb_alpc_leaving);
 	if (v->is_kernel) {
 		if (v->map_base)
 			vunmap((void *)(uintptr_t)v->map_base);
@@ -738,8 +755,10 @@ struct gb_alpc_delivered_msg {
 	struct list_head node;
 	struct gb_alpc_port *port;
 	u32 msg_id;
+	u64 conn_id;
 	bool is_reply;
-	u64 view_base;
+	bool is_datagram;
+	bool canceled; /* its sender has gone */
 	u32 handle_cnt;
 	struct gb_alpc_delivered_handle handles[GB_ALPC_MAX_ATTACHED_HANDLES];
 };
@@ -802,10 +821,8 @@ static void gb_alpc_attached_handles_put(struct gb_alpc_attached_handle *arr, u3
 }
 
 /* Drain with no ALPC lock held. Teardown can require work on another mm.
- * A pending mapping belongs to the listener until accept transfers it.
  */
-static void gb_alpc_drain(struct gb_alpc_port *port, struct pid *pid,
-						  u64 exec_id, u64 pending_conn)
+static void gb_alpc_drain(struct gb_alpc_port *port, struct pid *pid, u64 exec_id)
 {
 	struct gb_alpc_section *sec, *stmp;
 	struct gb_alpc_view *v, *tmp;
@@ -815,8 +832,7 @@ static void gb_alpc_drain(struct gb_alpc_port *port, struct pid *pid,
 	mutex_lock(&gb_alpc_lock);
 	list_for_each_entry_safe(v, tmp, &gb_alpc_views, node) {
 		if ((port && v->owner.port == port) ||
-			(pid && v->owner.pid == pid && v->owner.exec_id == exec_id) ||
-			(pending_conn && v->pending_conn == pending_conn))
+			(pid && v->owner.pid == pid && v->owner.exec_id == exec_id))
 			list_move_tail(&v->node, &views);
 	}
 	list_for_each_entry_safe(sec, stmp, &gb_alpc_sections, node) {
@@ -836,6 +852,88 @@ static void gb_alpc_drain(struct gb_alpc_port *port, struct pid *pid,
 	}
 }
 
+/*
+ * Whether the process still has the message that brought the view. A question and its answer have the same number, so the
+ * side counts as well. Under gb_alpc_lock.
+ */
+static bool gb_alpc_message_is_out(const struct gb_alpc_view *v)
+{
+	const struct gb_alpc_inbox *in = v->owner.port->inbox;
+	const struct gb_alpc_pending_conn *pc;
+	const struct gb_alpc_delivered_msg *dm;
+	const struct gb_alpc_awaiting *aw;
+
+	if (!v->msg_id)
+		return false;
+	list_for_each_entry(pc, &gb_alpc_pending_conns, node)
+		if (pc->msg_id == v->msg_id && pc->conn->server_inbox == in)
+			return true;
+	list_for_each_entry(aw, &gb_alpc_awaiting_list, node)
+		if (aw->msg_id == v->msg_id && aw->request_inbox == in)
+			return true;
+	list_for_each_entry(dm, &gb_alpc_delivered_msgs, node)
+		if (dm->msg_id == v->msg_id && dm->port->inbox == in)
+			return true;
+	return false;
+}
+
+/* Takes marked views away whose messages are no longer out. After a message has ended, without gb_alpc_lock. */
+static void gb_alpc_reap_views(void)
+{
+	struct gb_alpc_view *v, *next;
+	LIST_HEAD(views);
+
+	if (!atomic_read(&gb_alpc_leaving))
+		return;
+	mutex_lock(&gb_alpc_lock);
+	list_for_each_entry_safe(v, next, &gb_alpc_views, node)
+		if (v->leaving && !gb_alpc_message_is_out(v))
+			list_move_tail(&v->node, &views);
+	mutex_unlock(&gb_alpc_lock);
+	list_for_each_entry_safe(v, next, &views, node) {
+		list_del(&v->node);
+		gb_alpc_unmap_view_free(v, true);
+	}
+}
+
+/* Under gb_alpc_lock. gb_alpc_reap_views() does the rest. */
+static void gb_alpc_mark_view(struct gb_alpc_view *v)
+{
+	if (v->leaving)
+		return;
+	v->leaving = true;
+	atomic_inc(&gb_alpc_leaving);
+}
+
+/* The view that came with a message, for whoever gives the message back. Under gb_alpc_lock. */
+static struct gb_alpc_view *gb_alpc_view_of_message(const struct gb_alpc_port *port, u32 msg_id)
+{
+	struct gb_alpc_view *v;
+
+	list_for_each_entry(v, &gb_alpc_views, node)
+		if (v->msg_id == msg_id && v->owner.port->inbox == port->inbox)
+			return v;
+	return NULL;
+}
+
+static NTSTATUS gb_alpc_take_view(struct gb_alpc_port *port, u64 base, bool kernel)
+{
+	NTSTATUS st = GB_STATUS_INVALID_ADDRESS;
+	struct gb_alpc_view *v;
+
+	mutex_lock(&gb_alpc_lock);
+	list_for_each_entry(v, &gb_alpc_views, node) {
+		if (v->base != base || v->owner.port != port || !gb_alpc_owned(&v->owner, kernel))
+			continue;
+		st = v->leaving ? STATUS_DELETE_PENDING : STATUS_SUCCESS;
+		gb_alpc_mark_view(v);
+		break;
+	}
+	mutex_unlock(&gb_alpc_lock);
+	gb_alpc_reap_views();
+	return st;
+}
+
 static void gb_alpc_drop_waiter(void *held);
 
 void gb_alpc_process_exit(struct pid *owner, u64 exec_id)
@@ -852,7 +950,7 @@ void gb_alpc_process_exit(struct pid *owner, u64 exec_id)
 	mutex_unlock(&gb_alpc_lock);
 	list_for_each_entry_safe(sw, next, &left, held_node)
 		gb_alpc_drop_waiter(sw);
-	gb_alpc_drain(NULL, owner, exec_id, 0);
+	gb_alpc_drain(NULL, owner, exec_id);
 }
 
 static atomic64_t gb_alpc_next_conn_id = ATOMIC64_INIT(1);
@@ -1832,6 +1930,7 @@ static void gb_alpc_finish_cancels(struct list_head *ended, bool keep)
 		}
 		gb_alpc_awaiting_put(aw);
 	}
+	gb_alpc_reap_views();
 }
 
 /* ---- Disconnect & Object Manager Close/Delete ---- */
@@ -1905,13 +2004,12 @@ static void gb_alpc_release_failed_connects(struct list_head *failed)
 		list_del(&pc->node);
 		if (!pc->sender.delivered)
 			gb_alpc_cancel_request(pc->conn->server_inbox, pc->msg_id);
-		if (pc->conn->wants_client_view)
-			gb_alpc_drain(NULL, NULL, 0, pc->conn->id);
 		gb_alpc_notify_async_connect_failed(pc->conn);
 		gb_alpc_sender_put(&pc->sender);
 		gb_alpc_conn_put(pc->conn);
 		kfree(pc);
 	}
+	gb_alpc_reap_views();
 }
 
 static void gb_alpc_abort_connect(struct gb_alpc_conn *c)
@@ -2026,6 +2124,8 @@ static bool gb_alpc_disconnect_port_obj(struct gb_alpc_port *port, bool last)
 	list_for_each_entry_safe(dm, dm_tmp, &gb_alpc_delivered_msgs, node) {
 		if (dm->port == port)
 			list_move_tail(&dm->node, &dead_dms);
+		else if (c && dm->is_datagram && dm->conn_id == c->id)
+			dm->canceled = true;
 	}
 	mutex_unlock(&gb_alpc_lock);
 
@@ -2038,7 +2138,8 @@ static bool gb_alpc_disconnect_port_obj(struct gb_alpc_port *port, bool last)
 		kfree(dm);
 	}
 
-	gb_alpc_drain(port, NULL, 0, 0);
+	if (last)
+		gb_alpc_drain(port, NULL, 0);
 	gb_alpc_release_failed_connects(&failed);
 	gb_alpc_finish_cancels(&sent, true);
 	gb_alpc_finish_cancels(&received, false);
@@ -2269,10 +2370,9 @@ static NTSTATUS gb_alpc_record_delivery(struct gb_alpc_port *port, struct gb_alp
 	}
 	if (view) {
 		view->owner.port = port;
-		if (connecting) {
-			view->pending_conn = m->conn->id;
+		view->msg_id = m->msg_id;
+		if (connecting)
 			m->conn->client_view_remote_base = view->base;
-		}
 		list_add_tail(&view->node, &gb_alpc_views);
 	}
 	if (dm) {
@@ -2540,8 +2640,9 @@ static NTSTATUS gb_alpc_deliver_msg(bool from_kernel, bool wow, u32 hdr_len,
 		}
 		dm->port = port;
 		dm->msg_id = m->msg_id;
+		dm->conn_id = m->conn ? m->conn->id : 0;
 		dm->is_reply = is_reply || is_dgram;
-		dm->view_base = view ? view->base : 0ULL;
+		dm->is_datagram = is_dgram;
 		dm->handle_cnt = store_cnt;
 		for (i = 0; i < store_cnt; i++) {
 			dm->handles[i].handle = (u32)(uintptr_t)dup_h[i];
@@ -2715,7 +2816,9 @@ struct gb_alpc_send_attrs {
 	struct file *view_file;
 	u64 view_off;
 	u64 view_sz;
-	u64 release_view_base;
+	bool unmap_existing;
+	bool auto_release;
+	u64 own_view;
 	struct gb_alpc_attached_handle handles[GB_ALPC_MAX_ATTACHED_HANDLES];
 	u32 handle_cnt;
 	PVOID sec_token;
@@ -2735,6 +2838,14 @@ static void gb_alpc_send_attrs_put(struct gb_alpc_send_attrs *sa)
 		gb_ob_dereference(sa->sec_token);
 		sa->sec_token = NULL;
 	}
+}
+
+/* The message has the section now. If the sender wants that, its own view goes. */
+static void gb_alpc_leave_view(struct gb_alpc_port *port, struct gb_alpc_send_attrs *sa, bool kernel)
+{
+	sa->view_file = NULL;
+	if (sa->auto_release)
+		gb_alpc_take_view(port, sa->own_view, kernel);
 }
 
 static void gb_alpc_move_handles(struct gb_alpc_attached_handle *dst, u32 *dst_cnt,
@@ -3813,6 +3924,9 @@ static NTSTATUS gb_alpc_legacy_connect(bool from_kernel, const u64 *a, bool secu
 		st = GB_STATUS_PORT_CONNECTION_REFUSED;
 		goto done;
 	}
+	st = conn->client_view_status;
+	if (!NT_SUCCESS(st))
+		goto abort;
 	if (unlikely(gb_trace_session))
 		pr_info_ratelimited("glassbone[session]: LPC connect pid=%d server=%u request=%u reply=%u view=%u/%u size=%llu remote=%u server_view=%u/%u\n",
 					task_tgid_vnr(current), conn->server_pid, req_len, conn->connect_reply_len,
@@ -4075,6 +4189,15 @@ static NTSTATUS gb_alpc_accept(bool from_kernel, const u64 *a, bool old)
 			break;
 		}
 	}
+	if (found_pc && accept && found_pc->conn->wants_client_view) {
+		const struct gb_alpc_view *view = gb_alpc_view_of_message(listen_port, pm.message_id);
+
+		/* The server never looked at the view, or has taken it away: it gets its connection, the client does not. */
+		if (!view)
+			found_pc->conn->client_view_status = STATUS_ACCESS_DENIED;
+		else if (view->leaving)
+			found_pc->conn->client_view_status = STATUS_INSUFFICIENT_RESOURCES;
+	}
 	mutex_unlock(&gb_alpc_lock);
 
 	if (!found_pc) {
@@ -4179,25 +4302,6 @@ static NTSTATUS gb_alpc_accept(bool from_kernel, const u64 *a, bool old)
 		st = GB_STATUS_PORT_DISCONNECTED;
 		goto refuse;
 	}
-	if (conn->wants_client_view) {
-		struct gb_alpc_view *v;
-		bool found = false;
-
-		list_for_each_entry(v, &gb_alpc_views, node) {
-			if (v->pending_conn == conn->id && v->owner.port == listen_port &&
-				v->base == conn->client_view_remote_base) {
-				v->owner.port = srv_port;
-				v->pending_conn = 0;
-				found = true;
-				break;
-			}
-		}
-		if (!found) {
-			mutex_unlock(&gb_alpc_lock);
-			st = GB_STATUS_INVALID_VIEW_SIZE;
-			goto refuse;
-		}
-	}
 	if (unlikely(gb_trace_session && from_kernel && reply_data && reply_len >= 4)) {
 		u32 rw[16] = { };
 		size_t cp = min_t(size_t, reply_len, sizeof(rw));
@@ -4249,7 +4353,6 @@ static NTSTATUS gb_alpc_accept(bool from_kernel, const u64 *a, bool old)
 			crep->data = reply_data;
 			crep->data_len = reply_len;
 			reply_data = NULL;
-			sa.view_file = NULL;
 		} else {
 			atomic_inc(&conn->to_client); /* the reply counts, though the connecting call takes it */
 			conn->connect_reply = reply_data;
@@ -4259,11 +4362,11 @@ static NTSTATUS gb_alpc_accept(bool from_kernel, const u64 *a, bool old)
 			conn->server_view_size = sa.view_sz;
 			gb_alpc_move_handles(conn->server_handles, &conn->server_handle_cnt, &sa);
 			reply_data = NULL;
-			sa.view_file = NULL;
 		}
 		smp_store_release(&conn->connect_state, 1);
 		spin_unlock_irqrestore(&conn->lock, flags);
 		mutex_unlock(&gb_alpc_lock);
+		gb_alpc_leave_view(listen_port, &sa, gb_alpc_is_kptr(from_kernel, conn_attr_ptr));
 		if (crep)
 			gb_alpc_inbox_push(conn->client_inbox, crep);
 		wake_up_interruptible_all(&conn->connect_wq);
@@ -4278,7 +4381,6 @@ refuse:
 		conn->refuse_status = st;
 	}
 	spin_unlock_irqrestore(&conn->lock, flags);
-	gb_alpc_drain(NULL, NULL, 0, conn->id);
 	gb_alpc_abort_connect(conn);
 	gb_alpc_notify_async_connect_failed(conn);
 	if (h)
@@ -4294,6 +4396,7 @@ done:
 		gb_ob_dereference(srv_obj);
 	gb_ob_dereference(listen_obj);
 	gb_alpc_conn_put(conn);
+	gb_alpc_reap_views();
 	return st;
 }
 
@@ -4313,7 +4416,7 @@ static bool gb_alpc_same_port_group(struct gb_alpc_port *a, struct gb_alpc_port 
 
 static bool gb_alpc_has_view(struct gb_alpc_port *port, struct gb_alpc_view *view, bool kernel)
 {
-	return gb_alpc_owned(&view->owner, kernel) &&
+	return !view->leaving && gb_alpc_owned(&view->owner, kernel) &&
 	       gb_alpc_same_port_group(port, view->owner.port);
 }
 
@@ -4563,16 +4666,10 @@ static NTSTATUS gb_alpc_read_send_attrs(bool from_kernel, bool wow, struct gb_al
 			gb_alpc_send_attrs_put(out);
 			return STATUS_ACCESS_VIOLATION;
 		}
-		/*
-		 * ALPC_VIEWFLG_RELEASE_VIEW (0x10000) with zero section/base/size is
-		 * passed on reply/release messages when no data view is attached
-		 * (e.g. dwmredir.dll on DwmApiPort, rpcrt4.dll on protected_storage).
-		 */
-		if ((va.flags & GB_ALPC_VIEWFLG_RELEASE_VIEW) != 0U && !va.section_handle &&
-		    !va.view_base && !va.view_size)
+		out->unmap_existing = va.flags & GB_ALPC_VIEWFLG_UNMAP_EXISTING;
+		/* Without a section nothing goes along: this is only about the message that is given back. */
+		if (!va.section_handle)
 			return STATUS_SUCCESS;
-		if ((va.flags & GB_ALPC_VIEWFLG_RELEASE_VIEW) != 0U && va.view_base)
-			out->release_view_base = va.view_base;
 		mutex_lock(&gb_alpc_lock);
 		list_for_each_entry(v, &gb_alpc_views, node) {
 			u64 rel = va.view_base - v->base;
@@ -4583,6 +4680,8 @@ static NTSTATUS gb_alpc_read_send_attrs(bool from_kernel, bool wow, struct gb_al
 			out->view_file = get_file(v->file);
 			out->view_off = v->offset + rel;
 			out->view_sz = va.view_size ?: v->size - rel;
+			out->auto_release = va.flags & GB_ALPC_VIEWFLG_AUTO_RELEASE;
+			out->own_view = v->base;
 			st = STATUS_SUCCESS;
 			break;
 		}
@@ -5042,6 +5141,12 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 						break;
 					}
 					list_del(&iter->node);
+					if (sa.unmap_existing) {
+						struct gb_alpc_view *view = gb_alpc_view_of_message(port, pm.message_id);
+
+						if (view)
+							gb_alpc_mark_view(view);
+					}
 					if (iter->canceled) {
 						late = iter;
 						st = GB_STATUS_REQUEST_CANCELED;
@@ -5054,6 +5159,8 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 			mutex_unlock(&gb_alpc_lock);
 			if (late)
 				gb_alpc_awaiting_put(late);
+			if (aw || late)
+				gb_alpc_reap_views();
 		}
 		if (what == GB_LPC_SENDS_ANSWER && !aw)
 			st = GB_STATUS_INVALID_MESSAGE;
@@ -5098,7 +5205,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 			rep->view_offset = sa.view_off;
 			rep->view_size = sa.view_sz;
 			gb_alpc_move_handles(rep->handles, &rep->handle_cnt, &sa);
-			sa.view_file = NULL;
+			gb_alpc_leave_view(port, &sa, gb_alpc_is_kptr(from_kernel, send_attr_ptr));
 			rep->data = payload;
 			rep->data_len = pm.data_length;
 			if (unlikely(gb_trace_session && from_kernel)) {
@@ -5174,14 +5281,12 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 			 * Empirically verified on Windows 11 x64: when a client previously
 			 * received a reply with LPC_CONTINUATION_REQUIRED (because the reply
 			 * carried a view or handle attribute), calling NtAlpcSendWaitReceivePort
-			 * with SendMessage=(LPC_REPLY, msg_id) and flags=0 releases that reply
-			 * (and any attached view) and returns STATUS_SUCCESS. */
+			 * with SendMessage=(LPC_REPLY, msg_id) and flags=0 gives that reply back
+			 * and returns STATUS_SUCCESS. */
 			if ((pm.type & GB_LPC_TYPE_MASK) == GB_LPC_REPLY ||
 			    (pm.message_id != 0 &&
 			     (flags & 0x00010000U /* ALPC_MSGFLG_RELEASE_MESSAGE */) != 0)) {
 				struct gb_alpc_delivered_msg *dm, *dm_found = NULL;
-				struct gb_alpc_view *rel_view = NULL;
-				u64 rel_base = sa.release_view_base;
 
 				if (pm.message_id != 0) {
 					mutex_lock(&gb_alpc_lock);
@@ -5190,35 +5295,26 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 						    gb_alpc_same_port_group(port, dm->port)) {
 							list_del(&dm->node);
 							dm_found = dm;
-							if (!rel_base && dm->view_base)
-								rel_base = dm->view_base;
 							break;
 						}
 					}
-					if (dm_found && rel_base) {
-						struct gb_alpc_view *v;
-						bool is_k = gb_alpc_is_kptr(from_kernel, send_msg_ptr);
+					if (dm_found && sa.unmap_existing) {
+						struct gb_alpc_view *view = gb_alpc_view_of_message(port, pm.message_id);
 
-						list_for_each_entry(v, &gb_alpc_views, node) {
-							if (gb_alpc_has_view(port, v, is_k) &&
-							    v->base == rel_base) {
-								list_del(&v->node);
-								rel_view = v;
-								break;
-							}
-						}
+						if (view)
+							gb_alpc_mark_view(view);
 					}
 					mutex_unlock(&gb_alpc_lock);
 				}
 				kfree(payload);
 				gb_alpc_send_attrs_put(&sa);
-				if (rel_view)
-					gb_alpc_unmap_view_free(rel_view, true);
 				if (dm_found) {
+					st = dm_found->canceled ? GB_STATUS_REQUEST_CANCELED : STATUS_SUCCESS;
 					kfree(dm_found);
-					if (!recv_msg_ptr) {
+					gb_alpc_reap_views();
+					if (st || !recv_msg_ptr) {
 						gb_ob_dereference(port_obj);
-						return STATUS_SUCCESS;
+						return st;
 					}
 					goto after_send;
 				}
@@ -5270,7 +5366,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 					self_msg->view_offset = sa.view_off;
 					self_msg->view_size = sa.view_sz;
 					gb_alpc_move_handles(self_msg->handles, &self_msg->handle_cnt, &sa);
-					sa.view_file = NULL;
+					gb_alpc_leave_view(port, &sa, gb_alpc_is_kptr(from_kernel, send_attr_ptr));
 					self_msg->data = payload;
 					self_msg->data_len = pm.data_length;
 					gb_alpc_inbox_push(port->inbox, self_msg);
@@ -5407,7 +5503,7 @@ static NTSTATUS gb_alpc_swr_impl(bool from_kernel, const u64 *a, u64 port_ctx_ou
 			msg->view_offset = sa.view_off;
 			msg->view_size = sa.view_sz;
 			gb_alpc_move_handles(msg->handles, &msg->handle_cnt, &sa);
-			sa.view_file = NULL;
+			gb_alpc_leave_view(port, &sa, gb_alpc_is_kptr(from_kernel, send_attr_ptr));
 			msg->data = payload;
 			msg->data_len = pm.data_length;
 
@@ -6348,26 +6444,14 @@ NTSTATUS gb_alpc_NtAlpcDeleteSectionView(bool from_kernel, const u64 *a)
 {
 	HANDLE h = (HANDLE)(uintptr_t)a[0];
 	bool kernel = gb_alpc_is_kptr(from_kernel, a[2]);
-	struct gb_alpc_view *view, *found = NULL;
 	PVOID obj = NULL;
 	NTSTATUS st = gb_ob_reference_by_handle(h, gb_alpc_port_type, &obj, NULL);
 
 	if (!NT_SUCCESS(st))
 		return st;
-	mutex_lock(&gb_alpc_lock);
-	list_for_each_entry(view, &gb_alpc_views, node) {
-		if (view->base == a[2] && gb_alpc_has_view(obj, view, kernel)) {
-			list_del(&view->node);
-			found = view;
-			break;
-		}
-	}
-	mutex_unlock(&gb_alpc_lock);
+	st = gb_alpc_take_view(obj, a[2], kernel);
 	gb_ob_dereference(obj);
-	if (!found)
-		return STATUS_INVALID_PARAMETER;
-	gb_alpc_unmap_view_free(found, true);
-	return STATUS_SUCCESS;
+	return st;
 }
 
 /* NtAlpcCreateSecurityContext(HANDLE Port, ULONG Flags, PALPC_SECURITY_ATTR SecAttr) */

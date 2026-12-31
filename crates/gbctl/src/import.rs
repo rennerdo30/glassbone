@@ -136,6 +136,24 @@ fn check_room(folder: &Path, image: &Image) -> Result<(), String> {
     ))
 }
 
+/// Shows how far it is. What `wimapply` says about attributes that it leaves out is of no use to anybody: they are added afterwards.
+fn unpack(wim: &Path, number: u32, folder: &Path) -> Result<(), String> {
+    let out = Command::new("wimapply")
+        .arg(wim)
+        .arg(number.to_string())
+        .arg(folder)
+        .arg("--no-acls")
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .output()
+        .map_err(|e| format!("wimapply does not start (install wimlib): {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let errors = String::from_utf8_lossy(&out.stderr);
+    Err(format!("wimapply ended: {}\n{}", out.status, errors.trim()))
+}
+
 /// `gbctl import-iso`
 pub fn import(source: &str, folder: &str, args: &[String]) -> Result<(), String> {
     let options = options(args)?;
@@ -161,17 +179,7 @@ pub fn import(source: &str, folder: &str, args: &[String]) -> Result<(), String>
             image.language,
             answers.describe()
         );
-        let status = Command::new("wimapply")
-            .arg(wim.path())
-            .arg(image.number.to_string())
-            .arg(folder)
-            .arg("--no-acls")
-            .stdin(Stdio::null())
-            .status()
-            .map_err(|e| format!("wimapply does not start (install wimlib): {e}"))?;
-        if !status.success() {
-            return Err(format!("wimapply ended: {status}"));
-        }
+        unpack(wim.path(), image.number, folder)?;
         attributes::apply(wim, image.number, folder)?;
         hives::set_system_drive(&windows)?;
         answers.write(&windows)

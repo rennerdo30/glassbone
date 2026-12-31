@@ -362,16 +362,14 @@ impl App {
     }
 
     pub fn load_module(&mut self) {
-        let Some(ko) = self.paths.module_ko() else {
-            self.toast(tr::TOAST_NO_KO, Tone::Bad);
-            return;
-        };
+        let ko = self.paths.module_ko().unwrap_or_default();
         self.spawn_action("module", move || {
-            // insmod does not look for what a module needs.
+            // Installed, or built only. insmod does not look for what a module needs.
             system::run_privileged(&[
                 "/bin/sh".into(),
                 "-c".into(),
-                "modprobe -q dns_resolver; exec insmod \"$0\"".into(),
+                "modprobe -q glassbone && exit; modprobe -q dns_resolver; exec insmod \"$0\""
+                    .into(),
                 ko.to_string_lossy().into_owned(),
             ])
             .map(|o| {
@@ -487,6 +485,16 @@ impl App {
                 self.toast(e, Tone::Bad);
             }
         }
+    }
+
+    /// The desktop of Windows in a window. Windows starts if it does not run yet.
+    pub fn open_windows(&mut self) {
+        let Some(gbctl) = self.paths.gbctl.clone() else {
+            self.toast(tr::TOAST_NO_GBCTL, Tone::Bad);
+            return;
+        };
+        let argv = vec![gbctl.to_string_lossy().into_owned(), "open".into()];
+        self.start(tr::WINDOWS.into(), argv, None, false);
     }
 
     /// Launch the program described by the "Run" card.

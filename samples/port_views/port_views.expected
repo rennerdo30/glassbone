@@ -1,0 +1,388 @@
+-- The server closes its end, then takes the view away, as csrss.exe does
+a client connects: 00000000 type 200a, view yes, size 10000, section no
+accept: 00000000
+client: 00000000, its view is there, it knows the other address: yes
+the server's view is there
+close the server's end: 00000000, the view is there
+take it away by the listening port: 00000000, now it is gone
+take it away by the listening port: c0000141, now it is gone
+the client's view: 00000000, the view is there
+close the client's end, its view: 00000000, the view is gone
+-- The client goes first
+a client connects: 00000000 type 200a, view yes, size 10000, section no
+accept: 00000000
+client: 00000000, its view is there, it knows the other address: yes
+the server's view is there
+close the client's end, the server's view: 00000000, the view is there
+the client's view: 00000000, the view is gone
+the server hears of it: 00000000 type 5, view no, size 0, section no
+close the server's end: 00000000, the view is there
+take it away by the listening port: 00000000, now it is gone
+-- The view is taken away while the connection is there
+a client connects: 00000000 type 200a, view yes, size 10000, section no
+accept: 00000000
+client: 00000000, its view is there, it knows the other address: yes
+the server's view is there
+take it away by the connection's port: c0000141, now it is there
+take it away by the listening port: 00000000, now it is gone
+the client's view: 00000000, the view is there
+take it away by the client's port: 00000000, now it is gone
+-- Both ends disconnect before they close
+a client connects: 00000000 type 200a, view yes, size 10000, section no
+accept: 00000000
+client: 00000000, its view is there, it knows the other address: yes
+the server's view is there
+disconnect the client, its view: 00000000, the view is there
+a little later: 00000000, the view is there
+take it away by the client's port: 00000000, now it is gone
+disconnect the server's end, its view: 00000000, the view is there
+disconnect the port: 00000000, the view is there
+a little later: 00000000, the view is there
+take it away by the listening port: 00000000, now it is gone
+-- Nobody takes the view away, order 1
+a client connects: 00000000 type 200a, view yes, size 10000, section no
+accept: 00000000
+client: 00000000, its view is there, it knows the other address: yes
+the server's view is there
+close the port: 00000000, the server's view is gone, the client's is there
+close the server's end: 00000000, the server's view is gone, the client's is there
+close the client's end: 00000000, the server's view is gone, the client's is gone
+-- Nobody takes the view away, order 2
+a client connects: 00000000 type 200a, view yes, size 10000, section no
+accept: 00000000
+client: 00000000, its view is there, it knows the other address: yes
+the server's view is there
+close the port: 00000000, the server's view is gone, the client's is there
+close the client's end: 00000000, the server's view is gone, the client's is gone
+close the server's end: 00000000, the server's view is gone, the client's is gone
+-- Nobody takes the view away, order 3
+a client connects: 00000000 type 200a, view yes, size 10000, section no
+accept: 00000000
+client: 00000000, its view is there, it knows the other address: yes
+the server's view is there
+close the server's end: 00000000, the server's view is there, the client's is there
+close the port: 00000000, the server's view is gone, the client's is there
+close the client's end: 00000000, the server's view is gone, the client's is gone
+-- Nobody takes the view away, order 4
+a client connects: 00000000 type 200a, view yes, size 10000, section no
+accept: 00000000
+client: 00000000, its view is there, it knows the other address: yes
+the server's view is there
+close the server's end: 00000000, the server's view is there, the client's is there
+close the client's end: 00000000, the server's view is there, the client's is gone
+close the port: 00000000, the server's view is gone, the client's is gone
+-- Nobody takes the view away, order 5
+a client connects: 00000000 type 200a, view yes, size 10000, section no
+accept: 00000000
+client: 00000000, its view is there, it knows the other address: yes
+the server's view is there
+close the client's end: 00000000, the server's view is there, the client's is gone
+close the port: 00000000, the server's view is gone, the client's is gone
+close the server's end: 00000000, the server's view is gone, the client's is gone
+-- Nobody takes the view away, order 6
+a client connects: 00000000 type 200a, view yes, size 10000, section no
+accept: 00000000
+client: 00000000, its view is there, it knows the other address: yes
+the server's view is there
+close the client's end: 00000000, the server's view is there, the client's is gone
+close the server's end: 00000000, the server's view is there, the client's is gone
+close the port: 00000000, the server's view is gone, the client's is gone
+-- The server refuses
+a client connects: 00000000 type 200a, view yes, size 10000, section no
+answer: 00000000, the view is there
+client: c0000041, its view is gone, it knows the other address: no
+the server has a connection: no
+take it away by the listening port: 00000000, now it is gone
+close the port: 00000000, the view is gone
+-- The server takes the view away and accepts
+a client connects: 00000000 type 200a, view yes, size 10000, section no
+take it away by the listening port: 00000000, now it is there
+answer: 00000000, the view is gone
+client: c000009a, its view is gone, it knows the other address: no
+the server has a connection: yes
+take it away by the listening port: c0000141, now it is gone
+close the port: 00000000, the view is gone
+-- The server takes the view away and refuses
+a client connects: 00000000 type 200a, view yes, size 10000, section no
+take it away by the listening port: 00000000, now it is there
+answer: 00000000, the view is gone
+client: c0000041, its view is gone, it knows the other address: no
+the server has a connection: no
+take it away by the listening port: c0000141, now it is gone
+close the port: 00000000, the view is gone
+-- The server does not look at the view
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: c0000022, its view is gone, the other address: none
+-- The server refuses and leaves the view
+a client connects: 00000000 type 200a, view yes, size 10000, section no
+refuse: 00000000, the view is there
+close the port: 00000000, the view is gone
+-- A view comes with a message, which is given back before the view goes
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+send it: 00000000
+the server gets it: 00000000 type 2003, view yes, size 10000, section no
+give the message back: 00000000, the view is there
+take it away by the listening port: 00000000, now it is gone
+the client's view: 00000000, the view is there
+close the client's end, the server's view: 00000000, the view is gone
+the client's view: 00000000, the view is gone
+close the server's end: 00000000, the view is gone
+take it away by the listening port: c0000141, now it is gone
+close the port: 00000000, the view is gone
+-- A view comes with a message, which is given back after the view
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+send it: 00000000
+the server gets it: 00000000 type 2003, view yes, size 10000, section no
+take it away by the listening port: 00000000, now it is there
+give the message back: 00000000, the view is gone
+the client's view: 00000000, the view is there
+close the client's end, the server's view: 00000000, the view is gone
+the client's view: 00000000, the view is gone
+close the server's end: 00000000, the view is gone
+take it away by the listening port: c0000141, now it is gone
+close the port: 00000000, the view is gone
+-- A view comes with a message, which is given back after the client has gone
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+send it: 00000000
+the server gets it: 00000000 type 2003, view yes, size 10000, section no
+take it away by the listening port: 00000000, now it is there
+the client's view: 00000000, the view is there
+close the client's end, the server's view: 00000000, the view is there
+the client's view: 00000000, the view is gone
+give the message back: c0000703, the view is gone
+close the server's end: 00000000, the view is gone
+take it away by the listening port: c0000141, now it is gone
+close the port: 00000000, the view is gone
+-- A view comes with a message, which is given back never
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+send it: 00000000
+the server gets it: 00000000 type 2003, view yes, size 10000, section no
+take it away by the listening port: 00000000, now it is there
+the client's view: 00000000, the view is there
+close the client's end, the server's view: 00000000, the view is there
+the client's view: 00000000, the view is gone
+close the server's end: 00000000, the view is there
+take it away by the listening port: c0000056, now it is there
+close the port: 00000000, the view is gone
+-- A view comes with an answer
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+the server has a section: 00000000 and a view: 00000000
+ask: 00000000
+the server gets the question: 00000000 type 2001, view no, size 0, section no
+answer: 00000000
+the answer: 00000000 type 2002, view yes, there
+give the message back: 00000000, the view is there
+take it away by the client's port: 00000000, now it is gone
+close the server's end: 00000000, the view is gone
+close the port, the client's view: 00000000, the view is gone
+the server's view: 00000000, the view is gone
+close the client's end: 00000000, the view is gone
+-- A view comes with an answer, and goes before the answer is given back
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+the server has a section: 00000000 and a view: 00000000
+ask: 00000000
+the server gets the question: 00000000 type 2001, view no, size 0, section no
+answer: 00000000
+the answer: 00000000 type 2002, view yes, there
+take it away by the client's port: 00000000, now it is there
+give the message back: 00000000, the view is gone
+take it away by the client's port: c0000141, now it is gone
+close the server's end: 00000000, the view is gone
+close the port, the client's view: 00000000, the view is gone
+the server's view: 00000000, the view is gone
+close the client's end: 00000000, the view is gone
+-- A view comes with an answer, and goes before the answer is given back, and the server goes
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+the server has a section: 00000000 and a view: 00000000
+ask: 00000000
+the server gets the question: 00000000 type 2001, view no, size 0, section no
+answer: 00000000
+the answer: 00000000 type 2002, view yes, there
+take it away by the client's port: 00000000, now it is there
+close the server's end: 00000000, the view is there
+give the message back: 00000000, the view is gone
+take it away by the client's port: c0000141, now it is gone
+close the port, the client's view: 00000000, the view is gone
+the server's view: 00000000, the view is gone
+close the client's end: 00000000, the view is gone
+-- A view is sent with the flags 0 and given back with 10000
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+send it, the client's view: 00000000, the view is there
+the server gets it: 00000000 flags 0, there
+give the message back: 00000000, the view is gone
+take it away by the listening port: c0000141, now it is gone
+take it away by the client's port: 00000000, now it is gone
+-- A view is sent with the flags 0 and given back with 20000
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+send it, the client's view: 00000000, the view is there
+the server gets it: 00000000 flags 0, there
+give the message back: 00000000, the view is there
+take it away by the listening port: 00000000, now it is gone
+take it away by the client's port: 00000000, now it is gone
+-- A view is sent with the flags 10000 and given back with 0
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+send it, the client's view: 00000000, the view is there
+the server gets it: 00000000 flags 0, there
+give the message back: 00000000, the view is there
+take it away by the listening port: 00000000, now it is gone
+take it away by the client's port: 00000000, now it is gone
+-- A view is sent with the flags 20000 and given back with 0
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+send it, the client's view: 00000000, the view is gone
+the server gets it: 00000000 flags 0, there
+give the message back: 00000000, the view is there
+take it away by the listening port: 00000000, now it is gone
+take it away by the client's port: c0000141, now it is gone
+-- A view is sent with the flags 20000 and given back with 10000
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+send it, the client's view: 00000000, the view is gone
+the server gets it: 00000000 flags 0, there
+give the message back: 00000000, the view is gone
+take it away by the listening port: c0000141, now it is gone
+take it away by the client's port: c0000141, now it is gone
+-- A view is sent with the flags 30000 and given back with 0
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+send it, the client's view: 00000000, the view is gone
+the server gets it: 00000000 flags 0, there
+give the message back: 00000000, the view is there
+take it away by the listening port: 00000000, now it is gone
+take it away by the client's port: c0000141, now it is gone
+-- A question is sent with a view with the flags 0 and answered with 0
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+ask, the client's view: 00000000, the view is there
+the server gets it: 00000000 type 2001 flags 0, there
+answer: 00000000, the view is there
+the client gets the answer: 00000000 type 2, view no
+take it away by the listening port: 00000000, now it is gone
+take it away by the client's port: 00000000, now it is gone
+-- A question is sent with a view with the flags 0 and answered with 10000
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+ask, the client's view: 00000000, the view is there
+the server gets it: 00000000 type 2001 flags 0, there
+answer: 00000000, the view is gone
+the client gets the answer: 00000000 type 2, view no
+take it away by the listening port: c0000141, now it is gone
+take it away by the client's port: 00000000, now it is gone
+-- A question is sent with a view with the flags 10000 and answered with 0
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+ask, the client's view: 00000000, the view is there
+the server gets it: 00000000 type 2001 flags 0, there
+answer: 00000000, the view is there
+the client gets the answer: 00000000 type 2, view no
+take it away by the listening port: 00000000, now it is gone
+take it away by the client's port: 00000000, now it is gone
+-- A question is sent with a view with the flags 20000 and answered with 0
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+ask, the client's view: 00000000, the view is gone
+the server gets it: 00000000 type 2001 flags 0, there
+answer: 00000000, the view is there
+the client gets the answer: 00000000 type 2, view no
+take it away by the listening port: 00000000, now it is gone
+take it away by the client's port: c0000141, now it is gone
+-- A question is sent with a view with the flags 20000 and answered with 10000
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+ask, the client's view: 00000000, the view is gone
+the server gets it: 00000000 type 2001 flags 0, there
+answer: 00000000, the view is gone
+the client gets the answer: 00000000 type 2, view no
+take it away by the listening port: c0000141, now it is gone
+take it away by the client's port: c0000141, now it is gone
+-- A question is sent with a view with the flags 0 and answered with 20000
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+ask, the client's view: 00000000, the view is there
+the server gets it: 00000000 type 2001 flags 0, there
+answer: 00000000, the view is there
+the client gets the answer: 00000000 type 2, view no
+take it away by the listening port: 00000000, now it is gone
+take it away by the client's port: 00000000, now it is gone
+-- A question is sent with a view with the flags 0 and answered with 10000, without an address
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+ask, the client's view: 00000000, the view is there
+the server gets it: 00000000 type 2001 flags 0, there
+answer: 00000000, the view is gone
+the client gets the answer: 00000000 type 2, view no
+take it away by the listening port: c0000141, now it is gone
+take it away by the client's port: 00000000, now it is gone
+-- A question is sent with a view with the flags 0 and answered with 10000 at the connection's port
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+ask, the client's view: 00000000, the view is there
+the server gets it: 00000000 type 2001 flags 0, there
+answer: 00000000, the view is gone
+the client gets the answer: 00000000 type 2, view no
+take it away by the listening port: c0000141, now it is gone
+take it away by the client's port: 00000000, now it is gone
+-- A question is sent with a view with the flags 0 and answered with 10000 at the connection's port, without an address
+a client connects: 00000000 type 200a, view no, size 0, section no
+accept: 00000000
+client: 00000000, a section: 00000000 size 10000
+its view: 00000000 size 10000, there
+ask, the client's view: 00000000, the view is there
+the server gets it: 00000000 type 2001 flags 0, there
+answer: 00000000, the view is gone
+the client gets the answer: 00000000 type 2, view no
+take it away by the listening port: c0000141, now it is gone
+take it away by the client's port: 00000000, now it is gone

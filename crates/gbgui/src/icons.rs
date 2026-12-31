@@ -19,6 +19,8 @@ pub enum Icon {
     File,
     Check,
     Cross,
+    Minimize,
+    Maximize,
     Lock,
     ArrowUp,
     Monitor,
@@ -144,6 +146,8 @@ fn shape(icon: Icon) -> Vec<P> {
         }
         Icon::Check => polyline(&[(5.0, 12.5), (10.0, 17.5), (19.0, 7.0)]),
         Icon::Cross => vec![Seg(6.5, 6.5, 17.5, 17.5), Seg(17.5, 6.5, 6.5, 17.5)],
+        Icon::Minimize => vec![Seg(6.5, 16.5, 17.5, 16.5)],
+        Icon::Maximize => vec![Box(6.5, 6.5, 11.0, 11.0, 1.5)],
         Icon::Lock => vec![
             BoxFill(5.0, 10.5, 14.0, 10.5, 2.4),
             Arc(12.0, 9.0, 4.0, 180.0, 360.0),

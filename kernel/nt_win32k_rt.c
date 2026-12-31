@@ -2252,15 +2252,18 @@ static int gb_w32_await_request(struct gb_w32_frame *frame)
 	long ready;
 
 again:
-	ready = wait_for_completion_killable_timeout(&frame->caller_wait, msecs_to_jiffies(2000));
-	if (!ready) {
-		if (unlikely(gb_trace_session))
+	if (unlikely(gb_trace_session)) {
+		ready = wait_for_completion_killable_timeout(&frame->caller_wait, msecs_to_jiffies(2000));
+		if (!ready)
 			pr_info_ratelimited("glassbone: GUI waiting pid=%d tid=%u worker=%d ssn=%#x callbacks=%u last_api=%u\n",
 						frame->caller_tgid, (u32)(uintptr_t)gb_ps_thread_id(frame->call.thread),
 						task_pid_vnr(frame->call.worker), frame->ssn,
 						READ_ONCE(frame->cb_count), READ_ONCE(frame->cb_api_num));
-		ready = wait_for_completion_state(&frame->caller_wait, TASK_KILLABLE | TASK_NOLOAD);
+	} else {
+		ready = 0;
 	}
+	if (!ready)
+		ready = wait_for_completion_state(&frame->caller_wait, TASK_KILLABLE | TASK_NOLOAD);
 	if (ready >= 0) {
 		if (gb_call_did_errand(&frame->call))
 			goto again;
@@ -2345,6 +2348,7 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 	void *fn;
 	struct gb_w32_frame *frame;
 	PETHREAD thread;
+	int err;
 
 	req->cb_state = GB_W32_STATUS_DONE;
 	req->cb_token = 0;
@@ -2477,9 +2481,12 @@ int gb_w32_syscall_ioctl(struct gb_w32_syscall *req)
 	memcpy(frame->args, req->args, sizeof(frame->args));
 	frame->cb_buf_ptr = req->cb_buf_ptr;
 	frame->cb_buf_cap = req->cb_buf_cap;
+	migrate_disable();
 	gb_call_start(&frame->call);
-	if (gb_w32_await_request(frame))
-		return -EINTR;
+	err = gb_w32_await_request(frame);
+	migrate_enable();
+	if (err)
+		return err;
 
 	if (READ_ONCE(frame->cb_state) == GB_W32_STATUS_CALLBACK) {
 		req->cb_state = GB_W32_STATUS_CALLBACK;
@@ -2522,6 +2529,7 @@ int gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req)
 {
 	struct gb_w32_frame *f, *frame = NULL;
 	PETHREAD caller = gb_ps_current_thread();
+	int err;
 
 	req->cb_state = GB_W32_STATUS_DONE;
 	req->ret = 0;
@@ -2553,9 +2561,13 @@ int gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req)
 	}
 	frame->cb_state = GB_W32_STATUS_DONE;
 	WRITE_ONCE(frame->in_callback, false);
+	migrate_disable();
+	gb_call_follow(&frame->call);
 	complete(&frame->worker_resume);
-	if (gb_w32_await_request(frame))
-		return -EINTR;
+	err = gb_w32_await_request(frame);
+	migrate_enable();
+	if (err)
+		return err;
 
 	if (READ_ONCE(frame->cb_state) == GB_W32_STATUS_CALLBACK) {
 		req->cb_state = GB_W32_STATUS_CALLBACK;

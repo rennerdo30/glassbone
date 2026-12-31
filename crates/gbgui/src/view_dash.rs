@@ -470,7 +470,15 @@ fn actions(app: &mut App, ui: &mut Ui, area: R, y: f32) -> f32 {
     let module_busy = app.busy.contains("module");
     let driver_busy = app.busy.contains("driver");
     // (id, label, icon, kind, admin, enabled)
-    let items: [(&str, &str, Icon, Btn, bool, bool); 5] = [
+    let items: [(&str, &str, Icon, Btn, bool, bool); 6] = [
+        (
+            "act-windows",
+            tr::ACT_WINDOWS,
+            Icon::Monitor,
+            Btn::Primary,
+            false,
+            app.paths.gbctl.is_some(),
+        ),
         (
             "act-binfmt",
             if binfmt_busy {
@@ -570,6 +578,7 @@ fn actions(app: &mut App, ui: &mut Ui, area: R, y: f32) -> f32 {
         let label = it.1;
         if ui.button_ex(id(it.0), br, label, Some(it.2), it.3, it.5) {
             match it.0 {
+                "act-windows" => app.open_windows(),
                 "act-binfmt" => {
                     if registered {
                         app.unregister_binfmt()

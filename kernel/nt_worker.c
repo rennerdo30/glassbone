@@ -9,6 +9,7 @@
 #include <linux/mm.h>
 #include <linux/mmu_context.h>
 #include <linux/module.h>
+#include <linux/preempt.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
@@ -317,6 +318,21 @@ void gb_workers_shutdown(void)
 
 /* ---- Calls ---- */
 
+/*
+ * While its worker waited for the program the thread can have moved to another processor. Two threads that wake each other up on two
+ * processors need 100 times as long if these sleep in between. A driver that has chosen its processor keeps it.
+ */
+void gb_call_follow(struct gb_call *call)
+{
+	struct worker *w = kthread_data(call->worker);
+	const unsigned int cpu = raw_smp_processor_id();
+
+	if (w->cpu == cpu || !cpumask_equal(call->worker->cpus_ptr, cpumask_of(w->cpu)))
+		return;
+	if (!set_cpus_allowed_ptr(call->worker, cpumask_of(cpu)))
+		w->cpu = cpu;
+}
+
 void gb_call_start(struct gb_call *call)
 {
 	struct worker *w = get_worker();
@@ -470,11 +486,15 @@ static void send_for(void (*fn)(void *arg), void *arg, PETHREAD thread, struct m
 
 	init_completion(&e.done);
 	e.call.caller = &e.done;
+	migrate_disable();
 	gb_call_start(&e.call);
 	do {
-		if (wait_for_completion_state(&e.done, WAITS_FOR_CALL))
+		if (wait_for_completion_state(&e.done, WAITS_FOR_CALL)) {
+			migrate_enable();
 			goto killed;
+		}
 	} while (gb_call_did_errand(&e.call));
+	migrate_enable();
 	return;
 
 killed:

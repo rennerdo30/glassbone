@@ -3,6 +3,7 @@ name = "gbgui"
 description = "Glassbone Control Center: native Wayland desktop UI for glassbone.ko, gbexec and gbctl"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]

@@ -1086,10 +1086,24 @@ typedef struct _RTL_PROCESS_MODULE_INFORMATION {
 	UCHAR  FullPathName[256];
 } RTL_PROCESS_MODULE_INFORMATION, *PRTL_PROCESS_MODULE_INFORMATION;
 
+/*
+ * An array at the end of a structure that Windows declares with one entry, and that can have more. The size of the structure counts one.
+ * Kernels with UBSAN report every other entry otherwise.
+ */
+#ifdef __KERNEL__
+#define GB_ONE_OR_MORE(type, name)            \
+	union {                               \
+		type name##First;             \
+		DECLARE_FLEX_ARRAY(type, name); \
+	}
+#else
+#define GB_ONE_OR_MORE(type, name) type name[1]
+#endif
+
 typedef struct _RTL_PROCESS_MODULES {
 	ULONG                          NumberOfModules;
 	ULONG                          _pad0;
-	RTL_PROCESS_MODULE_INFORMATION Modules[1];
+	GB_ONE_OR_MORE(RTL_PROCESS_MODULE_INFORMATION, Modules);
 } RTL_PROCESS_MODULES, *PRTL_PROCESS_MODULES;
 
 typedef struct _SYSTEM_PROCESS_INFORMATION {
@@ -1151,7 +1165,7 @@ typedef struct _KEY_VALUE_BASIC_INFORMATION {
 	ULONG TitleIndex;
 	ULONG Type;
 	ULONG NameLength;
-	WCHAR Name[1];
+	GB_ONE_OR_MORE(WCHAR, Name);
 } KEY_VALUE_BASIC_INFORMATION, *PKEY_VALUE_BASIC_INFORMATION;
 
 typedef struct _KEY_VALUE_FULL_INFORMATION {
@@ -1160,14 +1174,14 @@ typedef struct _KEY_VALUE_FULL_INFORMATION {
 	ULONG DataOffset;
 	ULONG DataLength;
 	ULONG NameLength;
-	WCHAR Name[1];
+	GB_ONE_OR_MORE(WCHAR, Name);
 } KEY_VALUE_FULL_INFORMATION, *PKEY_VALUE_FULL_INFORMATION;
 
 typedef struct _KEY_VALUE_PARTIAL_INFORMATION {
 	ULONG TitleIndex;
 	ULONG Type;
 	ULONG DataLength;
-	UCHAR Data[1];
+	GB_ONE_OR_MORE(UCHAR, Data);
 } KEY_VALUE_PARTIAL_INFORMATION, *PKEY_VALUE_PARTIAL_INFORMATION;
 
 /* Semaphores, APC state, SLists, PushLocks, Rundown, Guarded Mutex */
@@ -1344,7 +1358,7 @@ typedef struct _SID {
 	UCHAR                    Revision;
 	UCHAR                    SubAuthorityCount;
 	SID_IDENTIFIER_AUTHORITY IdentifierAuthority;
-	ULONG                    SubAuthority[1];
+	GB_ONE_OR_MORE(ULONG, SubAuthority);
 } SID, *PSID;
 
 typedef struct _ACL {

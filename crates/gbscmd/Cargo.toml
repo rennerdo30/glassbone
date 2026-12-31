@@ -2,6 +2,7 @@
 name = "gbscmd"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Glassbone privileged Service Control Manager (SCM) Ring-0 driver-loader daemon"
 

@@ -135,7 +135,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, sw: f32, h: f32) {
 
     // Navigation
     let mut y = ui.p(NAV_TOP);
-    let running = app.procs.running_count();
+    let running = app.procs.windows_programs;
     let drivers = app.snap.drivers.len();
     for (i, page) in Page::ALL.iter().enumerate() {
         let (label, _, icon) = page_title(*page);

@@ -1,43 +1,78 @@
-# Glassbone Architecture
+# How Glassbone works
 
-> See [Native Windows execution](NATIVE.md) for the current boundary and acceptance
-> criteria. Earlier milestones describe their original test configurations.
+Windows is a kernel, `ntoskrnl.exe`, and everything above it: services, the sign-in, libraries such as `kernel32.dll`, and programs. What is
+above the kernel reaches it only through system calls. Glassbone leaves all of that as it is and answers these calls inside of Linux.
 
-Glassbone is a clean-room, zero-virtualization NT 10.0/11 compatibility layer implemented as a loadable x86_64 Linux kernel module (`glassbone.ko`). It has **two co-equal pillars**:
+```text
+   smss.exe → csrss.exe, wininit.exe → services.exe, lsass.exe          The files from your ISO, unchanged.
+              winlogon.exe → explorer.exe → your programs               Each is a process of Linux.
+   ─────────────────────────────────────────────────────────────────
+   gbexec      starts a program: maps it and ntdll.dll, prepares its
+               memory and first thread, and hands system calls on
+   ═════════════════════════════════════════════════════ system calls
+   glassbone.ko
+     executive     objects, handles, processes, threads, waits,
+                   memory, files, registry, security, ALPC, ETW, ...
+     functions     what drivers call: ntoskrnl, HAL and others
+     drivers       from your ISO: win32kbase.sys, win32kfull.sys,
+                   dxgkrnl.sys, mrxsmb.sys, http.sys, ...
+   ─────────────────────────────────────────────────────────────────
+   Linux           processor time, memory, file systems, network, graphics card, sound
+```
 
-1. **Native Windows `.exe` Execution (Zero-VM, Zero-Wine):** Run real x86_64 Windows PE64 executables directly as Linux processes against an in-kernel NT 10.0 executive, using user-supplied Windows ISO `System32` DLLs (`ntdll.dll`, `kernelbase.dll`, `kernel32.dll`, etc.).
-2. **Native Windows `.sys` Drivers in Linux Ring 0 (Zero-VM):** Load unmodified x86_64 PE64 `.sys` kernel drivers into Linux Ring 0 with exact Microsoft x64 ABI (`ms_abi`) and bridge IRPs directly to Linux's USB/HID/PCI subsystems.
+## The parts
 
-## Core Design Principles
+| Part | Where | What it does |
+| --- | --- | --- |
+| Kernel module | [`kernel/`](../kernel) (C) | The kernel of Windows, and the place where drivers of Windows run |
+| Loader | [`crates/gbexec`](../crates/gbexec) (Rust) | Starts one program for Windows. Linux calls it for every `.exe` file through `binfmt_misc` |
+| Command line | [`crates/gbctl`](../crates/gbctl) (Rust) | Unpacks the ISO, puts drive C: together, starts and stops Windows, shows its screen |
+| Control Center | [`crates/gbgui`](../crates/gbgui) (Rust) | The same with a window |
+| Interface | [`include/`](../include), [`crates/glassbone-uapi`](../crates/glassbone-uapi) | What the module and the other parts say to each other, over `/dev/glassbone` |
 
-1. **Zero Virtualization**
-   Windows `.exe` processes and `.sys` drivers execute directly on the host CPU inside the Linux kernel / Linux task model — never inside a hypervisor or virtual machine.
-2. **Clean-Room NT 10.0 ABI (No ReactOS)**
-   All structures (`PEB`, `TEB`, `UNICODE_STRING`, `DRIVER_OBJECT`, `DEVICE_OBJECT`, `IRP`, `IO_STACK_LOCATION`, `OBJECT_ATTRIBUTES`, etc.) are implemented clean-room targeting modern x86_64 NT 10.0/11 ABIs with explicit field offsets and static assertions.
-3. **Strict Calling Convention Boundary (`MS_ABI` <-> `SysV_ABI`)**
-   - Linux x86_64 kernel code uses the System V AMD64 ABI (`rdi, rsi, rdx, rcx, r8, r9`, no shadow space).
-   - Windows x86_64 `.sys` drivers and `.exe` code use the Microsoft x64 ABI (`rcx, rdx, r8, r9`, 32-byte home/shadow space, `rsi`/`rdi`/`xmm6-xmm15` callee-saved).
-   - Every function crossing the boundary is explicitly annotated with `__attribute__((ms_abi))`.
+## A system call
 
-## Milestone 1: Ring-0 PE64 `.sys` Driver Loader
+A library of Windows puts a number into a register and executes `syscall`, as Linux programs do, only with other numbers. Linux has a switch for
+that, [Syscall User Dispatch](https://docs.kernel.org/admin-guide/syscall-user-dispatch.html): a `syscall` from outside of the loader becomes a
+signal instead of a call. The loader takes it, and gives the call to the module in the same thread. The module does the work with what Linux has
+and returns a status as Windows defines it. Which number is which call is read from the `ntdll.dll` of your Windows, so another build does not
+need another Glassbone.
 
-- **`kernel/pe_loader.c`**: Validates DOS (`MZ`) + NT (`PE\0\0`) + PE32+ (`0x020B`) + AMD64 (`0x8664`), maps sections, applies `.reloc` (`DIR64`/`HIGHLOW`), and resolves `ntoskrnl.exe` / `HAL.dll` imports into the IAT.
-- **`kernel/nt_exports.c`**: Clean-room `MS_ABI` implementations of `DbgPrint`, `DbgPrintEx`, `ExAllocatePool2`, `ExAllocatePoolWithTag`, `ExFreePool`, `ExFreePoolWithTag`, `RtlInitUnicodeString`, `RtlCopyMemory`, `RtlZeroMemory`, `RtlCompareMemory`, `KeInitializeSpinLock`, `KeAcquireSpinLockRaiseToDpc`, `KeReleaseSpinLock`, `KeInitializeEvent`, `KeSetEvent`, `KeClearEvent`, `IoCreateDevice`, `IoDeleteDevice`, `IoCreateSymbolicLink`, `IoDeleteSymbolicLink`, `IoCompleteRequest`.
-- **`kernel/driver_host.c`**: Allocates executable kernel memory for loaded `.sys` images, invokes `DriverEntry`, manages NT devices (`\Device\...`), dispatches `IRP_MJ_DEVICE_CONTROL`, and cleanly invokes `DriverUnload` + reclaims any leaked pool allocations.
-- **`tools/gbctl/`**: Userspace CLI over `/dev/glassbone`.
-- **`samples/hello_drv/`**: Genuine x86_64 PE64 Windows `.sys` kernel driver compiled with `x86_64-w64-mingw32-gcc`.
+32-bit programs use Windows' own translation (WoW64). It ends in the same 64-bit system calls.
 
-## Milestone 2: Native Windows `.exe` Execution (Zero-VM, Zero-Wine)
+## Drivers
 
-- **Shared PE64 Engine**: Reuses Glassbone's PE32+ loader to map `.exe` and dependent `.dll` images into a native Linux process address space (`mmap` with proper `R`/`RW`/`RX` page protections, `.reloc`, IAT + export table resolution).
-- **TEB / PEB & `%gs` Segment**: Initializes real x86_64 `PEB` and per-thread `TEB` (with `arch_prctl(ARCH_SET_GS)` so `gs:[0x30]` = `TEB` and `gs:[0x60]` = `PEB`, matching real Windows x64 ABI).
-- **Direct NT 10.0 Syscall Bridge**:
-  - Uses Linux's `PR_SET_SYSCALL_USER_DISPATCH` (zero VM, zero ptrace overhead!) so any `syscall` instruction executed inside Windows `ntdll.dll` / PE64 code traps cleanly and dispatches straight into `glassbone.ko`'s in-kernel NT 10.0 syscall table (`NtAllocateVirtualMemory`, `NtFreeVirtualMemory`, `NtProtectVirtualMemory`, `NtCreateFile`, `NtReadFile`, `NtWriteFile`, `NtClose`, `NtTerminateProcess`, `NtQuerySystemInformation`, `NtDelayExecution`, etc.).
-- **Bring-Your-Own-Windows-ISO**:
-  - Users mount or extract `System32` from their own Windows ISO (`install.wim`). Glassbone loads real Microsoft user-mode DLLs directly against its in-kernel NT 10.0 executive, starting with native PE64 console `.exe` binaries and climbing toward full desktop applications.
-- **`binfmt_misc` Integration**: Registers `MZ` magic so `./app.exe` launches natively from any shell or file manager.
+`glassbone.ko` loads a `.sys` file as Windows does: it maps the sections, connects the imports to its own functions and calls `DriverEntry`. The
+code then runs in the kernel of Linux, at full speed and with full rights. Functions of Windows and Linux take their arguments in different
+registers, so all that drivers can call follows the convention of Windows (`__attribute__((ms_abi))`). An exception in a driver is handled with
+the tables that the compiler has put into its file (`kernel/seh.c`).
 
-## Milestone 3 & 4: Hardware Drivers & Native GUI
+Windows draws its windows in the kernel, with `win32kbase.sys` and `win32kfull.sys`. These are the original ones, too, see
+[WIN32K.md](WIN32K.md).
 
-- **Milestone 3 (USB/HID `.sys` Bridge)**: Translates Windows USB/HID IRPs & URBs to Linux `usbcore`/`hid` for Windows-only gaming peripherals.
-- **Milestone 4 (`win32u` → Wayland + Vulkan)**: Bridges Windows GUI and DirectX directly to native Linux Wayland surfaces and Vulkan GPUs.
+## Drive C:
+
+`gbctl import-iso` unpacks Windows from the ISO into a folder. This folder is never changed afterwards. `gbctl start` puts drive C: together from
+it and a second folder for everything that Windows and programs write (overlayfs), so it is always clear what has changed, and deleting the
+second folder gives a new Windows. Drive Z: is the whole Linux.
+
+## The screen, the sound and the network
+
+- **Screen.** The module is a graphics card for Windows. The finished picture goes to the window of `gbctl` on the desktop of Linux as a buffer of
+  the real card, without a copy where the card can do it. Direct3D and OpenGL are drawn by drivers of Glassbone that use Mesa and Vulkan.
+- **Keyboard, mouse, clipboard.** From the same window. The keys arrive as those of a keyboard, the clipboard is passed on by a small
+  program that runs in Windows.
+- **Sound.** Windows' own audio service mixes; its output is a stream of PipeWire or PulseAudio.
+- **Network.** Sockets of programs are sockets of Linux.
+
+## Rules
+
+- **Only the kernel is imitated.** No library, service or program of Windows is replaced or changed. What is missing is added in the kernel. See
+  [NATIVE.md](NATIVE.md).
+- **No virtual machine.** Programs and drivers run directly on the processor, as part of Linux.
+- **Clean room.** Everything is written from public documentation and from what Windows does when it is asked. No code of Microsoft or
+  ReactOS.
+- **What is unknown is an error.** A call that nobody has written yet returns `STATUS_NOT_IMPLEMENTED` and leaves a line in the log. It does not
+  pretend.
+
+[KERNEL.md](KERNEL.md) describes the module in detail, topic by topic: how each area works, and how it was compared with Windows.

@@ -139,6 +139,11 @@ impl Pointer {
         self.shape.is_some()
     }
 
+    /// Also when Windows shows none
+    pub fn last(&self) -> Option<&Shape> {
+        self.shape.as_ref()
+    }
+
     pub fn shown(&self) -> Option<&Shape> {
         self.shape.as_ref().filter(|_| self.visible)
     }

@@ -286,6 +286,7 @@ const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
 const GL_DRAW_FRAMEBUFFER: u32 = 0x8CA9;
 const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
 const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
+const GL_STENCIL_ATTACHMENT: u32 = 0x8D20;
 const GL_DEPTH_STENCIL_ATTACHMENT: u32 = 0x821A;
 const GL_READ_WRITE: u32 = 0x88BA;
 const GL_ALL_BARRIER_BITS: u32 = 0xFFFF_FFFF;
@@ -578,7 +579,9 @@ struct Gl11Backend {
     vao: u32,
     enabled_attrib_mask: Cell<u32>,
     work_fbo: u32,
-    read_fbo: u32,
+    /// For clears and copies, of colours and of depth, each to read and to draw. A framebuffer keeps what was attached before,
+    /// and OpenGL refuses one whose attachments do not fit together: the one that programs draw with is not for this.
+    side_fbos: [[u32; 2]; 2],
     // Keep display transfers independent of the draw pipeline's MRT/depth state.
     present_fbos: [u32; 2],
     default_tex_2d: u32,
@@ -1083,7 +1086,7 @@ impl Gl11Backend {
                 vao: 0,
                 enabled_attrib_mask: Cell::new(0),
                 work_fbo: 0,
-                read_fbo: 0,
+                side_fbos: [[0; 2]; 2],
                 present_fbos: [0; 2],
                 default_tex_2d: 0,
                 is_virgl: rstr.contains("virgl"),
@@ -1093,7 +1096,18 @@ impl Gl11Backend {
             (be.bind_vao)(be.vao);
             (be.enable)(0x8D69); // GL_PRIMITIVE_RESTART_FIXED_INDEX (D3D11 strip-cut 0xFFFF / 0xFFFFFFFF)
             (be.gen_fbos)(1, &mut be.work_fbo);
-            (be.gen_fbos)(1, &mut be.read_fbo);
+            for (depth, side) in be.side_fbos.iter_mut().enumerate() {
+                (be.gen_fbos)(2, side.as_mut_ptr());
+                for fbo in side {
+                    (be.bind_fbo)(GL_FRAMEBUFFER, *fbo);
+                    let drawn = if depth != 0 {
+                        GL_NONE
+                    } else {
+                        GL_COLOR_ATTACHMENT0
+                    };
+                    (be.draw_buffers)(1, &drawn);
+                }
+            }
             (be.gen_fbos)(2, be.present_fbos.as_mut_ptr());
 
             let white: [u8; 4] = [255, 255, 255, 255];
@@ -2723,8 +2737,8 @@ fn readback_resource_from_gl(gl: &Gl11Backend, res: &mut D3d11Resource, sub_idx:
     } else {
         GL_COLOR_ATTACHMENT0
     };
+    bind_side_fbo(gl, GL_READ_FRAMEBUFFER, fi.is_depth);
     unsafe {
-        (gl.bind_fbo)(GL_READ_FRAMEBUFFER, gl.read_fbo);
         if matches!(
             res.gl_target,
             GL_TEXTURE_1D_ARRAY | GL_TEXTURE_2D_ARRAY | GL_TEXTURE_3D | GL_TEXTURE_CUBE_MAP_ARRAY
@@ -2757,6 +2771,18 @@ fn readback_resource_from_gl(gl: &Gl11Backend, res: &mut D3d11Resource, sub_idx:
     }
     sr.gpu_written = false;
     res.gpu_written = res.subresources.iter().any(|s| s.gpu_written);
+}
+
+/// A framebuffer without attachments that would not fit, for one clear or copy
+fn bind_side_fbo(gl: &Gl11Backend, target: u32, depth: bool) {
+    let fbo = gl.side_fbos[usize::from(depth)][usize::from(target != GL_READ_FRAMEBUFFER)];
+    unsafe {
+        (gl.bind_fbo)(target, fbo);
+        if depth {
+            // The last one may have had a stencil, and this one has none.
+            (gl.fbo_tex_2d)(target, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+        }
+    }
 }
 
 fn attach_fbo_view_slice(
@@ -2901,6 +2927,8 @@ fn bind_render_targets(gl: &Gl11Backend, dev: &mut D3d11Device) -> (u32, u32) {
         let att = if fi.has_stencil {
             GL_DEPTH_STENCIL_ATTACHMENT
         } else {
+            // The stencil of the last one does not belong to it.
+            unsafe { (gl.fbo_tex_2d)(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0) };
             GL_DEPTH_ATTACHMENT
         };
         attach_fbo_view(gl, GL_FRAMEBUFFER, att, res, view);
@@ -5738,10 +5766,10 @@ unsafe extern "win64" fn ddi_resolve_subresource(
                     (gl_ref.fbo_tex_2d)(fbo_tgt, att, GL_TEXTURE_2D, tex, mip as i32);
                 }
             };
+            bind_side_fbo(gl_ref, GL_READ_FRAMEBUFFER, sfi.is_depth);
+            bind_side_fbo(gl_ref, GL_DRAW_FRAMEBUFFER, sfi.is_depth);
             unsafe {
-                (gl_ref.bind_fbo)(GL_READ_FRAMEBUFFER, gl_ref.read_fbo);
                 attach_raw(GL_READ_FRAMEBUFFER, stex, stgt, smip, sslice);
-                (gl_ref.bind_fbo)(GL_DRAW_FRAMEBUFFER, gl_ref.work_fbo);
                 attach_raw(GL_DRAW_FRAMEBUFFER, dtex, dtgt, dmip, dslice);
                 (gl_ref.disable)(GL_SCISSOR_TEST);
                 (gl_ref.blit_fbo)(
@@ -7216,7 +7244,6 @@ unsafe fn clear_rtv_impl(
             } else {
                 rgba
             };
-            let att = GL_COLOR_ATTACHMENT0;
             let max_slices = if res.gl_target == GL_TEXTURE_3D {
                 (res.depth >> view.mip_slice).max(1)
             } else {
@@ -7242,9 +7269,8 @@ unsafe fn clear_rtv_impl(
                     | GL_RGB32I
                     | GL_RGBA32I
             );
+            bind_side_fbo(gl_ref, GL_FRAMEBUFFER, false);
             unsafe {
-                (gl_ref.bind_fbo)(GL_FRAMEBUFFER, gl_ref.work_fbo);
-                (gl_ref.draw_buffers)(1, &att);
                 if fi.is_srgb {
                     (gl_ref.enable)(GL_FRAMEBUFFER_SRGB);
                 } else {
@@ -7479,11 +7505,8 @@ unsafe fn clear_dsv_impl(
                 view.num_slices.min(max_slices - slice_start)
             }
             .max(1);
+            bind_side_fbo(gl_ref, GL_FRAMEBUFFER, true);
             unsafe {
-                (gl_ref.bind_fbo)(GL_FRAMEBUFFER, gl_ref.work_fbo);
-                (gl_ref.fbo_tex_2d)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-                let none = GL_NONE;
-                (gl_ref.draw_buffers)(1, &none);
                 (gl_ref.depth_mask)(1);
                 (gl_ref.stencil_mask)(0xFF);
                 for s in slice_start..(slice_start + slice_cnt) {
@@ -7581,11 +7604,9 @@ unsafe extern "win64" fn ddi_clear_uav_uint(
             } else {
                 sync_resource_to_gl(gl_ref, res);
                 res.gpu_written = true;
-                let att = GL_COLOR_ATTACHMENT0;
+                bind_side_fbo(gl_ref, GL_FRAMEBUFFER, false);
+                attach_fbo_view(gl_ref, GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, res, view);
                 unsafe {
-                    (gl_ref.bind_fbo)(GL_FRAMEBUFFER, gl_ref.work_fbo);
-                    attach_fbo_view(gl_ref, GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, res, view);
-                    (gl_ref.draw_buffers)(1, &att);
                     (gl_ref.disable)(GL_SCISSOR_TEST);
                     (gl_ref.color_mask)(1, 1, 1, 1);
                     (gl_ref.clear_buffer_uiv)(GL_COLOR, 0, vals.as_ptr());
@@ -7628,11 +7649,9 @@ unsafe fn clear_uav_float_impl(
             } else {
                 sync_resource_to_gl(gl_ref, res);
                 res.gpu_written = true;
-                let att = GL_COLOR_ATTACHMENT0;
+                bind_side_fbo(gl_ref, GL_FRAMEBUFFER, false);
+                attach_fbo_view(gl_ref, GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, res, view);
                 unsafe {
-                    (gl_ref.bind_fbo)(GL_FRAMEBUFFER, gl_ref.work_fbo);
-                    attach_fbo_view(gl_ref, GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, res, view);
-                    (gl_ref.draw_buffers)(1, &att);
                     (gl_ref.color_mask)(1, 1, 1, 1);
                     if rects.is_empty() {
                         (gl_ref.disable)(GL_SCISSOR_TEST);
@@ -9088,6 +9107,18 @@ impl PresentSurface {
                 "[glassbone-d3d11] incomplete display framebuffer (target={target:#x}, status={status:#x})"
             );
             return Err(E_FAIL);
+        }
+        // Whoever asks for errors next means what comes now, and not what was drawn before.
+        const KINDS_OF_ERRORS: usize = 8;
+        static SAID: std::sync::Once = std::sync::Once::new();
+        for _ in 0..KINDS_OF_ERRORS {
+            let error = unsafe { (gl.get_error)() };
+            if error == 0 {
+                break;
+            }
+            SAID.call_once(|| {
+                eprintln!("[glassbone-d3d11] something was not drawn (GL={error:#x})");
+            });
         }
         Ok(attachment)
     }

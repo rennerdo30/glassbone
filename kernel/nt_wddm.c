@@ -4137,7 +4137,7 @@ u32 gb_wddm_monitor_dpi(void)
 
 void gb_wddm_connect_monitor(u32 width, u32 height, u32 dpi)
 {
-	const u64 size = GB_WDDM_MONITOR(clamp(width, GB_SCREEN_MIN_WIDTH, GB_SCREEN_MAX_WIDTH) & ~1U,
+	const u64 size = GB_WDDM_MONITOR(clamp(width, GB_SCREEN_MIN_WIDTH, GB_SCREEN_MAX_WIDTH),
 					 clamp(height, GB_SCREEN_MIN_HEIGHT, GB_SCREEN_MAX_HEIGHT),
 					 clamp(dpi ?: GB_SCREEN_USUAL_DPI, GB_SCREEN_USUAL_DPI, GB_SCREEN_MAX_DPI));
 

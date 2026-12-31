@@ -13,6 +13,8 @@ members = [
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
+# install.sh looks for the same (MIN_RUST_MINOR), and CI builds with it
+rust-version = "1.88"
 license = "GPL-2.0-only"
 
 [profile.release]

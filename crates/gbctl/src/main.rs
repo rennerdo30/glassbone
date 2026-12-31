@@ -8,6 +8,8 @@ mod disks;
 mod display;
 mod drive;
 mod firstboot;
+mod frame;
+mod full_screen;
 mod graphics;
 mod hives;
 mod import;

@@ -52,8 +52,13 @@ extern struct list_head gb_calls;
 extern spinlock_t gb_calls_lock;
 extern wait_queue_head_t gb_call_ended; /* woken when one has left the list */
 
-/* Starts a call. The caller fills in run, over, thread, mm and cleanup. This can sleep but not fail. */
+/*
+ * Starts a call. The caller fills in run, over, thread, mm and cleanup. This can sleep but not fail. Who waits for the call does both with
+ * migrate_disable(), so that the thread and its worker stay together.
+ */
 void gb_call_start(struct gb_call *call);
+/* Before a call goes on that has waited for its program: the worker comes to the processor of the caller. */
+void gb_call_follow(struct gb_call *call);
 /* The thread has ended. Its driver goes on, but nobody waits for the user any more. */
 void gb_call_thread_ended(struct gb_call *call);
 

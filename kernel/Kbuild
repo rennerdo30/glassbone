@@ -74,6 +74,8 @@ glassbone-y += nt_wddm_mmu.o
 glassbone-y += nt_wddm_card.o
 glassbone-y += nt_wddm_linux.o
 ccflags-y := -I$(src)/../include -Wall -Wextra -Wno-unused-parameter
+# The usual limit of 64-bit kernels. Some distributions have half of it.
+ccflags-y += -Wframe-larger-than=2048
 
 # Distributions bring functions of newer kernels to their older ones, so the version does not tell what is there. For linux_compat.h
 gb-has = $(shell grep -qs '$(1)' $(srctree)/include/linux/$(2) && echo y)

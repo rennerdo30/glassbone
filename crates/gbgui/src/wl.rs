@@ -26,6 +26,7 @@ const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 const MAX_BUFFERS: usize = 3;
 const SCALE_DENOMINATOR: u32 = 120;
 const DECORATION_MODE_SERVER: u32 = 2;
+const STATE_MAXIMIZED: u32 = 1;
 const RX_CHUNK: usize = 16 * 1024;
 const MAX_RX_FDS: usize = 8;
 const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
@@ -36,6 +37,10 @@ pub enum CursorShape {
     Default = 1,
     Pointer = 4,
     Text = 9,
+    ResizeEw = 26,
+    ResizeNs = 27,
+    ResizeNesw = 28,
+    ResizeNwse = 29,
 }
 
 #[derive(Debug)]
@@ -216,6 +221,7 @@ pub struct Window {
     sync_cb: u32,
     sync_done: bool,
     configured: bool,
+    is_maximized: bool,
     pending_w: u32,
     pending_h: u32,
     pub logical_w: u32,
@@ -297,6 +303,7 @@ impl Window {
             sync_cb: 0,
             sync_done: false,
             configured: false,
+            is_maximized: false,
             pending_w: 0,
             pending_h: 0,
             logical_w: width,
@@ -356,8 +363,6 @@ impl Window {
             let dm = w.deco_mgr;
             w.send(Msg::new(dm, 1).u(deco).u(tl));
             w.send(Msg::new(deco, 1).u(DECORATION_MODE_SERVER));
-        } else {
-            log_warn!("compositor has no zxdg_decoration_manager_v1; window will be frameless");
         }
         if w.blur_mgr != 0 {
             let blur = w.alloc();
@@ -460,6 +465,37 @@ impl Window {
     /// KWin blur-behind is available, so translucent surfaces look like frosted glass.
     pub fn has_blur(&self) -> bool {
         self.blur_mgr != 0
+    }
+
+    /// The compositor draws no frame, so the window has to. Then: is it maximized?
+    pub fn own_frame(&self) -> Option<bool> {
+        (self.deco_mgr == 0).then_some(self.is_maximized)
+    }
+
+    /// The mouse takes the window along until its button is released.
+    pub fn start_move(&mut self) {
+        let (tl, seat, serial) = (self.toplevel, self.seat, self.input_serial);
+        self.send(Msg::new(tl, 5).u(seat).u(serial));
+    }
+
+    /// The mouse pulls these edges until its button is released.
+    pub fn start_resize(&mut self, edges: u32) {
+        let (tl, seat, serial) = (self.toplevel, self.seat, self.input_serial);
+        self.send(Msg::new(tl, 6).u(seat).u(serial).u(edges));
+    }
+
+    pub fn show_menu(&mut self, x: i32, y: i32) {
+        let (tl, seat, serial) = (self.toplevel, self.seat, self.input_serial);
+        self.send(Msg::new(tl, 4).u(seat).u(serial).i(x).i(y));
+    }
+
+    pub fn toggle_maximized(&mut self) {
+        let request = if self.is_maximized { 10 } else { 9 };
+        self.send(Msg::new(self.toplevel, request));
+    }
+
+    pub fn minimize(&mut self) {
+        self.send(Msg::new(self.toplevel, 13));
     }
 
     pub fn can_render(&self) -> bool {
@@ -842,6 +878,11 @@ impl Window {
                 0 => {
                     self.pending_w = a.i().max(0) as u32;
                     self.pending_h = a.i().max(0) as u32;
+                    self.is_maximized = a
+                        .array()
+                        .as_chunks::<4>()
+                        .0
+                        .contains(&STATE_MAXIMIZED.to_ne_bytes());
                 }
                 1 => self.events.push_back(Event::CloseRequested),
                 2 => {

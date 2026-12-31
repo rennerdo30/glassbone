@@ -183,6 +183,8 @@ program, and its memory is there.
 - A worker belongs to one processor, and a call takes a worker of the processor it is made on. The caller sleeps meanwhile, so the
   call and its return are two switches between threads there. With a worker anywhere, each of them woke up another processor: a
   small window call took 130 microseconds in a virtual machine and takes 10 now. Installers make such calls for every file.
+  Both stay there until the call is over: the caller with `migrate_disable()`, because Linux would wake it up on a processor that has
+  nothing to do, and the worker comes along when the program has moved during a callback (`gb_call_follow`).
 - Drivers start and end on a thread of the system process. win32k's start for a new session is in the name of its first program.
 - A window call is special: win32k can call a function of the program in the middle, and the program can end there
   (see "The end of a program with windows").
@@ -514,6 +516,10 @@ A game that turns its view with the mouse hides the pointer. As long as Windows 
 not where it is (`mouse_look.rs`), and the compositor holds the pointer in the window (`zwp_pointer_constraints_v1`), so the view turns
 on where the window ends. When Windows shows the pointer again, that of Linux begins where Windows has it.
 
+GNOME gives a window no frame (it has no `zxdg_decoration_manager_v1`). `gbctl` then draws a bar with the usual buttons and an unseen rim
+to pull at (`frame.rs`). Both are surfaces of their own beside the screen's (`wl_subcompositor`), so the screen still goes to the
+compositor without a copy. The Control Center draws its buttons into its own picture (`window_frame.rs`).
+
 ### The keyboard and the mouse buttons
 
 `gbctl` sends what somebody does in its window as events of a keyboard and a mouse (`GLASSBONE_IOC_INJECT_INPUT`), and
@@ -528,6 +534,8 @@ on where the window ends. When Windows shows the pointer again, that of Linux be
   (`IOCTL_KEYBOARD_SET_INDICATORS`), and `gbctl` reads them (`gb_fb_info.locks`). When they differ from those of Linux, it presses
   the key. It looks after a change in Linux and when the window gets the keyboard.
 - The wheel counts in parts of a step, as Windows does.
+- The desktop of Linux keeps some keys, such as the Windows key and Alt+Tab. In the full screen Windows gets them, too
+  (`zwp_keyboard_shortcuts_inhibit_manager_v1`, `full_screen.rs`). Ctrl+Alt+Enter goes there and back, and Windows never sees it.
 
 ### Copy and paste
 
@@ -774,6 +782,11 @@ on it. The rules are measured on Windows 11, and `samples/transactions` checks t
   `ThreadNameInformation`), `NtGetNextProcess`, `NtGetNextThread`, `NtReadVirtualMemory`, and
   `NtWriteVirtualMemory` (backed by `access_process_vm` with handle access-mask enforcement).
 
+A process object belongs to one program: after another `exec()` it is worth nothing, whoever has a handle. But the process that
+creates another one opens it before that has run its program. It knows that `exec()` is through when a pipe closes, and Linux
+counts the `exec()` only after that. So the object goes along with the program until a thread has become one of Windows. Without
+that rule a parent on a fast computer sometimes got "access denied" for its own child, and one start in fifty failed.
+
 #### Kinds of information about processes and threads
 
 `nt_ps_svc.c` has the usual kinds, `nt_info_classes.c` all others that Windows 11 knows. Each one has the answer that
@@ -913,6 +926,9 @@ apps from a package get a `CoreWindow` in the window bands of the shell.
   For one that comes from Linux the first process of the signed-in user takes that place: the program gets a copy of its
   token, its session and its environment. That is for root and for the one user of Linux that the module parameter
   `owner` names (`gbctl start --user`); everybody can open the device, and any other user gets a token without rights.
+  Its programs run as that user of Linux. The services of Windows are root's, and with `CAP_SYS_PTRACE` they can open the memory and
+  the threads of these programs, as `csrss.exe` has to for each one that starts. The other way round Linux' rules hold, whatever a
+  handle allows (`gb_ps_validate_user_target`).
   `gbexec` waits until somebody is signed in: a program on the desktop before that keeps the sign-in from making it.
   To Linux, drive C: belongs to who started the kernel (`gb_on_drive_of`), and on Z: a program is the user of Linux that
   started it. What Windows itself starts runs as root in Linux so far, with everything that follows from that: the owner
@@ -1025,6 +1041,11 @@ WRITE_OWNER to change, ACCESS_SYSTEM_SECURITY for the audit list.
   service compares the whole type, so it never saw the connection that should end its worker, and hung whenever it was stopped.
   `samples/old_ports` compares them with Windows 11. Not done: sections that go along with an accepted connection, and
   `NtReplyWaitReplyPort`.
+  Memory that goes along with a message belongs to the port at which it was received. It stays when the connection ends, until
+  the process takes it away or closes that port, and while the process has the message, taking it away only marks it.
+  `csrss.exe` depends on that: every program shares memory with it, and it takes that away some time after the program has ended.
+  Glassbone once let it go with the connection. Then the next program could get the same address, `csrss.exe` took away the wrong
+  memory, and one program in a hundred did not start on a busy computer (`samples/port_views`, compared with Windows 11).
   A kernel callback of a port (class 9) runs in the process that sent the message, as in Windows:
   win32k finds the input thread of the DWM by the session of that process.
   Not done: completion lists, and a port does not check who may connect to it.

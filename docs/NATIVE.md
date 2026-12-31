@@ -27,12 +27,16 @@ missing kernel feature belongs in the executive or driver that provides it.
 
 ## What still needs work
 
-The destination described in [KERNEL.md](KERNEL.md) is one NT executive.
-The loader still handles parts of process startup, virtual memory, registry,
-PE section mapping, object names, synchronization, I/O and the WoW64 transition.
-Reaching the Windows loader does not prove that these implementations meet NT
-semantics. Some unimplemented system calls still have overly broad success
-paths. Unsupported operations need accurate status codes and focused tests.
+All state of the NT kernel is in `glassbone.ko` ([KERNEL.md](KERNEL.md)). The
+loader answers only the calls that have to happen inside of the program itself:
+its memory, the views of images, its threads, its end and the start of other
+programs. The list is `own_part` in `crates/gbexec/src/nt_syscalls/services.rs`,
+and a test fails when it grows. A call that nobody has written yet returns
+`STATUS_NOT_IMPLEMENTED` and leaves a line in the log.
+
+Reaching the Windows loader does not prove that a call does what Windows does.
+Every area needs tests that were recorded on a real Windows
+(`samples/*/*.expected`), and accurate status codes for what it does not support.
 
 For full system testing use a disposable guest with a read-only copy of a
 legitimately obtained Windows installation. Start the kernel on it with

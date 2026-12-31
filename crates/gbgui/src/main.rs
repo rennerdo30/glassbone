@@ -19,6 +19,7 @@ mod view_dash;
 mod view_drivers;
 mod view_logs;
 mod view_shell;
+mod window_frame;
 mod wl;
 mod xkb;
 
@@ -28,6 +29,7 @@ use gfx::Canvas;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use ui::{Input, Ui, UiState};
+use window_frame::{Action, Grip};
 use wl::{Event, Window};
 use xkb::{Keyboard, keysym};
 
@@ -35,6 +37,8 @@ const APP_ID: &str = "glassbone-ui";
 const DEFAULT_SIZE: (u32, u32) = (1200, 780);
 const MIN_SIZE: (u32, u32) = (900, 600);
 const BUTTON_LEFT: u32 = 0x110;
+const BUTTON_RIGHT: u32 = 0x111;
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const CARET_BLINK: Duration = Duration::from_millis(530);
 const IDLE_WAIT_MS: i32 = 1000;
 const DEFAULT_REPEAT_RATE: i32 = 25;
@@ -126,6 +130,7 @@ fn main() -> ExitCode {
     let mut repeat_delay = DEFAULT_REPEAT_DELAY;
     let mut caret_flip = Instant::now() + CARET_BLINK;
     let mut cursor = wl::CursorShape::Default;
+    let mut strip_pressed: Option<Instant> = None;
 
     while win.alive {
         // Wait for compositor events, timers, or the next status refresh.
@@ -161,7 +166,23 @@ fn main() -> ExitCode {
                     dirty = true;
                 }
                 Event::PointerButton { button, pressed } => {
-                    if button == BUTTON_LEFT {
+                    let grip = grip(&win, &input).filter(|_| pressed);
+                    if button == BUTTON_RIGHT && grip == Some(Grip::Strip) {
+                        win.show_menu((input.mouse.0 / s) as i32, (input.mouse.1 / s) as i32);
+                    } else if button != BUTTON_LEFT {
+                        continue;
+                    } else if let Some(Grip::Edges(edges)) = grip {
+                        win.start_resize(edges);
+                    } else if grip == Some(Grip::Strip) {
+                        let now = Instant::now();
+                        let is_double = strip_pressed.is_some_and(|t| now - t < DOUBLE_CLICK);
+                        strip_pressed = (!is_double).then_some(now);
+                        if is_double {
+                            win.toggle_maximized();
+                        } else {
+                            win.start_move();
+                        }
+                    } else {
                         input.down = pressed;
                         if pressed {
                             input.pressed = true;
@@ -249,13 +270,21 @@ fn main() -> ExitCode {
             let s = win.scale() as f32;
             let glass = win.has_blur();
             let mut shape = cursor;
+            let own_frame = win.own_frame();
+            let grip = grip(&win, &input);
             let rendered = win.render(|px, w, h| {
                 let mut canvas = Canvas::new(px, w, h, &mut fonts);
                 let mut ui = Ui::new(&mut canvas, &mut input, &mut st, s, false);
                 ui.glass = glass;
                 view_shell::frame(&mut app, &mut ui, w as f32, h as f32);
+                if own_frame.is_some() {
+                    window_frame::buttons(&mut ui, w as f32);
+                }
                 ui.finish();
-                shape = ui.cursor;
+                shape = grip.map_or(ui.cursor, Grip::cursor);
+                if own_frame == Some(false) {
+                    window_frame::round_corners(px, (w, h), s);
+                }
             });
             if rendered {
                 dirty = false;
@@ -283,6 +312,15 @@ fn is_repeatable(k: &xkb::KeyInfo) -> bool {
     ) || (!k.ctrl && !k.text.is_empty())
 }
 
+/// What the mouse would take hold of, where the window has its own frame
+fn grip(win: &Window, input: &Input) -> Option<Grip> {
+    let is_maximized = win.own_frame()?;
+    let s = win.scale() as f32;
+    let at = (input.mouse.0 / s, input.mouse.1 / s);
+    let size = (win.logical_w as f32, win.logical_h as f32);
+    window_frame::grip_at(size, at, is_maximized).filter(|_| input.mouse_in)
+}
+
 /// Resolve one input event against the current layout without painting.
 fn dry_pass(
     app: &mut App,
@@ -293,13 +331,23 @@ fn dry_pass(
 ) {
     let (w, h) = win.physical_size();
     let s = win.scale() as f32;
+    let mut action = None;
     {
         let mut canvas = Canvas::new_dry(w, h, fonts);
         let mut ui = Ui::new(&mut canvas, input, st, s, true);
         view_shell::frame(app, &mut ui, w as f32, h as f32);
+        if win.own_frame().is_some() {
+            action = window_frame::buttons(&mut ui, w as f32);
+        }
         ui.finish();
     }
     input.clear_transient();
+    match action {
+        Some(Action::Close) => win.events.push_back(Event::CloseRequested),
+        Some(Action::Maximize) => win.toggle_maximized(),
+        Some(Action::Minimize) => win.minimize(),
+        None => {}
+    }
     if let Some(text) = st.wants_copy.take() {
         win.copy_to_clipboard(text);
     }

@@ -40,7 +40,7 @@ pub const MODULE_DETAIL: &str = "v{} · /dev/glassbone {}";
 pub const DEV_RW: &str = "rw";
 pub const DEV_MISSING: &str = "missing";
 pub const DEV_NO_ACCESS: &str = "no access";
-pub const MODULE_DETAIL_OFF: &str = "insmod kernel/glassbone.ko";
+pub const MODULE_DETAIL_OFF: &str = "sudo modprobe glassbone";
 pub const BINFMT_NOT_MOUNTED: &str = "binfmt_misc is not mounted";
 pub const BINFMT_HANDLED_BY: &str = "MZ handled by {}";
 pub const BINFMT_NO_HANDLER: &str = ".exe files are not auto-launched";
@@ -71,7 +71,7 @@ pub const KV_RENDER: &str = "Render node";
 pub const KV_MESA: &str = "OpenGL / EGL";
 pub const KV_VULKAN: &str = "Vulkan";
 pub const KV_WDDM: &str = "WDDM loader";
-pub const WDDM_READY: &str = "gbexec bridge → Wayland/GL/Vulkan";
+pub const WDDM_READY: &str = "gbexec bridge to Wayland/GL/Vulkan";
 pub const WDDM_MISSING: &str = "gbexec not found";
 pub const NOT_FOUND: &str = "not found";
 pub const VULKAN_LOADER_ONLY: &str = "loader, no ICDs";
@@ -80,6 +80,8 @@ pub const VULKAN_ICDS: &str = "loader · {}";
 pub const CARD_ACTIONS: &str = "Quick actions";
 pub const CARD_ACTIONS_SUB: &str =
     "Actions with a lock ask for administrator rights through polkit";
+pub const ACT_WINDOWS: &str = "Open Windows";
+pub const WINDOWS: &str = "Windows";
 pub const ACT_REGISTER: &str = "Register binfmt_misc";
 pub const ACT_UNREGISTER: &str = "Unregister binfmt_misc";
 pub const ACT_LOAD_KO: &str = "Load glassbone.ko";
@@ -173,7 +175,6 @@ pub const TOAST_SAVED: &str = "Added {} to the library";
 pub const TOAST_NO_GBEXEC: &str = "gbexec was not found (set GLASSBONE_GBEXEC)";
 pub const TOAST_NO_GBCTL: &str = "gbctl was not found (set GLASSBONE_GBCTL)";
 pub const TOAST_NO_FILE: &str = "File not found: {}";
-pub const TOAST_NO_KO: &str = "kernel/glassbone.ko was not found (set GLASSBONE_ROOT)";
 
 /// Replace each `{}` in `tpl` with the next argument.
 pub fn fill(tpl: &str, args: &[&str]) -> String {

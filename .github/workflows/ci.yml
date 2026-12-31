@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "try/**"]
   pull_request:
 
 jobs:
@@ -51,6 +51,12 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --offline
           cargo build --workspace --release --offline
+
+      - name: The oldest Rust that install.sh accepts
+        run: |
+          oldest="1.$(sed -n 's/^readonly MIN_RUST_MINOR=//p' install.sh)"
+          rustup toolchain install "$oldest" --profile minimal
+          cargo "+$oldest" check --workspace --locked --offline --target-dir "$RUNNER_TEMP/oldest"
 
       - name: Build glassbone.ko Linux kernel module
         run: make module

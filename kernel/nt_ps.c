@@ -653,6 +653,25 @@ static struct gb_ps_object *gb_ps_find_pid_get(bool process, struct pid *pid)
 	return obj;
 }
 
+/*
+ * Whether the object still stands for the program that the process runs.
+ *
+ * Others may know a process before it runs its program: the one that creates it opens it as soon as exec() has closed a pipe, and
+ * Linux counts the exec() only after that. Until a thread has become one of Windows, the object goes along with the program.
+ * After that, another program has nothing to do with it, whoever has a handle. Any context
+ */
+static bool gb_ps_runs_same_program(struct gb_ps_object *proc, struct task_struct *task)
+{
+	const u64 known = READ_ONCE(proc->exec_id), now = READ_ONCE(task->self_exec_id);
+
+	if (likely(known == now))
+		return true;
+	smp_rmb(); /* a thread that becomes one of Windows after this is of that program, or of a later one */
+	if (READ_ONCE(proc->user_mm))
+		return false;
+	return cmpxchg64(&proc->exec_id, known, now) == known;
+}
+
 /* The process object of a user thread group, created on first use; referenced. */
 static struct gb_ps_object *gb_ps_user_process_get(struct task_struct *task)
 {
@@ -670,8 +689,10 @@ static struct gb_ps_object *gb_ps_user_process_get(struct task_struct *task)
 	if (!tgid || !task->signal || !atomic_read(&task->signal->live))
 		return NULL;
 	proc = gb_ps_find_pid_get(true, tgid);
-	if (proc)
+	if (proc) {
+		gb_ps_runs_same_program(proc, task);
 		return proc;
+	}
 
 	proc = gb_ps_alloc(true);
 	if (!proc)
@@ -789,8 +810,11 @@ static struct gb_ps_object *gb_ps_thread_get_in_proc(struct task_struct *task,
 	if (!tid || (READ_ONCE(task->flags) & PF_EXITING))
 		return NULL;
 	thread = gb_ps_find_pid_get(false, tid);
-	if (thread)
+	if (thread) {
+		if (!(task->flags & PF_KTHREAD))
+			gb_ps_runs_same_program(thread->process, task);
 		return thread;
+	}
 
 	if (owner_proc) {
 		rcu_read_lock();
@@ -934,8 +958,11 @@ PETHREAD gb_ps_current_thread(void)
 	rcu_read_lock();
 	thread = gb_ps_find_pid(false, task_pid(current));
 	rcu_read_unlock();
-	if (likely(thread))
+	if (likely(thread)) {
+		if (likely(!(current->flags & PF_KTHREAD)))
+			gb_ps_runs_same_program(thread->process, current);
 		return (PETHREAD)thread->body;
+	}
 	return gb_ps_thread_of_task(current);
 }
 
@@ -2030,13 +2057,13 @@ static NTSTATUS gb_ps_validate_user_target(struct gb_ps_vm_target *target, bool 
 	struct gb_ps_object *obj = target->owner;
 	char image[GLASSBONE_MAX_WIN_PATH];
 	const struct cred *cred;
-	bool compatible, direct;
+	bool compatible, direct, everybody;
 
 	if (!READ_ONCE(obj->pid_hashed) || !gb_ps_still_works(obj) ||
 	    (READ_ONCE(task->flags) & PF_EXITING) || READ_ONCE(task->mm) != target->mm ||
 	    task_tgid(task) != obj->pid)
 		return STATUS_PROCESS_IS_TERMINATING;
-	if (READ_ONCE(task->self_exec_id) != obj->exec_id)
+	if (!gb_ps_runs_same_program(obj, task))
 		return STATUS_ACCESS_DENIED;
 	if (same_thread_group(task, current) || target->mm == current->mm)
 		return allow_self && target->mm == current->mm && same_thread_group(task, current) &&
@@ -2049,12 +2076,14 @@ static NTSTATUS gb_ps_validate_user_target(struct gb_ps_vm_target *target, bool 
 		     uid_eq(cred->euid, current_euid()) && uid_eq(cred->suid, current_suid()) &&
 		     gid_eq(cred->gid, current_gid()) && gid_eq(cred->egid, current_egid()) &&
 		     gid_eq(cred->sgid, current_sgid());
+	/* The services of Windows are root's. They look after the programs of every user. */
+	everybody = ns_capable_noaudit(cred->user_ns, CAP_SYS_PTRACE);
 	parent = rcu_dereference(task->real_parent);
 	direct = parent && same_thread_group(parent, current) &&
 		 READ_ONCE(task->parent_exec_id) == READ_ONCE(current->self_exec_id) &&
 		 obj->exec_id == READ_ONCE(current->self_exec_id);
 	rcu_read_unlock();
-	return compatible && (direct || gb_nt_registered_image(task, image, sizeof(image))) ?
+	return (compatible || everybody) && (direct || gb_nt_registered_image(task, image, sizeof(image))) ?
 		STATUS_SUCCESS : STATUS_ACCESS_DENIED;
 }
 

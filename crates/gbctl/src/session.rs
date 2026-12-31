@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 unsafe extern "C" {
     fn prctl(option: i32, ...) -> i32;
+    fn geteuid() -> u32;
 }
 
 /// As the boot loader of Windows starts it
@@ -89,22 +90,34 @@ pub fn run_session_manager(windows: &Path) -> Result<(), String> {
 const TIME_TO_STOP: Duration = Duration::from_secs(90);
 const STEP: Duration = Duration::from_millis(100);
 
-/// Asks Windows to shut down, as its own program does, and waits for the end.
+/// Asks Windows to shut down, as its own program does, and waits for the end. Whoever is signed in may do that, as with the start
+/// menu of Windows; the service does it as the system.
 pub fn stop() -> Result<(), String> {
     if module::windows()? != Some(module::Windows::Running) {
         println!("Windows is not running");
         return Ok(());
     }
     let shutdown = drive::program("System32/shutdown.exe")?;
-    let status = Command::new(loader()?)
+    let mut command = Command::new(loader()?);
+    command
         .arg(&shutdown)
         .args(["/s", "/f", "/t", "0"])
-        .env("GLASSBONE_TOKEN", "system")
-        .env("GLASSBONE_SESSION_ID", "1")
         .env("GLASSBONE_QUIET", "1")
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    let is_root = unsafe { geteuid() } == 0;
+    if is_root {
+        command
+            .env("GLASSBONE_TOKEN", "system")
+            .env("GLASSBONE_SESSION_ID", "1");
+    }
+    let status = command
         .status()
         .map_err(|e| format!("{} does not start: {e}", shutdown.display()))?;
+    if !is_root && !status.success() {
+        return Err(format!(
+            "Windows does not shut down for this user ({status}). Try: sudo gbctl stop"
+        ));
+    }
     let until = Instant::now() + TIME_TO_STOP;
     while module::windows()? == Some(module::Windows::Running) {
         // A program that ended with an error may still have been heard: only time tells.

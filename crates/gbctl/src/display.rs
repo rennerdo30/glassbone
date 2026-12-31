@@ -3,6 +3,8 @@
 
 use crate::buffers::{self, Buffers};
 use crate::clipboard::{self, Clipboard};
+use crate::frame::{self, Frame};
+use crate::full_screen::{self, FullScreen};
 use crate::module::{self, Windows};
 use crate::mouse_look::{self, MouseLook};
 use crate::pointer::{Pointer, Shape};
@@ -386,6 +388,31 @@ impl ShmSlot {
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
+
+    /// The compositor keeps what it still shows.
+    pub(crate) fn destroy(&self, wire: &Wire) -> Result<(), String> {
+        // wl_buffer::destroy, wl_shm_pool::destroy
+        wire.send(self.buffer_id, 0, &[], None)?;
+        wire.send(self.pool_id, 1, &[], None)
+    }
+}
+
+/// Makes the memory a buffer of the compositor.
+pub(crate) fn shm_buffer(
+    wire: &mut Wire,
+    shm: u32,
+    slot: &mut ShmSlot,
+    width: u32,
+    height: u32,
+    format: u32,
+) -> Result<(), String> {
+    slot.pool_id = wire.new_id();
+    // wl_shm::create_pool(id, file, size)
+    wire.send(shm, 0, &[slot.pool_id, slot.len as u32], Some(slot.fd))?;
+    slot.buffer_id = wire.new_id();
+    // wl_shm_pool::create_buffer(id, offset, width, height, stride, format)
+    let buffer = [slot.buffer_id, 0, width, height, width * 4, format];
+    wire.send(slot.pool_id, 0, &buffer, None)
 }
 
 impl Drop for ShmSlot {
@@ -471,6 +498,8 @@ struct WlClient {
     shm_id: u32,
     xdg_wm_base_id: u32,
     deco_mgr_id: u32,
+    frame: Frame,
+    full_screen: FullScreen,
     seat_id: u32,
     seat_ver: u32,
     data_mgr_id: u32,
@@ -528,6 +557,8 @@ impl WlClient {
             shm_id: 0,
             xdg_wm_base_id: 0,
             deco_mgr_id: 0,
+            frame: Frame::default(),
+            full_screen: FullScreen::default(),
             seat_id: 0,
             seat_ver: 0,
             data_mgr_id: 0,
@@ -622,6 +653,21 @@ impl WlClient {
                         self.bind_global(name, &iface, 1, id)?;
                         self.deco_mgr_id = id;
                     }
+                    frame::PARTS if self.frame.subcompositor == 0 => {
+                        let id = self.wire.new_id();
+                        self.bind_global(name, &iface, 1, id)?;
+                        self.frame.subcompositor = id;
+                    }
+                    frame::SHAPES if self.frame.shapes == 0 => {
+                        let id = self.wire.new_id();
+                        self.bind_global(name, &iface, 1, id)?;
+                        self.frame.shapes = id;
+                    }
+                    full_screen::KEYS if self.full_screen.manager == 0 => {
+                        let id = self.wire.new_id();
+                        self.bind_global(name, &iface, 1, id)?;
+                        self.full_screen.manager = id;
+                    }
                     "wp_viewporter" if self.viewporter_id == 0 => {
                         let id = self.wire.new_id();
                         self.bind_global(name, &iface, 1, id)?;
@@ -713,11 +759,15 @@ impl WlClient {
 
         if sender == self.xdg_toplevel_id && opcode == 0 {
             // xdg_toplevel::configure(width, height, states); 0 leaves the size to us
+            self.frame.configure(payload);
+            let is_full = self.frame.is_fullscreen();
+            self.full_screen
+                .follow(&mut self.wire, is_full, self.surface_id, self.seat_id)?;
             if let (Some(width), Some(height)) = (read_u32(payload, 0), read_u32(payload, 4))
                 && width > 0
                 && height > 0
             {
-                self.wanted = Some((width, height));
+                self.wanted = Some((width, height.saturating_sub(self.frame.height()).max(1)));
             }
             return Ok(());
         }
@@ -754,6 +804,17 @@ impl WlClient {
         }
 
         if sender == self.pointer_id && self.pointer_id != 0 {
+            if self
+                .frame
+                .pointer(&mut self.wire, self.pointer_id, opcode, payload)?
+            {
+                self.closed |= self.frame.wants_to_close;
+                if opcode == 0 {
+                    self.enter_serial = 0;
+                    self.entered = read_u32(payload, 0).filter(|_| self.frame.lacks_pointer());
+                }
+                return Ok(());
+            }
             match opcode {
                 0 if payload.len() >= 16 => {
                     // wl_pointer::enter(serial, surface, x_fixed, y_fixed)
@@ -815,6 +876,10 @@ impl WlClient {
             }
             self.input_events
                 .extend(self.keyboard.event(opcode, payload));
+            if self.keyboard.asks_for_full_screen() {
+                let is_full = self.frame.is_fullscreen();
+                full_screen::toggle(&self.wire, self.xdg_toplevel_id, is_full)?;
+            }
             return Ok(());
         }
 
@@ -897,15 +962,24 @@ impl WlClient {
         push_str(&mut ap, "dev.renner.glassbone.display");
         self.wire.send(self.xdg_toplevel_id, 3, &ap, None)?;
 
-        self.tell_smallest()?;
-
         if self.deco_mgr_id != 0 {
             let deco_id = self.wire.new_id();
             self.wire
                 .send(self.deco_mgr_id, 1, &[deco_id, self.xdg_toplevel_id], None)?;
             // zxdg_toplevel_decoration_v1::set_mode(2 = server-side)
             self.wire.send(deco_id, 1, &[2], None)?;
+        } else {
+            let globals = frame::Globals {
+                compositor: self.compositor_id,
+                viewporter: self.viewporter_id,
+                shm: self.shm_id,
+                seat: self.seat_id,
+                toplevel: self.xdg_toplevel_id,
+                ..Default::default()
+            };
+            self.frame.begin(&mut self.wire, globals, self.surface_id)?;
         }
+        self.tell_smallest()?;
 
         // Initial empty commit to receive xdg_surface::configure
         self.wire.send(self.surface_id, 6, &[], None)?;
@@ -928,7 +1002,9 @@ impl WlClient {
     }
 
     fn tell_smallest(&self) -> Result<(), String> {
-        let smallest = [GB_SCREEN_MIN_WIDTH, GB_SCREEN_MIN_HEIGHT].map(|n| self.scale.to_units(n));
+        let mut smallest =
+            [GB_SCREEN_MIN_WIDTH, GB_SCREEN_MIN_HEIGHT].map(|n| self.scale.to_units(n));
+        smallest[1] += self.frame.height();
         // xdg_toplevel::set_min_size(width, height)
         self.wire.send(self.xdg_toplevel_id, 8, &smallest, None)
     }
@@ -945,6 +1021,10 @@ impl WlClient {
         if self.scale != before {
             self.tell_smallest()?;
         }
+        self.frame
+            .arrange(&self.wire, self.xdg_surface_id, window, |size| {
+                self.scale.size(size)
+            })?;
         Ok(self.scale.size(window))
     }
 
@@ -955,20 +1035,7 @@ impl WlClient {
         height: u32,
         format: u32,
     ) -> Result<(), String> {
-        let stride = width * 4;
-        let pool_id = self.wire.new_id();
-        self.wire
-            .send(self.shm_id, 0, &[pool_id, slot.len as u32], Some(slot.fd))?;
-        let buf_id = self.wire.new_id();
-        self.wire.send(
-            pool_id,
-            0,
-            &[buf_id, 0, width, height, stride, format],
-            None,
-        )?;
-        slot.pool_id = pool_id;
-        slot.buffer_id = buf_id;
-        Ok(())
+        shm_buffer(&mut self.wire, self.shm_id, slot, width, height, format)
     }
 
     /// Gives the window this pointer. `None`: there is none to see
@@ -1016,15 +1083,9 @@ impl WlClient {
         )?;
         self.pointer_slots.swap(0, 1);
         if let Some(old) = self.pointer_slots[1].replace(slot) {
-            self.destroy_shm_buffer(&old)?;
+            old.destroy(&self.wire)?;
         }
         Ok(())
-    }
-
-    /// The compositor keeps what it still shows.
-    fn destroy_shm_buffer(&self, slot: &ShmSlot) -> Result<(), String> {
-        self.wire.send(slot.buffer_id, 0, &[], None)?;
-        self.wire.send(slot.pool_id, 1, &[], None)
     }
 
     fn present(&mut self, buf_id: u32, width: u32, height: u32) -> Result<(), String> {
@@ -1435,7 +1496,8 @@ fn run_desktop(
     );
     wl.init_window(title, (fb.info.width, fb.info.height))?;
     if let Some(most) = wl.bounds {
-        window = (window.0.min(most.0), window.1.min(most.1));
+        let high = most.1.saturating_sub(wl.frame.height()).max(1);
+        window = (window.0.min(most.0), window.1.min(high));
     }
     let mut dots = wl.set_size(window)?;
     let mut slots = new_slots(&mut wl, dots)?;
@@ -1471,7 +1533,7 @@ fn run_desktop(
         let rescaled = wl.wanted_scale.for_window(size) != wl.scale;
         if size != window || rescaled {
             for slot in &slots {
-                wl.destroy_shm_buffer(slot)?;
+                slot.destroy(&wl.wire)?;
             }
             window = size;
             dots = wl.set_size(window)?;
@@ -1492,8 +1554,14 @@ fn run_desktop(
             wl.enter_serial = serial;
         }
         if (pointer.look(&fb.file)? || entered.is_some() || rescaled) && pointer.is_known() {
-            wl.show_pointer(pointer.shown())?;
+            let on_frame = wl.frame.lacks_pointer();
+            wl.show_pointer(if on_frame {
+                pointer.last()
+            } else {
+                pointer.shown()
+            })?;
         }
+        wl.frame.draw(&mut wl.wire)?;
         let is_hidden = pointer.is_known() && pointer.shown().is_none();
         wl.follow_pointer(is_hidden, pointer.place)?;
         if events.check(&fb, 0, once)? {
@@ -1572,7 +1640,7 @@ fn run_desktop(
         return Err("Wayland window closed before its first frame callback".into());
     }
     for slot in &slots {
-        wl.destroy_shm_buffer(slot)?;
+        slot.destroy(&wl.wire)?;
     }
     wl.buffers.end(&wl.wire)?;
     wl.roundtrip()

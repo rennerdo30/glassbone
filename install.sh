@@ -12,6 +12,8 @@
 # Everything is wrapped in main() so `curl | bash` works even though package
 # managers would otherwise read the rest of the script from stdin.
 set -euo pipefail
+# dkms, modinfo and depmod are there, and Debian does not tell normal users.
+PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 
 readonly GB_REPO_URL="${GLASSBONE_REPO:-https://github.com/rennerdo30/glassbone.git}"
 readonly GB_DEFAULT_REF="main"
@@ -29,8 +31,8 @@ readonly GB_SCMD_UNIT="/etc/systemd/system/gbscmd.service"
 readonly GB_MODULE_UNIT="/etc/systemd/system/glassbone-module.service"
 readonly GB_WINDOWS_UNIT="/etc/systemd/system/glassbone.service"
 readonly BINFMT_MNT="/proc/sys/fs/binfmt_misc"
-# Rust edition 2024 needs rustc 1.85; the kernel module is built and tested from Linux 6.8 on.
-readonly MIN_RUST_MINOR=85
+# Rust as in rust-version of Cargo.toml; the kernel module is built and tested from Linux 6.8 on.
+readonly MIN_RUST_MINOR=88
 readonly MIN_KERNEL_MAJOR=6
 readonly MIN_KERNEL_MINOR=8
 readonly RUSTUP_URL="https://sh.rustup.rs"
@@ -370,6 +372,15 @@ fetch_source() {
 }
 
 # ---------------------------------------------------------------- build ---
+# A kernel whose /lib/modules folder does not exist yet (headers only) is judged by /lib/modules.
+modules_writable() {
+    local modroot="/lib/modules/${KVER}"
+    [ -d "$modroot" ] || modroot="/lib/modules"
+    as_root test -w "$modroot"
+}
+
+uses_dkms() { [ "$USE_DKMS" -eq 1 ] && have dkms && modules_writable; }
+
 build_all() {
     step "Building"
     local target="${CARGO_TARGET_DIR:-$SRC/target}"
@@ -384,8 +395,12 @@ build_all() {
         # Fedora/RHEL keep headers in /usr/src/kernels when the kernel itself is not installed.
         [ -d "$kdir" ] || [ ! -d "/usr/src/kernels/${KVER}" ] || kdir="/usr/src/kernels/${KVER}"
         [ -d "$kdir" ] || die "kernel headers for ${KVER} not found at $kdir"
-        info "kernel module for ${KVER}"
-        nice make -C "$SRC" module KDIR="$kdir" >/dev/null
+        if uses_dkms; then
+            info "kernel module: DKMS builds it later"
+        else
+            info "kernel module for ${KVER}"
+            nice make -C "$SRC" module KDIR="$kdir" >/dev/null
+        fi
     fi
 
     if have x86_64-w64-mingw32-gcc; then
@@ -466,24 +481,27 @@ install_tools() {
 }
 
 dkms_remove_old() {
-    local v
+    local v ko removed=0
     if have dkms; then
         for v in $(dkms status -m glassbone 2>/dev/null | sed -n 's/^glassbone[,/] *\([^,:]*\).*/\1/p' | sort -u); do
             info "removing DKMS glassbone/$v"
             as_root dkms remove -m glassbone -v "$v" --all >/dev/null 2>&1 || true
         done
     fi
-    as_root rm -rf /usr/src/glassbone-*
+    # Without its copy of the source DKMS removes nothing, and calls the old module installed later.
+    as_root rm -rf /usr/src/glassbone-* /var/lib/dkms/glassbone
+    modules_writable || return 0
+    while IFS= read -r ko; do
+        as_root rm -f "$ko"
+        removed=1
+    done < <(find /lib/modules/*/updates /lib/modules/*/extra -name 'glassbone.ko*' 2>/dev/null)
+    [ "$removed" -eq 0 ] || as_root depmod -a "$KVER"
 }
 
 # Every install mode removes the artifacts of the others, so switching between
 # DKMS, --no-dkms and the immutable path never leaves a stale module that wins.
 remove_module_artifacts() {
     dkms_remove_old
-    local ko="/lib/modules/${KVER}/extra/glassbone.ko"
-    if [ -e "$ko" ] && as_root rm -f "$ko" 2>/dev/null; then
-        as_root depmod -a "$KVER"
-    fi
     if [ -f "$GB_MODULE_UNIT" ]; then
         if have_systemd; then
             as_root systemctl disable "$(basename "$GB_MODULE_UNIT")" >/dev/null 2>&1 || true
@@ -557,12 +575,9 @@ install_module() {
     [ "$DO_MODULE" -eq 1 ] || return 0
     step "Installing glassbone.ko"
     remove_module_artifacts
-    # A kernel whose /lib/modules dir does not exist yet (headers only): judge by /lib/modules.
-    local modroot="/lib/modules/${KVER}"
-    [ -d "$modroot" ] || modroot="/lib/modules"
-    if ! as_root test -w "$modroot"; then
+    if ! modules_writable; then
         install_module_immutable
-    elif [ "$USE_DKMS" -eq 1 ] && have dkms; then
+    elif uses_dkms; then
         local dsrc="/usr/src/glassbone-${VERSION}"
         as_root install -d "$dsrc/kernel" "$dsrc/include"
         as_root cp "$SRC"/kernel/Kbuild "$SRC"/kernel/*.c "$SRC"/kernel/*.h "$SRC"/kernel/*.S "$dsrc/kernel/"
@@ -646,7 +661,9 @@ install_windows_service() {
         sed "s#/usr/local/bin/gbctl#$PREFIX/bin/gbctl#" "$SRC/packaging/glassbone-windows.desktop" \
             | as_root tee "$PREFIX/share/applications/glassbone-windows.desktop" >/dev/null
         info "Start Windows:   gbctl open   (or 'Windows' in your app menu)"
-        info "                 The first start takes some minutes, and Windows restarts once or twice."
+        if ! as_root test -e /var/lib/glassbone/changes; then
+            info "                 The first start takes some minutes, and Windows restarts once or twice."
+        fi
         info "With Linux:      sudo systemctl enable glassbone"
     else
         info "Start Windows:   sudo gbctl start \"$win\""

@@ -1,24 +1,38 @@
 //! Detached `gbexec` process management with live log capture, plus discovery
-//! of gbexec processes started elsewhere (wrapper scripts, terminals).
+//! of what the same user started elsewhere (wrapper scripts, terminals).
 
 use crate::sys;
 use crate::{log_info, log_warn};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const GBEXEC_COMM: &str = "gbexec";
+const LOADER: &str = "gbexec";
+/// As the loader starts the programs that Windows itself starts
+const LOADER_AGAIN: [&str; 2] = ["/proc/self/exe", "--sysroot"];
 const STOP_GRACE: Duration = Duration::from_secs(3);
 const MAX_EXITED_KEPT: usize = 12;
 const MAX_LOG_LINES: usize = 20_000;
 const MAX_READ_CHUNK: u64 = 4 * 1024 * 1024;
 const MAX_LOG_FILES: usize = 40;
 const CLOCK_TICKS_PER_SEC: f64 = 100.0;
-const TERMINALS: [&str; 3] = ["/usr/bin/konsole", "/usr/bin/kgx", "/usr/bin/xterm"];
+/// Terminals, and what comes before the command that runs in them
+const TERMINALS: [(&str, &[&str]); 5] = [
+    ("/usr/bin/konsole", &["-e"]),
+    ("/usr/bin/kgx", &["-e"]),
+    ("/usr/bin/xdg-terminal-exec", &[]),
+    ("/usr/bin/gnome-terminal", &["--"]),
+    ("/usr/bin/xterm", &["-e"]),
+];
+/// Folder, command. Some terminals run it in a process that was there before, which has another folder. The program has the
+/// terminal for itself: with its output somewhere else it could not be typed into.
+const IN_TERMINAL: &str =
+    "cd \"$1\"; shift; \"$@\"; printf '\\n[ended with %s, press Enter to close] ' $?; read _";
 
 pub struct LaunchSpec {
     pub title: String,
@@ -134,12 +148,18 @@ fn strip_ansi(s: &str) -> String {
 }
 
 pub struct Procs {
+    /// What this user started
     pub list: Vec<Proc>,
+    /// Everything that runs, with the programs of Windows itself
+    pub windows_programs: usize,
     logs_dir: PathBuf,
 }
 
-fn terminal() -> Option<&'static str> {
-    TERMINALS.iter().copied().find(|t| Path::new(t).exists())
+fn terminal() -> Option<(&'static str, &'static [&'static str])> {
+    TERMINALS
+        .iter()
+        .copied()
+        .find(|(path, _)| Path::new(path).exists())
 }
 
 fn slug(s: &str) -> String {
@@ -163,6 +183,7 @@ impl Procs {
         prune_logs(&logs_dir);
         Procs {
             list: Vec::new(),
+            windows_programs: 0,
             logs_dir,
         }
     }
@@ -186,16 +207,12 @@ impl Procs {
         let log_err = log.try_clone().map_err(|e| e.to_string())?;
 
         let (mut cmd, in_term) = match (spec.in_terminal, terminal()) {
-            (true, Some(term)) => {
+            (true, Some((term, before))) => {
                 let mut c = Command::new(term);
-                let script = "\"$@\" 2>&1 | tee -a \"$GB_LOG\"; printf '\\n[process exited, press Enter to close] '; read _";
-                c.arg("-e")
-                    .arg("/bin/sh")
-                    .arg("-c")
-                    .arg(script)
-                    .arg("sh")
+                c.args(before)
+                    .args(["/bin/sh", "-c", IN_TERMINAL, "sh"])
+                    .arg(spec.cwd.as_deref().unwrap_or(Path::new(".")))
                     .args(&spec.argv);
-                c.env("GB_LOG", &log_path);
                 (c, true)
             }
             _ => {
@@ -290,7 +307,10 @@ impl Procs {
                 p.stop_sent = None;
             }
         }
-        for (pid, name, cmdline, log, age) in scan_external() {
+        let (running, windows_programs) = scan();
+        changed |= self.windows_programs != windows_programs;
+        self.windows_programs = windows_programs;
+        for (pid, name, cmdline, log, age) in running {
             if self.list.iter().any(|p| p.pid == pid) {
                 continue;
             }
@@ -358,31 +378,68 @@ fn uptime_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Running `gbexec` processes: (pid, display name, cmdline, stdout log file, age).
-fn scan_external() -> Vec<(i32, String, String, Option<PathBuf>, Duration)> {
+fn arguments(file: &Path) -> Vec<String> {
+    fs::read(file)
+        .unwrap_or_default()
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect()
+}
+
+/// What a program of Windows was started with; nothing for other processes. When the first thread of a program has ended, only the
+/// others still know.
+fn windows_program(process: &Path) -> Option<Vec<String>> {
+    let mut argv = arguments(&process.join("cmdline"));
+    if argv.is_empty() {
+        let first_ended = fs::read_to_string(process.join("stat"))
+            .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, r)| r.starts_with('Z')));
+        if !first_ended {
+            return None;
+        }
+        argv = fs::read_dir(process.join("task"))
+            .ok()?
+            .flatten()
+            .map(|thread| arguments(&thread.path().join("cmdline")))
+            .find(|argv| !argv.is_empty())?;
+    }
+    let is_loader = Path::new(&argv[0])
+        .file_name()
+        .is_some_and(|name| name == LOADER)
+        || argv
+            .iter()
+            .zip(LOADER_AGAIN)
+            .filter(|(a, b)| a == b)
+            .count()
+            == LOADER_AGAIN.len();
+    is_loader.then_some(argv)
+}
+
+/// A program that runs: pid, display name, command line, log file of its output, age
+type Running = (i32, String, String, Option<PathBuf>, Duration);
+
+/// The programs of Windows that this user started, and how many there are altogether
+fn scan() -> (Vec<Running>, usize) {
     let mut out = Vec::new();
+    let mut all = 0;
     let Ok(rd) = fs::read_dir("/proc") else {
-        return out;
+        return (out, all);
     };
     let up = uptime_secs();
+    let user = unsafe { sys::geteuid() };
     for e in rd.flatten() {
         let fname = e.file_name();
         let Some(pid) = fname.to_str().and_then(|s| s.parse::<i32>().ok()) else {
             continue;
         };
         let base = e.path();
-        if fs::read_to_string(base.join("comm"))
-            .map(|c| c.trim() != GBEXEC_COMM)
-            .unwrap_or(true)
-        {
+        let Some(argv) = windows_program(&base) else {
+            continue;
+        };
+        all += 1;
+        if fs::metadata(&base).map_or(true, |m| m.uid() != user) {
             continue;
         }
-        let raw = fs::read(base.join("cmdline")).unwrap_or_default();
-        let argv: Vec<String> = raw
-            .split(|&b| b == 0)
-            .filter(|s| !s.is_empty())
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-            .collect();
         let exe = argv
             .iter()
             .find(|a| a.len() > 4 && a[a.len() - 4..].eq_ignore_ascii_case(".exe"))
@@ -391,7 +448,7 @@ fn scan_external() -> Vec<(i32, String, String, Option<PathBuf>, Duration)> {
         let name = Path::new(&exe)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| GBEXEC_COMM.into());
+            .unwrap_or_else(|| LOADER.into());
         let log = fs::read_link(base.join("fd/1"))
             .ok()
             .filter(|p| p.is_absolute() && p.is_file());
@@ -403,5 +460,5 @@ fn scan_external() -> Vec<(i32, String, String, Option<PathBuf>, Duration)> {
         let age = (up - start_ticks / CLOCK_TICKS_PER_SEC).max(0.0);
         out.push((pid, name, argv.join(" "), log, Duration::from_secs_f64(age)));
     }
-    out
+    (out, all)
 }

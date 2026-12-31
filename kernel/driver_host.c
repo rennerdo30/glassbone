@@ -3478,8 +3478,8 @@ struct gb_pnp_rel_work {
 };
 
 struct gb_device_relations {
-	ULONG          Count;
-	PDEVICE_OBJECT Objects[1];
+	ULONG Count;
+	GB_ONE_OR_MORE(PDEVICE_OBJECT, Objects);
 };
 
 static struct workqueue_struct *gb_pnp_wq;
