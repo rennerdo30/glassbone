@@ -176,7 +176,7 @@ Tried with Windows 11 (build 26300) in a virtual machine with a real graphics ca
 | Keyboard, mouse and clipboard | The keys go through as on a real keyboard, and Num Lock and Caps Lock follow Linux. Text, web pages, pictures and files are copied from Linux and pasted in Windows, and the other way round. |
 | Programs | Tried: Firefox, Edge, LibreOffice, VLC, 7-Zip, Notepad++, Git for Windows, Python. Steam starts up to its sign-in window. |
 | 32-bit programs | Run with Windows' own WoW64 libraries. |
-| Graphics | Direct3D 9 to 11 for the desktop and simple programs, on the graphics card through OpenGL of Mesa. Games and other large 3D scenes fail. Drivers for Direct3D 9 to 12 on Vulkan run such scenes in the lab and are to follow. Vulkan programs draw with the Vulkan driver of Linux. Windows and its programs see the name and memory of the real card. |
+| Graphics | Direct3D 9 to 11 for the desktop and simple programs, on the graphics card through OpenGL of Mesa. Games and other large 3D scenes fail. Drivers for Direct3D 9 to 12 and OpenGL 4.6 on Vulkan run such scenes in the lab, for 64- and 32-bit programs, and are to follow. Vulkan programs draw with the Vulkan driver of Linux. Windows and its programs see the name and memory of the real card. |
 | Sound | Loudspeakers and microphone, through PipeWire or PulseAudio, with the volume controls of Windows. Linux records only while a program in Windows listens. |
 | Network | Connections of programs use Linux' network. Windows shows it as connected. Shared folders of other computers (SMB) open in Explorer and in programs; tried with Samba only. Folders that Linux has mounted are on drive Z:. |
 | Services | Windows' own service manager starts them. They run in the original program files. |

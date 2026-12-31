@@ -894,6 +894,8 @@ struct Device {
     map: usize,
     unmap: usize,
     keeps_reserved: bool,
+    /// The driver shows each memory once, at its first place, and takes that away itself when the memory is freed.
+    shows_once: bool,
     memory: HashMap<u64, Memory>,
 }
 
@@ -917,6 +919,9 @@ impl Device {
             .get_mut(&memory)
             .filter(|_| self.map != 0)
             .ok_or(VK_ERROR_MEMORY_MAP_FAILED)?;
+        if let Some(at) = known.mapped {
+            return Ok((at as u64 + offset) as u32);
+        }
         let place = usize::try_from(known.size)
             .ok()
             .and_then(|size| alloc_low32_pages(size, 0, PROT_NONE))
@@ -949,6 +954,9 @@ impl Device {
         let Some(known) = self.memory.get_mut(&memory) else {
             return;
         };
+        if self.shows_once {
+            return;
+        }
         let Some(at) = known.mapped.take() else {
             return;
         };
@@ -965,6 +973,19 @@ impl Device {
         };
         call(self.unmap, &[device, &raw const info as u64]);
         unsafe { munmap(address(at).cast(), reserved(known.size)) };
+    }
+}
+
+impl Memory {
+    /// After a driver that shows memory once has freed this one: what it did not take away of the place
+    fn free_rest(&self) {
+        let shown = (self.size as usize).next_multiple_of(0x1000);
+        let rest = reserved(self.size) - shown;
+        if let Some(at) = self.mapped
+            && rest != 0
+        {
+            unsafe { munmap(address(at).add(shown).cast(), rest) };
+        }
     }
 }
 
@@ -1014,6 +1035,7 @@ unsafe extern "C" fn create_device(function: &Function32, stack: *const u32) -> 
             known.map = find(c"vkMapMemory2KHR");
             known.unmap = find(c"vkUnmapMemory2KHR");
             known.keeps_reserved = features.keeps_reserved != 0;
+            known.shows_once = driver_id(card) == DRIVER_VENUS;
         } else {
             eprintln!(
                 "[glassbone-vulkan] the driver cannot show its memory to 32-bit programs (VK_EXT_map_memory_placed)"
@@ -1036,6 +1058,52 @@ fn extensions_of(card: Handle) -> Vec<Extension> {
     ask.map_or_else(Vec::new, |ask| {
         all_extensions(|count, out| ask(card, ptr::null(), count, out))
     })
+}
+
+/// The driver for the graphics card of a virtual machine. Up to Mesa 26.3 it does nothing when memory is unmapped, and answers the next
+/// time with the old address, whatever place it is given.
+const DRIVER_VENUS: u32 = 22;
+
+fn driver_id(card: Handle) -> u32 {
+    /// VkPhysicalDeviceDriverProperties
+    #[repr(C)]
+    struct Driver {
+        kind: u32,
+        next: *const c_void,
+        id: u32,
+        texts: [u8; 512],
+        version: u32,
+    }
+    /// VkPhysicalDeviceProperties2
+    #[repr(C)]
+    struct Properties {
+        kind: u32,
+        next: *mut Driver,
+        all: [u64; 103],
+    }
+    type Ask = extern "C" fn(Handle, *mut Properties);
+    let mut driver = Driver {
+        kind: 1_000_196_000,
+        next: ptr::null(),
+        id: 0,
+        texts: [0; 512],
+        version: 0,
+    };
+    let ask = host().and_then(|host| unsafe {
+        host.typed::<Ask>(
+            DEVICE_OWNER.load(Ordering::Acquire),
+            c"vkGetPhysicalDeviceProperties2",
+        )
+    });
+    if let Some(ask) = ask {
+        let mut all = Properties {
+            kind: 1_000_059_001,
+            next: &raw mut driver,
+            all: [0; 103],
+        };
+        ask(card, &mut all);
+    }
+    driver.id
 }
 
 fn ask_for_features(card: Handle, features: &mut PlacedFeatures) {
@@ -1105,11 +1173,16 @@ unsafe fn device_and_memory(stack: *const u32) -> (u64, u64) {
 
 unsafe extern "C" fn free_memory(function: &Function32, stack: *const u32) -> u64 {
     let (device, memory) = unsafe { device_and_memory(stack) };
+    let mut rest = None;
     if let Some(known) = devices().get_mut(&device) {
         known.unmap(device, memory);
-        known.memory.remove(&memory);
+        rest = known.memory.remove(&memory).filter(|_| known.shows_once);
     }
-    unsafe { plain(function, stack) }
+    let result = unsafe { plain(function, stack) };
+    if let Some(rest) = rest {
+        rest.free_rest();
+    }
+    result
 }
 
 unsafe fn map(device: u64, memory: u64, offset: u64, out: u32) -> u64 {

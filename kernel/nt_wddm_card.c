@@ -221,8 +221,11 @@ static void describe_driver(PDEVICE_OBJECT device, bool second)
 	/* opengl32.dll asks dxgkrnl for these. Without them it draws on the processor, with the OpenGL of 1997. */
 	if (gb_wddm_driver_there("System32\\mesa_opengl.dll")) {
 		set_text(key, "OpenGLDriverName", MULTI_SZ, SYSTEM32 "mesa_opengl.dll");
-		if (gb_wddm_driver_there("SysWOW64\\mesa_opengl_32.dll"))
+		if (gb_wddm_driver_there("SysWOW64\\mesa_opengl_32.dll")) {
 			set_text(key, "OpenGLDriverNameWow", MULTI_SZ, SYSWOW64 "mesa_opengl_32.dll");
+			set_number(key, "OpenGLVersionWow", 0x1000);
+			set_number(key, "OpenGLFlagsWow", 3);
+		}
 		set_number(key, "OpenGLVersion", 0x1000);
 		set_number(key, "OpenGLFlags", 3);
 	}

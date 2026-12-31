@@ -422,7 +422,9 @@ of both systems, so nearly every function goes over as it is and only the regist
 Structures with addresses, sizes or objects are different there. `layouts.rs` says how; `scripts/vulkan_layouts.py` makes it from
 Khronos' description of Vulkan (`vk.xml`). Copies in the 64-bit form are made for the time of a call. The program gets small objects for
 those of the driver, whose addresses do not fit into 32 bits. Memory of the card has to appear below 4 GB, so the driver needs
-`VK_EXT_map_memory_placed`. Not there for such programs: the extensions for video.
+`VK_EXT_map_memory_placed`. Not there for such programs: the extensions for video. Mesa's driver for virtual machines (Venus) shows
+memory only once: it ignores that a program unmaps it, and gives the old address the next time. There the place stays taken until the
+memory is freed (`shows_once`).
 
 The loader runs on a stack of its own there. A callback of the kernel does not work on it, because Windows knows only the stack that it
 gave the thread. So a thread of the driver makes its first graphics call through 32-bit code of Windows (`begin_thread`). For the others
@@ -433,6 +435,11 @@ one, the card copies it into memory that the processor can read, and a thread of
 Windows driver does: with `D3DKMTPresent` for the window (`screen.rs`). The kernel half copies it from there. It also turns the colours
 around if the program has red first. Mapped memory of the card that the processor may not cache makes this copy a thousand times slower.
 In a virtual machine the firmware can forbid it for the whole card (`/proc/mtrr`: an "uncachable" range over the window of the card).
+
+**OpenGL.** `opengl32.dll` asks `dxgkrnl.sys` for the DLL of the driver, and that reads the registry key of the graphics driver
+(`nt_wddm_card.c`). 32-bit programs have values of their own there, also for the version and the flags: with the version 0 Windows loads
+the driver and does not use it. In the lab the driver is Mesa's for Windows (`mesa_opengl.dll`), which draws with Vulkan (zink) and so
+with `glassbone_vk64.dll`. It is not part of Glassbone yet. Without it programs get the OpenGL 1.1 of Windows, on the processor.
 
 `vulkan-1.dll` itself is not a part of Windows. Drivers bring it along, or the program has its own. Glassbone takes one from the folder
 with the Direct3D drivers, see below.
