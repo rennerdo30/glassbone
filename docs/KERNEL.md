@@ -1498,7 +1498,8 @@ may enable a certain provider.
 At boot the kernel starts the sessions below `Control\WMI\Autologger` and enables the providers
 they list, several hundred for the event log alone. A provider learns from the answer to its registration, and
 through a notification when it changes later, the sum of what all sessions want from it: the highest level, any of
-their keywords, the demands common to all. An event goes to each session that wants its level and keyword.
+their keywords, the demands common to all. An event goes to each session that wants its level and keyword. An event
+without a keyword goes to every session of the provider that did not refuse such events (`EVENT_ENABLE_PROPERTY_IGNORE_KEYWORD_0`).
 A session that ends wants nothing any more. This is what fills the logs of the event viewer: the
 event log service reads its sessions through `EtwRealtimeConnect`.
 A reader is told of a buffer only when its list was empty before. It takes the whole list at once, and one that is woken up for nothing

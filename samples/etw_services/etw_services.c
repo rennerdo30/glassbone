@@ -279,6 +279,7 @@ static void check_wishes(void)
 	w = wish_of(guid);
 	check(w.enabled == 1 && w.level == 5 && w.any == 0x11 && w.all == 0x2 && (w.logger == a || w.logger == b),
 	      "the highest level, any keyword of both, only the common demand");
+	check(w.property == 0x40U, "and events without a keyword");
 	check(enable(guid, b, 0, 0, 0, 0) == STATUS_SUCCESS, "one session turns it off");
 	w = wish_of(guid);
 	check(w.enabled == 1 && w.level == 2 && w.any == 0x1 && w.all == 0x3 && w.logger == a,

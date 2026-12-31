@@ -210,15 +210,18 @@ static u32 gb_etw_guid_key(const u8 guid[GB_ETW_GUID_SIZE])
 	return key;
 }
 
-/* EnableLevel 0 means all levels and MatchAnyKeyword 0 all keywords (measured on Windows 11). */
+/*
+ * EnableLevel 0 means all levels and MatchAnyKeyword 0 all keywords (measured on Windows 11). An event without a keyword counts for
+ * everybody who does not refuse it, and ntdll.dll looks at the bit for that before it writes one.
+ */
 static void gb_etw_normalize_wish(struct gb_etw_wish *w)
 {
 	if (!w->level)
 		w->level = GB_ETW_LEVEL_ALL;
-	if (!w->match_any) {
+	if (!w->match_any)
 		w->match_any = ~0ULL;
+	if (!(w->property & GB_ETW_PROPERTY_IGNORE_KEYWORD_0))
 		w->property |= GB_ETW_PROPERTY_KEYWORD_0;
-	}
 }
 
 u32 gb_etw_cur_pid(void)
@@ -308,6 +311,8 @@ static bool gb_etw_total_wish_locked(const u8 guid[GB_ETW_GUID_SIZE], struct gb_
 		w->match_any |= cur->match_any;
 		w->match_all &= cur->match_all;
 	}
+	if (found && (w->property & GB_ETW_PROPERTY_KEYWORD_0))
+		w->property &= ~GB_ETW_PROPERTY_IGNORE_KEYWORD_0;
 	return found;
 }
 
