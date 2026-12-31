@@ -335,11 +335,7 @@ int gb_nt_boot_fb_mmap(struct vm_area_struct *vma)
 	screen_put(s);
 	if (rc)
 		return rc;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
 	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
-#else
-	vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
-#endif
 	return 0;
 }
 

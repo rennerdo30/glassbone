@@ -35,7 +35,6 @@
 #include <linux/bitmap.h>
 #include <linux/delay.h>
 #include <linux/workqueue.h>
-#include <linux/version.h>
 #include <linux/tracepoint.h>
 #include <linux/random.h>
 #include <linux/uaccess.h>
@@ -2144,9 +2143,6 @@ bool gb_ps_write_memory(struct mm_struct *mm, u64 address, const void *from, siz
 
 		mmap_read_lock(mm);
 		got = get_user_pages_remote(mm, address - at, 1, FOLL_WRITE, &page,
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
-					    NULL,
-#endif
 					    &locked);
 		if (locked)
 			mmap_read_unlock(mm);

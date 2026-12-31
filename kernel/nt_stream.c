@@ -26,6 +26,7 @@
 #include <linux/pseudo_fs.h>
 #include <linux/slab.h>
 #include <linux/statfs.h>
+#include <linux/version.h>
 #include <linux/writeback.h>
 
 #include "nt_exports_internal.h"
@@ -235,30 +236,41 @@ static void write_batch(struct write_job *job)
 	job->count = 0;
 }
 
+static int write_page(struct folio *folio, struct writeback_control *wbc, void *arg)
+{
+	struct write_job *job = arg;
+	const loff_t at = folio_pos(folio), end = i_size_read(job->s->inode);
+
+	(void)wbc;
+	if (at >= end) { /* the file has become shorter */
+		folio_unlock(folio);
+		return 0;
+	}
+	if (end - at < PAGE_SIZE)
+		folio_zero_segment(folio, end - at, PAGE_SIZE);
+	if (job->count == ARRAY_SIZE(job->pages) || (job->count && at != job->at + (loff_t)job->count * PAGE_SIZE))
+		write_batch(job);
+	if (!job->count)
+		job->at = at;
+	folio_get(folio);
+	folio_start_writeback(folio);
+	folio_unlock(folio);
+	job->pages[job->count++] = folio_page(folio, 0);
+	return 0;
+}
+
 static void write_pages(struct write_job *job)
 {
 	struct address_space *mapping = job->s->inode->i_mapping;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
 	struct folio *folio = NULL;
 	int err = 0;
 
-	while ((folio = writeback_iter(mapping, job->wbc, folio, &err))) {
-		const loff_t at = folio_pos(folio), end = i_size_read(mapping->host);
-
-		if (at >= end) { /* the file has become shorter */
-			folio_unlock(folio);
-			continue;
-		}
-		if (end - at < PAGE_SIZE)
-			folio_zero_segment(folio, end - at, PAGE_SIZE);
-		if (job->count == ARRAY_SIZE(job->pages) || (job->count && at != job->at + (loff_t)job->count * PAGE_SIZE))
-			write_batch(job);
-		if (!job->count)
-			job->at = at;
-		folio_get(folio);
-		folio_start_writeback(folio);
-		folio_unlock(folio);
-		job->pages[job->count++] = folio_page(folio, 0);
-	}
+	while ((folio = writeback_iter(mapping, job->wbc, folio, &err)))
+		write_page(folio, job->wbc, job);
+#else
+	write_cache_pages(mapping, job->wbc, write_page, job);
+#endif
 	write_batch(job);
 }
 

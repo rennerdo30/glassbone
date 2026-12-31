@@ -14,7 +14,6 @@
 #include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
-#include <linux/version.h>
 
 #include "nt_etw_collect.h"
 #include "nt_exports.h"
@@ -80,9 +79,6 @@ static struct page *pin_page(struct mm_struct *mm, u64 at)
 
 	mmap_read_lock(mm);
 	got = pin_user_pages_remote(mm, (unsigned long)(at & PAGE_MASK), 1, FOLL_WRITE, &page,
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
-				    NULL,
-#endif
 				    NULL);
 	mmap_read_unlock(mm);
 	return got == 1 ? page : NULL;

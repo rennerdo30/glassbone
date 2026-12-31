@@ -17,6 +17,7 @@
 #include <linux/srcu.h>
 #include <linux/rcupdate.h>
 
+#include "linux_compat.h"
 #include "nt_exports_internal.h"
 #include "nt_feature.h"
 #include "nt_feature_rules.h"

@@ -9,6 +9,7 @@
  * There are two sets: times relative to now, and times of day, which move when somebody sets the clock.
  */
 #include <linux/hrtimer.h>
+#include "linux_compat.h"
 #include "nt_exports_internal.h"
 #include "nt_ke_dpc.h"
 
@@ -31,14 +32,6 @@ struct timer_set {
 
 static struct timer_set relative_timers, day_timers;
 static DEFINE_SPINLOCK(timers_lock);
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0)
-static inline void hrtimer_setup(struct hrtimer *t, enum hrtimer_restart (*fn)(struct hrtimer *), clockid_t clock, enum hrtimer_mode mode)
-{
-	hrtimer_init(t, clock, mode);
-	t->function = fn;
-}
-#endif
 
 /* ---- Times, in units of 100 ns ---- */
 

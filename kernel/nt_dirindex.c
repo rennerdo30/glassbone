@@ -23,7 +23,6 @@
 #include <linux/sort.h>
 #include <linux/stat.h>
 #include <linux/string.h>
-#include <linux/version.h>
 
 #include "nt_dirindex.h"
 #include "nt_nls.h"
@@ -337,11 +336,7 @@ static struct fsnotify_group *index_get_group(void)
 		return group;
 	mutex_lock(&index_lock);
 	if (!index_group) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
 		group = fsnotify_alloc_group(&index_ops, 0);
-#else
-		group = fsnotify_alloc_group(&index_ops);
-#endif
 		if (!IS_ERR(group))
 			WRITE_ONCE(index_group, group);
 	}

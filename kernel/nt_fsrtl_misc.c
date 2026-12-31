@@ -4,7 +4,7 @@
  * filters hang on their files, and waits that end with the request.
  */
 #include "nt_exports_internal.h"
-#include <linux/unaligned.h>
+#include "linux_compat.h"
 #include "nt_fsrtl.h"
 
 #define STATUS_IO_REPARSE_DATA_INVALID ((NTSTATUS)0xC0000278L)

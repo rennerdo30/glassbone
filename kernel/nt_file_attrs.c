@@ -13,7 +13,6 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/stat.h>
-#include <linux/version.h>
 #include <linux/xattr.h>
 
 #include "nt_file.h"
@@ -297,15 +296,9 @@ static u32 with_reparse_point(u32 attrs, u32 tag)
 
 static void linux_times(struct inode *inode, struct gb_file_view *v)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
 	v->changed = gb_ts_to_filetime(inode_get_ctime(inode));
 	v->accessed = gb_ts_to_filetime(inode_get_atime(inode));
 	v->written = gb_ts_to_filetime(inode_get_mtime(inode));
-#else
-	v->changed = gb_ts_to_filetime(inode->i_ctime);
-	v->accessed = gb_ts_to_filetime(inode->i_atime);
-	v->written = gb_ts_to_filetime(inode->i_mtime);
-#endif
 }
 
 void gb_file_look(const struct path *p, struct gb_file_view *v)

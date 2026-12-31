@@ -74,3 +74,9 @@ glassbone-y += nt_wddm_mmu.o
 glassbone-y += nt_wddm_card.o
 glassbone-y += nt_wddm_linux.o
 ccflags-y := -I$(src)/../include -Wall -Wextra -Wno-unused-parameter
+
+# Distributions bring functions of newer kernels to their older ones, so the version does not tell what is there. For linux_compat.h
+gb-has = $(shell grep -qs '$(1)' $(srctree)/include/linux/$(2) && echo y)
+ccflags-$(call gb-has,power_supply_for_each_device,power_supply.h) += -DGB_HAS_POWER_SUPPLY_FOR_EACH_DEVICE
+ccflags-$(call gb-has,void hrtimer_setup\>,hrtimer.h) += -DGB_HAS_HRTIMER_SETUP
+ccflags-$(call gb-has,__stringify(ns),module.h) += -DGB_NAMESPACE_IS_NO_TEXT

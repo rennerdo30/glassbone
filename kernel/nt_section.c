@@ -43,11 +43,7 @@
 #include <linux/uaccess.h>
 #include <linux/sizes.h>
 #include <linux/nls.h>
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-#include <linux/unaligned.h>
-#else
-#include <asm/unaligned.h>
-#endif
+#include "linux_compat.h"
 
 #include "nt_section.h"
 #include "nt_secure.h"
@@ -1553,11 +1549,7 @@ static bool gb_sec_is_mapped(const struct vm_area_struct *vma, const struct file
 {
 	if (vma->vm_file == file || !vma->vm_file || !file)
 		return vma->vm_file == file;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
 	return path_equal(file_user_path(vma->vm_file), &file->f_path);
-#else
-	return path_equal(&vma->vm_file->f_path, &file->f_path);
-#endif
 }
 
 static bool gb_sec_matches_vma(const struct gb_sec_view *v)
@@ -1985,11 +1977,7 @@ static NTSTATUS gb_sec_image_view(struct gb_section *sec, u64 base, u64 zero_bit
 		kfree(v);
 		return GB_STATUS_SECTION_PROTECTION;
 	}
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
 	vm_flags_clear(vma, VM_MAYWRITE | VM_MAYEXEC);
-#else
-	vma->vm_flags &= ~(VM_MAYWRITE | VM_MAYEXEC);
-#endif
 	mmap_write_unlock(current->mm);
 	v->tgid = (u32)task_tgid_vnr(current);
 	v->win_prot = prot;
@@ -2280,9 +2268,6 @@ static NTSTATUS gb_sec_fault_view(struct mm_struct *mm, unsigned long addr,
 
 		mmap_read_lock(mm);
 		got = pin_user_pages_remote(mm, addr, nr, write ? FOLL_WRITE : 0, pages,
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
-					    NULL,
-#endif
 					    NULL);
 		mmap_read_unlock(mm);
 		if (got > 0)
@@ -2414,7 +2399,7 @@ static struct gb_sec_view *gb_private_fragment(struct mm_struct *mm, u32 tgid,
 	return v;
 }
 
-static bool gb_private_vma(const struct vm_area_struct *vma, u64 addr)
+static bool gb_private_vma(struct vm_area_struct *vma, u64 addr)
 {
 	return vma && vma->vm_start <= addr && addr < vma->vm_end &&
 		!vma->vm_file && vma_is_anonymous(vma) &&
@@ -4410,7 +4395,7 @@ static u64 gb_sec_page_attributes(struct mm_struct *mm, u64 address)
 		return 0;
 	folio = page_folio(page);
 	attributes = GB_WS_VALID |
-		     (u64)clamp(folio_mapcount(folio), 1, GB_WS_SHARE_COUNT_MAX) << GB_WS_SHARE_COUNT_SHIFT |
+		     (u64)clamp(gb_page_mapcount(page), 1, GB_WS_SHARE_COUNT_MAX) << GB_WS_SHARE_COUNT_SHIFT |
 		     (u64)gb_sec_current_protect(vma) << GB_WS_PROTECTION_SHIFT |
 		     ((u64)folio_nid(folio) & GB_WS_NODE_MASK) << GB_WS_NODE_SHIFT;
 	if (!folio_test_anon(folio))

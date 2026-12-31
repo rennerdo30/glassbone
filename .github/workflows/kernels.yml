@@ -1,0 +1,37 @@
+name: Kernels
+
+# The module has to build for the kernels that distributions have, not only for that of the build machine.
+on:
+  push:
+    branches: [main]
+    paths: ["kernel/**", "include/**", "Makefile", ".github/workflows/kernels.yml"]
+  pull_request:
+    paths: ["kernel/**", "include/**", "Makefile", ".github/workflows/kernels.yml"]
+  workflow_dispatch:
+
+jobs:
+  module:
+    name: ${{ matrix.system }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: Ubuntu 24.04, image: "ubuntu:24.04", install: "apt-get update -q && apt-get install -yq make gcc linux-headers-generic" }
+          - { system: Ubuntu 24.04 HWE, image: "ubuntu:24.04", install: "apt-get update -q && apt-get install -yq make gcc linux-headers-generic-hwe-24.04" }
+          - { system: Debian 13, image: "debian:13", install: "apt-get update -q && apt-get install -yq make gcc linux-headers-amd64" }
+          - { system: Arch LTS, image: "archlinux:latest", install: "pacman -Syu --noconfirm make gcc linux-lts-headers" }
+          - { system: openSUSE Leap 16, image: "opensuse/leap:16.0", install: "zypper -n install make gcc tar gzip kernel-default-devel" }
+          - { system: AlmaLinux 10, image: "almalinux:10", install: "dnf install -yq make gcc kernel-devel" }
+          - { system: Fedora, image: "fedora:latest", install: "dnf install -yq make gcc kernel-devel" }
+          - { system: Arch, image: "archlinux:latest", install: "pacman -Syu --noconfirm make gcc linux-headers" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the kernel headers
+        run: ${{ matrix.install }} > /tmp/install.log 2>&1 || { tail -n 50 /tmp/install.log; exit 1; }
+      - name: Build glassbone.ko
+        run: |
+          kernel=$(ls -d /lib/modules/*/build /usr/src/kernels/* /usr/src/linux-*-obj/x86_64/default 2>/dev/null | sort -V | tail -n 1)
+          echo "Headers: $kernel ($(cat "$kernel/include/config/kernel.release" 2>/dev/null))"
+          make -k -j"$(nproc)" module KDIR="$kernel"

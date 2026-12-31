@@ -9,6 +9,7 @@
  * Structures: d3dkmddi.h of the WDK.
  */
 #include <linux/gfp.h>
+#include <linux/io.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/string.h>

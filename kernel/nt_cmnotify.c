@@ -21,7 +21,7 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
-#include <linux/unaligned.h>
+#include "linux_compat.h"
 #include <linux/version.h>
 #include <linux/workqueue.h>
 

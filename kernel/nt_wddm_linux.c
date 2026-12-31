@@ -15,17 +15,14 @@
 #include <linux/mman.h>
 #include <linux/module.h>
 #include <linux/version.h>
+#include "linux_compat.h"
 #include "nt_abi.h"
 #include "nt_wddm.h"
 #include "nt_wddm_blit.h"
 #include "nt_wddm_linux.h"
 #include "nt_worker.h"
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
-MODULE_IMPORT_NS("DMA_BUF");
-#else
-MODULE_IMPORT_NS(DMA_BUF);
-#endif
+GB_IMPORT_NS(DMA_BUF);
 
 #define PRIVATE_MAGIC		0x4D4C4247U /* "GBLM" */
 #define BIND_DISPLAY_TARGET	0x80U
@@ -71,6 +68,31 @@ bool gb_wddm_linux_is(const void *private, u32 size)
 	return p && size == sizeof(*p) && p->magic == PRIVATE_MAGIC;
 }
 
+/* Which page is behind this address of a program? */
+static bool find_page(struct vm_area_struct *vma, unsigned long address, unsigned long *number)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+	struct follow_pfnmap_args page = { .vma = vma, .address = address };
+
+	if (follow_pfnmap_start(&page))
+		return false;
+	*number = page.pfn;
+	follow_pfnmap_end(&page);
+	return true;
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+	spinlock_t *lock;
+	pte_t *entry;
+
+	if (follow_pte(vma, address, &entry, &lock))
+		return false;
+	*number = pte_pfn(ptep_get(entry));
+	pte_unmap_unlock(entry, lock);
+	return true;
+#else
+	return !follow_pfn(vma, address, number);
+#endif
+}
+
 /*
  * Memory on the card has no kernel address of its own with every graphics driver (virtio-gpu gives none). A program may map
  * it, though. So this maps it here for a moment to learn where it is.
@@ -78,7 +100,7 @@ bool gb_wddm_linux_is(const void *private, u32 size)
 static void *map_as_a_program(struct dma_buf *buf, size_t size)
 {
 	struct vm_area_struct *vma;
-	unsigned long at, offset, first = 0;
+	unsigned long at, offset, number = 0, first = 0;
 	bool cached = false, whole = true;
 
 	if (!current->mm)
@@ -92,16 +114,10 @@ static void *map_as_a_program(struct dma_buf *buf, size_t size)
 	if (whole)
 		cached = !(pgprot_val(vma->vm_page_prot) & _PAGE_CACHE_MASK);
 	for (offset = 0; whole && offset < size; offset += PAGE_SIZE) {
-		struct follow_pfnmap_args page = { .vma = vma, .address = at + offset };
-
-		if (follow_pfnmap_start(&page)) {
-			whole = false;
-			break;
-		}
+		whole = find_page(vma, at + offset, &number);
 		if (!offset)
-			first = page.pfn;
-		whole = page.pfn == first + (offset >> PAGE_SHIFT);
-		follow_pfnmap_end(&page);
+			first = number;
+		whole = whole && number == first + (offset >> PAGE_SHIFT);
 	}
 	mmap_read_unlock(current->mm);
 	vm_munmap(at, size);

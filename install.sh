@@ -29,10 +29,10 @@ readonly GB_SCMD_UNIT="/etc/systemd/system/gbscmd.service"
 readonly GB_MODULE_UNIT="/etc/systemd/system/glassbone-module.service"
 readonly GB_WINDOWS_UNIT="/etc/systemd/system/glassbone.service"
 readonly BINFMT_MNT="/proc/sys/fs/binfmt_misc"
-# Rust edition 2024 needs rustc 1.85; PR_SET_SYSCALL_USER_DISPATCH needs Linux 5.11.
+# Rust edition 2024 needs rustc 1.85; the kernel module is built and tested from Linux 6.8 on.
 readonly MIN_RUST_MINOR=85
-readonly MIN_KERNEL_MAJOR=5
-readonly MIN_KERNEL_MINOR=11
+readonly MIN_KERNEL_MAJOR=6
+readonly MIN_KERNEL_MINOR=8
 readonly RUSTUP_URL="https://sh.rustup.rs"
 readonly SUDO_KEEPALIVE_SECS=50
 readonly TOOLS=(gbctl gbexec gbscmd)

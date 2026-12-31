@@ -511,7 +511,7 @@ static void gb_unwatch_images(struct gb_win_proc *wp)
 }
 
 /* The loader's own pages, or a private view of a layout that all programs share. */
-static bool gb_image_vma(const struct vm_area_struct *vma, unsigned long addr)
+static bool gb_image_vma(struct vm_area_struct *vma, unsigned long addr)
 {
 	return vma && vma->vm_start <= addr && addr < vma->vm_end &&
 	       (vma->vm_file ? gb_image_is_shared(vma->vm_file) : vma_is_anonymous(vma)) &&
@@ -561,9 +561,6 @@ bool gb_image_header_bytes(struct mm_struct *mm, unsigned long addr, void *buf,
 		if (!gb_image_vma(vma, addr) || !(vma->vm_flags & VM_READ))
 			return false;
 		got = get_user_pages_remote(mm, addr & PAGE_MASK, 1, 0, &page,
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
-					    NULL,
-#endif
 					    NULL);
 		if (got != 1)
 			return false;

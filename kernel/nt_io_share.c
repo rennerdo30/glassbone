@@ -4,7 +4,7 @@
  * small questions about files and requests. Files on the volumes of Glassbone have their own (nt_file.c).
  */
 #include "nt_exports_internal.h"
-#include <linux/unaligned.h>
+#include "linux_compat.h"
 #include "nt_file_ea.h"
 
 #define READS  (0x01U | 0x20U)      /* FILE_READ_DATA, FILE_EXECUTE */

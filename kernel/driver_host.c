@@ -9,7 +9,6 @@
 #include <linux/vmalloc.h>
 #include <linux/mm.h>
 #include <linux/string.h>
-#include <linux/version.h>
 #include <linux/kprobes.h>
 #include <linux/random.h>
 #include <linux/timer.h>
@@ -126,13 +125,8 @@ int gb_kuser_mmap(struct vm_area_struct *vma)
 		return -EINVAL;
 	if (!(vma->vm_flags & VM_READ) || (vma->vm_flags & (VM_WRITE | VM_EXEC)))
 		return -EACCES;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
 	vm_flags_clear(vma, VM_MAYWRITE | VM_MAYEXEC);
 	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
-#else
-	vma->vm_flags &= ~(VM_MAYWRITE | VM_MAYEXEC);
-	vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
-#endif
 	return vm_insert_page(vma, vma->vm_start, virt_to_page(gb_kuser_data_page));
 }
 

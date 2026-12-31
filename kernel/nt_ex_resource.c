@@ -4,6 +4,7 @@
  * them (ERESOURCE, and the "fast resource" of newer drivers), and everything about them is in that memory. Only the second and
  * later readers need some more.
  */
+#include <linux/processor.h> /* bit_spinlock.h uses it and does not say so */
 #include <linux/bit_spinlock.h>
 #include "nt_exports_internal.h"
 #include "nt_ex_lock.h"

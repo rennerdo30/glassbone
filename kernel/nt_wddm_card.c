@@ -15,7 +15,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
-#include <linux/unaligned.h>
+#include "linux_compat.h"
 #include "nt_cm.h"
 #include "nt_devnode.h"
 #include "nt_exports.h"

@@ -570,7 +570,8 @@ static int start_asking(struct socket *socket, struct neighbour_question *q, boo
 	}
 	own = override_creds(cred);
 	sent = kernel_sendmsg(socket, &message, &part, 1, part.iov_len);
-	put_cred(revert_creds(own));
+	revert_creds(own);
+	put_cred(cred);
 	return min(sent, 0);
 }
 

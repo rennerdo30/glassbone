@@ -14,8 +14,8 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
-#include <linux/version.h>
 
+#include "linux_compat.h"
 #include "nt_exports.h"
 #include "nt_se.h"
 #include "nt_services.h"
@@ -29,11 +29,7 @@
 #define MOST_SCREEN_TEXT_BYTES   1024U
 
 #if IS_ENABLED(CONFIG_EFI)
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
-MODULE_IMPORT_NS("EFIVAR");
-#else
-MODULE_IMPORT_NS(EFIVAR);
-#endif
+GB_IMPORT_NS(EFIVAR);
 
 static NTSTATUS read_variable(efi_char16_t *name, efi_guid_t *vendor, void *value, unsigned long *size, u32 *attributes)
 {

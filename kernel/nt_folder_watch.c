@@ -590,10 +590,8 @@ static int add_mark(struct gb_folder_watch *w)
 		return fsnotify_add_inode_mark(&w->mark, d_inode(w->root.dentry), 0);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
 	return fsnotify_add_mark(&w->mark, sb, FSNOTIFY_OBJ_TYPE_SB, 0);
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-	return fsnotify_add_mark(&w->mark, &sb->s_fsnotify_marks, FSNOTIFY_OBJ_TYPE_SB, 0);
 #else
-	return fsnotify_add_mark(&w->mark, &sb->s_fsnotify_marks, FSNOTIFY_OBJ_TYPE_SB, 0, NULL);
+	return fsnotify_add_mark(&w->mark, &sb->s_fsnotify_marks, FSNOTIFY_OBJ_TYPE_SB, 0);
 #endif
 }
 
@@ -615,11 +613,7 @@ static struct gb_folder_watch *make_watch(const struct path *folder, u32 filter,
 	w->form = r->form;
 	w->detailed = r->form != GB_CHANGE_FORM_NAME;
 	w->room = r->room;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)
 	w->group = fsnotify_alloc_group(&folder_ops, 0);
-#else
-	w->group = fsnotify_alloc_group(&folder_ops);
-#endif
 	if (IS_ERR(w->group)) {
 		kfree(w);
 		return NULL;

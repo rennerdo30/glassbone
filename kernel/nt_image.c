@@ -20,14 +20,9 @@
 #include <linux/jiffies.h>
 #include <linux/random.h>
 #include <linux/sort.h>
-#include <linux/version.h>
 #include <linux/uaccess.h>
 #include <linux/sizes.h>
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-#include <linux/unaligned.h>
-#else
-#include <asm/unaligned.h>
-#endif
+#include "linux_compat.h"
 
 #include "nt_image.h"
 #include "nt_image_pages.h"

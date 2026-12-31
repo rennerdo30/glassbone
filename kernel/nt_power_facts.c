@@ -143,7 +143,7 @@ static void for_each_supply(int (*look)(struct power_supply *psy, void *data), v
 {
 	struct looking l = { look, data };
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0)
+#ifdef GB_HAS_POWER_SUPPLY_FOR_EACH_DEVICE
 	power_supply_for_each_device(&l, look_at_device);
 #else
 	class_for_each_device(power_supply_class, NULL, &l, look_at_device);

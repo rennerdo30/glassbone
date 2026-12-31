@@ -29,8 +29,8 @@
 #include <linux/math64.h>
 #include <linux/shmem_fs.h>
 #include <linux/vmalloc.h>
-#include <linux/version.h>
 
+#include "linux_compat.h"
 #include "nt_audio.h"
 #include "nt_cm.h"
 #include "nt_sound.h"
@@ -1371,12 +1371,7 @@ NTSTATUS gb_audio_open(struct gb_audio_handle **out,
 
 	mutex_init(&h->lock);
 	spin_lock_init(&h->ev_lock);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
 	hrtimer_setup(&h->timer, gb_audio_timer_cb, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-#else
-	hrtimer_init(&h->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	h->timer.function = gb_audio_timer_cb;
-#endif
 	h->kind = kind;
 	h->mic = parent ? parent->mic : gb_audio_contains_ci(nt_path, GB_AUDIO_WAVE_MIC) || gb_audio_contains_ci(nt_path, GB_AUDIO_TOPO_MIC);
 	h->state = KSSTATE_STOP;

@@ -22,7 +22,6 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
-#include <linux/version.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/wait.h>

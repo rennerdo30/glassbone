@@ -1179,9 +1179,6 @@ static void gb_w32_prefault_one_rw(struct mm_struct *mm, unsigned long page_addr
 		return;
 	}
 	got = get_user_pages_remote(mm, page_addr, 1, FOLL_WRITE, &pg,
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
-				    NULL,
-#endif
 				    &locked);
 	if (locked)
 		mmap_read_unlock(mm);

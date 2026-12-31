@@ -22,6 +22,7 @@
 #include <linux/math64.h>
 #include <linux/uaccess.h>
 
+#include "linux_compat.h"
 #include "nt_devnode.h"
 #include "nt_wddm.h"
 #include "nt_exports.h"
@@ -766,13 +767,7 @@ static NTSTATUS NTAPI gb_ddi_add_device(PDEVICE_OBJECT pdo, PVOID *miniport_ctx)
 	INIT_LIST_HEAD(&adp->devices);
 	mutex_init(&adp->paging);
 	init_waitqueue_head(&adp->idle);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
-	hrtimer_setup(&adp->vsync_timer, gb_wddm_vsync_timer_cb,
-		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-#else
-	hrtimer_init(&adp->vsync_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	adp->vsync_timer.function = gb_wddm_vsync_timer_cb;
-#endif
+	hrtimer_setup(&adp->vsync_timer, gb_wddm_vsync_timer_cb, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	INIT_WORK(&adp->vsync_work, gb_wddm_vsync_work_fn);
 	adp->pdo = pdo;
 	adp->next_alloc_id = 1;

@@ -17,10 +17,10 @@
 #include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/uaccess.h>
-#include <linux/version.h>
 #include <linux/build_bug.h>
 #include <linux/sched/signal.h>
 
+#include "linux_compat.h"
 #include "nt_file.h"
 #include "nt_ke.h"
 #include "nt_iocp.h"
@@ -38,18 +38,6 @@
 #include "nt_worker.h"
 
 #define GB_KE_ALERT_PARAMETER_BYTES 16 /* one parameter of NtAlertMultipleThreadByThreadId */
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
-#define gb_hrtimer_setup(t, fn, clk, mode) hrtimer_setup(t, fn, clk, mode)
-#else
-static inline void gb_hrtimer_setup(struct hrtimer *t,
-				    enum hrtimer_restart (*fn)(struct hrtimer *),
-				    clockid_t clk, enum hrtimer_mode mode)
-{
-	hrtimer_init(t, clk, mode);
-	t->function = fn;
-}
-#endif
 
 /* Standard and specific access rights */
 #define GB_SYNCHRONIZE              0x00100000U
@@ -699,7 +687,7 @@ static void ke_init_timer_body(PVOID body, const void *ctx)
 	u32 type = *(const u32 *)ctx;
 
 	gb_ke_initialize_timer(&t->ktimer, type);
-	gb_hrtimer_setup(&t->hrtimer, ke_timer_hr_cb, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+	hrtimer_setup(&t->hrtimer, ke_timer_hr_cb, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
 	mutex_init(&t->ctl_lock);
 	spin_lock_init(&t->lock);
 	t->due_mono = 0;

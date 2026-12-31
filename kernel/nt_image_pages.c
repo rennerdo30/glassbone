@@ -20,12 +20,7 @@
 #include <linux/pseudo_fs.h>
 #include <linux/slab.h>
 #include <linux/statfs.h>
-#include <linux/version.h>
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-#include <linux/unaligned.h>
-#else
-#include <asm/unaligned.h>
-#endif
+#include "linux_compat.h"
 
 #include "nt_image_pages.h"
 #include "pe_loader.h"

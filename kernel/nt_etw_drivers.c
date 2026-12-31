@@ -324,7 +324,7 @@ static NTSTATUS write_event(u64 handle, const struct descriptor *what, const voi
 			pr_warn("glassbone: drivers write events faster than they can be handed over\n");
 		return STATUS_SUCCESS;
 	}
-	e = kzalloc(struct_offset(e, header) + room, GFP_ATOMIC | __GFP_NOWARN);
+	e = kzalloc(offsetof(struct waiting_event, header) + room, GFP_ATOMIC | __GFP_NOWARN);
 	if (!e) {
 		atomic_sub(room, &waiting_bytes);
 		return STATUS_NO_MEMORY;

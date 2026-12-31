@@ -20,6 +20,7 @@
 #include <linux/preempt.h>
 #include <linux/stdarg.h>
 #include <linux/file.h>
+#include <linux/fs.h>
 #include <linux/uaccess.h>
 #include <crypto/hash.h>
 
