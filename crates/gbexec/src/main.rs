@@ -262,13 +262,8 @@ pub fn alloc_win32_process_heap(size: usize) -> u32 {
     if heap32 == 0 {
         return 0;
     }
-    wow64_bridge::call_win32_stdcall4(
-        fn32,
-        heap32,
-        0x0000_0008, /* HEAP_ZERO_MEMORY */
-        size.max(1) as u32,
-        0,
-    ) as u32
+    const HEAP_ZERO_MEMORY: u32 = 8;
+    wow64_bridge::call_win32(fn32, &[heap32, HEAP_ZERO_MEMORY, size.max(1) as u32])
 }
 static NEXT_TLS_INDEX: AtomicU32 = AtomicU32::new(0);
 static FULL_WINDOWS_MODE: AtomicU32 = AtomicU32::new(0);
@@ -461,6 +456,20 @@ pub fn scan_syscall_stubs(dll_label: &str, img: &[u8], meta: &PeMeta) {
             "[gbexec] scanned real {dll_label}: {total_stubs} system calls"
         );
     }
+}
+
+/// The numbers of the calls of win32k by their names, from the library of Windows that has the calls. A 32-bit program does not
+/// load that library.
+pub fn graphics_calls() -> Option<impl Fn(&str) -> Option<u32>> {
+    let folder = LOADER.lock().ok()?.sysroot.clone()?;
+    let raw = fs::read(folder.join("win32u.dll")).ok()?;
+    let meta = validate_any(&raw).ok()?;
+    let mut image = vec![0; meta.size_of_image as usize];
+    map_sections(&raw, &meta, &mut image).ok()?;
+    Some(move |name: &str| {
+        let at = glassbone_pe::find_export_rva(&image, &meta, name).ok()??;
+        parse_ntdll_syscall_stub(&image, at)
+    })
 }
 
 fn scan_ntdll_ssns(img: &[u8], meta: &PeMeta) {
@@ -1709,6 +1718,22 @@ unsafe extern "C" fn gb_sigsys_handler(_sig: i32, _info: *mut c_void, uctx: *mut
                                 "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, a0={:#x}, a1={:#x}, dd_cb={cb:#x}, state={sf:#x}) -> {w32_ret:#x}",
                                 args[0],
                                 args[1]
+                            );
+                        } else if nm == "NtGdiDdDDICreateAllocation" && args[0] > 0x10000 {
+                            // D3DKMT_CREATEALLOCATION: the resource it belongs to, how it is shared
+                            let word = |offset: u64| unsafe {
+                                ptr::read_unaligned((args[0] + offset) as *const u32)
+                            };
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[gbexec-w32] {nm} (ssn=0x{raw_ssn:04x}, device={:#x}, resource={:#x}, share={:#x}, runtime data={}, driver data={}, allocations={}, flags={:#x}) -> {w32_ret:#x}",
+                                word(0),
+                                word(4),
+                                word(8),
+                                word(24),
+                                word(40),
+                                word(44),
+                                word(56)
                             );
                         } else if nm == "NtGdiDdDDIQueryAdapterInfo" && args[0] > 0x10000 {
                             let (qtype, qsz) = unsafe {

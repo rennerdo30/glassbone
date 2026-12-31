@@ -7,10 +7,14 @@
 //! - `host`: finds the driver of Linux and the graphics card.
 //! - `bridge`: what goes to the driver as it is, which are nearly all functions.
 //! - `surface`: pictures in windows of Windows; `screen`: how they get there.
+//! - `program32`: the same for 32-bit programs, whose DLL is `glassbone_vk32.dll`; `layouts`: how their structures differ.
 //! - here: what is different between the two systems.
 
 mod bridge;
 mod host;
+#[rustfmt::skip]
+mod layouts;
+mod program32;
 mod screen;
 mod surface;
 
@@ -107,6 +111,8 @@ unsafe fn give_list<T: Copy>(list: &[T], count: *mut u32, out: *mut T) -> i32 {
         VK_SUCCESS
     }
 }
+
+pub use program32::exports as exports32;
 
 /// The addresses for the three exports of `glassbone_vk64.dll`, in the order of their names
 pub fn exports() -> [usize; 3] {
@@ -233,7 +239,9 @@ fn all_extensions(ask: impl Fn(*mut u32, *mut Extension) -> i32) -> Vec<Extensio
 /// Those that a Windows program may use as they are
 fn extensions(ask: impl Fn(*mut u32, *mut Extension) -> i32) -> Vec<Extension> {
     let mut list = all_extensions(ask);
-    list.retain(|extension| core::str::from_utf8(extension.name()).is_ok_and(is_of_the_driver));
+    let is_offered =
+        |name: &str| is_of_the_driver(name) && !(program32::active() && program32::left_out(name));
+    list.retain(|extension| core::str::from_utf8(extension.name()).is_ok_and(is_offered));
     list
 }
 

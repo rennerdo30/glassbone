@@ -21,6 +21,7 @@
 #include <linux/pid.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/cputime.h>
 #include <linux/sched/task.h>
 #include <linux/sched/task_stack.h>
 #include <linux/sched/mm.h>
@@ -254,7 +255,7 @@ struct gb_ps_object {
 	u32                  frozen_by; /* processes: how many of these jobs are frozen */
 	void                *etw_queue[2]; /* processes: struct gb_etw_queue, [1]: of the 32-bit part */
 	u32                  most_threads; /* processes: at one time */
-	struct gb_ps_job_usage used; /* once it has ended; threads: the times only */
+	struct gb_ps_job_usage used; /* once it has ended; threads: the times only. Before: the times that were told last */
 	u64                  most_resident, most_committed; /* processes: once it has ended */
 	struct work_struct   teardown; /* processes: closes the handles once the task is gone */
 	struct gb_wfpu_thread wfpu;    /* threads: FPU context of Windows code */
@@ -3649,7 +3650,7 @@ u64 gb_ps_cycles(u64 run_ns)
 static void gb_ps_measure_group(struct task_struct *task, struct gb_ps_job_usage *u)
 {
 	struct task_struct *t;
-	u64 run_ns;
+	u64 run_ns, ticks;
 
 	memset(u, 0, sizeof(*u));
 	rcu_read_lock();
@@ -3690,6 +3691,22 @@ static void gb_ps_measure_group(struct task_struct *task, struct gb_ps_job_usage
 	rcu_read_unlock();
 	u->page_faults += u->hard_faults;
 	u->cycles = gb_ps_cycles(run_ns);
+	/* Linux counts ticks of the clock for the two kinds of time, and a busy virtual machine loses some. The whole time is exact. */
+	ticks = u->user_ns + u->kernel_ns;
+	u->kernel_ns = ticks ? mul_u64_u64_div_u64(run_ns, u->kernel_ns, ticks) : 0;
+	u->user_ns = run_ns - u->kernel_ns;
+}
+
+/* The share of a kind of time can become smaller, the time that programs are told must not. gb_ps_lock held */
+static void gb_ps_keep_times_locked(struct gb_ps_object *proc, struct gb_ps_job_usage *u)
+{
+	struct gb_ps_job_usage *told = &proc->used;
+	u64 all = max(u->user_ns + u->kernel_ns, told->user_ns + told->kernel_ns);
+
+	u->kernel_ns = clamp(u->kernel_ns, told->kernel_ns, all - told->user_ns);
+	u->user_ns = all - u->kernel_ns;
+	told->kernel_ns = u->kernel_ns;
+	told->user_ns = u->user_ns;
 }
 
 static struct tracepoint *gb_ps_exit_tp;
@@ -3730,8 +3747,7 @@ static void gb_ps_exit_probe(void *data, struct task_struct *p)
 	thread = gb_ps_find_pid(false, tid);
 	if (thread) {
 		thread->linux_exit = linux_exit;
-		thread->used.user_ns = p->utime;
-		thread->used.kernel_ns = p->stime;
+		task_cputime_adjusted(p, &thread->used.user_ns, &thread->used.kernel_ns);
 		if (!(*(u32 *)gb_ps_at(thread, L.ethread_cross_thread_flags) & GB_ETHREAD_CROSS_TERMINATED)) {
 			thread->windows_left = true; /* until gb_w32_thread_exit() or its worker says otherwise */
 			atomic_inc(&thread->end_steps);
@@ -3743,6 +3759,7 @@ static void gb_ps_exit_probe(void *data, struct task_struct *p)
 		if (proc) {
 			proc->linux_exit = linux_exit;
 			if (p->signal) {
+				gb_ps_keep_times_locked(proc, &used);
 				proc->used = used;
 				proc->most_resident = (u64)p->signal->maxrss << PAGE_SHIFT;
 			}
@@ -3891,6 +3908,10 @@ static void gb_ps_measure(struct gb_ps_object *proc, struct gb_ps_job_usage *u)
 	if (!task)
 		return;
 	gb_ps_measure_group(task, u);
+	spin_lock_irqsave(&gb_ps_lock, flags);
+	if (proc->pid_hashed)
+		gb_ps_keep_times_locked(proc, u);
+	spin_unlock_irqrestore(&gb_ps_lock, flags);
 	mm = get_task_mm(task);
 	if (mm) {
 		u->private_bytes = gb_ps_mm_bytes(mm, MM_ANONPAGES) + gb_ps_mm_bytes(mm, MM_SWAPENTS);
@@ -3944,11 +3965,13 @@ void gb_ps_thread_times(PETHREAD thread, u64 *user_ns, u64 *kernel_ns)
 
 	spin_lock_irqsave(&gb_ps_lock, flags);
 	task = obj->pid_hashed ? get_pid_task(obj->pid, PIDTYPE_PID) : NULL;
-	*user_ns = task ? READ_ONCE(task->utime) : obj->used.user_ns;
-	*kernel_ns = task ? READ_ONCE(task->stime) : obj->used.kernel_ns;
+	*user_ns = obj->used.user_ns;
+	*kernel_ns = obj->used.kernel_ns;
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
-	if (task)
-		put_task_struct(task);
+	if (!task)
+		return;
+	task_cputime_adjusted(task, user_ns, kernel_ns);
+	put_task_struct(task);
 }
 
 u32 gb_ps_most_threads(PEPROCESS process)

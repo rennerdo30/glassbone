@@ -5,7 +5,7 @@
 //! Glassbone's display driver, which Windows wants to load like any other.
 
 use crate::attributes;
-use glassbone_display::{DisplayFile, VULKAN_MANIFEST, image};
+use glassbone_display::{DisplayFile, image, vulkan_manifests};
 use std::ffi::{CString, c_char, c_int, c_ulong, c_void};
 use std::fs;
 use std::io;
@@ -194,14 +194,16 @@ fn write_own_files(image_root: &Path, windows: &Path) -> Result<(), String> {
             write(folder, file.name(), &image(file))?;
         }
     }
-    let (name, text) = VULKAN_MANIFEST;
-    write("System32", name, text.as_bytes())?;
+    for (folder, name, text) in vulkan_manifests() {
+        write(folder, &name, text.as_bytes())?;
+    }
     for (name, path) in direct3d_drivers() {
-        write(
-            "System32",
-            &name,
-            &fs::read(&path).map_err(say("read", &path))?,
-        )?;
+        // Those for 32-bit programs have it in their names.
+        let folder = match name.ends_with("_32.dll") {
+            true => "SysWOW64",
+            false => "System32",
+        };
+        write(folder, &name, &fs::read(&path).map_err(say("read", &path))?)?;
     }
     Ok(())
 }

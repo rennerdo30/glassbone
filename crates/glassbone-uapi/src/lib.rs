@@ -418,6 +418,26 @@ impl Default for GbDiskInfo {
     }
 }
 
+pub const GB_GRAPHICS_NAME_BYTES: usize = 128;
+
+/// The graphics card of the computer, as Linux' driver describes it
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GbGraphicsCard {
+    pub vendor: u16,
+    pub device: u16,
+    pub subsystem_vendor: u16,
+    pub subsystem: u16,
+    pub revision: u32,
+    pub reserved: u32,
+    pub memory: u64,
+    pub clock: u64,
+    pub name: [u8; GB_GRAPHICS_NAME_BYTES],
+}
+
+pub const GLASSBONE_IOC_SET_GRAPHICS_CARD: u64 =
+    ioc(IOC_WRITE, b'G', 32, core::mem::size_of::<GbGraphicsCard>());
+
 /// The size of the window that shows Windows' desktop
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1139,6 +1159,8 @@ mod tests {
         assert_eq!(GLASSBONE_IOC_SCREEN_SHOWN, 0x4008471f);
         assert_eq!(core::mem::size_of::<GbDiskPartition>(), 128);
         assert_eq!(core::mem::size_of::<GbDiskInfo>(), 280);
+        assert_eq!(core::mem::size_of::<GbGraphicsCard>(), 160);
+        assert_eq!(GLASSBONE_IOC_SET_GRAPHICS_CARD, 0x40a04720);
         assert_eq!(core::mem::size_of::<GbWmHeader>(), 256);
         assert_eq!(core::mem::size_of::<GbWmWindow>(), 256);
         assert_eq!(core::mem::size_of::<UnicodeString>(), 16);

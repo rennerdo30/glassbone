@@ -71,5 +71,6 @@ glassbone-y += nt_pointer.o
 glassbone-y += nt_time_slip.o
 glassbone-y += nt_bootcfg.o
 glassbone-y += nt_wddm_mmu.o
+glassbone-y += nt_wddm_card.o
 glassbone-y += nt_wddm_linux.o
 ccflags-y := -I$(src)/../include -Wall -Wextra -Wno-unused-parameter

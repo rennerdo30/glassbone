@@ -48,8 +48,6 @@
 /* DXGK_QUERYADAPTERINFOTYPE (WDK d3dkmddi.h) */
 #define DXGKQAITYPE_UMDRIVERPRIVATE         0U
 #define DXGKQAITYPE_DRIVERCAPS              1U
-#define DXGKQAITYPE_QUERYSEGMENT            2U
-#define DXGKQAITYPE_QUERYSEGMENT2           4U
 #define DXGKQAITYPE_QUERYSEGMENT3           5U
 #define DXGKQAITYPE_NUMPOWERCOMPONENTS      6U
 #define DXGKQAITYPE_PREFERREDGPUNODE        8U
@@ -517,7 +515,7 @@ struct gb_wddm_adapter {
 	struct work_struct      vsync_work;
 	u32                     last_fence;
 	u64                     next_alloc_id;
-	u64                     copies, faults;
+	u64                     faults;
 	u32                     cur_width, cur_height;
 	u32                     cur_htotal, cur_vtotal;
 	u32                     cur_format;
@@ -624,40 +622,6 @@ static void NTAPI gb_wddm_iface_noop(PVOID ctx)
 	(void)ctx;
 }
 
-static ULONG NTAPI gb_wddm_pci_get_bus_data(PVOID ctx, ULONG data_type,
-					    PVOID buffer, ULONG offset, ULONG length)
-{
-	u8 cfg[256];
-	u32 copy_len;
-
-	(void)ctx;
-	if (!buffer || length == 0 || offset >= sizeof(cfg))
-		return 0;
-	if (data_type != 4U /* PCI_WHICHSPACE_CONFIG */ && data_type != 0U)
-		return 0;
-
-	memset(cfg, 0, sizeof(cfg));
-	/* PCI Header: VirtIO 1.0 GPU (Red Hat 1AF4:1050, Rev 01, VGA Display Controller) */
-	*(u16 *)(cfg + 0x00) = 0x1AF4U;     /* VendorID */
-	*(u16 *)(cfg + 0x02) = 0x1050U;     /* DeviceID */
-	*(u16 *)(cfg + 0x04) = 0x0007U;     /* Command: IO | MEM | BusMaster */
-	*(u16 *)(cfg + 0x06) = 0x0010U;     /* Status: Capabilities List */
-	cfg[0x08]            = 0x01U;       /* RevisionID */
-	cfg[0x09]            = 0x00U;       /* ProgIf */
-	cfg[0x0A]            = 0x00U;       /* SubClass: VGA */
-	cfg[0x0B]            = 0x03U;       /* BaseClass: Display Controller */
-	cfg[0x0E]            = 0x00U;       /* HeaderType: Type 0 */
-	*(u32 *)(cfg + 0x10) = 0xE000000CU; /* BAR0: 64-bit prefetchable mem */
-	*(u16 *)(cfg + 0x2C) = 0x1AF4U;     /* SubVendorID */
-	*(u16 *)(cfg + 0x2E) = 0x1100U;     /* SubSystemID */
-	cfg[0x3C]            = 0x0BU;       /* InterruptLine */
-	cfg[0x3D]            = 0x01U;       /* InterruptPin: INTA# */
-
-	copy_len = min_t(u32, length, (u32)(sizeof(cfg) - offset));
-	memcpy(buffer, cfg + offset, copy_len);
-	return copy_len;
-}
-
 static ULONG NTAPI gb_wddm_pci_set_bus_data(PVOID ctx, ULONG data_type,
 					    PVOID buffer, ULONG offset, ULONG length)
 {
@@ -738,7 +702,7 @@ static NTSTATUS NTAPI gb_wddm_pdo_dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp)
 			bus->InterfaceReference = gb_wddm_iface_noop;
 			bus->InterfaceDereference = gb_wddm_iface_noop;
 			bus->SetBusData = gb_wddm_pci_set_bus_data;
-			bus->GetBusData = gb_wddm_pci_get_bus_data;
+			bus->GetBusData = gb_wddm_card_bus_data;
 			st = STATUS_SUCCESS;
 		}
 		break;
@@ -760,11 +724,6 @@ static NTSTATUS NTAPI gb_wddm_pdo_dispatch_ok(PDEVICE_OBJECT dev, PIRP irp)
 	return STATUS_SUCCESS;
 }
 
-/* ---------------- What Windows reads about the driver in the registry ---------------- */
-
-#define GB_SYSTEM32 "C:\\Windows\\System32\\"
-#define GB_FOUR_TIMES(x) x "|" x "|" x "|" x
-
 /* The Direct3D drivers on Vulkan are on the drive. They need WDDM 2.0. The older ones on OpenGL know only 1.3. */
 static bool gb_wddm_second;
 
@@ -773,347 +732,19 @@ static u32 gb_wddm_nodes(void)
 	return gb_wddm_second ? GB_WDDM_NODES : 1U;
 }
 
-static bool gb_wddm_drivers_there(void)
+/* Whether the DLL of a driver is installed, for example "System32\\venera_d3d11.dll" */
+bool gb_wddm_driver_there(const char *name)
 {
-	struct file *f = gb_file_open_for_kernel("\\SystemRoot\\System32\\venera_d3d11.dll");
+	char path[64];
+	struct file *f;
+
+	snprintf(path, sizeof(path), "\\SystemRoot\\%s", name);
+	f = gb_file_open_for_kernel(path);
 
 	if (IS_ERR(f))
 		return false;
 	filp_close(f, NULL);
 	return true;
-}
-
-static void gb_wddm_set_reg_sz(HANDLE key, const char *name, const char *val, ULONG reg_type)
-{
-	WCHAR wname[64];
-	WCHAR *wval;
-	const size_t wval_cap = 512;
-	NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
-	int nlen, vlen;
-
-	nlen = gb_ascii_to_utf16(name, wname, ARRAY_SIZE(wname) - 1);
-	if (nlen <= 0)
-		return;
-	wval = kmalloc_array(wval_cap, sizeof(WCHAR), GFP_KERNEL);
-	if (!wval)
-		return;
-	if (reg_type == 7U /* REG_MULTI_SZ: the parts of @val are separated by | */) {
-		size_t pos, i;
-
-		vlen = gb_ascii_to_utf16(val, wval, wval_cap - 2);
-		if (vlen <= 0)
-			goto out;
-		pos = (size_t)vlen;
-		for (i = 0; i < pos; i++)
-			if (wval[i] == '|')
-				wval[i] = 0;
-		wval[pos++] = 0;
-		wval[pos++] = 0;
-		st = gb_cm_set_value(key, wname, (size_t)nlen, reg_type,
-				     (const u8 *)wval, (ULONG)(pos * sizeof(WCHAR)));
-	} else {
-		vlen = gb_ascii_to_utf16(val, wval, wval_cap - 1);
-		if (vlen < 0)
-			goto out;
-		wval[vlen] = 0;
-		st = gb_cm_set_value(key, wname, (size_t)nlen, reg_type,
-				     (const u8 *)wval, (ULONG)((vlen + 1) * sizeof(WCHAR)));
-	}
-	if (!NT_SUCCESS(st))
-		pr_warn("glassbone: gbwddm: failed to set reg '%s' -> 0x%08x\n", name, (u32)st);
-out:
-	kfree(wval);
-}
-
-static void gb_wddm_set_reg_dword(HANDLE key, const char *name, u32 val)
-{
-	WCHAR wname[64];
-	int nlen = gb_ascii_to_utf16(name, wname, ARRAY_SIZE(wname) - 1);
-
-	if (nlen > 0) {
-		NTSTATUS st = gb_cm_set_value(key, wname, (size_t)nlen, 4U /* REG_DWORD */,
-					      (const u8 *)&val, sizeof(val));
-		if (!NT_SUCCESS(st))
-			pr_warn("glassbone: gbwddm: failed to set reg '%s' -> 0x%08x\n",
-				name, (u32)st);
-	}
-}
-
-static void gb_wddm_set_reg_qword(HANDLE key, const char *name, u64 val)
-{
-	WCHAR wname[64];
-	int nlen = gb_ascii_to_utf16(name, wname, ARRAY_SIZE(wname) - 1);
-
-	if (nlen > 0) {
-		NTSTATUS st = gb_cm_set_value(key, wname, (size_t)nlen, 11U /* REG_QWORD */,
-					      (const u8 *)&val, sizeof(val));
-		if (!NT_SUCCESS(st))
-			pr_warn("glassbone: gbwddm: failed to set reg '%s' -> 0x%08x\n",
-				name, (u32)st);
-	}
-}
-
-static void gb_wddm_set_reg_bin(HANDLE key, const char *name, const void *data, ULONG len)
-{
-	WCHAR wname[64];
-	int nlen = gb_ascii_to_utf16(name, wname, ARRAY_SIZE(wname) - 1);
-
-	if (nlen > 0) {
-		NTSTATUS st = gb_cm_set_value(key, wname, (size_t)nlen, 3U /* REG_BINARY */,
-					      (const u8 *)data, len);
-		if (!NT_SUCCESS(st))
-			pr_warn("glassbone: gbwddm: failed to set reg '%s' -> 0x%08x\n",
-				name, (u32)st);
-	}
-}
-
-struct gb_wddm_devpropkey {
-	GUID  fmtid;
-	ULONG pid;
-};
-
-static void gb_wddm_set_dev_str(PDEVICE_OBJECT dev, const GUID *fmtid, ULONG pid,
-				const char *ascii)
-{
-	WCHAR buf[128];
-	struct gb_wddm_devpropkey k = { *fmtid, pid };
-	int n = gb_ascii_to_utf16(ascii, buf, ARRAY_SIZE(buf) - 1);
-
-	if (n < 0)
-		return;
-	buf[n] = 0;
-	gb_pnp_set_dev_prop(dev, &k, 0x12U /* DEVPROP_TYPE_STRING */,
-			    (ULONG)((n + 1) * sizeof(WCHAR)), buf);
-}
-
-static void gb_wddm_seed_dev_props(PDEVICE_OBJECT pdo, const u8 drv_date_data[8])
-{
-	/* DEVPKEY_Device_* namespace: {a45c254e-df1c-4efd-8020-67d146a850e0} */
-	static const GUID fmt_dev = {
-		0xa45c254eU, 0xdf1cU, 0x4efdU,
-		{ 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 }
-	};
-	/* DEVPKEY_Device_Driver* namespace: {a8b865dd-2e3d-4094-ad97-e593a70c75d6} */
-	static const GUID fmt_drv = {
-		0xa8b865ddU, 0x2e3dU, 0x4094U,
-		{ 0xad, 0x97, 0xe5, 0x93, 0xa7, 0x0c, 0x75, 0xd6 }
-	};
-	/* DEVPKEY_DeviceContainer_InstallInProgress: {83da6326-97a6-4088-9453-a1923f573b29}, pid=9 */
-	static const GUID fmt_inst = {
-		0x83da6326U, 0x97a6U, 0x4088U,
-		{ 0x94, 0x53, 0xa1, 0x92, 0x3f, 0x57, 0x3b, 0x29 }
-	};
-	/* DEVPKEY_Device_InstanceId: {78c34fc8-104a-4aca-9ea4-524d52996e57}, pid=256 */
-	static const GUID fmt_iid = {
-		0x78c34fc8U, 0x104aU, 0x4acaU,
-		{ 0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57 }
-	};
-	/* DEVPKEY_Device_Parent: {4340a6c5-93fa-4706-972c-7b648008a5a7}, pid=8 */
-	static const GUID fmt_rel = {
-		0x4340a6c5U, 0x93faU, 0x4706U,
-		{ 0x97, 0x2c, 0x7b, 0x64, 0x80, 0x08, 0xa5, 0xa7 }
-	};
-	/* DEVPKEY_Device_ContainerId/InLocalMachineContainer: {8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c}, pid=2,4 */
-	static const GUID fmt_cont = {
-		0x8c7ed206U, 0x3f8aU, 0x4827U,
-		{ 0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c }
-	};
-	/* DEVPKEY_NAME: {b725f130-47ef-101a-a5f1-02608c9eebac}, pid=10 */
-	static const GUID fmt_name = {
-		0xb725f130U, 0x47efU, 0x101aU,
-		{ 0xa5, 0xf1, 0x02, 0x60, 0x8c, 0x9e, 0xeb, 0xac }
-	};
-	/* Local-machine container GUID: {00000000-0000-0000-ffff-ffffffffffff} */
-	static const GUID guid_local_cont = {
-		0x00000000U, 0x0000U, 0x0000U,
-		{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }
-	};
-	/* GUID_DEVCLASS_DISPLAY: {4d36e968-e325-11ce-bfc1-08002be10318} */
-	static const GUID cls_display = {
-		0x4d36e968U, 0xe325U, 0x11ceU,
-		{ 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 }
-	};
-	struct gb_wddm_devpropkey k_cls_guid = { fmt_dev, 10U };
-	struct gb_wddm_devpropkey k_hwids = { fmt_dev, 3U };
-	struct gb_wddm_devpropkey k_drv_date = { fmt_drv, 2U };
-	struct gb_wddm_devpropkey k_drv_rank = { fmt_drv, 14U };
-	struct gb_wddm_devpropkey k_inst_prog = { fmt_inst, 9U };
-	struct gb_wddm_devpropkey k_cont_id = { fmt_cont, 2U };
-	struct gb_wddm_devpropkey k_in_local = { fmt_cont, 4U };
-	u32 drv_rank = 0x00FF0001U;
-	u8 inst_prog = 0U; /* DEVPROP_FALSE */
-	u8 dev_true = 0xFFU; /* DEVPROP_TRUE */
-	WCHAR whwid[64];
-	int hn;
-
-	BUILD_BUG_ON(sizeof(struct gb_wddm_devpropkey) != 20);
-
-	/* Seed InstanceId so CMApi / CMNotify / DevQuery resolve PCI\VEN_1AF4... -> gb_wddm_pdo. */
-	gb_wddm_set_dev_str(pdo, &fmt_iid, 256U,
-			    "PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01\\0000");
-	gb_wddm_set_dev_str(pdo, &fmt_dev, 2U, "Glassbone VirtIO-GPU");
-	gb_wddm_set_dev_str(pdo, &fmt_dev, 6U, "gbwddm");
-	gb_wddm_set_dev_str(pdo, &fmt_dev, 9U, "Display");
-	gb_pnp_set_dev_prop(pdo, &k_cls_guid, 0x0DU /* DEVPROP_TYPE_GUID */,
-			    sizeof(cls_display), (PVOID)&cls_display);
-	gb_wddm_set_dev_str(pdo, &fmt_dev, 11U,
-			    "{4d36e968-e325-11ce-bfc1-08002be10318}\\0099");
-	gb_wddm_set_dev_str(pdo, &fmt_dev, 13U, "Glassbone");
-	gb_wddm_set_dev_str(pdo, &fmt_dev, 14U, "Glassbone VirtIO-GPU");
-	gb_wddm_set_dev_str(pdo, &fmt_dev, 24U, "PCI");
-	hn = gb_ascii_to_utf16("PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01",
-			       whwid, ARRAY_SIZE(whwid) - 2);
-	if (hn > 0) {
-		whwid[hn] = 0;
-		whwid[hn + 1] = 0;
-		gb_pnp_set_dev_prop(pdo, &k_hwids, 0x2012U /* DEVPROP_TYPE_STRING_LIST */,
-				    (ULONG)((hn + 2) * sizeof(WCHAR)), whwid);
-	}
-	gb_wddm_set_dev_str(pdo, &fmt_rel, 8U, "HTREE\\ROOT\\0");
-	gb_devnode_started(pdo, 0, 0);
-	gb_pnp_set_dev_prop(pdo, &k_cont_id, 0x0DU /* DEVPROP_TYPE_GUID */,
-			    sizeof(guid_local_cont), (PVOID)&guid_local_cont);
-	gb_pnp_set_dev_prop(pdo, &k_in_local, 0x11U /* DEVPROP_TYPE_BOOLEAN */, 1U, &dev_true);
-	gb_wddm_set_dev_str(pdo, &fmt_name, 10U, "Glassbone VirtIO-GPU");
-
-	gb_pnp_set_dev_prop(pdo, &k_drv_date, 0x10U /* DEVPROP_TYPE_FILETIME */,
-			    8U, (PVOID)drv_date_data);
-	gb_wddm_set_dev_str(pdo, &fmt_drv, 3U, "32.0.1.0");
-	gb_wddm_set_dev_str(pdo, &fmt_drv, 4U, "Glassbone VirtIO-GPU");
-	gb_wddm_set_dev_str(pdo, &fmt_drv, 5U, "gbwddm.inf");
-	gb_wddm_set_dev_str(pdo, &fmt_drv, 6U, "GbWddm_Inst");
-	gb_wddm_set_dev_str(pdo, &fmt_drv, 8U,
-			    "PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01");
-	gb_wddm_set_dev_str(pdo, &fmt_drv, 9U, "Glassbone");
-	gb_pnp_set_dev_prop(pdo, &k_drv_rank, 0x07U /* DEVPROP_TYPE_UINT32 */,
-			    sizeof(drv_rank), &drv_rank);
-
-	gb_pnp_set_dev_prop(pdo, &k_inst_prog, 0x11U /* DEVPROP_TYPE_BOOLEAN */,
-			    sizeof(inst_prog), &inst_prog);
-}
-
-static void gb_wddm_seed_driver_key(PDEVICE_OBJECT pdo)
-{
-	static const u8 drv_date_data[8] = {
-		0x00, 0x00, 0x30, 0x6e, 0x8e, 0x7a, 0xdc, 0x01 /* 2026-01-01 FILETIME */
-	};
-	HANDLE kh = NULL;
-	HANDLE svc_h = NULL;
-	WCHAR wsvc[128];
-	ULONG disp = 0;
-	NTSTATUS st;
-	int n;
-
-	/* Create \Registry\Machine\System\CurrentControlSet\Services\gbwddm so
-	 * dxgkrnl!DxgkAddDevice's RtlQueryRegistryValues succeeds cleanly. */
-	n = gb_ascii_to_utf16("\\Registry\\Machine\\System\\CurrentControlSet\\Services\\gbwddm",
-			      wsvc, ARRAY_SIZE(wsvc) - 1);
-	if (n > 0) {
-		st = gb_cm_create_key(NULL, wsvc, (size_t)n, 0x00000240U,
-				      NULL, 0, 1 /* REG_OPTION_VOLATILE */, &svc_h, &disp);
-		if (NT_SUCCESS(st) && svc_h) {
-			gb_wddm_set_reg_dword(svc_h, "Type", 1U);
-			gb_wddm_set_reg_dword(svc_h, "Start", 3U); /* SERVICE_DEMAND_START (required by dxgkrnl) */
-			gb_wddm_set_reg_sz(svc_h, "Group", "Video", 1U);
-			gb_wddm_set_reg_sz(svc_h, "ImagePath",
-					   "\\SystemRoot\\System32\\drivers\\gbwddm.sys", 2U);
-			gb_ob_close_handle(svc_h);
-		}
-	}
-
-	/* Seed \Enum\PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01\0000 so
-	 * dxgkrnl / PnP queries against the hardware device instance succeed. */
-	{
-		static const char *const enum_paths[3] = {
-			"\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\PCI",
-			"\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01",
-			"\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01\\0000",
-		};
-		HANDLE eh = NULL;
-		int ei;
-
-		for (ei = 0; ei < 3; ei++) {
-			n = gb_ascii_to_utf16(enum_paths[ei], wsvc, ARRAY_SIZE(wsvc) - 1);
-			if (n <= 0)
-				break;
-			eh = NULL;
-			st = gb_cm_create_key(NULL, wsvc, (size_t)n, 0x00000240U,
-					      NULL, 0, 1 /* REG_OPTION_VOLATILE */, &eh, &disp);
-			if (!NT_SUCCESS(st) || !eh)
-				break;
-			if (ei == 2) {
-				gb_wddm_set_reg_sz(eh, "Service", "gbwddm", 1U);
-				gb_wddm_set_reg_sz(eh, "Class", "Display", 1U);
-				gb_wddm_set_reg_sz(eh, "ClassGUID",
-						   "{4d36e968-e325-11ce-bfc1-08002be10318}", 1U);
-				gb_wddm_set_reg_sz(eh, "Driver",
-						   "{4d36e968-e325-11ce-bfc1-08002be10318}\\0099", 1U);
-				gb_wddm_set_reg_sz(eh, "Mfg", "Glassbone", 1U);
-				gb_wddm_set_reg_sz(eh, "DeviceDesc", "Glassbone VirtIO-GPU", 1U);
-				{
-					static const char hwid_a[] =
-						"PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01";
-					WCHAR whwid[64];
-					int hn = gb_ascii_to_utf16(hwid_a, whwid, ARRAY_SIZE(whwid) - 2);
-
-					if (hn > 0) {
-						WCHAR wn[16];
-						int nn = gb_ascii_to_utf16("HardwareID", wn, ARRAY_SIZE(wn) - 1);
-
-						whwid[hn] = 0;
-						whwid[hn + 1] = 0;
-						if (nn > 0)
-							gb_cm_set_value(eh, wn, (size_t)nn, 7U /* REG_MULTI_SZ */,
-									(const u8 *)whwid,
-									(ULONG)((hn + 2) * sizeof(WCHAR)));
-					}
-				}
-				gb_wddm_set_reg_dword(eh, "ConfigFlags", 0U);
-				gb_wddm_set_reg_dword(eh, "Capabilities", 0U);
-			}
-			gb_ob_close_handle(eh);
-		}
-	}
-
-	/* Open the PDO's driver key (\Control\Class\{4d36e968-...}\000X) via kernel CM */
-	st = gb_pnp_open_dev_reg_key(pdo, 2U /* PLUGPLAY_REGKEY_DRIVER */, &kh);
-	if (!NT_SUCCESS(st) || !kh) {
-		pr_warn("glassbone: gbwddm: failed to open driver key (0x%08x)\n", (u32)st);
-		return;
-	}
-
-	/* For Direct3D 9, 10, 11 and 12. <> is no driver: Windows runs Direct3D 9 on the one for Direct3D 12 then. */
-	gb_wddm_set_reg_sz(kh, "UserModeDriverName", gb_wddm_second ?
-			   "<>|" GB_SYSTEM32 "venera_d3d11.dll|" GB_SYSTEM32 "venera_d3d11.dll|" GB_SYSTEM32 "venera_d3d12.dll" :
-			   GB_FOUR_TIMES(GB_SYSTEM32 "glassbone_umd64.dll"), 7U);
-	gb_wddm_set_reg_sz(kh, "UserModeDriverNameWow", GB_FOUR_TIMES("C:\\Windows\\SysWOW64\\glassbone_umd32.dll"), 7U);
-	gb_wddm_set_reg_sz(kh, "VulkanDriverName", GB_SYSTEM32 "glassbone_vk64.json", 7U);
-	gb_wddm_set_reg_sz(kh, "UserModeDriverGUID", "{67627764-646D-41AF-1050-000000000001}", 1U);
-	gb_wddm_set_reg_sz(kh, "InstalledDisplayDrivers", gb_wddm_second ?
-			   "venera_d3d11|venera_d3d11|venera_d3d11|venera_d3d12" :
-			   "glassbone_umd64|glassbone_umd64|glassbone_umd64|glassbone_umd64", 7U);
-	gb_wddm_set_reg_sz(kh, "MatchingDeviceId", "PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01", 1U);
-	gb_wddm_set_reg_sz(kh, "InfPath", "gbwddm.inf", 1U);
-	gb_wddm_set_reg_sz(kh, "InfSection", "GbWddm_Inst", 1U);
-	gb_wddm_set_reg_sz(kh, "ProviderName", "Glassbone", 1U);
-	gb_wddm_set_reg_sz(kh, "DriverDesc", "Glassbone VirtIO-GPU", 1U);
-	gb_wddm_set_reg_sz(kh, "DriverVersion", "32.0.1.0", 1U);
-	gb_wddm_set_reg_sz(kh, "DriverDate", "01-01-2026", 1U);
-	gb_wddm_set_reg_bin(kh, "DriverDateData", drv_date_data, sizeof(drv_date_data));
-	/* Real Win11 stores HardwareInformation.* strings as REG_BINARY UTF-16LE. */
-	gb_wddm_set_reg_sz(kh, "HardwareInformation.AdapterString", "Glassbone VirtIO-GPU", 3U);
-	gb_wddm_set_reg_sz(kh, "HardwareInformation.ChipType", "VirtIO 1.0 GPU (Mesa OpenGL 4.3)", 3U);
-	gb_wddm_set_reg_sz(kh, "HardwareInformation.DacType", "Internal", 3U);
-	gb_wddm_set_reg_sz(kh, "HardwareInformation.BiosString", "Glassbone WDDM 1.3", 3U);
-	gb_wddm_set_reg_dword(kh, "HardwareInformation.MemorySize", 0x10000000U); /* 256 MiB */
-	gb_wddm_set_reg_qword(kh, "HardwareInformation.qwMemorySize", 0x10000000ULL);
-	gb_wddm_set_reg_dword(kh, "VgaCompatible", 0U);
-	gb_wddm_set_reg_dword(kh, "FeatureScore", 0x000000D1U);
-	gb_wddm_set_reg_dword(kh, "D3D11Support", 1U);
-	gb_wddm_set_reg_dword(kh, "ACGSupported", 1U);
-	gb_ob_close_handle(kh);
-	gb_wddm_seed_dev_props(pdo, drv_date_data);
-	pr_info("glassbone: gbwddm: seeded driver key + DEVPKEYs (pdo=%px)\n", pdo);
 }
 
 /* ---------------- Clean-Room WDDM 1.1 KMD Callbacks (ms_abi) ---------------- */
@@ -1154,7 +785,7 @@ static NTSTATUS NTAPI gb_ddi_add_device(PDEVICE_OBJECT pdo, PVOID *miniport_ctx)
 	adp->primary_addr = GB_WDDM_SEG1_BASE_ADDR;
 	*miniport_ctx = adp;
 	gb_wddm_cur_adapter = adp;
-	pr_info("glassbone: gbwddm: DxgkDdiAddDevice(pdo=%px) -> ctx=%px\n", pdo, adp);
+	pr_info("glassbone: gbwddm: DxgkDdiAddDevice(pdo=%p) -> ctx=%p\n", pdo, adp);
 	return STATUS_SUCCESS;
 }
 
@@ -1205,7 +836,7 @@ static NTSTATUS NTAPI gb_ddi_start_device(PVOID miniport_ctx, PVOID dxgk_start_i
 	if (num_children)
 		*num_children = 1U;
 
-	pr_info("glassbone: gbwddm: DxgkDdiStartDevice(hDev=%px dmaq=%u luid=%u:%d vidpn=%px mon=%px) -> 1 src, 1 child\n",
+	pr_info("glassbone: gbwddm: DxgkDdiStartDevice(hDev=%p dmaq=%u luid=%u:%d vidpn=%p mon=%p) -> 1 src, 1 child\n",
 		adp->dxgk_device_handle,
 		sinfo ? *(const u32 *)(sinfo + 0x00) : 0U,
 		sinfo ? *(const u32 *)(sinfo + 0x14) : 0U,
@@ -1227,7 +858,7 @@ static NTSTATUS NTAPI gb_ddi_stop_device(PVOID miniport_ctx)
 {
 	struct gb_wddm_adapter *adp = miniport_ctx;
 
-	pr_info("glassbone: gbwddm: DxgkDdiStopDevice(ctx=%px, caller=%px)\n",
+	pr_info("glassbone: gbwddm: DxgkDdiStopDevice(ctx=%p, caller=%p)\n",
 		adp, __builtin_return_address(0));
 	if (adp) {
 		WRITE_ONCE(adp->started, false);
@@ -1350,18 +981,22 @@ static NTSTATUS NTAPI gb_ddi_get_node_metadata(PVOID miniport_ctx, ULONG node_or
 static NTSTATUS NTAPI gb_ddi_calibrate_gpu_clock(PVOID miniport_ctx, ULONG node,
 						 ULONG engine, PVOID out_clk)
 {
+	u64 rate = gb_wddm_card()->clock ?: 10000000ULL;
 	u8 *clk = out_clk;
-	u64 ticks;
+	u64 now = ktime_get_ns();
 
 	(void)miniport_ctx;
 	(void)node;
 	(void)engine;
 	if (!clk)
 		return STATUS_INVALID_PARAMETER;
-	ticks = ktime_get_ns() / 100ULL; /* 10 MHz QPC-rate ticks */
-	*(u64 *)(clk + 0x00) = 10000000ULL; /* GpuFrequency */
-	*(u64 *)(clk + 0x08) = ticks;       /* GpuClockCounter */
-	*(u64 *)(clk + 0x10) = ticks;       /* CpuClockCounter */
+	/*
+	 * Programs measure the work of the card in steps of this rate. The counter of the card itself is not known here, so its
+	 * value now is only as old as the computer.
+	 */
+	*(u64 *)(clk + 0x00) = rate; /* GpuFrequency */
+	*(u64 *)(clk + 0x08) = mul_u64_u64_div_u64(now, rate, NSEC_PER_SEC); /* GpuClockCounter */
+	*(u64 *)(clk + 0x10) = now / 100ULL; /* CpuClockCounter, as the performance counter */
 	return STATUS_SUCCESS;
 }
 
@@ -1622,8 +1257,8 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 			goto out_log;
 		}
 		memset(out, 0, out_sz);
-		gb_ascii_to_utf16("Glassbone WDDM 1.3", (WCHAR *)(out + 0x00), 31);
-		gb_ascii_to_utf16("VirtIO-GPU", (WCHAR *)(out + 0x40), 31);
+		gb_ascii_to_utf16("Glassbone", (WCHAR *)(out + 0x00), 31);
+		gb_ascii_to_utf16(gb_wddm_card()->name, (WCHAR *)(out + 0x40), 31);
 		st = STATUS_SUCCESS;
 		goto out_log;
 	}
@@ -1639,76 +1274,8 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 		goto out_log;
 	}
 
-	if (type == DXGKQAITYPE_QUERYSEGMENT || type == DXGKQAITYPE_QUERYSEGMENT2 ||
-	    type == DXGKQAITYPE_QUERYSEGMENT3) {
-		/*
-		 * DXGK_QUERYSEGMENTOUT (0x20 bytes, WDDM 1.0/1.1):
-		 *   +0x00 UINT NbSegment
-		 *   +0x08 DXGK_SEGMENTDESCRIPTOR *pSegmentDescriptor
-		 *   +0x10 UINT PagingBufferSegmentId
-		 *   +0x14 UINT PagingBufferSize
-		 *   +0x18 UINT PagingBufferPrivateDataSize
-		 *
-		 * DXGK_SEGMENTDESCRIPTOR (0x38 bytes on x64):
-		 *   +0x00 PHYSICAL_ADDRESS BaseAddress
-		 *   +0x08 PHYSICAL_ADDRESS CpuTranslatedAddress
-		 *   +0x10 SIZE_T Size
-		 *   +0x18 UINT NbOfBanks
-		 *   +0x20 SIZE_T *pBankRangeTable
-		 *   +0x28 SIZE_T CommitLimit
-		 *   +0x30 DXGK_SEGMENTFLAGS Flags
-		 */
-		u8 *segs;
-
-		if (!out || out_sz < 0x20) {
-			st = STATUS_BUFFER_TOO_SMALL;
-			goto out_log;
-		}
-		segs = *(u8 **)(out + 0x08);
-		if (!segs) {
-			/* Pass 1: report 1 unified GPU memory segment (matches BasicRender.sys) */
-			*(u32 *)(out + 0x00) = 1U;
-			st = STATUS_SUCCESS;
-			goto out_log;
-		}
-		*(u32 *)(out + 0x00) = 1U;
-		*(u32 *)(out + 0x10) = 1U;       /* PagingBufferSegmentId = seg 1 */
-		*(u32 *)(out + 0x14) = 0x1000U;  /* 4 KiB paging buffer (matches BasicRender.sys) */
-		*(u32 *)(out + 0x18) = 0x130U;   /* PagingBufferPrivateDataSize */
-
-		if (type != DXGKQAITYPE_QUERYSEGMENT3) {
-			u8 *s0 = segs;
-
-			memset(s0, 0, 0x38);
-			*(u64 *)(s0 + 0x00) = GB_WDDM_SEG1_BASE_ADDR;
-			*(u64 *)(s0 + 0x08) = 0xFFFFFFFE00000000ULL;
-			*(u64 *)(s0 + 0x10) = 0x40000000ULL; /* 1 GiB */
-			*(u64 *)(s0 + 0x28) = 0x40000000ULL;
-			*(u32 *)(s0 + 0x30) = 0x00000415U;
-		} else {
-			/* DXGK_SEGMENTDESCRIPTOR3 (0x48 bytes):
-			 * +0x00 DXGK_SEGMENTFLAGS Flags (4B + 4B pad)
-			 * +0x08 PHYSICAL_ADDRESS  BaseAddress
-			 * +0x10 PHYSICAL_ADDRESS  CpuTranslatedAddress
-			 * +0x18 SIZE_T            Size
-			 * +0x20 UINT              NbOfBanks (4B + 4B pad)
-			 * +0x28 SIZE_T           *pBankRangeTable
-			 * +0x30 SIZE_T            CommitLimit
-			 * +0x38 SIZE_T            SystemMemoryEndAddress
-			 * +0x40 SIZE_T            Reserved
-			 */
-			u8 *s0 = segs;
-
-			memset(s0, 0, 0x48);
-			*(u32 *)(s0 + 0x00) = 0x00000415U;          /* Aperture | CpuVisible | CacheCoherent | DirectFlip */
-			*(u64 *)(s0 + 0x08) = GB_WDDM_SEG1_BASE_ADDR; /* BaseAddress */
-			*(u64 *)(s0 + 0x10) = 0xFFFFFFFE00000000ULL;/* CpuTranslatedAddress */
-			*(u64 *)(s0 + 0x18) = 0x40000000ULL;        /* Size (1 GiB) */
-			*(u64 *)(s0 + 0x30) = 0x40000000ULL;        /* CommitLimit (1 GiB) */
-		}
-		pr_info("glassbone: gbwddm: QueryAdapterInfo(QUERYSEGMENT type=%u out_sz=0x%x) -> 1 seg (1 GiB)\n",
-			type, out_sz);
-		st = STATUS_SUCCESS;
+	if (type == DXGKQAITYPE_QUERYSEGMENT3) {
+		st = out ? gb_wddm_segments3(out, out_sz) : STATUS_INVALID_PARAMETER;
 		goto out_log;
 	}
 
@@ -1748,7 +1315,6 @@ static NTSTATUS NTAPI gb_ddi_create_device(PVOID miniport_ctx, PVOID p_create_pt
 	 * +0x08 DXGK_CREATEDEVICEFLAGS Flags (input bitfield; DMA caps live in CreateContext)
 	 */
 	*(PVOID *)(arg + 0x00) = dev;
-	pr_info("glassbone: gbwddm: CreateDevice -> dev=%px (id=%u)\n", dev, dev->id);
 	return STATUS_SUCCESS;
 }
 
@@ -1812,7 +1378,6 @@ static NTSTATUS NTAPI gb_ddi_create_context(PVOID h_device, PVOID p_create_ptr)
 	*(u32 *)(info + 0x08) = sizeof(struct gb_wddm_dma_present);
 	*(u32 *)(info + 0x0C) = 64U;      /* AllocationListSize */
 	*(u32 *)(info + 0x10) = 64U;      /* PatchLocationListSize */
-	pr_info("glassbone: gbwddm: CreateContext(node=%u) -> ctx=%px\n", ctx->node_ordinal, ctx);
 	return STATUS_SUCCESS;
 }
 
@@ -2088,7 +1653,7 @@ static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_creat
 			goto known;
 		}
 		if (!priv || len < 16U || priv[0] != GB_WDDM_ALLOC_MAGIC) {
-			pr_warn_ratelimited("glassbone: gbwddm: CreateAllocation bad priv=%px len=%u magic=0x%x\n",
+			pr_warn_ratelimited("glassbone: gbwddm: CreateAllocation bad priv=%p len=%u magic=0x%x\n",
 					    priv, len, (priv && len >= 4U) ? priv[0] : 0U);
 			status = STATUS_INVALID_PARAMETER;
 			goto rollback;
@@ -2191,7 +1756,7 @@ known:
 	}
 	spin_unlock_irqrestore(&adp->lock, flags);
 	if (gb_wddm_trace_take())
-		pr_info("glassbone[wddm]: CreateAllocation cnt=%u cfl=0x%x hres=%px id=%llu al=%px %ux%u fmt=%u prim=%d esys=%d ai_fl=0x%x\n",
+		pr_info("glassbone[wddm]: CreateAllocation cnt=%u cfl=0x%x hres=%p id=%llu al=%p %ux%u fmt=%u prim=%d esys=%d ai_fl=0x%x\n",
 			count, create_flags, *(PVOID *)(arg + 0x18),
 			pending[0]->id, pending[0], pending[0]->surface.width,
 			pending[0]->surface.height, pending[0]->format,
@@ -3087,16 +2652,18 @@ static NTSTATUS NTAPI gb_ddi_submit_command(PVOID miniport_ctx, PVOID p_submit_p
 		irq.data.completed.fence = fence;
 		irq.data.completed.node = node;
 		irq.data.completed.engine = engine;
-		if (cmd) {
-			spin_lock_irqsave(&adp->lock, flags);
-			count = ++adp->copies;
-			spin_unlock_irqrestore(&adp->lock, flags);
-			pr_info_ratelimited("glassbone: gbwddm: DMA copy fence=%u src=%llu dst=%llu clips=%u copies=%llu\n",
-					    fence, cmd->src, cmd->dst, cmd->count, count);
-		}
 	}
 
 	return gb_wddm_notify(&irq, fence);
+}
+
+/* A copy took more than two seconds, so the computer has too much to do. It has ended by now: this is called without anybody else in
+ * the driver. Windows takes all devices away from the programs, and they make new ones.
+ */
+static NTSTATUS NTAPI gb_ddi_reset_from_timeout(PVOID miniport_ctx)
+{
+	pr_warn("glassbone: Windows starts the graphics card again, a copy took too long\n");
+	return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI gb_ddi_query_current_fence(PVOID miniport_ctx, PVOID p_arg_ptr)
@@ -3995,7 +3562,7 @@ static NTSTATUS NTAPI gb_ddi_commit_vidpn(PVOID miniport_ctx, PVOID arg_ptr)
 
 	gb_screen_resize(READ_ONCE(adp->cur_width), READ_ONCE(adp->cur_height));
 	gb_wddm_scanout_present(adp, NULL);
-	pr_info("glassbone: gbwddm: CommitVidPn(src=%u primary=%px) -> %ux%u fmt=%u\n",
+	pr_info("glassbone: gbwddm: CommitVidPn(src=%u primary=%p) -> %ux%u fmt=%u\n",
 		src_id, h_primary, READ_ONCE(adp->cur_width),
 		READ_ONCE(adp->cur_height), READ_ONCE(adp->cur_format));
 	return STATUS_SUCCESS;
@@ -4286,7 +3853,7 @@ static int gb_wddm_start_gpu(void)
 		goto err_free;
 	}
 
-	gb_wddm_second = gb_wddm_drivers_there();
+	gb_wddm_second = gb_wddm_driver_there("System32\\venera_d3d11.dll");
 	if (gb_wddm_second && !NT_SUCCESS(gb_wddm_mmu_start())) {
 		kfree(init_data);
 		goto err_free;
@@ -4375,8 +3942,8 @@ static int gb_wddm_start_gpu(void)
 	gb_wddm_pdo->Flags = DO_BUS_ENUMERATED_DEVICE | DO_POWER_PAGABLE;
 	gb_wddm_pdo->DeviceObjectExtension = gb_wddm_pdo_ext;
 
-	/* Seed driver registry key BEFORE AddDevice/StartDevice so dxgkrnl reads UMD name */
-	gb_wddm_seed_driver_key(gb_wddm_pdo);
+	/* Before the start of the device: dxgkrnl reads the names of the drivers then. */
+	gb_wddm_card_describe(gb_wddm_pdo, gb_wddm_second);
 
 	/* DRIVER_INITIALIZATION_DATA */
 	*(u32 *)(init_data + 0x00) = gb_wddm_second ? DXGKDDI_INTERFACE_VERSION_WDDM2_0 : DXGKDDI_INTERFACE_VERSION_WDDM1_3;
@@ -4411,7 +3978,7 @@ static int gb_wddm_start_gpu(void)
 	*(PVOID *)(init_data + 0xE8) = gb_ddi_return_success;       /* SetPalette */
 	*(PVOID *)(init_data + 0xF0) = gb_ddi_set_pointer_position;
 	*(PVOID *)(init_data + 0xF8) = gb_ddi_set_pointer_shape;
-	*(PVOID *)(init_data + 0x100) = gb_ddi_return_success;      /* ResetFromTimeout */
+	*(PVOID *)(init_data + 0x100) = gb_ddi_reset_from_timeout;
 	*(PVOID *)(init_data + 0x108) = gb_ddi_return_success;      /* RestartFromTimeout */
 	*(PVOID *)(init_data + 0x110) = gb_ddi_escape;              /* Escape */
 	*(PVOID *)(init_data + 0x118) = gb_ddi_return_success;      /* CollectDbgInfo */
@@ -4466,7 +4033,7 @@ static int gb_wddm_start_gpu(void)
 		gb_ps_set_previous_mode(prev_mode);
 	}
 	kfree(init_data);
-	pr_info("glassbone: gbwddm: DxgkInitialize -> 0x%08x (AddDevice=%px)\n",
+	pr_info("glassbone: gbwddm: DxgkInitialize -> 0x%08x (AddDevice=%p)\n",
 		(u32)st, gb_wddm_drv->DriverExtension->AddDevice);
 	if (!NT_SUCCESS(st) || !gb_wddm_drv->DriverExtension->AddDevice)
 		goto err_free;
@@ -4479,7 +4046,7 @@ static int gb_wddm_start_gpu(void)
 						  (u64)(uintptr_t)gb_wddm_pdo, 0, 0);
 		gb_ps_set_previous_mode(prev_mode);
 	}
-	pr_info("glassbone: gbwddm: AddDevice -> 0x%08x (attached=%px)\n",
+	pr_info("glassbone: gbwddm: AddDevice -> 0x%08x (attached=%p)\n",
 		(u32)st, gb_wddm_pdo->AttachedDevice);
 	if (!NT_SUCCESS(st) || !gb_wddm_pdo->AttachedDevice)
 		goto err_free;

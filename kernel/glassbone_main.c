@@ -737,6 +737,8 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_mic_give(filp, arg);
 	case GLASSBONE_IOC_SET_DISK:
 		return gb_ioctl_set_disk(arg);
+	case GLASSBONE_IOC_SET_GRAPHICS_CARD:
+		return gb_ioctl_set_graphics_card(arg);
 	case GLASSBONE_IOC_GET_SCREEN:
 		return gb_screen_get(filp, arg);
 	case GLASSBONE_IOC_SCREEN_SHOWN:

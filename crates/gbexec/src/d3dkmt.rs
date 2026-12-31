@@ -339,10 +339,11 @@ pub unsafe fn umd_adapter_cb_32(
 }
 
 /// The display drivers for programs. `gbctl boot` puts their files into Windows' folder.
-const GENERATED: [DisplayFile; 3] = [
+const GENERATED: [DisplayFile; 4] = [
     DisplayFile::Program64,
     DisplayFile::Program32,
     DisplayFile::Vulkan64,
+    DisplayFile::Vulkan32,
 ];
 
 /// Whether an image is one of the display drivers that Glassbone generates. Each program needs its own copy of the image,
@@ -381,6 +382,15 @@ pub fn bind_generated_driver(name: &str, mapped: &mut [u8]) -> Result<(), i32> {
     };
     if laid_out_like(&image(driver), mapped).as_deref() != Some(&*mapped) {
         return Err(INVALID_IMAGE);
+    }
+    if driver == DisplayFile::Vulkan32 {
+        for (index, function) in crate::vulkan::exports32().into_iter().enumerate() {
+            let slot = mapped
+                .get_mut(0x1000 + index * 0x20..0x1010 + index * 0x20)
+                .ok_or(INVALID_IMAGE)?;
+            crate::wow64_bridge::jump_to(slot, function).ok_or(INVALID_IMAGE)?;
+        }
+        return Ok(());
     }
     if driver == DisplayFile::Program32 {
         let slot = mapped.get_mut(0x1000..0x1010).ok_or(INVALID_IMAGE)?;

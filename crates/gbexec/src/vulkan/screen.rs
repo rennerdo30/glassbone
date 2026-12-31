@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! How pictures get into a window: through the graphics part of Windows' kernel, as with every graphics driver.
 //!
-//! These are the `D3DKMT` functions of `gdi32.dll`. Each `Screen` has a device of its own there: a device waits for all that was
+//! These are the calls behind the `D3DKMT` functions of `gdi32.dll`. Each `Screen` has a device of its own there: a device waits for all that was
 //! asked of it, and nothing of the program's shall wait for a picture.
 
+use super::program32;
 use crate::runtime::in_windows;
-use core::ffi::{CStr, c_void};
+use core::ffi::c_void;
 use core::ptr;
 use glassbone_pe::ImportSymbol;
 use std::sync::OnceLock;
 
-type Kernel = unsafe extern "win64" fn(*mut c_void) -> i32;
+/// The number of a call of the kernel
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct Kernel(u32);
 
 /// The functions of Windows that this driver calls
 struct Windows {
@@ -61,7 +65,7 @@ impl<T> Text<T> {
 }
 
 /// Finds a function as programs do. This works with every name, wherever Windows keeps the function today.
-fn function(library: &str, name: &CStr) -> Option<usize> {
+fn function(library: &str, name: &str) -> Option<usize> {
     type Load =
         unsafe extern "win64" fn(*const u16, *const u32, *const Text<u16>, *mut usize) -> i32;
     type Find = unsafe extern "win64" fn(usize, *const Text<u8>, u32, *mut usize) -> i32;
@@ -72,7 +76,7 @@ fn function(library: &str, name: &CStr) -> Option<usize> {
     let find: Find = unsafe { core::mem::transmute(of_ntdll("LdrGetProcedureAddress")?) };
     let library: Vec<u16> = library.encode_utf16().collect();
     let library = Text::new(&library);
-    let name = Text::new(name.to_bytes());
+    let name = Text::new(name.as_bytes());
     let (mut module, mut at) = (0, 0);
     let status = in_windows(|| unsafe {
         match load(ptr::null(), ptr::null(), &library, &mut module) {
@@ -85,43 +89,54 @@ fn function(library: &str, name: &CStr) -> Option<usize> {
 
 /// # Safety
 /// `T` is the type of a pointer to this function.
-unsafe fn typed<T: Copy>(library: &str, name: &CStr) -> Option<T> {
+unsafe fn typed<T: Copy>(at: usize) -> T {
     const { assert!(size_of::<T>() == size_of::<usize>()) };
-    let at = function(library, name)?;
-    Some(unsafe { core::mem::transmute_copy(&at) })
+    unsafe { core::mem::transmute_copy(&at) }
 }
 
 fn windows() -> Option<&'static Windows> {
     static WINDOWS: OnceLock<Option<Windows>> = OnceLock::new();
-    WINDOWS
-        .get_or_init(|| {
-            Some(unsafe {
-                Windows {
-                    get_client_rect: typed("user32.dll", c"GetClientRect")?,
-                    get_dc: typed("user32.dll", c"GetDC")?,
-                    release_dc: typed("user32.dll", c"ReleaseDC")?,
-                    create_thread: typed("kernel32.dll", c"CreateThread")?,
-                    close_handle: typed("kernel32.dll", c"CloseHandle")?,
-                    open_adapter: typed("gdi32.dll", c"D3DKMTOpenAdapterFromHdc")?,
-                    close_adapter: typed("gdi32.dll", c"D3DKMTCloseAdapter")?,
-                    create_device: typed("gdi32.dll", c"D3DKMTCreateDevice")?,
-                    destroy_device: typed("gdi32.dll", c"D3DKMTDestroyDevice")?,
-                    create_context: typed("gdi32.dll", c"D3DKMTCreateContext")?,
-                    destroy_context: typed("gdi32.dll", c"D3DKMTDestroyContext")?,
-                    create_paging_queue: typed("gdi32.dll", c"D3DKMTCreatePagingQueue")?,
-                    make_resident: typed("gdi32.dll", c"D3DKMTMakeResident")?,
-                    create_allocation: typed("gdi32.dll", c"D3DKMTCreateAllocation")?,
-                    destroy_allocation: typed("gdi32.dll", c"D3DKMTDestroyAllocation")?,
-                    present: typed("gdi32.dll", c"D3DKMTPresent")?,
-                    wait_for_idle: typed("gdi32.dll", c"D3DKMTWaitForIdle")?,
-                    wait_for_vertical_blank: typed(
-                        "gdi32.dll",
-                        c"D3DKMTWaitForVerticalBlankEvent",
-                    )?,
-                }
-            })
+    let find = || unsafe {
+        let number_of = crate::graphics_calls()?;
+        let kernel = |name: &str| number_of(&format!("NtGdiDdDDI{name}")).map(Kernel);
+        let [
+            get_client_rect,
+            get_dc,
+            release_dc,
+            create_thread,
+            close_handle,
+        ] = match program32::active() {
+            true => program32::functions_for_windows()?,
+            false => [
+                function("user32.dll", "GetClientRect")?,
+                function("user32.dll", "GetDC")?,
+                function("user32.dll", "ReleaseDC")?,
+                function("kernel32.dll", "CreateThread")?,
+                function("kernel32.dll", "CloseHandle")?,
+            ],
+        };
+        Some(Windows {
+            get_client_rect: typed(get_client_rect),
+            get_dc: typed(get_dc),
+            release_dc: typed(release_dc),
+            create_thread: typed(create_thread),
+            close_handle: typed(close_handle),
+            open_adapter: kernel("OpenAdapterFromHdc")?,
+            close_adapter: kernel("CloseAdapter")?,
+            create_device: kernel("CreateDevice")?,
+            destroy_device: kernel("DestroyDevice")?,
+            create_context: kernel("CreateContext")?,
+            destroy_context: kernel("DestroyContext")?,
+            create_paging_queue: kernel("CreatePagingQueue")?,
+            make_resident: kernel("MakeResident")?,
+            create_allocation: kernel("CreateAllocation")?,
+            destroy_allocation: kernel("DestroyAllocation")?,
+            present: kernel("Present")?,
+            wait_for_idle: kernel("WaitForIdle")?,
+            wait_for_vertical_blank: kernel("WaitForVerticalBlankEvent")?,
         })
-        .as_ref()
+    };
+    WINDOWS.get_or_init(find).as_ref()
 }
 
 /// The inner size of a window. None: there is no such window.
@@ -349,9 +364,16 @@ pub struct Screen {
     source: u32,
 }
 
-fn ask<T>(function: Kernel, question: &mut T) -> Result<(), i32> {
+/// Calls the kernel as the libraries of Windows do it. The first such call of a thread makes it a thread with windows, and for that
+/// the kernel calls back.
+#[unsafe(naked)]
+unsafe extern "win64" fn call_kernel(question: *mut c_void, number: Kernel) -> i32 {
+    core::arch::naked_asm!("mov r10, rcx", "mov eax, edx", "syscall", "ret")
+}
+
+fn ask<T>(call: Kernel, question: &mut T) -> Result<(), i32> {
     let question = ptr::from_mut(question).cast();
-    match in_windows(|| unsafe { function(question) }) {
+    match in_windows(|| unsafe { call_kernel(question, call) }) {
         failed if failed < 0 => Err(failed),
         _ => Ok(()),
     }
@@ -362,6 +384,12 @@ pub fn cannot_be_seen(error: i32) -> bool {
     const PRESENT_OCCLUDED: u32 = 0xC01E_0006;
     const PRESENT_DENIED: u32 = 0xC01E_0007;
     matches!(error as u32, PRESENT_OCCLUDED | PRESENT_DENIED)
+}
+
+/// Windows took all devices away because the graphics card did not answer for two seconds.
+pub fn is_gone(error: i32) -> bool {
+    const DEVICE_REMOVED: u32 = 0xC000_02B6;
+    error as u32 == DEVICE_REMOVED
 }
 
 impl Screen {

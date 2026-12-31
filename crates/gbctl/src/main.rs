@@ -8,6 +8,7 @@ mod disks;
 mod display;
 mod drive;
 mod firstboot;
+mod graphics;
 mod hives;
 mod import;
 mod links;
@@ -34,7 +35,7 @@ use glassbone_uapi::{
     fixed_bytes_to_str,
 };
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -63,6 +64,7 @@ fn usage(prog: &str) {
          \x20 {prog} set-system-drive <Windows-dir>\n\
          \x20 {prog} load-system-image <System32-dir> <image.sys> [--with <runtime-loaded.sys>]...\n\
          \x20 {prog} init-gpu\n\
+         \x20 {prog} graphics-card\n\
          \x20 {prog} display [--info | --dump-ppm <file.ppm> | --desktop | --require-windows]\n\
          \x20                [--once] [--events] [--stop-on-eof] [--fps N] [--title <str>]\n\
          \x20 {prog} register-binfmt <path-to-gbexec>\n\
@@ -223,6 +225,7 @@ fn cmd_boot(windows_dir: &str, args: &[String]) -> Result<PathBuf, String> {
         copy_str_to_fixed(&mut req.import_journal, j);
     }
     let file = open_gb()?;
+    let graphics_card = drivers.then(graphics::ask).flatten();
     disks::tell(&file, &drive::changes_folder(changes.map(Path::new)))?;
     let rc = unsafe { ioctl(file.as_raw_fd(), GLASSBONE_IOC_BOOT, &mut req) };
     if rc < 0 {
@@ -262,7 +265,8 @@ fn cmd_boot(windows_dir: &str, args: &[String]) -> Result<PathBuf, String> {
     if drivers {
         let system32 = Path::new(active).join("System32");
         sysimage::boot_drivers(&system32)
-            .and_then(|()| cmd_init_gpu())
+            .and_then(|()| graphics::tell(&file, graphics_card))
+            .and_then(|()| init_gpu(&file))
             .map_err(|e| format!("driver startup incomplete on {active}: {e}"))?;
     }
     Ok(windows)
@@ -384,6 +388,11 @@ fn cmd_set_system_drive(windows_dir: &str) -> Result<(), String> {
 
 fn cmd_init_gpu() -> Result<(), String> {
     let file = open_gb()?;
+    graphics::tell(&file, graphics::ask())?;
+    init_gpu(&file)
+}
+
+fn init_gpu(file: &File) -> Result<(), String> {
     let rc = unsafe { ioctl(file.as_raw_fd(), GLASSBONE_IOC_REGISTER_WDDM_GPU, 0usize) };
     if rc < 0 {
         return Err(format!(
@@ -391,7 +400,7 @@ fn cmd_init_gpu() -> Result<(), String> {
             std::io::Error::last_os_error()
         ));
     }
-    println!("WDDM GPU adapter (1AF4:1050) is registered with dxgkrnl.sys");
+    println!("the graphics card is registered with dxgkrnl.sys");
     Ok(())
 }
 
@@ -450,6 +459,7 @@ fn main() -> ExitCode {
         }
         "set-system-drive" if args.len() >= 3 => cmd_set_system_drive(&args[2]),
         "init-gpu" => cmd_init_gpu(),
+        graphics::COMMAND => graphics::cmd_graphics_card(),
         "display" => display::cmd_display(&args[2..]),
         "register-binfmt" if args.len() >= 3 => cmd_register_binfmt(&args[2]),
         "unregister-binfmt" => cmd_unregister_binfmt(),

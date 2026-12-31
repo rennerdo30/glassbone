@@ -23,6 +23,7 @@ use std::sync::Mutex;
 
 use crate::{stacks, write_watch};
 
+pub const PROT_NONE: i32 = 0;
 pub const PROT_READ: i32 = 1;
 pub const PROT_WRITE: i32 = 2;
 pub const PROT_EXEC: i32 = 4;
@@ -468,22 +469,27 @@ pub fn register_first_context(address: u64) {
     let _ = thread_operation(glassbone_uapi::GB_HANDLE_OP_FIRST_CONTEXT, address);
 }
 
+/// In a 32-bit program FS belongs to Windows while its code runs, and the variables of a thread of Linux hang on it. True: Windows
+/// had it.
+#[inline]
+fn take_fs() -> bool {
+    if WOW64_MODE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let linux_fs = read_gs_u64(TEB64_LINUX_FS_OFF);
+    let taken = linux_fs != 0 && rdfsbase_raw() != linux_fs;
+    if taken {
+        wrfsbase_raw(linux_fs);
+    }
+    taken
+}
+
 pub struct SudGuard(u8, bool, bool);
 
 impl SudGuard {
     #[inline]
     pub fn enter() -> Self {
-        let restore_wow_fs = if WOW64_MODE.load(Ordering::Relaxed) != 0 {
-            let linux_fs = read_gs_u64(TEB64_LINUX_FS_OFF);
-            if linux_fs != 0 && rdfsbase_raw() != linux_fs {
-                wrfsbase_raw(linux_fs);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let restore_wow_fs = take_fs();
         let active = SUD_ACTIVE_ON_THREAD.with(|c| c.get());
         if active {
             let prev = sud_swap(SUD_ALLOW);
@@ -520,6 +526,7 @@ pub fn in_windows<T>(call: impl FnOnce() -> T) -> T {
     }
     let before = sud_swap(SUD_BLOCK);
     let result = call();
+    take_fs();
     sud_set(before);
     result
 }

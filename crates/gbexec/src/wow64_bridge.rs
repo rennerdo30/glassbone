@@ -84,8 +84,8 @@ global_asm!(
     "  .byte 0x48, 0xCB", // retfq -> CS=0x23, RIP=WOW64_BRIDGE_RETURN32_VA, RSP=r10
     "",
     ".p2align 4",
-    ".globl gb_wow64_call_stdcall4_asm",
-    "gb_wow64_call_stdcall4_asm:",
+    ".globl gb_wow64_call_asm",
+    "gb_wow64_call_asm:",
     "  push rbx",
     "  push rbp",
     "  push r12",
@@ -107,11 +107,18 @@ global_asm!(
     "  mov r10d, dword ptr [rax + 4]",
     "  sub r10, 0x1000",
     "3:",
-    "  sub r10, 20",
-    "  mov dword ptr [r10 + 16], r8d",
-    "  mov dword ptr [r10 + 12], ecx",
-    "  mov dword ptr [r10 + 8], edx",
-    "  mov dword ptr [r10 + 4], esi",
+    "  mov ecx, edx", // the arguments, and behind them a multiple of 16
+    "  shl rdx, 2",
+    "  sub r10, rdx",
+    "  and r10, -16",
+    "  sub r10, 4",
+    "  jrcxz 7f",
+    "6:",
+    "  mov r8d, dword ptr [rsi + rcx * 4 - 4]",
+    "  mov dword ptr [r10 + rcx * 4], r8d",
+    "  dec rcx",
+    "  jnz 6b",
+    "7:",
     "  mov r9d, dword ptr [rip + WOW64_CB_RET32_VA]",
     "  mov dword ptr [r10 + 0], r9d",
     "  mov ax, word ptr gs:[0x1F88]",
@@ -155,7 +162,7 @@ global_asm!(
 
 unsafe extern "C" {
     fn gb_wow64_bridge_entry64();
-    fn gb_wow64_call_stdcall4_asm(proc32: u32, a0: u32, a1: u32, a2: u32, a3: u32) -> i32;
+    fn gb_wow64_call_asm(proc32: u32, arguments: *const u32, count: u32) -> i32;
     fn gb_wow64_cb_ret64();
 }
 
@@ -239,16 +246,17 @@ pub fn ensure_trampolines() -> u32 {
     base
 }
 
-/// Call a 32-bit x86 `stdcall` 4-arg callback (`WndProc`, `MonitorEnumProc`) from 64-bit Rust.
-pub fn call_win32_stdcall4(proc32: u32, a0: u32, a1: u32, a2: u32, a3: u32) -> isize {
-    if proc32 == 0 {
+/// Calls a 32-bit function that takes its arguments off the stack (`stdcall`).
+pub fn call_win32(function: u32, arguments: &[u32]) -> u32 {
+    if function == 0 {
         return 0;
     }
     ensure_trampolines();
-    let prev = sud_swap(SUD_BLOCK);
-    let ret = unsafe { gb_wow64_call_stdcall4_asm(proc32, a0, a1, a2, a3) };
-    sud_set(prev);
-    ret as isize
+    let before = sud_swap(SUD_BLOCK);
+    let count = arguments.len() as u32;
+    let result = unsafe { gb_wow64_call_asm(function, arguments.as_ptr(), count) };
+    sud_set(before);
+    result as u32
 }
 
 /// Write a 16-byte 32-bit Heaven's Gate stub at `dst` (living at virtual address `stub_va`).
@@ -265,6 +273,58 @@ pub fn write_wow64_stub(dst: &mut [u8], stub_va: u32, bridge_id: u32, arg_bytes:
     dst[10] = 0xE9;
     dst[11..15].copy_from_slice(&rel.to_le_bytes());
     dst[15] = 0x90;
+}
+
+/* ---------------- Functions for 32-bit programs ---------------- */
+
+/// `run(data, arguments)`, where the arguments are the words on the stack of the program
+pub type Run = unsafe extern "C" fn(usize, *const u32) -> u64;
+
+/// A function that a 32-bit program calls: `code` gets here with the address of this structure.
+#[repr(C)]
+struct Function32 {
+    code: [u8; 16],
+    run: Run,
+    data: usize,
+}
+
+/// Puts something below 4 GB, for good. Code runs there.
+pub fn place_low<T>(value: T) -> Option<&'static mut T> {
+    const PART: usize = 0x1_0000;
+    static FREE: Mutex<(usize, usize)> = Mutex::new((0, 0));
+    const { assert!(size_of::<T>() <= PART && align_of::<T>() <= 16) };
+    let size = size_of::<T>().next_multiple_of(16);
+    let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    if free.1 - free.0 < size {
+        let part = alloc_low32_pages(PART, 0, PROT_READ | PROT_WRITE | PROT_EXEC)? as usize;
+        *free = (part, part + PART);
+    }
+    let at = free.0 as *mut T;
+    free.0 += size;
+    unsafe {
+        at.write(value);
+        Some(&mut *at)
+    }
+}
+
+/// The address of a new function for a 32-bit program. It takes so many bytes of arguments off the stack. 0: no memory.
+pub fn function32(run: Run, data: usize, argument_bytes: u16) -> u32 {
+    let code = [0; 16];
+    let Some(function) = place_low(Function32 { code, run, data }) else {
+        return 0;
+    };
+    let at = ptr::from_mut(function) as usize as u32;
+    write_wow64_stub(&mut function.code, at, at, argument_bytes);
+    at
+}
+
+/// Lets a function of an image that has no code of its own go to another one.
+pub fn jump_to(slot: &mut [u8], function: u32) -> Option<()> {
+    let at = u32::try_from(slot.as_ptr() as usize).ok()?;
+    let code = slot.get_mut(..5).filter(|_| function != 0)?;
+    code[0] = 0xE9; // jmp
+    code[1..].copy_from_slice(&function.wrapping_sub(at + 5).to_le_bytes());
+    Some(())
 }
 
 /* ---------------- Dynamic `< 2 GB` Stub Arena & Low32 Scratch ---------------- */
@@ -334,6 +394,11 @@ pub fn bind_adapter(slot: &mut [u8]) -> Option<()> {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn gb_wow64_bridge_dispatch(id: u32, args: *const u32) -> u64 {
     let _g = SudGuard::enter();
+    // Addresses begin above 64 KB, and there are not so many driver calls.
+    if id >= 0x1_0000 {
+        let function = unsafe { &*(id as usize as *const Function32) };
+        return unsafe { (function.run)(function.data, args) };
+    }
     let call = DRIVER_CALLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())

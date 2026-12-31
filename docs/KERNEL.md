@@ -416,7 +416,17 @@ and which one is on the screen.
 
 **Vulkan.** `glassbone_vk64.dll` is the driver that `vulkan-1.dll` finds through the registry, and it has no code. The functions are in
 `crates/gbexec/src/vulkan`: they hand the calls to the Vulkan driver of Linux. The structures of Vulkan are the same for 64-bit programs
-of both systems, so nearly every function goes over as it is and only the registers change. Not done: 32-bit programs.
+of both systems, so nearly every function goes over as it is and only the registers change.
+
+32-bit programs load `glassbone_vk32.dll` and get functions that enter 64-bit code and call those for 64-bit programs (`program32.rs`).
+Structures with addresses, sizes or objects are different there. `layouts.rs` says how; `scripts/vulkan_layouts.py` makes it from
+Khronos' description of Vulkan (`vk.xml`). Copies in the 64-bit form are made for the time of a call. The program gets small objects for
+those of the driver, whose addresses do not fit into 32 bits. Memory of the card has to appear below 4 GB, so the driver needs
+`VK_EXT_map_memory_placed`. Not there for such programs: the extensions for video.
+
+The loader runs on a stack of its own there. A callback of the kernel does not work on it, because Windows knows only the stack that it
+gave the thread. So a thread of the driver makes its first graphics call through 32-bit code of Windows (`begin_thread`). For the others
+the numbers of the calls are read from `win32u.dll`, which 32-bit programs do not load in its 64-bit form.
 
 The windows are ours (`surface.rs`), because the driver knows only those of Linux. A program draws into ordinary images. When it shows
 one, the card copies it into memory that the processor can read, and a thread of the swapchain gives that to the desktop as every
@@ -440,6 +450,23 @@ need the newer model (`gb_wddm_second`), it speaks WDDM 2.0. Then
 The DLLs for the newer model are not part of Glassbone yet. Tried in the lab are those of the Venera project, with a small change: Windows'
 own `d3d11.dll` and `d3d12.dll` call them, they use DXVK and vkd3d-proton, and those call `glassbone_vk64.dll`. The desktop and 3D scenes
 of Direct3D 11 and 12 run on them. `gbctl` takes them from a folder `direct3d` beside it. When it is not there, everything is as before.
+
+**What Windows knows about the card** (`nt_wddm_card.c`). Games look at the maker, the name and the memory of the card, and choose their
+settings by them. So `gbctl` asks the Vulkan driver of Linux while Windows starts (`gbctl graphics-card`, in a process of its own: a
+driver may hang) and tells the kernel before the graphics driver starts (`GLASSBONE_IOC_SET_GRAPHICS_CARD`). Then
+
+- `dxgkrnl.sys` reads the maker's numbers on the PCI bus, so DXGI and Direct3D report them. In a virtual machine they are those of the
+  real card, not of the virtual one.
+- the memory of the card is one more segment. Windows only counts it: the pictures of Windows are memory of Linux' driver, which finds
+  its own place for them.
+- the registry and the device manager have the name. The version of the driver is higher than those of the makers, because some games
+  refuse old drivers. The DLLs of a Direct3D driver need the same version in their files: with the numbers of a maker and no version
+  Windows takes them for a very old driver of that maker, and windows of Direct3D 9 fail.
+- the card counts for the times of its work as fast as it really does (`DxgkDdiCalibrateGpuClock`). Its counter is not compared with
+  the clock of the processor, so a program that lays both kinds of times over each other gets a wrong picture.
+
+The hardware id stays our own. With that of the real card Windows Update would install the driver of its maker, which finds no card.
+Of several cards the first one with memory of its own is the one. Without an answer of the driver it is "Glassbone graphics".
 
 **A trap for such drivers.** `D3DKMTPresent` holds the lock of its device while it waits for the desktop to take earlier pictures, for up to
 two seconds. A picture is taken when its drawing is done. So a thread that reports this to Windows

@@ -715,6 +715,21 @@ struct gb_image_layout {
 	__u32 protect;     /* in: with a section: the protection its view is asked for, checked against the handle */
 };
 
+#define GB_GRAPHICS_NAME_BYTES 128
+
+/* The graphics card of the computer, as Linux' driver describes it. For GLASSBONE_IOC_SET_GRAPHICS_CARD, before its driver starts */
+struct gb_graphics_card {
+	__u16 vendor;           /* the numbers on the PCI bus */
+	__u16 device;
+	__u16 subsystem_vendor;
+	__u16 subsystem;
+	__u32 revision;
+	__u32 reserved;         /* 0 */
+	__u64 memory;           /* bytes on the card itself, 0: it uses that of the computer */
+	__u64 clock;            /* how often in a second it counts for the times of its work, 0: not known */
+	char name[GB_GRAPHICS_NAME_BYTES]; /* ASCII */
+};
+
 #define GLASSBONE_IOC_LOAD_DRIVER         _IOWR(GLASSBONE_IOC_MAGIC, 1, struct gb_load_driver)
 #define GLASSBONE_IOC_UNLOAD_DRIVER       _IOW(GLASSBONE_IOC_MAGIC,  2, struct gb_unload_driver)
 #define GLASSBONE_IOC_LIST_DRIVERS        _IOWR(GLASSBONE_IOC_MAGIC, 3, struct gb_list_drivers)
@@ -746,5 +761,6 @@ struct gb_image_layout {
 #define GLASSBONE_IOC_GIVE_SOUND          _IOWR(GLASSBONE_IOC_MAGIC, 29, struct gb_sound_in)
 #define GLASSBONE_IOC_GET_SCREEN          _IOR(GLASSBONE_IOC_MAGIC,  30, struct gb_screen_picture)
 #define GLASSBONE_IOC_SCREEN_SHOWN        _IOW(GLASSBONE_IOC_MAGIC,  31, __u64)
+#define GLASSBONE_IOC_SET_GRAPHICS_CARD   _IOW(GLASSBONE_IOC_MAGIC,  32, struct gb_graphics_card)
 
 #endif /* _GLASSBONE_UAPI_H */

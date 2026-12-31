@@ -848,9 +848,7 @@ impl Runtime32 for D3d9Runtime {
         if !crate::nt_syscalls::is_wow64_d3d9_runtime_code(target) {
             return E_FAIL;
         }
-        // The mode switch restores the saved host RSP, so stdcall can pop
-        // exactly its two arguments. The two unused stack slots stay zero.
-        crate::wow64_bridge::call_win32_stdcall4(target, self.device, packet, 0, 0) as u32
+        crate::wow64_bridge::call_win32(target, &[self.device, packet])
     }
 }
 

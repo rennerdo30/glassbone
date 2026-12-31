@@ -588,7 +588,7 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 	switch (prop) {
 	case 0: /* DevicePropertyDeviceDescription */
 		if (gb_wddm_is_gpu_pdo(dev))
-			str = "Glassbone VirtIO-GPU";
+			str = gb_wddm_card()->name;
 		else if (gb_pnp_is_service_pdo(dev, "BasicDisplay"))
 			str = "Microsoft Basic Display Driver";
 		else if (gb_pnp_is_service_pdo(dev, "BasicRender"))
@@ -612,7 +612,7 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 		char svc[64];
 
 		if (gb_wddm_is_gpu_pdo(dev)) {
-			strscpy(ascii, "PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01",
+			strscpy(ascii, GB_WDDM_HARDWARE_ID,
 				sizeof(ascii));
 		} else if (gb_audio_is_device(dev)) {
 			strscpy(ascii, "ROOT\\GBAUDIO", sizeof(ascii));
@@ -700,7 +700,7 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 		if (gb_audio_is_device(dev))
 			str = "Glassbone Audio";
 		else if (gb_wddm_is_gpu_pdo(dev))
-			str = "Glassbone VirtIO-GPU";
+			str = gb_wddm_card()->name;
 		else {
 			*res_len = 0;
 			return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -1120,7 +1120,7 @@ static void gb_pnp_build_dev_reg_path(PDEVICE_OBJECT dev, const char *instance_i
 				 "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\%04u",
 				 gb_display_pdo_index(dev));
 		else
-			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01\\0000\\Device Parameters", cap);
+			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\" GB_WDDM_HARDWARE_ID "\\0000\\Device Parameters", cap);
 	} else if (dev && gb_host_child_pdo_hwids(dev, hwids, sizeof(hwids))) {
 		if (key_type & 2)
 			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000", cap);

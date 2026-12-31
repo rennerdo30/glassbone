@@ -1138,7 +1138,9 @@ impl Swapchain {
                 }
                 count += 1;
                 let result = self.screen.show(shown, self.window, self.size, count);
-                if let (Err(error), false) = (result, complained)
+                if result.is_err_and(screen::is_gone) {
+                    lock(&self.state).retired = true; // The program makes a new swapchain, and that one gets a new device.
+                } else if let (Err(error), false) = (result, complained)
                     && !screen::cannot_be_seen(error)
                 {
                     eprintln!("[glassbone-vulkan] a picture is not shown: {error:#010x}");

@@ -24,7 +24,7 @@ const FORMAT_XB24: u32 = u32::from_le_bytes(*b"XB24");
 const FORMAT_AB24: u32 = u32::from_le_bytes(*b"AB24");
 
 type Handle = u64;
-type Object = *mut c_void;
+pub type Object = *mut c_void;
 type Function = unsafe extern "C" fn();
 
 const NEEDED: [&CStr; 2] = [
@@ -67,7 +67,7 @@ unsafe extern "C" {
 }
 
 /// The structures of Vulkan that are used here, each with its number
-mod vk {
+pub mod vk {
     use super::{Handle, Object};
     use std::ffi::{c_char, c_void};
     use std::ptr;
@@ -183,6 +183,31 @@ mod vk {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Facts {
+        pub version: u32,
+        pub driver_version: u32,
+        pub vendor: u32,
+        pub device: u32,
+        pub kind: i32,
+        pub name: [u8; 256],
+        pub cache: [u8; 16],
+        pub limits: [u64; 66], // and what the card can do with parts of a picture
+    }
+
+    impl Facts {
+        /// How often in a second the card counts for the times of its work
+        pub fn clock(&self) -> u64 {
+            // timestampPeriod, a number of nanoseconds, in the first half of these 8 bytes
+            let nanoseconds = f32::from_bits(self.limits[53] as u32);
+            match nanoseconds > 0.0 {
+                true => (1e9 / f64::from(nanoseconds)).round() as u64,
+                false => 0,
+            }
+        }
+    }
+
+    #[repr(C)]
     #[derive(Clone, Copy, Default)]
     pub struct ImageCopy {
         pub offset: u64,
@@ -231,6 +256,7 @@ functions! { OfInstance:
     destroy_instance c"vkDestroyInstance" (Object, *const c_void);
     cards c"vkEnumeratePhysicalDevices" (Object, *mut u32, *mut Object) -> i32;
     extensions c"vkEnumerateDeviceExtensionProperties" (Object, *const c_char, *mut u32, *mut vk::Extension) -> i32;
+    facts c"vkGetPhysicalDeviceProperties" (Object, *mut vk::Facts);
     memory_kinds c"vkGetPhysicalDeviceMemoryProperties" (Object, *mut vk::MemoryKinds);
     image_format c"vkGetPhysicalDeviceImageFormatProperties2"
         (Object, *const vk::ImageFormatInfo, *mut vk::ImageFormatProperties) -> i32;
@@ -307,7 +333,8 @@ struct Copy {
     size: usize,
 }
 
-struct Instance {
+/// Linux' Vulkan
+pub struct Instance {
     object: Object,
     functions: OfInstance,
 }
@@ -319,7 +346,7 @@ impl Drop for Instance {
 }
 
 impl Instance {
-    fn new() -> Result<Self, String> {
+    pub fn new() -> Result<Self, String> {
         type Create =
             unsafe extern "C" fn(*const vk::InstanceCreateInfo, *const c_void, *mut Object) -> i32;
         // It stays loaded: drivers do not take it well when they are unloaded.
@@ -348,13 +375,34 @@ impl Instance {
         })
     }
 
-    fn cards(&self) -> Vec<Object> {
+    pub fn cards(&self) -> Vec<Object> {
         let mut count = 0;
         unsafe { (self.functions.cards)(self.object, &mut count, ptr::null_mut()) };
         let mut cards = vec![ptr::null_mut(); count as usize];
         unsafe { (self.functions.cards)(self.object, &mut count, cards.as_mut_ptr()) };
         cards.truncate(count as usize);
         cards
+    }
+
+    /// What the driver says about a card
+    pub fn facts(&self, card: Object) -> vk::Facts {
+        const { assert!(size_of::<vk::Facts>() == 824) };
+        // SAFETY: only numbers, for which 0 is a value
+        let mut facts: vk::Facts = unsafe { std::mem::zeroed() };
+        unsafe { (self.functions.facts)(card, &mut facts) };
+        facts
+    }
+
+    /// The memory that is close to the card, in bytes
+    pub fn memory_on(&self, card: Object) -> u64 {
+        let mut kinds = vk::MemoryKinds::default();
+        unsafe { (self.functions.memory_kinds)(card, &mut kinds) };
+        let heaps = &kinds.heaps[..kinds.heap_count as usize];
+        heaps
+            .iter()
+            .filter(|[_, flags]| *flags as u32 & MEMORY_ON_CARD != 0)
+            .map(|[bytes, _]| bytes)
+            .sum()
     }
 
     fn has(&self, card: Object, wanted: &[&CStr]) -> bool {

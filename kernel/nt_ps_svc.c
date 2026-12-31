@@ -16,6 +16,7 @@
 #include <linux/highmem.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
+#include <linux/sched/cputime.h>
 #include <linux/sched/task.h>
 #include <linux/cpumask.h>
 #include <linux/file.h>
@@ -395,6 +396,7 @@ static NTSTATUS gb_ps_append_row(struct gb_ps_snapshot *s, const struct gb_ps_lo
 static void gb_ps_fill_thread(SYSTEM_THREAD_INFORMATION *ti, PETHREAD thread, struct task_struct *t)
 {
 	const struct gb_ps_layout *l = &gb_ps_layout;
+	u64 user_ns, kernel_ns;
 	u32 paused;
 
 	ti->ClientId.UniqueProcess = gb_ps_process_id(gb_ps_thread_process(thread));
@@ -402,8 +404,9 @@ static void gb_ps_fill_thread(SYSTEM_THREAD_INFORMATION *ti, PETHREAD thread, st
 	ti->CreateTime.QuadPart = READ_ONCE(*(u64 *)gb_ps_field(thread, l->ethread_create_time));
 	ti->Priority = READ_ONCE(*(s8 *)gb_ps_field(thread, l->kthread_priority));
 	ti->BasePriority = READ_ONCE(*(s8 *)gb_ps_field(thread, l->kthread_base_priority));
-	ti->UserTime.QuadPart = READ_ONCE(t->utime) / GB_NS_PER_100NS;
-	ti->KernelTime.QuadPart = READ_ONCE(t->stime) / GB_NS_PER_100NS;
+	task_cputime_adjusted(t, &user_ns, &kernel_ns);
+	ti->UserTime.QuadPart = user_ns / GB_NS_PER_100NS;
+	ti->KernelTime.QuadPart = kernel_ns / GB_NS_PER_100NS;
 	ti->ContextSwitches = (u32)(READ_ONCE(t->nvcsw) + READ_ONCE(t->nivcsw));
 	ti->ThreadState = task_is_running(t) ? GB_THREAD_RUNNING : GB_THREAD_WAITING;
 	ti->WaitReason = task_is_running(t) ? GB_WAIT_EXECUTIVE : GB_WAIT_USER_REQUEST;
@@ -462,7 +465,7 @@ static NTSTATUS gb_ps_append_kernel_threads(struct gb_ps_snapshot *s, SYSTEM_PRO
 	u32 room = GB_PS_SPARE_THREADS, count = 0, i;
 	NTSTATUS st = STATUS_SUCCESS;
 	struct task_struct *t;
-	u64 run_ns = 0;
+	u64 run_ns = 0, user_ns, kernel_ns;
 
 	rcu_read_lock();
 	for_each_process(t)
@@ -481,7 +484,8 @@ static NTSTATUS gb_ps_append_kernel_threads(struct gb_ps_snapshot *s, SYSTEM_PRO
 		row->thread.ClientId.UniqueProcess = pi->UniqueProcessId;
 		row->thread.ClientId.UniqueThread = gb_ps_encode_cid(task_pid_vnr(t));
 		row->thread.CreateTime.QuadPart = gb_ps_task_start_time(t);
-		row->thread.KernelTime.QuadPart = READ_ONCE(t->stime) / GB_NS_PER_100NS;
+		task_cputime_adjusted(t, &user_ns, &kernel_ns);
+		row->thread.KernelTime.QuadPart = (user_ns + kernel_ns) / GB_NS_PER_100NS;
 		row->thread.Priority = pi->BasePriority;
 		row->thread.BasePriority = pi->BasePriority;
 		row->thread.ContextSwitches = (u32)(READ_ONCE(t->nvcsw) + READ_ONCE(t->nivcsw));

@@ -1,13 +1,14 @@
 //! The files of Glassbone's display driver, as Windows sees them.
 //!
 //! Windows wants to load a driver from a file: `dxgkrnl.sys` looks at `gbwddm.sys`, and `d3d9.dll` and `d3d11.dll` load
-//! `glassbone_umd32.dll` or `glassbone_umd64.dll` into every program that draws, and `vulkan-1.dll` loads `glassbone_vk64.dll`.
+//! `glassbone_umd32.dll` or `glassbone_umd64.dll` into every program that draws, and `vulkan-1.dll` loads `glassbone_vk64.dll` or
+//! `glassbone_vk32.dll`.
 //! The drivers themselves are in `glassbone.ko` and in `gbexec`. These files only have what Windows reads: a version, and exports that say "not implemented" until the loader
 //! has put the addresses of its own functions there.
 //!
 //! `gbctl boot` puts the files into Windows' folder. The loader compares what a program has loaded with what is made here.
 
-/// One of the four files
+/// One of the files
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayFile {
     /// For 64-bit programs
@@ -16,15 +17,18 @@ pub enum DisplayFile {
     Program32,
     /// Vulkan for 64-bit programs
     Vulkan64,
+    /// Vulkan for 32-bit programs
+    Vulkan32,
     /// The driver in the kernel
     Kernel,
 }
 
 impl DisplayFile {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Program64,
         Self::Program32,
         Self::Vulkan64,
+        Self::Vulkan32,
         Self::Kernel,
     ];
 
@@ -33,6 +37,7 @@ impl DisplayFile {
             Self::Program64 => "glassbone_umd64.dll",
             Self::Program32 => "glassbone_umd32.dll",
             Self::Vulkan64 => "glassbone_vk64.dll",
+            Self::Vulkan32 => "glassbone_vk32.dll",
             Self::Kernel => "gbwddm.sys",
         }
     }
@@ -42,6 +47,7 @@ impl DisplayFile {
         match self {
             Self::Program64 | Self::Vulkan64 => &["System32"],
             Self::Program32 => &["System32", "SysWOW64"],
+            Self::Vulkan32 => &["SysWOW64"],
             Self::Kernel => &["System32/drivers"],
         }
     }
@@ -49,7 +55,7 @@ impl DisplayFile {
     /// The functions that others call, in the order of their names
     fn exports(self) -> &'static [&'static str] {
         match self {
-            Self::Vulkan64 => &[
+            Self::Vulkan64 | Self::Vulkan32 => &[
                 "vk_icdGetInstanceProcAddr",
                 "vk_icdGetPhysicalDeviceProcAddr",
                 "vk_icdNegotiateLoaderICDInterfaceVersion",
@@ -64,22 +70,32 @@ impl DisplayFile {
     }
 
     fn is_32_bit(self) -> bool {
-        self == Self::Program32
+        matches!(self, Self::Program32 | Self::Vulkan32)
     }
 }
 
-/// How `vulkan-1.dll` learns about the driver: the name of this file is in the registry with the graphics card.
-pub const VULKAN_MANIFEST: (&str, &str) = (
-    "glassbone_vk64.json",
-    r#"{
+/// How `vulkan-1.dll` learns about the drivers: folder, name and text of two files. Their names are in the registry with the
+/// graphics card.
+pub fn vulkan_manifests() -> [(&'static str, String, String); 2] {
+    [
+        ("System32", DisplayFile::Vulkan64),
+        ("SysWOW64", DisplayFile::Vulkan32),
+    ]
+    .map(|(folder, file)| {
+        let name = file.name();
+        let text = format!(
+            r#"{{
     "file_format_version": "1.0.0",
-    "ICD": {
-        "library_path": ".\\glassbone_vk64.dll",
+    "ICD": {{
+        "library_path": ".\\{name}",
         "api_version": "1.4.0"
-    }
+    }}
+}}
+"#
+        );
+        (folder, name.replace(".dll", ".json"), text)
+    })
 }
-"#,
-);
 
 const E_NOTIMPL: u32 = 0x8000_4001;
 const FILE_SIZE: usize = 0xC00;
@@ -289,8 +305,10 @@ pub fn image(file: DisplayFile) -> Vec<u8> {
             img.0[at + 5] = 0xC3;
         }
     };
-    for i in 0..exports.len() {
-        function(TEXT.0 + i * EXPORT_BYTES, E_NOTIMPL, 4);
+    for (i, name) in exports.iter().enumerate() {
+        // The functions of Vulkan that find others take two arguments.
+        let arguments = if name.ends_with("ProcAddr") { 8 } else { 4 };
+        function(TEXT.0 + i * EXPORT_BYTES, E_NOTIMPL, arguments);
     }
     function(TEXT.0 + exports.len() * EXPORT_BYTES, 1, 12);
 
@@ -353,7 +371,7 @@ mod tests {
         for file in DisplayFile::ALL {
             let raw = image(file);
             let meta = glassbone_pe::validate_any(&raw).unwrap();
-            assert_eq!(meta.is_pe32, file == DisplayFile::Program32);
+            assert_eq!(meta.is_pe32, file.name().ends_with("32.dll"));
             let mut mapped = vec![0u8; meta.size_of_image as usize];
             glassbone_pe::map_sections(&raw, &meta, &mut mapped).unwrap();
             for name in file.exports() {

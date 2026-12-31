@@ -50,6 +50,19 @@ struct segment { /* DXGK_SEGMENTDESCRIPTOR4 */
 	u32 vpr_reserve, pad2;
 };
 
+struct segment3 { /* DXGK_SEGMENTDESCRIPTOR3, before WDDM 2.0 */
+	u32 flags, pad;
+	u64 base, cpu_address, size;
+	u64 banks[2];
+	u64 commit_limit, system_memory_end, reserved;
+};
+
+struct query_segments3 { /* DXGK_QUERYSEGMENTOUT3 */
+	u32 count, pad;
+	struct segment3 *descriptors;
+	u32 paging_buffer_segment, paging_buffer_size, paging_buffer_private_size, pad2;
+};
+
 struct query_segments { /* DXGK_QUERYSEGMENTOUT4 */
 	u32 count, pad;
 	u8 *descriptors;
@@ -94,10 +107,52 @@ void gb_wddm_mmu_stop(void)
 	table_pages = NULL;
 }
 
+#define APERTURE_FLAGS	(SEGMENT_APERTURE | SEGMENT_CPU_VISIBLE | SEGMENT_CACHE_COHERENT | SEGMENT_DIRECT_FLIP)
+
+/*
+ * The memory on the graphics card itself. Linux' driver hands it out, so nothing of Windows ever goes there. But Windows tells programs
+ * by this segment how much the card has, and games choose their textures by that.
+ */
+static bool has_card_segment(void)
+{
+	return gb_wddm_card()->memory;
+}
+
+/* The segments for a driver of WDDM 1.3 */
+NTSTATUS gb_wddm_segments3(void *out, u32 room)
+{
+	const u32 count = 1 + has_card_segment();
+	struct query_segments3 *q = out;
+	struct segment3 *s;
+
+	BUILD_BUG_ON(sizeof(struct segment3) != 0x48 || sizeof(*q) != 0x20);
+	if (room < sizeof(*q))
+		return STATUS_BUFFER_TOO_SMALL;
+	q->count = count;
+	if (!q->descriptors)
+		return STATUS_SUCCESS;
+	q->paging_buffer_segment = GB_WDDM_PICTURE_SEGMENT;
+	q->paging_buffer_size = PAGE_SIZE;
+	q->paging_buffer_private_size = GB_WDDM_PAGING_PRIVATE_BYTES;
+	s = q->descriptors;
+	memset(s, 0, count * sizeof(*s));
+	s[0].flags = APERTURE_FLAGS;
+	s[0].base = GB_WDDM_SEG1_BASE_ADDR;
+	s[0].cpu_address = GB_WDDM_SEG1_CPU_ADDR;
+	s[0].size = GB_WDDM_SEGMENT_BYTES;
+	s[0].commit_limit = GB_WDDM_SEGMENT_BYTES;
+	if (has_card_segment()) {
+		s[1].base = GB_WDDM_CARD_BASE_ADDR;
+		s[1].size = gb_wddm_card()->memory;
+		s[1].commit_limit = s[1].size;
+	}
+	return STATUS_SUCCESS;
+}
+
 static NTSTATUS segments(struct query_segments *q, u32 room)
 {
-	const u32 count = GB_WDDM_TABLE_SEGMENT;
-	struct segment *aperture, *tables;
+	const u32 count = GB_WDDM_TABLE_SEGMENT + has_card_segment();
+	struct segment *s;
 
 	BUILD_BUG_ON(sizeof(struct segment) != 0x60 || sizeof(*q) != 0x28);
 	if (room < sizeof(*q))
@@ -113,19 +168,26 @@ static NTSTATUS segments(struct query_segments *q, u32 room)
 	q->paging_buffer_size = PAGE_SIZE;
 	q->paging_buffer_private_size = GB_WDDM_PAGING_PRIVATE_BYTES;
 
-	aperture = (struct segment *)q->descriptors;
-	aperture->flags = SEGMENT_APERTURE | SEGMENT_CPU_VISIBLE | SEGMENT_CACHE_COHERENT | SEGMENT_DIRECT_FLIP;
-	aperture->base = GB_WDDM_SEG1_BASE_ADDR;
-	aperture->cpu_address = GB_WDDM_SEG1_CPU_ADDR;
-	aperture->size = GB_WDDM_SEGMENT_BYTES;
-	aperture->commit_limit = GB_WDDM_SEGMENT_BYTES;
+	s = (struct segment *)q->descriptors;
+	s->flags = APERTURE_FLAGS;
+	s->base = GB_WDDM_SEG1_BASE_ADDR;
+	s->cpu_address = GB_WDDM_SEG1_CPU_ADDR;
+	s->size = GB_WDDM_SEGMENT_BYTES;
+	s->commit_limit = GB_WDDM_SEGMENT_BYTES;
 
-	/* Windows writes to this one itself. */
-	tables = (struct segment *)(q->descriptors + q->stride);
-	tables->flags = SEGMENT_CPU_VISIBLE | SEGMENT_CACHE_COHERENT | SEGMENT_FROM_SYSTEM_MEMORY;
-	tables->cpu_address = page_to_phys(table_pages);
-	tables->size = PAGE_SIZE << table_order;
-	tables->system_memory_end = tables->size;
+	/* The tables. Windows writes to this one itself. */
+	s = (struct segment *)(q->descriptors + q->stride);
+	s->flags = SEGMENT_CPU_VISIBLE | SEGMENT_CACHE_COHERENT | SEGMENT_FROM_SYSTEM_MEMORY;
+	s->cpu_address = page_to_phys(table_pages);
+	s->size = PAGE_SIZE << table_order;
+	s->system_memory_end = s->size;
+
+	if (has_card_segment()) {
+		s = (struct segment *)(q->descriptors + 2 * q->stride);
+		s->base = GB_WDDM_CARD_BASE_ADDR;
+		s->size = gb_wddm_card()->memory;
+		s->commit_limit = s->size;
+	}
 	return STATUS_SUCCESS;
 }
 
