@@ -222,8 +222,35 @@ static void test_copy(void)
 	assert(gb_wddm_blit(&p, &s, &s) == STATUS_NOT_SUPPORTED);
 }
 
+/* What a graphics interface gives in its own order arrives in the order of the screen. */
+static void test_pixels(void)
+{
+	u32 rgba[] = { 0x80332211U, 0xff0000ffU, 0x00ff0000U }, tens[] = { 0xffc003ffU, 0U, 0x000ffc00U }, out[3] = { 0 };
+	struct gb_wddm_surface src = { .width = 3, .height = 1, .pitch = 12, .size = 12, .pixels = GB_WDDM_RGBA8,
+				       .kva = (u8 *)rgba, .kva_len = 12 };
+	struct gb_wddm_surface dst = { .width = 3, .height = 1, .pitch = 12, .size = 12, .kva = (u8 *)out, .kva_len = 12 };
+	struct gb_wddm_dma_present cmd = {
+		.magic = GB_WDDM_DMA_PRESENT_MAGIC, .flags = GB_WDDM_BLT, .src = 1, .dst = 2,
+		.from = { 0, 0, 3, 1 }, .to = { 0, 0, 3, 1 }, .count = 1, .clips = { { 0, 0, 3, 1 } },
+	};
+
+	assert(gb_wddm_blit(&cmd, &src, &dst) == STATUS_SUCCESS);
+	assert(out[0] == 0x80112233U && out[1] == 0xffff0000U && out[2] == 0x000000ffU);
+	cmd.from.right = 1; /* stretched */
+	assert(gb_wddm_blit(&cmd, &src, &dst) == STATUS_SUCCESS);
+	assert(out[0] == 0x80112233U && out[2] == 0x80112233U);
+	cmd.from.right = 3;
+	src.pixels = GB_WDDM_RGB10A2;
+	src.kva = (u8 *)tens;
+	assert(gb_wddm_blit(&cmd, &src, &dst) == STATUS_SUCCESS);
+	assert(out[0] == 0xffff00ffU && out[1] == 0xff000000U && out[2] == 0xff00ff00U);
+	dst.pixels = GB_WDDM_RGBA8;
+	assert(gb_wddm_blit(&cmd, &src, &dst) == STATUS_NOT_SUPPORTED);
+}
+
 int main(void)
 {
+	test_pixels();
 	test_descriptors();
 	test_residency();
 	test_submit();
