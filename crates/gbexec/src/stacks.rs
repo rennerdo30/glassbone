@@ -19,7 +19,7 @@ use crate::runtime::{
 use core::arch::naked_asm;
 use core::cell::Cell;
 use core::ptr;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -242,6 +242,14 @@ pub struct Stack {
     pub limit: usize,
 }
 
+static KEEP: AtomicBool = AtomicBool::new(false);
+
+/// The program ends: the stacks of its other threads stay, as in Windows. A thread that waited for a condition
+/// variable leaves its wait block there, and libraries still wake their threads when they are told of the end.
+pub fn keep_all() {
+    KEEP.store(true, Ordering::Release);
+}
+
 impl Stack {
     /// `narrow`: for 32-bit code
     pub fn new(size: Size, narrow: bool) -> Option<Stack> {
@@ -319,7 +327,9 @@ impl Stack {
 
     /// The thread has ended. The program may have released or replaced the memory itself.
     pub fn free(self) {
-        runtime::release_stack(self.start, self.base - self.start);
+        if !KEEP.load(Ordering::Acquire) {
+            runtime::release_stack(self.start, self.base - self.start);
+        }
     }
 }
 

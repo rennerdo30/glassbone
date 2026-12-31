@@ -6,10 +6,11 @@
 //! eight bytes, and what is behind the last one does no harm.
 
 use crate::runtime::{MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE};
-use crate::runtime::{SudGuard, mmap};
+use crate::runtime::{REST, SudGuard, mmap, pause_point};
 use core::ptr;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Instant;
 
 /// `vkCmdTraceRaysNV` has the most.
 const ARGUMENTS: usize = 15;
@@ -62,6 +63,8 @@ pub fn for_windows(host: usize, name: &str) -> usize {
         | "vkCmdSetDepthBias"
         | "vkCmdSetDepthBounds" => forward_floats,
         "vkSetDeviceMemoryPriorityEXT" => forward_priority,
+        "vkWaitForFences" => forward_wait::<4>,
+        "vkWaitSemaphores" | "vkWaitSemaphoresKHR" => forward_wait::<2>,
         _ => forward_integers,
     };
     stub(host, forward, callbacks_at(name))
@@ -153,6 +156,14 @@ type Integers = extern "sysv64" fn(
     u64,
 ) -> u64;
 
+fn call(host: usize, a: &[u64; ARGUMENTS]) -> u64 {
+    let function: Integers = unsafe { core::mem::transmute(host) };
+    function(
+        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13],
+        a[14],
+    )
+}
+
 unsafe extern "win64" fn forward_integers(
     all: *mut [u64; ARGUMENTS],
     host: usize,
@@ -163,11 +174,37 @@ unsafe extern "win64" fn forward_integers(
     if let Some(argument) = a.get_mut(callbacks as usize) {
         *argument = 0;
     }
-    let function: Integers = unsafe { core::mem::transmute(host) };
-    function(
-        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13],
-        a[14],
-    )
+    call(host, &a)
+}
+
+/// Waits for `limit` nanoseconds in parts, because nobody can pause or end a thread that is in the driver.
+pub fn wait_in_parts(limit: u64, mut wait: impl FnMut(u64) -> i32) -> i32 {
+    const VK_TIMEOUT: i32 = 2;
+    let part = REST.as_nanos() as u64;
+    let begin = Instant::now();
+    loop {
+        let left = limit.saturating_sub(begin.elapsed().as_nanos() as u64);
+        let result = wait(left.min(part));
+        if result != VK_TIMEOUT || left <= part {
+            return result;
+        }
+        pause_point();
+    }
+}
+
+/// A function that waits, with the time as argument number `TIME`
+unsafe extern "win64" fn forward_wait<const TIME: usize>(
+    all: *mut [u64; ARGUMENTS],
+    host: usize,
+    _callbacks: u32,
+) -> u64 {
+    let _linux = SudGuard::enter();
+    let mut a = unsafe { all.read() };
+    let result = wait_in_parts(a[TIME], |time| {
+        a[TIME] = time;
+        call(host, &a) as i32
+    });
+    result as u32 as u64
 }
 
 fn float(argument: u64) -> f32 {
@@ -271,6 +308,33 @@ mod tests {
         assert_eq!(call("vkCreateBuffer"), 2);
         assert_eq!(call("vkCmdBindPipeline"), 42);
         assert_eq!(call("vkRegisterCustomBorderColorEXT"), 42);
+    }
+
+    static WAITS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    /// Nothing happens in the first `after` parts of the wait.
+    extern "sysv64" fn wait(after: u64, _: u64, time: u64) -> i32 {
+        std::thread::sleep(std::time::Duration::from_nanos(time));
+        let mut waits = WAITS.lock().unwrap();
+        waits.push(time);
+        if waits.len() as u64 > after { 0 } else { 2 }
+    }
+
+    #[test]
+    fn a_long_wait_has_parts() {
+        let host = wait as *const () as usize;
+        let at = for_windows(host, "vkWaitSemaphores");
+        let function: extern "win64" fn(u64, u64, u64) -> i32 = unsafe { core::mem::transmute(at) };
+        let part = REST.as_nanos() as u64;
+        let run = |after, limit| {
+            WAITS.lock().unwrap().clear();
+            (function(after, 0, limit), WAITS.lock().unwrap().clone())
+        };
+        assert_eq!(run(2, u64::MAX), (0, vec![part; 3]));
+        assert_eq!(run(9, 0), (2, vec![0]));
+        let (result, waits) = run(9, part + part / 2);
+        assert_eq!((result, waits.len(), waits[0]), (2, 2, part));
+        assert!(waits[1] <= part / 2);
     }
 
     static SEEN: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);

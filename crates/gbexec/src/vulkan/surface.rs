@@ -5,10 +5,11 @@
 //! kernel driver of Windows can read (the stage of the picture), and a thread of the swapchain shows that in the window as soon as
 //! the copy is done. Only then the image is free again.
 
+use super::bridge::wait_in_parts;
 use super::host::{Host, host};
 use super::screen::{self, Pixels, Screen, client_size, start_thread};
 use super::{DEVICE_OWNER, Handle, VK_ERROR_INITIALIZATION_FAILED, VK_SUCCESS, give_list};
-use crate::runtime::SudGuard;
+use crate::runtime::{REST, SudGuard, pause_point};
 use core::ffi::{CStr, c_void};
 use core::ptr;
 use core::sync::atomic::Ordering;
@@ -1081,14 +1082,20 @@ impl Swapchain {
                     VK_TIMEOUT
                 });
             }
-            state = if until.is_some() {
-                let woken = self.changed.wait_timeout(state, left);
-                woken.unwrap_or_else(|poisoned| poisoned.into_inner()).0
-            } else {
-                let woken = self.changed.wait(state);
-                woken.unwrap_or_else(|poisoned| poisoned.into_inner())
-            };
+            state = self.wait(state, left);
         }
+    }
+
+    /// Until something changes, or until it is time to look again
+    fn wait<'a>(&'a self, state: MutexGuard<'a, State>, most: Duration) -> MutexGuard<'a, State> {
+        let woken = self.changed.wait_timeout(state, most.min(REST));
+        let (state, result) = woken.unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !result.timed_out() {
+            return state;
+        }
+        drop(state);
+        pause_point();
+        lock(&self.state)
     }
 
     /// Whether the window still has the size of the pictures
@@ -1114,8 +1121,7 @@ impl Swapchain {
             if state.ending {
                 return None;
             }
-            let woken = self.changed.wait(state);
-            state = woken.unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = self.wait(state, REST);
         }
     }
 
@@ -1125,7 +1131,8 @@ impl Swapchain {
         let mut count = 0;
         let mut complained = false;
         while let Some((index, copied, shown)) = self.next() {
-            let done = check((f.wait_for_fences)(device, 1, &copied, 1, u64::MAX))
+            let wait = |time| (f.wait_for_fences)(device, 1, &copied, 1, time);
+            let done = check(wait_in_parts(u64::MAX, wait))
                 .and_then(|()| check((f.reset_fences)(device, 1, &copied)));
             if let Err(error) = done {
                 lock(&self.state).error = Some(error);
@@ -1158,8 +1165,7 @@ impl Swapchain {
         state.ending |= for_ever;
         self.changed.notify_all();
         while state.thread_runs && (for_ever || state.showing || !state.waiting.is_empty()) {
-            let woken = self.changed.wait(state);
-            state = woken.unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = self.wait(state, REST);
         }
     }
 }

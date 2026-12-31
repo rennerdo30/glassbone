@@ -4,6 +4,7 @@
 use crate::buffers::{self, Buffers};
 use crate::clipboard::{self, Clipboard};
 use crate::module::{self, Windows};
+use crate::mouse_look::{self, MouseLook};
 use crate::pointer::{Pointer, Shape};
 use crate::presenter::{Events, Frames, View};
 use crate::readback::Reader;
@@ -449,6 +450,11 @@ impl Scale {
         (i64::from(fixed as i32) * i64::from(self.0) / i64::from(Self::ONE.0 * 256)) as i32
     }
 
+    /// The other way round
+    fn fixed(self, dots: i32) -> u32 {
+        (i64::from(dots) * i64::from(Self::ONE.0 * 256) / i64::from(self.0)) as u32
+    }
+
     fn of_dpi(dpi: u32) -> Self {
         Self((dpi * Self::ONE.0 / GB_SCREEN_USUAL_DPI).max(Self::ONE.0))
     }
@@ -508,6 +514,7 @@ struct WlClient {
     pointer_y: i32,
     keyboard: Keyboard,
     mouse: Mouse,
+    look: MouseLook,
     released_bufs: Vec<u32>,
     input_events: Vec<GbInputEvent>,
 }
@@ -558,6 +565,7 @@ impl WlClient {
             pointer_y: 0,
             keyboard: Keyboard::default(),
             mouse: Mouse::default(),
+            look: MouseLook::default(),
             released_bufs: Vec::new(),
             input_events: Vec::new(),
         })
@@ -636,6 +644,11 @@ impl WlClient {
                         self.bind_global(name, &iface, buffers::VERSION, id)?;
                         self.buffers.attach(id);
                     }
+                    mouse_look::LOCKS | mouse_look::MOVES if !self.look.has(&iface) => {
+                        let id = self.wire.new_id();
+                        self.bind_global(name, &iface, 1, id)?;
+                        self.look.attach(&iface, id);
+                    }
                     clipboard::INTERFACE if self.data_mgr_id == 0 => {
                         let id = self.wire.new_id();
                         self.bind_global(name, &iface, ver.min(clipboard::VERSION), id)?;
@@ -655,6 +668,11 @@ impl WlClient {
         }
 
         if self.buffers.event(sender, opcode, payload) {
+            return Ok(());
+        }
+
+        if self.look.event(sender, opcode, payload) {
+            self.push_steps();
             return Ok(());
         }
 
@@ -742,13 +760,22 @@ impl WlClient {
                     self.entered = read_u32(payload, 0);
                     self.pointer_x = self.scale.place(read_u32(payload, 8).unwrap_or(0));
                     self.pointer_y = self.scale.place(read_u32(payload, 12).unwrap_or(0));
-                    self.push_mouse_move();
+                    if !self.look.is_on() {
+                        self.push_mouse_move();
+                    }
                 }
                 2 if payload.len() >= 12 => {
                     // wl_pointer::motion(time, x_fixed, y_fixed)
+                    let before = (self.pointer_x, self.pointer_y);
                     self.pointer_x = self.scale.place(read_u32(payload, 4).unwrap_or(0));
                     self.pointer_y = self.scale.place(read_u32(payload, 8).unwrap_or(0));
-                    self.push_mouse_move();
+                    self.look
+                        .pointer_moved((self.pointer_x - before.0, self.pointer_y - before.1));
+                    if self.look.is_on() {
+                        self.push_steps();
+                    } else {
+                        self.push_mouse_move();
+                    }
                 }
                 1 => {
                     // wl_pointer::leave(serial, surface)
@@ -769,7 +796,11 @@ impl WlClient {
                         self.push_wheel(); // nobody says when it is complete
                     }
                 }
-                5 => self.push_wheel(), // wl_pointer::frame
+                5 => {
+                    // wl_pointer::frame
+                    self.look.complete();
+                    self.push_wheel();
+                }
                 _ => {}
             }
             return Ok(());
@@ -1050,20 +1081,78 @@ impl WlClient {
         self.input_events.push(mouse_event(0, at));
     }
 
+    /// What the mouse does where it is
+    fn at_pointer(&self, button_flags: u16) -> GbInputEvent {
+        if self.look.is_on() {
+            return mouse_steps(button_flags, (0, 0));
+        }
+        mouse_event(button_flags, self.pointer_abs())
+    }
+
+    fn push_steps(&mut self) {
+        let Some((dx, dy)) = self.look.take_steps() else {
+            return;
+        };
+        match self.input_events.last_mut() {
+            // A mouse says it up to 8000 times a second, and it is the sum that counts.
+            Some(last) if *last == mouse_steps(0, (last.dx, last.dy)) => {
+                last.dx += dx;
+                last.dy += dy;
+            }
+            _ => self.input_events.push(mouse_steps(0, (dx, dy))),
+        }
+    }
+
     fn push_wheel(&mut self) {
-        let (dx, dy) = self.pointer_abs();
+        let here = self.at_pointer(0);
         self.input_events
-            .extend(self.mouse.turned().map(|(wheel, far)| GbInputEvent {
-                button_data: far,
-                ..mouse_event(wheel, (dx, dy))
-            }));
+            .extend(
+                self.mouse
+                    .turned()
+                    .map(|(button_flags, button_data)| GbInputEvent {
+                        button_flags,
+                        button_data,
+                        ..here
+                    }),
+            );
     }
 
     fn push_buttons(&mut self, buttons: u16) {
         if buttons != 0 {
-            let at = self.pointer_abs();
-            self.input_events.push(mouse_event(buttons, at));
+            self.input_events.push(self.at_pointer(buttons));
         }
+    }
+
+    /// Windows shows no pointer, or shows it at this place of its screen.
+    fn follow_pointer(&mut self, is_hidden: bool, place: (i32, i32)) -> Result<(), String> {
+        self.look.listen(&mut self.wire, self.pointer_id)?;
+        if !is_hidden && !self.look.is_on() {
+            return Ok(());
+        }
+        if is_hidden {
+            return self
+                .look
+                .begin(&mut self.wire, self.surface_id, self.pointer_id);
+        }
+        if self.look.is_held() {
+            self.pointer_x = place.0 + self.origin.0;
+            self.pointer_y = place.1 + self.origin.1;
+        } else if self.look.has_moved() {
+            self.push_mouse_move();
+        }
+        let at = [self.pointer_x, self.pointer_y].map(|dots| self.scale.fixed(dots));
+        self.look.end(&self.wire, self.surface_id, at)
+    }
+}
+
+/// Something that the mouse does after so many steps of it
+fn mouse_steps(button_flags: u16, (dx, dy): (i32, i32)) -> GbInputEvent {
+    GbInputEvent {
+        kind: GB_INPUT_KIND_MOUSE,
+        button_flags,
+        dx,
+        dy,
+        ..Default::default()
     }
 }
 
@@ -1405,6 +1494,8 @@ fn run_desktop(
         if (pointer.look(&fb.file)? || entered.is_some() || rescaled) && pointer.is_known() {
             wl.show_pointer(pointer.shown())?;
         }
+        let is_hidden = pointer.is_known() && pointer.shown().is_none();
+        wl.follow_pointer(is_hidden, pointer.place)?;
         if events.check(&fb, 0, once)? {
             break;
         }
@@ -1500,6 +1591,7 @@ mod placing_tests {
         assert_eq!(Scale::of_dpi(0), Scale::ONE);
         assert_eq!(one_and_a_half.place(100 * 256 + 128), 150);
         assert_eq!(one_and_a_half.place((-2i32 * 256) as u32), -3);
+        assert_eq!(one_and_a_half.fixed(150), 100 * 256);
         assert_eq!(one_and_a_half.to_units(GB_SCREEN_MIN_WIDTH), 534);
         assert_eq!(Scale(150).size((1001, 3)), (1251, 4), "rounded");
     }

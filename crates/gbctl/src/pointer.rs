@@ -101,6 +101,8 @@ pub struct Pointer {
     sequence: u32,
     visible: bool,
     shape: Option<Shape>,
+    /// Where it is on the screen of Windows
+    pub place: (i32, i32),
 }
 
 impl Pointer {
@@ -126,6 +128,7 @@ impl Pointer {
                 .contains(&pointer.kind);
             self.shape = known.then(|| shape(&pointer, &raw));
         }
+        self.place = (pointer.x, pointer.y);
         let changed = is_other || visible != self.visible;
         self.visible = visible;
         Ok(changed)

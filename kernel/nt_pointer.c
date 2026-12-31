@@ -62,11 +62,16 @@ NTSTATUS NTAPI gb_ddi_set_pointer_shape(PVOID adapter, PVOID argument)
 NTSTATUS NTAPI gb_ddi_set_pointer_position(PVOID adapter, PVOID argument)
 {
 	const struct position_argument *position = argument;
+	unsigned long flags;
 
 	(void)adapter;
 	if (!position)
 		return STATUS_INVALID_PARAMETER;
-	WRITE_ONCE(pointer.visible, position->flags & POSITION_VISIBLE);
+	spin_lock_irqsave(&pointer_lock, flags);
+	pointer.visible = position->flags & POSITION_VISIBLE;
+	pointer.x = position->x;
+	pointer.y = position->y;
+	spin_unlock_irqrestore(&pointer_lock, flags);
 	return STATUS_SUCCESS;
 }
 
@@ -91,6 +96,8 @@ long gb_ioctl_get_pointer(unsigned long arg)
 	else
 		now.sequence = request.sequence; /* what came in between is for the next time */
 	spin_unlock_irqrestore(&pointer_lock, flags);
+	now.x += now.hot_x; /* Windows says where the picture begins */
+	now.y += now.hot_y;
 	now.pixels = request.pixels;
 	if ((pixels && copy_to_user(u64_to_user_ptr(request.pixels), pixels, GB_POINTER_BYTES)) ||
 	    copy_to_user((void __user *)arg, &now, sizeof(now)))

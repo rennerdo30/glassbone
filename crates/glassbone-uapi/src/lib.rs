@@ -469,6 +469,8 @@ pub struct GbPointer {
     pub hot_x: u32,
     pub hot_y: u32,
     pub pixels: u64,
+    pub x: i32,
+    pub y: i32,
 }
 
 pub const GLASSBONE_IOC_GET_POINTER: u64 = ioc(
@@ -575,7 +577,7 @@ pub const GB_LOCK_NUM: u32 = 0x0002;
 pub const GB_LOCK_CAPS: u32 = 0x0004;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct GbInputEvent {
     pub kind: u32,
     pub flags: u16,
@@ -1135,7 +1137,7 @@ mod tests {
         assert_eq!(GLASSBONE_IOC_IMAGE_LAYOUT, 0xc0384717);
         assert_eq!(GLASSBONE_IOC_SYSTEM_DATA, 0xc0104718);
         assert_eq!(GLASSBONE_IOC_SET_SCREEN_SIZE, 0x40104719);
-        assert_eq!(GLASSBONE_IOC_GET_POINTER, 0xc028471a);
+        assert_eq!(GLASSBONE_IOC_GET_POINTER, 0xc030471a);
         assert_eq!(core::mem::size_of::<GbSound>(), 72);
         assert_eq!(GLASSBONE_IOC_READ_SOUND, 0xc048471b);
         assert_eq!(GLASSBONE_IOC_GIVE_SOUND, 0xc038471d);

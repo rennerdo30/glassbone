@@ -35,6 +35,7 @@ mod write_watch;
 
 use core::arch::{global_asm, naked_asm};
 use core::ffi::c_void;
+use core::mem::offset_of;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use glassbone_pe::{
@@ -723,134 +724,85 @@ unsafe extern "C" fn recover_gs_base_if_zero() -> u64 {
     teb64
 }
 
-#[unsafe(naked)]
-unsafe extern "C" fn gb_crash_entry(_sig: i32, _info: *mut c_void, _uctx: *mut c_void) {
-    naked_asm!(
-        "push r12",
-        "push r13",
-        "push rdi",
-        "push rsi",
-        "push rdx",
-        "xor r12d, r12d",
-        "mov r12w, fs",
-        "xor r13d, r13d",
-        "rdgsbase rax",
-        "test rax, rax",
-        "jnz 1f",
-        "call {recover}",
-        "mov r13, rax",
-        "1:",
-        "test r12w, r12w",
-        "jz 2f",
-        "rdgsbase rax",
-        "test rax, rax",
-        "jz 2f",
-        "mov rax, gs:[0x1f80]",
-        "test rax, rax",
-        "jz 2f",
-        "wrfsbase rax",
-        "2:",
-        "pop rdx",
-        "pop rsi",
-        "pop rdi",
-        "mov rcx, r13",
-        "sub rsp, 8",
-        "call {handler}",
-        "add rsp, 8",
-        "test r12w, r12w",
-        "jz 3f",
-        "mov fs, r12w",
-        "3:",
-        "pop r13",
-        "pop r12",
-        "ret",
-        recover = sym recover_gs_base_if_zero,
-        handler = sym gb_crash_handler,
-    );
+/// Where a signal handler begins. In a 32-bit program FS belongs to Windows while its code runs, and the handler needs that of
+/// Linux. Afterwards FS is what it was, also when the signal came while the loader itself was at work, and Windows' if the
+/// handler goes on with code of Windows (`RIP` has changed). The selector does not tell whose FS it is: only its base changes.
+macro_rules! signal_entry {
+    ($(#[$about:meta])* $name:ident, $handler:ident) => {
+        $(#[$about])*
+        #[unsafe(naked)]
+        unsafe extern "C" fn $name(_sig: i32, _info: *mut c_void, _uctx: *mut c_void) {
+            naked_asm!(
+                "push rbx",
+                "push rbp",
+                "push r12",
+                "push r13",
+                "push r14",
+                "push r15",
+                "sub rsp, 8",
+                "mov ebx, edi",
+                "mov r14, rsi",
+                "mov r15, rdx",
+                "mov rbp, [rdx + {rip}]",
+                "xor r12d, r12d", // the selector of Windows, and above it: the loader had FS
+                "mov r12w, fs",
+                "xor r13d, r13d",
+                "rdgsbase rax",
+                "test rax, rax",
+                "jnz 1f",
+                "call {recover}",
+                "mov r13, rax",
+                "1:",
+                "test r12w, r12w",
+                "jz 3f",
+                "rdgsbase rax",
+                "test rax, rax",
+                "jz 3f",
+                "mov rax, gs:[{linux_fs}]",
+                "test rax, rax",
+                "jz 3f",
+                "rdfsbase rcx",
+                "cmp rcx, rax",
+                "jne 2f",
+                "bts r12d, 16",
+                "jmp 3f",
+                "2:",
+                "wrfsbase rax",
+                "3:",
+                "mov edi, ebx",
+                "mov rsi, r14",
+                "mov rdx, r15",
+                "mov rcx, r13",
+                "call {handler}",
+                "bt r12d, 16",
+                "jnc 4f",
+                "cmp rbp, [r15 + {rip}]",
+                "je 5f",
+                "4:",
+                "test r12w, r12w",
+                "jz 5f",
+                "mov fs, r12w",
+                "5:",
+                "add rsp, 8",
+                "pop r15",
+                "pop r14",
+                "pop r13",
+                "pop r12",
+                "pop rbp",
+                "pop rbx",
+                "ret",
+                rip = const offset_of!(UContext, uc_mcontext) + REG_RIP * 8,
+                linux_fs = const TEB64_LINUX_FS_OFF,
+                recover = sym recover_gs_base_if_zero,
+                handler = sym $handler,
+            );
+        }
+    };
 }
 
-/// As [`gb_sigsys_entry`]
-#[unsafe(naked)]
-unsafe extern "C" fn gb_pause_entry(_sig: i32, _info: *mut c_void, _uctx: *mut c_void) {
-    naked_asm!(
-        "push r12",
-        "push rdi",
-        "push rsi",
-        "push rdx",
-        "sub rsp, 8",
-        "xor r12d, r12d",
-        "mov r12w, fs",
-        "rdgsbase rax",
-        "test rax, rax",
-        "jnz 1f",
-        "call {recover}",
-        "1:",
-        "test r12w, r12w",
-        "jz 2f",
-        "rdgsbase rax",
-        "test rax, rax",
-        "jz 2f",
-        "mov rax, gs:[0x1f80]",
-        "test rax, rax",
-        "jz 2f",
-        "wrfsbase rax",
-        "2:",
-        "add rsp, 8",
-        "pop rdx",
-        "pop rsi",
-        "pop rdi",
-        "call {handler}",
-        "test r12w, r12w",
-        "jz 3f",
-        "mov fs, r12w",
-        "3:",
-        "pop r12",
-        "ret",
-        recover = sym recover_gs_base_if_zero,
-        handler = sym gb_pause_handler,
-    );
-}
-
-#[unsafe(naked)]
-unsafe extern "C" fn gb_sigsys_entry(_sig: i32, _info: *mut c_void, _uctx: *mut c_void) {
-    naked_asm!(
-        "push r12",
-        "push rdi",
-        "push rsi",
-        "push rdx",
-        "sub rsp, 8",
-        "xor r12d, r12d",
-        "mov r12w, fs",
-        "rdgsbase rax",
-        "test rax, rax",
-        "jnz 1f",
-        "call {recover}",
-        "1:",
-        "test r12w, r12w",
-        "jz 2f",
-        "rdgsbase rax",
-        "test rax, rax",
-        "jz 2f",
-        "mov rax, gs:[0x1f80]",
-        "test rax, rax",
-        "jz 2f",
-        "wrfsbase rax",
-        "2:",
-        "add rsp, 8",
-        "pop rdx",
-        "pop rsi",
-        "pop rdi",
-        "call {handler}",
-        "test r12w, r12w",
-        "jz 3f",
-        "mov fs, r12w",
-        "3:",
-        "pop r12",
-        "ret",
-        recover = sym recover_gs_base_if_zero,
-        handler = sym gb_sigsys_handler,
-    );
-}
+signal_entry!(gb_crash_entry, gb_crash_handler);
+signal_entry!(gb_pause_entry, gb_pause_handler);
+signal_entry!(gb_sigsys_entry, gb_sigsys_handler);
 
 /// The software interrupts that Windows gives a meaning to
 const INT_FAST_FAIL: u8 = 0x29;
@@ -1550,12 +1502,19 @@ unsafe extern "C" fn gb_crash_handler(
         }
     }
 
-    let main_base = MAIN_IMAGE_BASE.load(Ordering::Relaxed);
-    let rel = rip.wrapping_sub(main_base);
+    unsafe extern "C" {
+        /// Where the loader itself begins, from the linker
+        static __executable_start: u8;
+    }
+    let loader = &raw const __executable_start as u64;
+    let place = match nt_syscalls::find_image_for_addr(rip) {
+        Some((name, base, _)) => format!("{name}+0x{:x}", rip - base),
+        None => format!("gbexec+0x{:x}", rip.wrapping_sub(loader)),
+    };
     let pid = unsafe { runtime::getpid() };
     let _ = writeln!(
         std::io::stderr(),
-        "\n[gbexec] CRASH pid={pid} sig={sig} CS=0x{cs:x} RIP=0x{rip:016x} (main+0x{rel:x}) CR2=0x{cr2:016x} ERR=0x{err:x}"
+        "\n[gbexec] CRASH pid={pid} sig={sig} CS=0x{cs:x} RIP=0x{rip:016x} ({place}) CR2=0x{cr2:016x} ERR=0x{err:x}"
     );
     // The fault may have been caused by an unmapped instruction, stack
     // or data page. Never dereference those addresses for diagnostics.

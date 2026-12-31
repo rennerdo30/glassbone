@@ -99,6 +99,9 @@ pub fn terminate(name: &str, handle: u64, code: u32) -> i32 {
     if name == "NtTerminateProcess" && handle != 0 && handle != CURRENT_PROCESS {
         log_ending_another(handle, code);
     }
+    if name == "NtTerminateProcess" && handle == 0 {
+        crate::stacks::keep_all();
+    }
     let mut request = [handle, u64::from(code)];
     // The call with NULL first ends the other threads. A second one is needed only if one of them
     // cannot end, for example in a driver.

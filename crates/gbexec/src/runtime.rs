@@ -519,6 +519,16 @@ impl Drop for SudGuard {
     }
 }
 
+/// Here the calling thread can be paused or ended while it is in a display driver of the loader. It must hold no lock. Threads
+/// that wait for long come here every [`REST`]: a program ends only when all its threads do.
+pub fn pause_point() {
+    if SUD_ACTIVE_ON_THREAD.with(|c| c.get()) && PAUSE_LATER.replace(false) {
+        in_windows(|| unsafe { crate::gb_pause_myself() });
+    }
+}
+
+pub const REST: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Calls functions of Windows from code of Linux.
 pub fn in_windows<T>(call: impl FnOnce() -> T) -> T {
     if !SUD_ACTIVE_ON_THREAD.with(|c| c.get()) {

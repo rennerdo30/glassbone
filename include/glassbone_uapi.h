@@ -597,6 +597,8 @@ struct gb_pointer {
 	__u32 hot_x;    /* out: the point that points */
 	__u32 hot_y;    /* out */
 	__u64 pixels;   /* in: room for GB_POINTER_BYTES, written when there is another shape */
+	__s32 x;        /* out: where the point that points is on the screen */
+	__s32 y;        /* out */
 };
 
 /*

@@ -14,6 +14,7 @@ mod import;
 mod links;
 mod microphone;
 mod module;
+mod mouse_look;
 mod network;
 mod pointer;
 mod presenter;

@@ -155,6 +155,9 @@ the stack of a call that was thrown away stays with the thread object, and the w
   also one in a window call, goes back to the loader and ends itself there. Then `ntdll.dll` tells the DLLs. This takes about a
   millisecond. A thread that cannot end, for example in a driver, holds it up for ten seconds, and the log names it.
 - After that the process still works, with one thread: it changes the rights of its pages, reads and allocates, but gets no new threads.
+- The stacks and TEBs of these other threads stay until the process is gone. That of a thread that ends alone, or by
+  `TerminateThread`, is freed at once. Libraries wake their threads when they hear of the end, and the wait block of a thread that
+  waited for a condition variable is on its stack.
   Others can read its memory and end it, and the status of whoever ends it last counts. Measured on Windows 11; `samples/ps_terminate`.
 - The process is signaled last, when its windows and handles are gone. Who has waited for it can delete its files.
 - Nobody's end is a success by mistake: a crash or a kill that nobody announced gets the status that fits the signal of Linux.
@@ -416,7 +419,8 @@ and which one is on the screen.
 
 **Vulkan.** `glassbone_vk64.dll` is the driver that `vulkan-1.dll` finds through the registry, and it has no code. The functions are in
 `crates/gbexec/src/vulkan`: they hand the calls to the Vulkan driver of Linux. The structures of Vulkan are the same for 64-bit programs
-of both systems, so nearly every function goes over as it is and only the registers change.
+of both systems, so nearly every function goes over as it is and only the registers change. Nobody can pause or end a thread that is in
+the driver of Linux, so a wait there has parts of 100 ms, and between two of them the thread can be stopped (`pause_point`).
 
 32-bit programs load `glassbone_vk32.dll` and get functions that enter 64-bit code and call those for 64-bit programs (`program32.rs`).
 Structures with addresses, sizes or objects are different there. `layouts.rs` says how; `scripts/vulkan_layouts.py` makes it from
@@ -505,6 +509,10 @@ was shown before as soon as the driver reports the new picture as visible, so `g
 memory, a window with another size and the pictures of tests get a copy that Linux' Vulkan driver makes (`readback.rs`).
 
 Pixels that invert the screen are black with a white edge there. Not done: a program that moves the pointer by itself.
+
+A game that turns its view with the mouse hides the pointer. As long as Windows shows none, `gbctl` sends how far the mouse has moved and
+not where it is (`mouse_look.rs`), and the compositor holds the pointer in the window (`zwp_pointer_constraints_v1`), so the view turns
+on where the window ends. When Windows shows the pointer again, that of Linux begins where Windows has it.
 
 ### The keyboard and the mouse buttons
 
