@@ -423,6 +423,36 @@ the window takes only those. The mouse pointer is not in it: Windows gives its s
 the driver (`nt_pointer.c`), and `gbctl` makes it the pointer of its window (`GLASSBONE_IOC_GET_POINTER`), so it moves without delay.
 Pixels that invert the screen are black with a white edge there. Not done: a program that moves the pointer by itself.
 
+### The keyboard and the mouse buttons
+
+`gbctl` sends what somebody does in its window as events of a keyboard and a mouse (`GLASSBONE_IOC_INJECT_INPUT`), and
+`nt_input.c` answers the reads of win32k with them. The keys go by their place on the keyboard, so the layout is that of Windows.
+
+- A held key comes again and again. Real keyboards do that, and win32k does not do it for them. The module repeats the last key
+  that went down at the speed that Windows sets (`IOCTL_KEYBOARD_SET_TYPEMATIC`).
+- What is down comes up when the window loses the keyboard or closes. `gbctl` knows what it has pressed; when it ends without a
+  word, the module releases the keys and buttons of the file that it had open. Alt or a Windows key alone would open a menu when it
+  comes up, so Ctrl goes down and up before that.
+- Num Lock and Caps Lock are two states, one in Linux and one in Windows. Windows switches the lights of its keyboard
+  (`IOCTL_KEYBOARD_SET_INDICATORS`), and `gbctl` reads them (`gb_fb_info.locks`). When they differ from those of Linux, it presses
+  the key. It looks after a change in Linux and when the window gets the keyboard.
+- The wheel counts in parts of a step, as Windows does.
+
+### Copy and paste
+
+Only a program on the desktop can use the clipboard of Windows. `gbctl display` starts a small one, `programs/clipboard`. It uses the
+documented functions of `user32.dll` and replaces nothing of Windows; without it everything works but the exchange with Linux.
+
+- Each side tells the other only what kinds of contents there are. Contents go over when somebody pastes: the program puts formats
+  without data into the clipboard and gives the data when Windows asks (`WM_RENDERFORMAT`). A large picture costs nothing until then.
+- Text, HTML, RTF, pictures (PNG, and a bitmap for older programs) and lists of files. The names of files are translated: `C:` is
+  below `/run/glassbone/c`, and all of Linux is on drive `Z:`. The file itself is not copied before the paste.
+- What a password manager marks as secret keeps its mark, so the clipboard history of Windows does not store it. The other way
+  round, KDE's clipboard does not.
+- A Wayland compositor takes contents only from the window with the keyboard, and only for something that was typed or clicked
+  there. What a program copies while the window is in the background goes over when the window gets the keyboard.
+- Not done: dragging between the windows of Linux and Windows.
+
 ### Functions for drivers
 
 `ntoskrnl.exe` and `hal.dll` are one set of about 1,700 functions. They are in files by topic, each with a table of its own at the end:

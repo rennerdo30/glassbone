@@ -303,6 +303,7 @@ static int gb_dev_release(struct inode *inode, struct file *filp)
 {
 	(void)inode;
 	gb_sound_release(filp);
+	gb_input_release(filp);
 	gb_nt_unregister_process(filp, 0);
 	gb_host_release_files(filp);
 	return 0;
@@ -629,6 +630,7 @@ static long gb_ioctl_get_fb_info(unsigned long arg)
 
 	gb_nt_boot_fb_info(&info);
 	info.dpi = gb_wddm_monitor_dpi();
+	info.locks = gb_input_locks();
 	if (copy_to_user((void __user *)arg, &info, sizeof(info)))
 		return -EFAULT;
 	return 0;
@@ -665,14 +667,14 @@ static int gb_dev_mmap(struct file *filp, struct vm_area_struct *vma)
 	return gb_nt_boot_fb_mmap(vma);
 }
 
-static long gb_ioctl_inject_input(unsigned long arg)
+static long gb_ioctl_inject_input(struct file *filp, unsigned long arg)
 {
 	struct gb_input_event ev;
 	int rc;
 
 	if (copy_from_user(&ev, (const void __user *)arg, sizeof(ev)))
 		return -EFAULT;
-	rc = gb_input_inject(&ev);
+	rc = gb_input_inject(&ev, filp);
 	if (rc)
 		return rc;
 	if (copy_to_user((void __user *)arg, &ev, sizeof(ev)))
@@ -738,7 +740,7 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case GLASSBONE_IOC_SET_SCREEN_SIZE:
 		return gb_ioctl_set_screen_size(arg);
 	case GLASSBONE_IOC_INJECT_INPUT:
-		return gb_ioctl_inject_input(arg);
+		return gb_ioctl_inject_input(filp, arg);
 	case GLASSBONE_IOC_REGISTER_WDDM_GPU:
 		if (!capable(CAP_SYS_MODULE))
 			return -EPERM;

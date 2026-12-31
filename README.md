@@ -173,6 +173,7 @@ Tried with Windows 11 (build 26300) in a virtual machine with a real graphics ca
 | --- | --- |
 | Installation | `install.sh --iso` unpacks Windows from its ISO, and the first start sets it up without questions. Restart and shutdown work. |
 | Desktop | Explorer, taskbar, Start menu, notifications, calendar, quick settings, Settings, Task Manager, Disk Management and most administrative tools. The window can have any size and is sharp at scales such as 150 %. |
+| Keyboard, mouse and clipboard | The keys go through as on a real keyboard, and Num Lock and Caps Lock follow Linux. Text, web pages, pictures and files are copied from Linux and pasted in Windows, and the other way round. |
 | Programs | Tried: Firefox, Edge, LibreOffice, VLC, 7-Zip, Notepad++, Git for Windows, Python. Steam starts up to its sign-in window. |
 | 32-bit programs | Run with Windows' own WoW64 libraries. |
 | Graphics | Direct3D 9 to 11 on the graphics card, through OpenGL of Mesa. No Direct3D 12. |
@@ -192,11 +193,11 @@ Application and game compatibility is experimental.
 
 ## Building from source
 
-Requirements: kernel headers for your running kernel, `gcc`, `make`, Rust ≥ 1.85 and, for the samples, `x86_64-w64-mingw32-gcc`.
+Requirements: kernel headers for your running kernel, `gcc`, `make`, Rust ≥ 1.85 and, for the clipboard and the samples, `x86_64-w64-mingw32-gcc`.
 
 ```sh
 git clone https://github.com/rennerdo30/glassbone.git && cd glassbone
-make module tools sample        # glassbone.ko, Rust tools, sample .exe/.sys
+make module tools programs sample   # glassbone.ko, Rust tools, the clipboard program, sample .exe/.sys
 cargo test --workspace          # host unit tests
 sudo modprobe dns_resolver && sudo insmod kernel/glassbone.ko
 sudo ./target/release/gbctl register-binfmt "$PWD/target/release/gbexec"
@@ -219,6 +220,7 @@ Or install your working copy with `./install.sh`. The Rust workspace has **zero 
 | [`crates/gbctl`](crates/gbctl) | CLI: load/unload/list drivers, send ioctls, import Windows ISOs, manage `binfmt_misc` |
 | [`crates/gbscmd`](crates/gbscmd) | Privileged Service Control Manager daemon that loads Ring-0 drivers for Windows programs |
 | [`crates/gbgui`](crates/gbgui) | Glassbone Control Center, the native Wayland desktop UI |
+| [`programs/`](programs) | Ordinary Windows programs that `gbctl` starts in Windows: `clipboard.exe` for copy and paste |
 | [`samples/`](samples) | Real Windows binaries built with MinGW-w64: `hello_drv.sys`, `hello_nt.exe`, `hello_win32.exe`, `hello_ntdll.exe`, `hello_gui.exe`, `hello_dxgi.exe` |
 | [`packaging/`](packaging) | DKMS config and the `gbscmd` systemd unit |
 | [`install.sh`](install.sh), [`scripts/uninstall.sh`](scripts/uninstall.sh) | One-command installer and uninstaller |

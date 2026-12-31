@@ -4,12 +4,15 @@
  * \Device\KeyboardClass0) delivering authentic MOUSE_INPUT_DATA (24 B) and
  * KEYBOARD_INPUT_DATA (12 B) packets to win32kbase.sys RawInputThread (RIM).
  */
+#include <linux/bitmap.h>
 #include <linux/kernel.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/list.h>
 #include <linux/string.h>
 #include <linux/ktime.h>
+#include <linux/workqueue.h>
 
 #include "nt_cm.h"
 #include "nt_devnode.h"
@@ -127,6 +130,34 @@ static DRIVER_OBJECT *gb_input_drv;
 static struct gb_input_channel gb_mouse_ch;
 static struct gb_input_channel gb_kbd_ch;
 static bool gb_input_ready;
+
+/* How often a keyboard can send a key that is held, in keys per second, and after how many milliseconds it begins */
+#define RATE_LEAST   2U
+#define RATE_MOST    30U
+#define DELAY_LEAST  250U
+#define DELAY_MOST   1000U
+
+#define MAKE_CODES   0x80U
+#define KEY_NUMBERS  (4 * MAKE_CODES) /* with the prefixes E0 and E1 */
+
+static void key_again(struct work_struct *work);
+
+/*
+ * What is down. A real keyboard sends the last key again and again until it comes up, and win32k knows from this that a key is held.
+ * The mutex keeps the order: nothing may follow the end of a key.
+ */
+static struct {
+	struct mutex order;
+	const void *from; /* who sent the last event */
+	DECLARE_BITMAP(keys, KEY_NUMBERS);
+	USHORT buttons; /* as the bits that press them */
+	struct gb_input_event last;
+	bool repeats;
+	struct delayed_work again;
+} held = {
+	.order = __MUTEX_INITIALIZER(held.order),
+	.again = __DELAYED_WORK_INITIALIZER(held.again, key_again, 0),
+};
 
 static struct gb_input_channel *gb_input_ch_for_dev(PDEVICE_OBJECT dev)
 {
@@ -275,10 +306,10 @@ static NTSTATUS NTAPI gb_input_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp)
 			attrs.NumberOfIndicators = 3;
 			attrs.NumberOfKeysTotal = 104;
 			attrs.InputDataQueueLength = GB_INPUT_RING_CAP;
-			attrs.KeyRepeatMinimum.Rate = 2;
-			attrs.KeyRepeatMinimum.Delay = 250;
-			attrs.KeyRepeatMaximum.Rate = 30;
-			attrs.KeyRepeatMaximum.Delay = 1000;
+			attrs.KeyRepeatMinimum.Rate = RATE_LEAST;
+			attrs.KeyRepeatMinimum.Delay = DELAY_LEAST;
+			attrs.KeyRepeatMaximum.Rate = RATE_MOST;
+			attrs.KeyRepeatMaximum.Delay = DELAY_MOST;
 			memcpy(buf, &attrs, sizeof(attrs));
 			info = sizeof(attrs);
 			break;
@@ -504,7 +535,7 @@ void gb_input_cancel_file(PVOID file_obj)
 	gb_input_cancel_ch(&gb_kbd_ch, file_obj);
 }
 
-int gb_input_inject(struct gb_input_event *ev)
+static int deliver(struct gb_input_event *ev)
 {
 	struct gb_input_channel *ch;
 	struct gb_input_pending_read *pr = NULL;
@@ -581,6 +612,104 @@ retry:
 	if (pr)
 		gb_input_complete_read(pr, STATUS_SUCCESS, pkt_sz, &scope);
 	return 0;
+}
+
+static u32 key_number(const struct gb_input_event *ev)
+{
+	return (ev->make_code % MAKE_CODES) + MAKE_CODES * ((ev->flags & (GB_KEY_E0 | GB_KEY_E1)) / GB_KEY_E0);
+}
+
+static void send_again_in(u32 ms)
+{
+	mod_delayed_work(system_highpri_wq, &held.again, msecs_to_jiffies(ms));
+}
+
+static void key_again(struct work_struct *work)
+{
+	(void)work;
+	mutex_lock(&held.order);
+	if (held.repeats) {
+		/* A keyboard does not fill the queue of somebody who does not listen. */
+		if (!READ_ONCE(gb_kbd_ch.count))
+			deliver(&held.last);
+		send_again_in(MSEC_PER_SEC / clamp_t(u32, READ_ONCE(gb_kbd_ch.kbd_rate), RATE_LEAST, RATE_MOST));
+	}
+	mutex_unlock(&held.order);
+}
+
+static void note_key(const struct gb_input_event *ev)
+{
+	const u32 key = key_number(ev);
+
+	if (!(ev->flags & GB_KEY_BREAK)) {
+		__set_bit(key, held.keys);
+		held.last = *ev;
+		held.repeats = !(ev->flags & GB_KEY_E1); /* the Pause key comes only once */
+		send_again_in(clamp_t(u32, READ_ONCE(gb_kbd_ch.kbd_delay), DELAY_LEAST, DELAY_MOST));
+		return;
+	}
+	__clear_bit(key, held.keys);
+	if (key_number(&held.last) == key)
+		held.repeats = false;
+}
+
+#define PRESSING (GB_MOUSE_LEFT_BUTTON_DOWN | GB_MOUSE_RIGHT_BUTTON_DOWN | GB_MOUSE_MIDDLE_BUTTON_DOWN | GB_MOUSE_BUTTON_4_DOWN | \
+		  GB_MOUSE_BUTTON_5_DOWN)
+
+static void note_buttons(const struct gb_input_event *ev)
+{
+	held.buttons |= ev->button_flags & PRESSING;
+	held.buttons &= ~((ev->button_flags >> 1) & PRESSING); /* the bit that releases a button is the next one */
+}
+
+int gb_input_inject(struct gb_input_event *ev, const void *from)
+{
+	int rc;
+
+	mutex_lock(&held.order);
+	rc = deliver(ev);
+	if (!rc) {
+		held.from = from;
+		if (ev->kind == GB_INPUT_KIND_KEYBOARD)
+			note_key(ev);
+		else
+			note_buttons(ev);
+	}
+	mutex_unlock(&held.order);
+	return rc;
+}
+
+void gb_input_release(const void *from)
+{
+	unsigned int key;
+
+	mutex_lock(&held.order);
+	if (held.from == from) {
+		held.from = NULL;
+		held.repeats = false;
+		for_each_set_bit(key, held.keys, KEY_NUMBERS) {
+			struct gb_input_event up = {
+				.kind = GB_INPUT_KIND_KEYBOARD,
+				.make_code = key % MAKE_CODES,
+				.flags = GB_KEY_BREAK | key / MAKE_CODES * GB_KEY_E0,
+			};
+
+			deliver(&up);
+		}
+		bitmap_zero(held.keys, KEY_NUMBERS);
+		if (held.buttons) {
+			struct gb_input_event up = { .kind = GB_INPUT_KIND_MOUSE, .button_flags = held.buttons << 1 };
+
+			deliver(&up);
+		}
+		held.buttons = 0;
+	}
+	mutex_unlock(&held.order);
+}
+
+u32 gb_input_locks(void)
+{
+	return READ_ONCE(gb_kbd_ch.kbd_leds) & (GB_LOCK_SCROLL | GB_LOCK_NUM | GB_LOCK_CAPS);
 }
 
 #define GB_INPUT_CLASS(first) { first, 0xe325U, 0x11ceU, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } }
@@ -664,8 +793,8 @@ int gb_input_init(void)
 	gb_kbd_ch.is_mouse = false;
 	gb_kbd_ch.head = gb_kbd_ch.tail = gb_kbd_ch.count = 0;
 	gb_kbd_ch.kbd_leds = 0;
-	gb_kbd_ch.kbd_rate = 30;
-	gb_kbd_ch.kbd_delay = 250;
+	gb_kbd_ch.kbd_rate = RATE_MOST;
+	gb_kbd_ch.kbd_delay = DELAY_LEAST;
 	gb_kbd_ch.dev_obj = NULL;
 
 	gb_input_drv = kzalloc(sizeof(*gb_input_drv), GFP_KERNEL);
@@ -704,6 +833,10 @@ void gb_input_exit(void)
 	if (!READ_ONCE(gb_input_ready))
 		return;
 	WRITE_ONCE(gb_input_ready, false);
+	mutex_lock(&held.order);
+	held.repeats = false;
+	mutex_unlock(&held.order);
+	cancel_delayed_work_sync(&held.again);
 
 	gb_input_cancel_ch(&gb_mouse_ch, NULL);
 	gb_input_cancel_ch(&gb_kbd_ch, NULL);

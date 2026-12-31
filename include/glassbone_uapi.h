@@ -487,7 +487,7 @@ struct gb_fb_info {
 	__u32 active;      /* out: 1 once backing framebuffer is allocated */
 	__u32 picture;     /* out: another number for every new picture */
 	__u32 dpi;         /* out: dots per inch that Windows was told last */
-	__u32 reserved;
+	__u32 locks;       /* out: GB_LOCK_*, the lights that Windows has switched on at the keyboard */
 };
 
 /*
@@ -649,6 +649,16 @@ struct gb_sound_in {
 #define GB_KEY_BREAK                0x0001U
 #define GB_KEY_E0                   0x0002U
 #define GB_KEY_E1                   0x0004U
+
+/* KEYBOARD_INDICATOR_PARAMETERS.LedFlags */
+#define GB_LOCK_SCROLL              0x0001U
+#define GB_LOCK_NUM                 0x0002U
+#define GB_LOCK_CAPS                0x0004U
+
+/*
+ * A key that is down is sent again and again by the kernel, as a keyboard does. Closing the descriptor that keys and buttons came
+ * from releases those that are still down.
+ */
 
 struct gb_input_event {
 	__u32 kind;         /* GB_INPUT_KIND_MOUSE or GB_INPUT_KIND_KEYBOARD */

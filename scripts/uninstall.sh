@@ -105,10 +105,10 @@ main() {
         info "removed $ko"
     done
 
-    if [ -d "$prefix/lib/glassbone" ]; then
-        as_root rm -rf "$prefix/lib/glassbone"
-        info "removed $prefix/lib/glassbone"
-    fi
+    local d
+    for d in "$prefix/lib/glassbone" "$prefix/libexec/glassbone"; do
+        [ -d "$d" ] && as_root rm -rf "$d" && info "removed $d"
+    done
 
     local f
     for f in gbctl gbexec gbscmd glassbone-ui; do

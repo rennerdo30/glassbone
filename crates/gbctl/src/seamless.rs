@@ -11,29 +11,22 @@
 //! clean backing pixels (seeded via `PrintWindow` if born occluded) so overlapping
 //! Win32 windows never bleed into each other's Wayland surfaces.
 
-use crate::display::{
-    MappedFb, ShmSlot, evdev_to_ps2_set1, read_wayland, remaining_ms, send_wayland,
-};
+use crate::clipboard::{self, Clipboard};
+use crate::display::{MappedFb, ShmSlot, mouse_event};
 use crate::presenter::{Events, Frames, View};
+use crate::seat::{self, Keyboard, Mouse};
+use crate::wayland::{self, Wire, push_str, read_str, read_u32, remaining_ms};
 use glassbone_uapi::{
-    GB_INPUT_KIND_KEYBOARD, GB_INPUT_KIND_MOUSE, GB_KEY_BREAK, GB_KEY_E0, GB_KEY_MAKE,
-    GB_MOUSE_BUTTON_4_DOWN, GB_MOUSE_BUTTON_4_UP, GB_MOUSE_BUTTON_5_DOWN, GB_MOUSE_BUTTON_5_UP,
-    GB_MOUSE_HWHEEL, GB_MOUSE_LEFT_BUTTON_DOWN, GB_MOUSE_LEFT_BUTTON_UP,
-    GB_MOUSE_MIDDLE_BUTTON_DOWN, GB_MOUSE_MIDDLE_BUTTON_UP, GB_MOUSE_MOVE_ABSOLUTE,
-    GB_MOUSE_RIGHT_BUTTON_DOWN, GB_MOUSE_RIGHT_BUTTON_UP, GB_MOUSE_VIRTUAL_DESKTOP, GB_MOUSE_WHEEL,
-    GB_WM_CAPTURE_CAP, GB_WM_CAPTURE_OFFSET, GB_WM_CMD_ACTIVATE, GB_WM_CMD_CAPTURE,
-    GB_WM_CMD_CLOSE, GB_WM_CMD_NCHITTEST, GB_WM_CMD_RESIZE, GB_WM_CMD_RESTORE, GB_WM_FLAG_ICONIC,
-    GB_WM_FLAG_POPUP, GB_WM_FLAG_RESIZABLE, GB_WM_MAGIC, GB_WM_MAX_WINDOWS, GB_WM_SHM_SIZE,
-    GB_WM_VERSION, GB_WM_WINDOWS_OFFSET, GLASSBONE_WM_SHM_PATH, GbInputEvent, GbWmHeader,
-    GbWmWindow, fixed_bytes_to_str,
+    GB_MOUSE_MOVE_RELATIVE, GB_WM_CAPTURE_CAP, GB_WM_CAPTURE_OFFSET, GB_WM_CMD_ACTIVATE,
+    GB_WM_CMD_CAPTURE, GB_WM_CMD_CLOSE, GB_WM_CMD_NCHITTEST, GB_WM_CMD_RESIZE, GB_WM_CMD_RESTORE,
+    GB_WM_FLAG_ICONIC, GB_WM_FLAG_POPUP, GB_WM_FLAG_RESIZABLE, GB_WM_MAGIC, GB_WM_MAX_WINDOWS,
+    GB_WM_SHM_SIZE, GB_WM_VERSION, GB_WM_WINDOWS_OFFSET, GLASSBONE_WM_SHM_PATH, GbInputEvent,
+    GbWmHeader, GbWmWindow, fixed_bytes_to_str,
 };
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::ffi::{c_int, c_void};
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::thread;
@@ -42,7 +35,6 @@ use std::time::{Duration, Instant};
 const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 const MAP_SHARED: c_int = 0x01;
-const WL_DISPLAY_ID: u32 = 1;
 const WL_SHM_FORMAT_XRGB8888: u32 = 1;
 
 // Occluded-window capture pacing. The publisher bounds PrintWindow at 400ms.
@@ -446,9 +438,7 @@ enum PendingAction {
 }
 
 struct RootlessWl {
-    stream: UnixStream,
-    next_id: u32,
-    rx_buf: Vec<u8>,
+    wire: Wire,
     compositor_id: u32,
     compositor_ver: u32,
     shm_id: u32,
@@ -456,6 +446,8 @@ struct RootlessWl {
     deco_mgr_id: u32,
     seat_id: u32,
     seat_ver: u32,
+    data_mgr_id: u32,
+    clipboard: Clipboard,
     pointer_id: u32,
     keyboard_id: u32,
     registry_id: u32,
@@ -467,8 +459,8 @@ struct RootlessWl {
     pointer_surface: u32,
     pointer_x: i32,
     pointer_y: i32,
-    pending_axis_y: i32,
-    pending_axis_x: i32,
+    keyboard: Keyboard,
+    mouse: Mouse,
     windows: HashMap<u64, RootlessWin>,
     surface_to_hwnd: HashMap<u32, u64>,
     xdg_surf_to_hwnd: HashMap<u32, u64>,
@@ -482,23 +474,8 @@ struct RootlessWl {
 
 impl RootlessWl {
     fn connect(fb_w: u32, fb_h: u32) -> Result<Self, String> {
-        let display = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".to_string());
-        let sock_path = if display.starts_with('/') {
-            PathBuf::from(&display)
-        } else {
-            let runtime = env::var("XDG_RUNTIME_DIR")
-                .map_err(|_| "XDG_RUNTIME_DIR is not set (no Wayland session)".to_string())?;
-            PathBuf::from(runtime).join(&display)
-        };
-        let stream = UnixStream::connect(&sock_path)
-            .map_err(|e| format!("connect Wayland socket {}: {e}", sock_path.display()))?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .map_err(|e| format!("set Wayland socket timeout: {e}"))?;
         let mut s = Self {
-            stream,
-            next_id: 2,
-            rx_buf: Vec::with_capacity(8192),
+            wire: Wire::connect()?,
             compositor_id: 0,
             compositor_ver: 0,
             shm_id: 0,
@@ -506,6 +483,8 @@ impl RootlessWl {
             deco_mgr_id: 0,
             seat_id: 0,
             seat_ver: 0,
+            data_mgr_id: 0,
+            clipboard: Clipboard::default(),
             pointer_id: 0,
             keyboard_id: 0,
             registry_id: 0,
@@ -517,8 +496,8 @@ impl RootlessWl {
             pointer_surface: 0,
             pointer_x: 0,
             pointer_y: 0,
-            pending_axis_y: 0,
-            pending_axis_x: 0,
+            keyboard: Keyboard::default(),
+            mouse: Mouse::default(),
             windows: HashMap::new(),
             surface_to_hwnd: HashMap::new(),
             xdg_surf_to_hwnd: HashMap::new(),
@@ -529,79 +508,32 @@ impl RootlessWl {
             actions: Vec::new(),
             last_caption_click: (0, 0),
         };
-        s.registry_id = s.alloc_id();
-        s.send_msg(WL_DISPLAY_ID, 1, &[s.registry_id], None)?;
+        s.registry_id = s.wire.new_id();
+        s.wire.send(wayland::DISPLAY, 1, &[s.registry_id], None)?;
         s.roundtrip()?;
         if s.compositor_id == 0 || s.shm_id == 0 || s.xdg_wm_base_id == 0 {
             return Err("Wayland compositor missing wl_compositor/wl_shm/xdg_wm_base".to_string());
         }
+        s.clipboard.attach(&mut s.wire, s.data_mgr_id, s.seat_id)?;
         // Second roundtrip so wl_seat::capabilities arrives and binds pointer/keyboard.
         s.roundtrip()?;
         Ok(s)
     }
 
-    fn alloc_id(&mut self) -> u32 {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(2);
-        id
-    }
-
-    fn send_msg(
-        &self,
-        obj: u32,
-        opcode: u16,
-        payload: &[u32],
-        fd: Option<c_int>,
-    ) -> Result<(), String> {
-        let byte_len = (2 + payload.len()) * 4;
-        let mut words = Vec::with_capacity(2 + payload.len());
-        words.push(obj);
-        words.push(((byte_len as u32) << 16) | u32::from(opcode));
-        words.extend_from_slice(payload);
-        send_wayland(&self.stream, &words, fd)
-    }
-
-    fn push_str(out: &mut Vec<u32>, s: &str) {
-        let bytes = s.as_bytes();
-        let len_with_nul = bytes.len() + 1;
-        out.push(len_with_nul as u32);
-        let word_count = len_with_nul.div_ceil(4);
-        let mut tmp = vec![0u8; word_count * 4];
-        tmp[..bytes.len()].copy_from_slice(bytes);
-        for chunk in tmp.as_chunks::<4>().0 {
-            out.push(u32::from_ne_bytes(*chunk));
-        }
-    }
-
-    fn read_u32(data: &[u8], off: usize) -> Option<u32> {
-        data.get(off..off + 4)
-            .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn read_str(data: &[u8], off: usize) -> Option<(String, usize)> {
-        let len = Self::read_u32(data, off)? as usize;
-        let start = off + 4;
-        let end = start.checked_add(len)?;
-        let raw = data.get(start..end)?;
-        let s = String::from_utf8_lossy(raw.strip_suffix(&[0]).unwrap_or(raw)).into_owned();
-        let padded = (len + 3) & !3;
-        Some((s, start + padded))
-    }
-
     fn bind_global(&self, name: u32, iface: &str, ver: u32, new_id: u32) -> Result<(), String> {
         let mut p = Vec::new();
         p.push(name);
-        Self::push_str(&mut p, iface);
+        push_str(&mut p, iface);
         p.push(ver);
         p.push(new_id);
-        self.send_msg(self.registry_id, 0, &p, None)
+        self.wire.send(self.registry_id, 0, &p, None)
     }
 
     fn roundtrip(&mut self) -> Result<(), String> {
-        let cb = self.alloc_id();
+        let cb = self.wire.new_id();
         self.sync_cb_id = cb;
         self.sync_done = false;
-        self.send_msg(WL_DISPLAY_ID, 0, &[cb], None)?;
+        self.wire.send(wayland::DISPLAY, 0, &[cb], None)?;
         let deadline = Instant::now() + Duration::from_secs(3);
         while !self.sync_done {
             self.poll_and_dispatch(remaining_ms(deadline)?)?;
@@ -610,26 +542,9 @@ impl RootlessWl {
     }
 
     fn poll_and_dispatch(&mut self, timeout_ms: c_int) -> Result<(), String> {
-        read_wayland(&self.stream, &mut self.rx_buf, timeout_ms)?;
-        let mut offset = 0usize;
-        while self.rx_buf.len().saturating_sub(offset) >= 8 {
-            let sender = u32::from_ne_bytes(self.rx_buf[offset..offset + 4].try_into().unwrap());
-            let size_op =
-                u32::from_ne_bytes(self.rx_buf[offset + 4..offset + 8].try_into().unwrap());
-            let msg_size = (size_op >> 16) as usize;
-            let opcode = (size_op & 0xffff) as u16;
-            if msg_size < 8 || !msg_size.is_multiple_of(4) {
-                return Err("invalid Wayland event length".into());
-            }
-            if offset + msg_size > self.rx_buf.len() {
-                break;
-            }
-            let payload = self.rx_buf[offset + 8..offset + msg_size].to_vec();
-            offset += msg_size;
-            self.handle_event(sender, opcode, &payload)?;
-        }
-        if offset > 0 {
-            self.rx_buf.drain(..offset);
+        self.wire.receive(timeout_ms)?;
+        while let Some(event) = self.wire.next_event()? {
+            self.handle_event(event.sender, event.opcode, &event.payload)?;
         }
         Ok(())
     }
@@ -641,14 +556,12 @@ impl RootlessWl {
         surface: u32,
         ev: GbInputEvent,
     ) -> Result<(), String> {
-        if let Some(win) = self
-            .surface_to_hwnd
-            .get(&surface)
-            .and_then(|hwnd| self.windows.get(hwnd))
-        {
-            fb.inject_input(ev, &win.frames, events)?;
+        let hwnd = self.surface_to_hwnd.get(&surface);
+        match hwnd.and_then(|hwnd| self.windows.get(hwnd)) {
+            Some(win) => fb.inject_input(ev, &win.frames, events),
+            // Alt+F4: the window is gone before the keys come up.
+            None => fb.inject(ev).map(drop),
         }
-        Ok(())
     }
 
     fn pointer_to_win32_abs(
@@ -672,118 +585,102 @@ impl RootlessWl {
         if let Some((_, _, dx, dy)) =
             self.pointer_to_win32_abs(self.pointer_surface, self.pointer_x, self.pointer_y)
         {
-            self.actions.push(PendingAction::Input(
-                self.pointer_surface,
-                GbInputEvent {
-                    kind: GB_INPUT_KIND_MOUSE,
-                    flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
-                    dx,
-                    dy,
-                    ..Default::default()
-                },
-            ));
+            let event = mouse_event(0, (dx, dy));
+            self.actions
+                .push(PendingAction::Input(self.pointer_surface, event));
         }
     }
 
-    fn flush_pointer_axis(&mut self) {
+    fn push_wheel(&mut self) {
+        let turned = self.mouse.turned();
+        let surface = self.pointer_surface;
         let Some((_, _, dx, dy)) =
-            self.pointer_to_win32_abs(self.pointer_surface, self.pointer_x, self.pointer_y)
+            self.pointer_to_win32_abs(surface, self.pointer_x, self.pointer_y)
         else {
-            self.pending_axis_y = 0;
-            self.pending_axis_x = 0;
             return;
         };
-        if self.pending_axis_y != 0 {
-            let delta = (-(self.pending_axis_y as i64) * 120 / (15 * 256))
-                .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-            self.pending_axis_y = 0;
-            if delta != 0 {
-                self.actions.push(PendingAction::Input(
-                    self.pointer_surface,
-                    GbInputEvent {
-                        kind: GB_INPUT_KIND_MOUSE,
-                        flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
-                        button_flags: GB_MOUSE_WHEEL,
-                        button_data: delta,
-                        dx,
-                        dy,
-                        ..Default::default()
-                    },
-                ));
-            }
-        }
-        if self.pending_axis_x != 0 {
-            let delta = ((self.pending_axis_x as i64) * 120 / (15 * 256))
-                .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-            self.pending_axis_x = 0;
-            if delta != 0 {
-                self.actions.push(PendingAction::Input(
-                    self.pointer_surface,
-                    GbInputEvent {
-                        kind: GB_INPUT_KIND_MOUSE,
-                        flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
-                        button_flags: GB_MOUSE_HWHEEL,
-                        button_data: delta,
-                        dx,
-                        dy,
-                        ..Default::default()
-                    },
-                ));
-            }
-        }
+        self.actions.extend(turned.map(|(wheel, far)| {
+            let event = GbInputEvent {
+                button_data: far,
+                ..mouse_event(wheel, (dx, dy))
+            };
+            PendingAction::Input(surface, event)
+        }));
+    }
+
+    /// Buttons change at a place of a surface, or just where the pointer is when the surface is gone.
+    fn buttons_at(&self, surface: u32, (x, y): (i32, i32), buttons: u16) -> Option<GbInputEvent> {
+        let at = self.pointer_to_win32_abs(surface, x, y);
+        (buttons != 0).then(|| match at {
+            Some((_, _, dx, dy)) => mouse_event(buttons, (dx, dy)),
+            None => GbInputEvent {
+                flags: GB_MOUSE_MOVE_RELATIVE,
+                ..mouse_event(buttons, (0, 0))
+            },
+        })
     }
 
     fn handle_event(&mut self, sender: u32, opcode: u16, payload: &[u8]) -> Result<(), String> {
-        if sender == WL_DISPLAY_ID {
+        if sender == wayland::DISPLAY {
             if opcode == 0 {
-                let obj = Self::read_u32(payload, 0).unwrap_or(0);
-                let code = Self::read_u32(payload, 4).unwrap_or(0);
-                let msg = Self::read_str(payload, 8)
-                    .map(|(s, _)| s)
-                    .unwrap_or_default();
+                let obj = read_u32(payload, 0).unwrap_or(0);
+                let code = read_u32(payload, 4).unwrap_or(0);
+                let msg = read_str(payload, 8).map(|(s, _)| s).unwrap_or_default();
                 return Err(format!("wayland error obj={obj} code={code}: {msg}"));
             }
             return Ok(());
         }
 
         if sender == self.registry_id && opcode == 0 {
-            if let Some(name) = Self::read_u32(payload, 0)
-                && let Some((iface, next_off)) = Self::read_str(payload, 4)
-                && let Some(ver) = Self::read_u32(payload, next_off)
+            if let Some(name) = read_u32(payload, 0)
+                && let Some((iface, next_off)) = read_str(payload, 4)
+                && let Some(ver) = read_u32(payload, next_off)
             {
                 match iface.as_str() {
                     "wl_compositor" if self.compositor_id == 0 => {
                         let bv = ver.min(4);
-                        let id = self.alloc_id();
+                        let id = self.wire.new_id();
                         self.bind_global(name, &iface, bv, id)?;
                         self.compositor_id = id;
                         self.compositor_ver = bv;
                     }
                     "wl_shm" if self.shm_id == 0 => {
-                        let id = self.alloc_id();
+                        let id = self.wire.new_id();
                         self.bind_global(name, &iface, 1, id)?;
                         self.shm_id = id;
                     }
                     "xdg_wm_base" if self.xdg_wm_base_id == 0 => {
-                        let id = self.alloc_id();
+                        let id = self.wire.new_id();
                         self.bind_global(name, &iface, ver.min(2), id)?;
                         self.xdg_wm_base_id = id;
                     }
                     "zxdg_decoration_manager_v1" if self.deco_mgr_id == 0 => {
-                        let id = self.alloc_id();
+                        let id = self.wire.new_id();
                         self.bind_global(name, &iface, 1, id)?;
                         self.deco_mgr_id = id;
                     }
                     "wl_seat" if self.seat_id == 0 => {
-                        let bv = ver.min(7);
-                        let id = self.alloc_id();
+                        let bv = ver.min(seat::VERSION);
+                        let id = self.wire.new_id();
                         self.bind_global(name, &iface, bv, id)?;
                         self.seat_id = id;
                         self.seat_ver = bv;
                     }
+                    clipboard::INTERFACE if self.data_mgr_id == 0 => {
+                        let id = self.wire.new_id();
+                        self.bind_global(name, &iface, ver.min(clipboard::VERSION), id)?;
+                        self.data_mgr_id = id;
+                    }
                     _ => {}
                 }
             }
+            return Ok(());
+        }
+
+        if self
+            .clipboard
+            .event(&mut self.wire, sender, opcode, payload)?
+        {
             return Ok(());
         }
 
@@ -793,17 +690,17 @@ impl RootlessWl {
         }
 
         if sender == self.xdg_wm_base_id && opcode == 0 {
-            if let Some(serial) = Self::read_u32(payload, 0) {
-                self.send_msg(self.xdg_wm_base_id, 3, &[serial], None)?;
+            if let Some(serial) = read_u32(payload, 0) {
+                self.wire.send(self.xdg_wm_base_id, 3, &[serial], None)?;
             }
             return Ok(());
         }
 
         if let Some(&hwnd) = self.xdg_surf_to_hwnd.get(&sender) {
             if opcode == 0
-                && let Some(serial) = Self::read_u32(payload, 0)
+                && let Some(serial) = read_u32(payload, 0)
             {
-                self.send_msg(sender, 4, &[serial], None)?;
+                self.wire.send(sender, 4, &[serial], None)?;
                 if let Some(w) = self.windows.get_mut(&hwnd) {
                     w.configured = true;
                     w.dirty = true;
@@ -815,13 +712,13 @@ impl RootlessWl {
         if let Some(&hwnd) = self.toplevel_to_hwnd.get(&sender) {
             if opcode == 0 && payload.len() >= 12 {
                 // xdg_toplevel::configure(width, height, states_array)
-                let cw = Self::read_u32(payload, 0).unwrap_or(0);
-                let ch = Self::read_u32(payload, 4).unwrap_or(0);
-                let states_bytes = Self::read_u32(payload, 8).unwrap_or(0) as usize;
+                let cw = read_u32(payload, 0).unwrap_or(0);
+                let ch = read_u32(payload, 4).unwrap_or(0);
+                let states_bytes = read_u32(payload, 8).unwrap_or(0) as usize;
                 let mut activated = false;
                 let mut off = 12usize;
                 while off + 4 <= payload.len() && off < 12 + states_bytes {
-                    if Self::read_u32(payload, off) == Some(4) {
+                    if read_u32(payload, off) == Some(4) {
                         activated = true;
                     }
                     off += 4;
@@ -887,15 +784,15 @@ impl RootlessWl {
         }
 
         if sender == self.seat_id && self.seat_id != 0 && opcode == 0 {
-            if let Some(caps) = Self::read_u32(payload, 0) {
+            if let Some(caps) = read_u32(payload, 0) {
                 if (caps & 1) != 0 && self.pointer_id == 0 {
-                    let id = self.alloc_id();
-                    self.send_msg(self.seat_id, 0, &[id], None)?;
+                    let id = self.wire.new_id();
+                    self.wire.send(self.seat_id, 0, &[id], None)?;
                     self.pointer_id = id;
                 }
                 if (caps & 2) != 0 && self.keyboard_id == 0 {
-                    let id = self.alloc_id();
-                    self.send_msg(self.seat_id, 1, &[id], None)?;
+                    let id = self.wire.new_id();
+                    self.wire.send(self.seat_id, 1, &[id], None)?;
                     self.keyboard_id = id;
                 }
             }
@@ -906,30 +803,36 @@ impl RootlessWl {
             match opcode {
                 0 if payload.len() >= 16 => {
                     // wl_pointer::enter(serial, surface, x_fixed, y_fixed)
-                    self.pointer_surface = Self::read_u32(payload, 4).unwrap_or(0);
-                    self.pointer_x = Self::read_u32(payload, 8).unwrap_or(0) as i32 >> 8;
-                    self.pointer_y = Self::read_u32(payload, 12).unwrap_or(0) as i32 >> 8;
+                    self.pointer_surface = read_u32(payload, 4).unwrap_or(0);
+                    self.pointer_x = read_u32(payload, 8).unwrap_or(0) as i32 >> 8;
+                    self.pointer_y = read_u32(payload, 12).unwrap_or(0) as i32 >> 8;
                     self.push_mouse_move();
                 }
                 1 => {
                     // wl_pointer::leave
-                    let left_surf = Self::read_u32(payload, 4).unwrap_or(0);
+                    let left_surf = read_u32(payload, 4).unwrap_or(0);
+                    let up = self.mouse.leave();
+                    let place = (self.pointer_x, self.pointer_y);
+                    if let Some(event) = self.buttons_at(left_surf, place, up) {
+                        self.actions.push(PendingAction::Input(left_surf, event));
+                    }
                     if self.pointer_surface == left_surf {
                         self.pointer_surface = 0;
                     }
                 }
                 2 if payload.len() >= 12 => {
                     // wl_pointer::motion(time, x_fixed, y_fixed)
-                    self.pointer_x = Self::read_u32(payload, 4).unwrap_or(0) as i32 >> 8;
-                    self.pointer_y = Self::read_u32(payload, 8).unwrap_or(0) as i32 >> 8;
+                    self.pointer_x = read_u32(payload, 4).unwrap_or(0) as i32 >> 8;
+                    self.pointer_y = read_u32(payload, 8).unwrap_or(0) as i32 >> 8;
                     self.push_mouse_move();
                 }
                 3 if payload.len() >= 16 => {
                     // wl_pointer::button(serial, time, button, state)
-                    let serial = Self::read_u32(payload, 0).unwrap_or(0);
-                    let time = Self::read_u32(payload, 4).unwrap_or(0);
-                    let btn = Self::read_u32(payload, 8).unwrap_or(0);
-                    let pressed = Self::read_u32(payload, 12).unwrap_or(0) == 1;
+                    let serial = read_u32(payload, 0).unwrap_or(0);
+                    self.clipboard.clicked(serial);
+                    let time = read_u32(payload, 4).unwrap_or(0);
+                    let btn = read_u32(payload, 8).unwrap_or(0);
+                    let pressed = read_u32(payload, 12).unwrap_or(0) == 1;
                     if pressed {
                         self.actions.push(PendingAction::PointerDown {
                             surface_id: self.pointer_surface,
@@ -946,63 +849,44 @@ impl RootlessWl {
                         });
                     }
                 }
-                4 if payload.len() >= 12 => {
-                    let axis = Self::read_u32(payload, 4).unwrap_or(0);
-                    let val = Self::read_u32(payload, 8).unwrap_or(0) as i32;
-                    if axis == 0 {
-                        self.pending_axis_y = self.pending_axis_y.saturating_add(val);
-                    } else if axis == 1 {
-                        self.pending_axis_x = self.pending_axis_x.saturating_add(val);
-                    }
+                4 | 8 | 9 => {
+                    self.mouse.turn(opcode, payload);
                     if self.seat_ver < 5 {
-                        self.flush_pointer_axis();
+                        self.push_wheel();
                     }
                 }
-                5 => self.flush_pointer_axis(),
+                5 => self.push_wheel(),
                 _ => {}
             }
             return Ok(());
         }
 
         if sender == self.keyboard_id && self.keyboard_id != 0 {
+            if let Some(serial) = seat::serial(opcode, payload) {
+                self.clipboard.focus(serial);
+            }
+            let before = self.keyboard_surface;
             match opcode {
-                1 if payload.len() >= 8 => {
+                0 => drop(self.wire.take_file()), // the keymap
+                1 => {
                     // wl_keyboard::enter(serial, surface, keys)
-                    let surf = Self::read_u32(payload, 4).unwrap_or(0);
-                    self.keyboard_surface = surf;
-                    if surf != 0 {
-                        self.actions.push(PendingAction::ActivateSurface(surf));
+                    self.keyboard_surface = read_u32(payload, 4).unwrap_or(0);
+                    if self.keyboard_surface != 0 {
+                        let to = PendingAction::ActivateSurface(self.keyboard_surface);
+                        self.actions.push(to);
                     }
                 }
-                2 if Self::read_u32(payload, 4) == Some(self.keyboard_surface) => {
-                    self.keyboard_surface = 0;
-                }
-                3 if payload.len() >= 16 => {
-                    // wl_keyboard::key(serial, time, key_evdev, state)
-                    let evdev = Self::read_u32(payload, 8).unwrap_or(0);
-                    let state = Self::read_u32(payload, 12).unwrap_or(0);
-                    if let Some((make_code, is_e0)) = evdev_to_ps2_set1(evdev) {
-                        let mut flags = if state == 0 {
-                            GB_KEY_BREAK
-                        } else {
-                            GB_KEY_MAKE
-                        };
-                        if is_e0 {
-                            flags |= GB_KEY_E0;
-                        }
-                        self.actions.push(PendingAction::Input(
-                            self.keyboard_surface,
-                            GbInputEvent {
-                                kind: GB_INPUT_KIND_KEYBOARD,
-                                flags,
-                                make_code,
-                                ..Default::default()
-                            },
-                        ));
-                    }
-                }
+                // wl_keyboard::leave(serial, surface)
+                2 => self.keyboard_surface = 0,
                 _ => {}
             }
+            let surface = before.max(self.keyboard_surface);
+            let events = self.keyboard.event(opcode, payload);
+            self.actions.extend(
+                events
+                    .into_iter()
+                    .map(|event| PendingAction::Input(surface, event)),
+            );
             return Ok(());
         }
 
@@ -1020,10 +904,11 @@ impl RootlessWl {
         let mut s0 = ShmSlot::new(len)?;
         let mut s1 = ShmSlot::new(len)?;
         for slot in [&mut s0, &mut s1] {
-            let pool_id = self.alloc_id();
-            self.send_msg(self.shm_id, 0, &[pool_id, slot.len as u32], Some(slot.fd))?;
-            let buf_id = self.alloc_id();
-            self.send_msg(
+            let pool_id = self.wire.new_id();
+            self.wire
+                .send(self.shm_id, 0, &[pool_id, slot.len as u32], Some(slot.fd))?;
+            let buf_id = self.wire.new_id();
+            self.wire.send(
                 pool_id,
                 0,
                 &[buf_id, 0, width, height, stride, WL_SHM_FORMAT_XRGB8888],
@@ -1040,21 +925,22 @@ impl RootlessWl {
         for slot in slots {
             if slot.buffer_id != 0 {
                 self.buf_to_hwnd.remove(&slot.buffer_id);
-                self.send_msg(slot.buffer_id, 0, &[], None)?;
+                self.wire.send(slot.buffer_id, 0, &[], None)?;
             }
             if slot.pool_id != 0 {
-                self.send_msg(slot.pool_id, 1, &[], None)?;
+                self.wire.send(slot.pool_id, 1, &[], None)?;
             }
         }
         Ok(())
     }
 
     fn create_window(&mut self, info: &WinInfo, w: u32, h: u32) -> Result<(), String> {
-        let surface_id = self.alloc_id();
-        self.send_msg(self.compositor_id, 0, &[surface_id], None)?;
+        let surface_id = self.wire.new_id();
+        self.wire.send(self.compositor_id, 0, &[surface_id], None)?;
 
-        let xdg_surface_id = self.alloc_id();
-        self.send_msg(self.xdg_wm_base_id, 2, &[xdg_surface_id, surface_id], None)?;
+        let xdg_surface_id = self.wire.new_id();
+        self.wire
+            .send(self.xdg_wm_base_id, 2, &[xdg_surface_id, surface_id], None)?;
 
         // Check if this window should be an anchored xdg_popup.
         let parent_info = if (info.flags & GB_WM_FLAG_POPUP) != 0 {
@@ -1090,38 +976,41 @@ impl RootlessWl {
 
         if let Some((parent_xdg_surf, parent_left, parent_top)) = parent_info {
             is_popup = true;
-            let pos_id = self.alloc_id();
-            self.send_msg(self.xdg_wm_base_id, 1, &[pos_id], None)?;
+            let pos_id = self.wire.new_id();
+            self.wire.send(self.xdg_wm_base_id, 1, &[pos_id], None)?;
             // set_size(w, h)
-            self.send_msg(pos_id, 1, &[w, h], None)?;
+            self.wire.send(pos_id, 1, &[w, h], None)?;
             // set_anchor_rect(rel_x, rel_y, 1, 1)
             let rel_x = info.left - parent_left;
             let rel_y = info.top - parent_top;
-            self.send_msg(pos_id, 2, &[rel_x as u32, rel_y as u32, 1, 1], None)?;
+            self.wire
+                .send(pos_id, 2, &[rel_x as u32, rel_y as u32, 1, 1], None)?;
             // set_anchor(5 = top_left), set_gravity(8 = bottom_right), constraint_adjustment(3 = slide_x|slide_y)
-            self.send_msg(pos_id, 3, &[5], None)?;
-            self.send_msg(pos_id, 4, &[8], None)?;
-            self.send_msg(pos_id, 5, &[3], None)?;
+            self.wire.send(pos_id, 3, &[5], None)?;
+            self.wire.send(pos_id, 4, &[8], None)?;
+            self.wire.send(pos_id, 5, &[3], None)?;
 
-            xdg_popup_id = self.alloc_id();
-            self.send_msg(
+            xdg_popup_id = self.wire.new_id();
+            self.wire.send(
                 xdg_surface_id,
                 2,
                 &[xdg_popup_id, parent_xdg_surf, pos_id],
                 None,
             )?;
             // xdg_positioner::destroy
-            self.send_msg(pos_id, 0, &[], None)?;
+            self.wire.send(pos_id, 0, &[], None)?;
         } else {
             is_popup = false;
-            xdg_toplevel_id = self.alloc_id();
-            self.send_msg(xdg_surface_id, 1, &[xdg_toplevel_id], None)?;
+            xdg_toplevel_id = self.wire.new_id();
+            self.wire
+                .send(xdg_surface_id, 1, &[xdg_toplevel_id], None)?;
 
             if info.owner_hwnd != 0
                 && let Some(owner) = self.windows.get(&info.owner_hwnd)
                 && owner.xdg_toplevel_id != 0
             {
-                self.send_msg(xdg_toplevel_id, 1, &[owner.xdg_toplevel_id], None)?;
+                self.wire
+                    .send(xdg_toplevel_id, 1, &[owner.xdg_toplevel_id], None)?;
             }
 
             let title = if info.title.is_empty() {
@@ -1130,23 +1019,24 @@ impl RootlessWl {
                 info.title.as_str()
             };
             let mut tp = Vec::new();
-            Self::push_str(&mut tp, title);
-            self.send_msg(xdg_toplevel_id, 2, &tp, None)?;
+            push_str(&mut tp, title);
+            self.wire.send(xdg_toplevel_id, 2, &tp, None)?;
 
             let mut ap = Vec::new();
-            Self::push_str(&mut ap, "dev.renner.glassbone.app");
-            self.send_msg(xdg_toplevel_id, 3, &ap, None)?;
+            push_str(&mut ap, "dev.renner.glassbone.app");
+            self.wire.send(xdg_toplevel_id, 3, &ap, None)?;
 
             if self.deco_mgr_id != 0 {
-                deco_id = self.alloc_id();
-                self.send_msg(self.deco_mgr_id, 1, &[deco_id, xdg_toplevel_id], None)?;
+                deco_id = self.wire.new_id();
+                self.wire
+                    .send(self.deco_mgr_id, 1, &[deco_id, xdg_toplevel_id], None)?;
                 // zxdg_toplevel_decoration_v1::set_mode(1 = CLIENT_SIDE) -> no outer KDE frame!
-                self.send_msg(deco_id, 1, &[1], None)?;
+                self.wire.send(deco_id, 1, &[1], None)?;
             }
         }
 
         // Initial empty commit to trigger xdg_surface::configure.
-        self.send_msg(surface_id, 6, &[], None)?;
+        self.wire.send(surface_id, 6, &[], None)?;
 
         let slots = self.alloc_slots_for_window(info.hwnd, w, h)?;
         let win = RootlessWin {
@@ -1215,16 +1105,16 @@ impl RootlessWl {
         }
         self.destroy_slots(&win.slots)?;
         if win.deco_id != 0 {
-            self.send_msg(win.deco_id, 0, &[], None)?;
+            self.wire.send(win.deco_id, 0, &[], None)?;
         }
         if win.xdg_popup_id != 0 {
-            self.send_msg(win.xdg_popup_id, 0, &[], None)?;
+            self.wire.send(win.xdg_popup_id, 0, &[], None)?;
         }
         if win.xdg_toplevel_id != 0 {
-            self.send_msg(win.xdg_toplevel_id, 0, &[], None)?;
+            self.wire.send(win.xdg_toplevel_id, 0, &[], None)?;
         }
-        self.send_msg(win.xdg_surface_id, 0, &[], None)?;
-        self.send_msg(win.surface_id, 0, &[], None)
+        self.wire.send(win.xdg_surface_id, 0, &[], None)?;
+        self.wire.send(win.surface_id, 0, &[], None)
     }
 
     fn present_window(&mut self, hwnd: u64, events: &Events<'_>) -> Result<(), String> {
@@ -1251,17 +1141,17 @@ impl RootlessWl {
         };
 
         // Update xdg_surface::set_window_geometry(0, 0, w, h)
-        self.send_msg(xdg_surf_id, 3, &[0, 0, w, h], None)?;
+        self.wire.send(xdg_surf_id, 3, &[0, 0, w, h], None)?;
         // wl_surface::attach(buf_id, 0, 0)
-        self.send_msg(surf_id, 1, &[buf_id, 0, 0], None)?;
+        self.wire.send(surf_id, 1, &[buf_id, 0, 0], None)?;
         if self.compositor_ver >= 4 {
-            self.send_msg(surf_id, 9, &[0, 0, w, h], None)?;
+            self.wire.send(surf_id, 9, &[0, 0, w, h], None)?;
         } else {
-            self.send_msg(surf_id, 2, &[0, 0, w, h], None)?;
+            self.wire.send(surf_id, 2, &[0, 0, w, h], None)?;
         }
-        let cb = self.alloc_id();
-        self.send_msg(surf_id, 3, &[cb], None)?;
-        self.send_msg(surf_id, 6, &[], None)?;
+        let cb = self.wire.new_id();
+        self.wire.send(surf_id, 3, &[cb], None)?;
+        self.wire.send(surf_id, 6, &[], None)?;
         if let Some(win) = self.windows.get_mut(&hwnd) {
             win.frame_cb_id = cb;
             win.frame_pending = true;
@@ -1269,22 +1159,6 @@ impl RootlessWl {
         }
         self.frame_cb_to_hwnd.insert(cb, hwnd);
         Ok(())
-    }
-}
-
-fn button_to_flag(btn: u32, pressed: bool) -> u16 {
-    match (btn, pressed) {
-        (0x110, true) => GB_MOUSE_LEFT_BUTTON_DOWN,
-        (0x110, false) => GB_MOUSE_LEFT_BUTTON_UP,
-        (0x111, true) => GB_MOUSE_RIGHT_BUTTON_DOWN,
-        (0x111, false) => GB_MOUSE_RIGHT_BUTTON_UP,
-        (0x112, true) => GB_MOUSE_MIDDLE_BUTTON_DOWN,
-        (0x112, false) => GB_MOUSE_MIDDLE_BUTTON_UP,
-        (0x113, true) => GB_MOUSE_BUTTON_4_DOWN,
-        (0x113, false) => GB_MOUSE_BUTTON_4_UP,
-        (0x114, true) => GB_MOUSE_BUTTON_5_DOWN,
-        (0x114, false) => GB_MOUSE_BUTTON_5_UP,
-        _ => 0,
     }
 }
 
@@ -1470,32 +1344,20 @@ pub fn run_seamless(
                                     wl.last_caption_click = (hwnd, time);
                                     if !is_dbl {
                                         // xdg_toplevel::move(seat, serial)
-                                        wl.send_msg(tl_id, 5, &[wl.seat_id, serial], None)?;
+                                        wl.wire.send(tl_id, 5, &[wl.seat_id, serial], None)?;
                                         handled_by_wm = true;
                                     }
                                 } else if let Some(edge) = hittest_to_xdg_resize_edge(ht) {
                                     // xdg_toplevel::resize(seat, serial, edges)
-                                    wl.send_msg(tl_id, 6, &[wl.seat_id, serial, edge], None)?;
+                                    wl.wire.send(tl_id, 6, &[wl.seat_id, serial, edge], None)?;
                                     handled_by_wm = true;
                                 }
                             }
                         }
                         if !handled_by_wm {
-                            let bf = button_to_flag(button, true);
-                            if bf != 0 {
-                                wl.inject(
-                                    fb,
-                                    events,
-                                    surface_id,
-                                    GbInputEvent {
-                                        kind: GB_INPUT_KIND_MOUSE,
-                                        flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
-                                        button_flags: bf,
-                                        dx,
-                                        dy,
-                                        ..Default::default()
-                                    },
-                                )?;
+                            let down = wl.mouse.button(button, true);
+                            if down != 0 {
+                                wl.inject(fb, events, surface_id, mouse_event(down, (dx, dy)))?;
                             }
                         }
                     }
@@ -1505,26 +1367,16 @@ pub fn run_seamless(
                     position: (x, y),
                     button,
                 } => {
-                    if let Some((_, _, dx, dy)) = wl.pointer_to_win32_abs(surface_id, x, y) {
-                        let bf = button_to_flag(button, false);
-                        if bf != 0 {
-                            wl.inject(
-                                fb,
-                                events,
-                                surface_id,
-                                GbInputEvent {
-                                    kind: GB_INPUT_KIND_MOUSE,
-                                    flags: GB_MOUSE_MOVE_ABSOLUTE | GB_MOUSE_VIRTUAL_DESKTOP,
-                                    button_flags: bf,
-                                    dx,
-                                    dy,
-                                    ..Default::default()
-                                },
-                            )?;
-                        }
+                    let up = wl.mouse.button(button, false);
+                    if let Some(event) = wl.buttons_at(surface_id, (x, y), up) {
+                        wl.inject(fb, events, surface_id, event)?;
                     }
                 }
             }
+        }
+        wl.clipboard.turn(&mut wl.wire)?;
+        for event in wl.keyboard.compare_locks(fb.now()?.locks) {
+            wl.inject(fb, events, wl.keyboard_surface, event)?;
         }
 
         // 2. Process pending xdg_toplevel configure/close/activate/restore requests.
@@ -1586,7 +1438,7 @@ pub fn run_seamless(
                         },
                     )?;
                     if tl != 0 {
-                        wl.send_msg(tl, 12, &[], None)?;
+                        wl.wire.send(tl, 12, &[], None)?;
                     }
                 }
                 continue;
@@ -1614,8 +1466,8 @@ pub fn run_seamless(
                 };
                 if need_title {
                     let mut tp = Vec::new();
-                    RootlessWl::push_str(&mut tp, &info.title);
-                    wl.send_msg(tl_id, 2, &tp, None)?;
+                    push_str(&mut tp, &info.title);
+                    wl.wire.send(tl_id, 2, &tp, None)?;
                 }
                 if need_realloc {
                     let new_slots = wl.alloc_slots_for_window(info.hwnd, rw, rh)?;

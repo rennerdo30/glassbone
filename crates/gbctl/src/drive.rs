@@ -291,9 +291,60 @@ pub(crate) fn c_path(path: &Path) -> io::Result<CString> {
     Ok(CString::new(path.as_os_str().as_bytes())?)
 }
 
+/// What Windows calls a file of Linux: on drive C:, or on Z:, which shows all of Linux
+pub fn windows_name(path: &Path) -> Option<String> {
+    let (letter, rest) = match path.strip_prefix(DRIVE) {
+        Ok(rest) => ('C', rest),
+        Err(_) => ('Z', path.strip_prefix("/").ok()?),
+    };
+    let rest = rest.to_str()?.replace('/', "\\");
+    Some(format!("{letter}:\\{rest}"))
+}
+
+/// The entry of a folder that Windows means: large and small letters are the same there.
+fn entry(folder: &Path, name: &str) -> PathBuf {
+    let exact = folder.join(name);
+    if exact.symlink_metadata().is_ok() {
+        return exact;
+    }
+    let small = name.to_lowercase();
+    let mut entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    entries
+        .find(|e| e.file_name().to_string_lossy().to_lowercase() == small)
+        .map_or(exact, |e| e.path())
+}
+
+/// Where a file of Windows is in Linux. Other drives are only known to Windows.
+pub fn linux_path(name: &str) -> Option<PathBuf> {
+    let name = name.strip_prefix(r"\\?\").unwrap_or(name);
+    let (drive, rest) = name.split_once(':')?;
+    let root = match drive {
+        "C" | "c" => DRIVE,
+        "Z" | "z" => "/",
+        _ => return None,
+    };
+    let parts = rest.split('\\').filter(|part| !part.is_empty());
+    Some(parts.fold(PathBuf::from(root), |folder, part| entry(&folder, part)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_have_a_name_in_windows_and_a_path_in_linux() {
+        for (path, name) in [
+            ("/run/glassbone/c/Users/a b", r"C:\Users\a b"),
+            ("/home/tom/x", r"Z:\home\tom\x"),
+            ("/", "Z:\\"),
+        ] {
+            assert_eq!(windows_name(Path::new(path)).as_deref(), Some(name));
+            assert_eq!(linux_path(name), Some(PathBuf::from(path)));
+        }
+        assert_eq!(windows_name(Path::new("x")), None);
+        assert_eq!(linux_path(r"D:\x"), None);
+        assert_eq!(linux_path(r"\\?\z:\PROC\Self\"), Some("/proc/self".into()));
+    }
 
     #[test]
     fn a_drive_says_where_its_changes_are() {

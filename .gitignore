@@ -15,7 +15,8 @@
 .modules.order.cmd
 .*.cmd
 
-# Sample Windows binaries
+# Windows binaries
+programs/*/*.exe
 samples/hello_drv/*.sys
 samples/hello_drv/*.o
 samples/hello_drv/*.obj

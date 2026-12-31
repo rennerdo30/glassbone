@@ -339,7 +339,8 @@ pub struct GbFbInfo {
     pub picture: u32,
     /// Dots per inch that Windows was told last
     pub dpi: u32,
-    pub reserved: u32,
+    /// `GB_LOCK_*`: the lights that Windows has switched on at the keyboard
+    pub locks: u32,
 }
 
 pub const GB_DISKS_MOST: u32 = 16;
@@ -531,6 +532,10 @@ pub const GB_KEY_MAKE: u16 = 0x0000;
 pub const GB_KEY_BREAK: u16 = 0x0001;
 pub const GB_KEY_E0: u16 = 0x0002;
 pub const GB_KEY_E1: u16 = 0x0004;
+
+pub const GB_LOCK_SCROLL: u32 = 0x0001;
+pub const GB_LOCK_NUM: u32 = 0x0002;
+pub const GB_LOCK_CAPS: u32 = 0x0004;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]

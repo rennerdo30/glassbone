@@ -57,7 +57,7 @@ jobs:
 
       - name: Build sample Windows PE64 .sys driver and .exe apps
         run: |
-          make sample
+          make programs sample
           make -C samples/device_requests
           make -C samples/driver_locks
           make -C samples/driver_services

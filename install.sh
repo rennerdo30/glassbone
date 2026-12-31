@@ -72,7 +72,7 @@ usage: install.sh [options]
   --no-autoload     do not load glassbone.ko at boot
   --no-binfmt       do not register .exe files with binfmt_misc
   --no-gui          skip the Glassbone Control Center
-  --no-samples      skip the sample .exe/.sys binaries (need MinGW-w64)
+  --no-samples      skip the sample .exe/.sys binaries
   -h, --help        show this help
 
 Options can also be passed through curl:  curl ... | bash -s -- --iso ~/Win11.iso
@@ -251,33 +251,29 @@ install_deps() {
             as_root apt-get update -q </dev/null
             req=(build-essential git curl ca-certificates kmod)
             [ "$DO_MODULE" -eq 1 ] && req+=("linux-headers-${KVER}")
-            opt=(wimtools keyutils)
+            opt=(wimtools keyutils gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64)
             [ "$DO_MODULE" -eq 1 ] && opt+=(linux-headers-amd64 linux-headers-generic)
             [ "$DO_GUI" -eq 1 ] && opt+=(libfreetype6 libxkbcommon0 libpulse0 fonts-noto-core fonts-dejavu-core pkexec policykit-1)
-            [ "$DO_SAMPLES" -eq 1 ] && opt+=(gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64)
             ;;
         dnf)
             req=(gcc make git curl kmod elfutils-libelf-devel)
             [ "$DO_MODULE" -eq 1 ] && req+=("kernel-devel-${KVER}")
-            opt=(wimlib-utils keyutils)
+            opt=(wimlib-utils keyutils mingw64-gcc)
             [ "$DO_MODULE" -eq 1 ] && opt+=(kernel-devel)
             [ "$DO_GUI" -eq 1 ] && opt+=(freetype libxkbcommon pulseaudio-libs dejavu-sans-fonts dejavu-sans-mono-fonts polkit)
-            [ "$DO_SAMPLES" -eq 1 ] && opt+=(mingw64-gcc)
             ;;
         pacman)
             req=(base-devel git curl kmod)
             [ "$DO_MODULE" -eq 1 ] && req+=("$(arch_headers_pkg)")
             have cargo || req+=(rust)
-            opt=(wimlib keyutils)
+            opt=(wimlib keyutils mingw-w64-gcc)
             [ "$DO_GUI" -eq 1 ] && opt+=(freetype2 libxkbcommon libpulse inter-font noto-fonts ttf-dejavu polkit)
-            [ "$DO_SAMPLES" -eq 1 ] && opt+=(mingw-w64-gcc)
             ;;
         zypper)
             req=(gcc make git curl kmod)
             [ "$DO_MODULE" -eq 1 ] && req+=("kernel-${KVER##*-}-devel")
-            opt=(wimtools keyutils)
+            opt=(wimtools keyutils cross-x86_64-w64-mingw32-gcc)
             [ "$DO_GUI" -eq 1 ] && opt+=(libfreetype6 libxkbcommon0 libpulse0 dejavu-fonts noto-sans-fonts polkit)
-            [ "$DO_SAMPLES" -eq 1 ] && opt+=(cross-x86_64-w64-mingw32-gcc)
             ;;
     esac
 
@@ -392,13 +388,14 @@ build_all() {
         nice make -C "$SRC" module KDIR="$kdir" >/dev/null
     fi
 
-    if [ "$DO_SAMPLES" -eq 1 ]; then
-        if have x86_64-w64-mingw32-gcc; then
-            info "sample Windows binaries (MinGW-w64)"
+    if have x86_64-w64-mingw32-gcc; then
+        info "programs for Windows (MinGW-w64)"
+        nice make -C "$SRC" programs >/dev/null || die "could not build programs/clipboard"
+        if [ "$DO_SAMPLES" -eq 1 ]; then
             nice make -C "$SRC" sample >/dev/null || warn "sample build failed (optional)"
-        else
-            info "MinGW-w64 not found; skipping sample binaries"
         fi
+    else
+        warn "MinGW-w64 not found: no copy and paste between Linux and Windows, and no samples"
     fi
 }
 
@@ -415,7 +412,7 @@ remove_prefix_files() {
         as_root rm -f "$p/bin/$t"
     done
     remove_gui_files "$p"
-    as_root rm -rf "$p/lib/glassbone"
+    as_root rm -rf "$p/lib/glassbone" "$p/libexec/glassbone"
     info "removed the previous install from $p"
 }
 
@@ -429,6 +426,12 @@ install_tools() {
         as_root install -Dm755 "$BIN_DIR/$t" "$PREFIX/bin/$t"
         info "$PREFIX/bin/$t"
     done
+    # Programs that run in Windows; gbctl starts them.
+    as_root rm -rf "$PREFIX/libexec/glassbone"
+    if [ -f "$SRC/programs/clipboard/clipboard.exe" ]; then
+        as_root install -Dm755 "$SRC/programs/clipboard/clipboard.exe" "$PREFIX/libexec/glassbone/clipboard.exe"
+        info "$PREFIX/libexec/glassbone/clipboard.exe"
+    fi
     as_root install -Dm755 "$SRC/scripts/uninstall.sh" "$PREFIX/bin/glassbone-uninstall"
     info "$PREFIX/bin/glassbone-uninstall"
 

@@ -31,8 +31,12 @@ NTSTATUS gb_input_read_file(PDEVICE_OBJECT dev, PVOID file_obj,
 /* Cancel any pending async reads owned by `file_obj` (called on ZwClose). */
 void gb_input_cancel_file(PVOID file_obj);
 
-/* Inject a mouse or keyboard packet from GLASSBONE_IOC_INJECT_INPUT. */
-int gb_input_inject(struct gb_input_event *ev);
+/* A mouse or keyboard packet from GLASSBONE_IOC_INJECT_INPUT. @from: the Linux file it came through. May sleep. */
+int gb_input_inject(struct gb_input_event *ev, const void *from);
+/* Whoever has this file does not send any more: releases the keys and buttons it holds down. */
+void gb_input_release(const void *from);
+/* GB_LOCK_* */
+u32 gb_input_locks(void);
 
 /* Internal device-interface registration helpers in nt_exports.c. */
 NTSTATUS gb_dev_iface_register_builtin(PDEVICE_OBJECT pdo, const GUID *guid,

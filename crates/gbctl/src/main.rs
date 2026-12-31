@@ -2,6 +2,7 @@
 
 mod answers;
 mod attributes;
+mod clipboard;
 mod disks;
 mod display;
 mod drive;
@@ -16,9 +17,11 @@ mod pointer;
 mod presenter;
 mod registry;
 mod seamless;
+mod seat;
 mod session;
 mod sound;
 mod sysimage;
+mod wayland;
 mod wim;
 
 use glassbone_uapi::{
