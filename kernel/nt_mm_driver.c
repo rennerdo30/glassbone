@@ -565,27 +565,6 @@ static void NTAPI nt_MmLockPagableSectionByHandle(PVOID handle)
 	(void)handle;
 }
 
-static ULONG NTAPI nt_MmFlushImageSection(PVOID sec_ptrs, ULONG flush_type)
-{
-	(void)sec_ptrs;
-	(void)flush_type;
-	return 1;
-}
-
-static ULONG NTAPI nt_MmCanFileBeTruncated(PVOID sec_ptrs, PLARGE_INTEGER new_sz)
-{
-	(void)sec_ptrs;
-	(void)new_sz;
-	return 1;
-}
-
-static ULONG NTAPI nt_MmForceSectionClosed(PVOID sec_ptrs, BOOLEAN delay_close)
-{
-	(void)sec_ptrs;
-	(void)delay_close;
-	return 1;
-}
-
 static ULONG NTAPI nt_KeInvalidateAllCaches(void)
 {
 	return 1;
@@ -643,18 +622,18 @@ static NTSTATUS NTAPI nt_MmCreateSection(PVOID *sec_obj, ACCESS_MASK access, POB
 		file_obj = NULL;
 	}
 	if (file_h) {
-		filp = gb_file_ref_filp(file_h, &is_dir);
+		filp = gb_file_ref_handle_for_section(file_h, &is_dir);
 		if (is_dir || !filp) {
 			if (filp)
 				fput(filp);
-			return (NTSTATUS)0xC0000020L; /* STATUS_INVALID_FILE_FOR_SECTION */
+			return STATUS_INVALID_FILE_FOR_SECTION;
 		}
 	} else if (file_obj) {
-		filp = gb_file_ref_object_filp(file_obj, &is_dir);
+		filp = gb_file_ref_for_section(file_obj, &is_dir);
 		if (is_dir || !filp) {
 			if (filp)
 				fput(filp);
-			return (NTSTATUS)0xC0000020L; /* STATUS_INVALID_FILE_FOR_SECTION */
+			return STATUS_INVALID_FILE_FOR_SECTION;
 		}
 	}
 	st = gb_section_create_kernel(sec_obj, max_sz ? (u64)max_sz->QuadPart : 0,
@@ -828,9 +807,6 @@ static const struct nt_export_entry exports[] = {
 	{ "MmUnmapViewInSystemSpace", (void *)nt_MmUnmapViewInSystemSpace },
 	{ "MmLockPagableCodeSection", (void *)nt_MmLockPagableDataSection },
 	{ "MmLockPagableSectionByHandle", (void *)nt_MmLockPagableSectionByHandle },
-	{ "MmFlushImageSection", (void *)nt_MmFlushImageSection },
-	{ "MmCanFileBeTruncated", (void *)nt_MmCanFileBeTruncated },
-	{ "MmForceSectionClosed", (void *)nt_MmForceSectionClosed },
 	{ "MmGetPhysicalMemoryRangesEx", (void *)nt_MmGetPhysicalMemoryRangesEx2 },
 	{ "KeInvalidateAllCaches", (void *)nt_KeInvalidateAllCaches },
 	{ "MmSectionObjectType", (void *)&gb_mm_section_object_type },

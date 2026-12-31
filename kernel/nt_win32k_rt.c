@@ -1115,18 +1115,21 @@ void gb_w32_report_current_call(void)
 
 #define GB_FAULT_STACK_ENTRIES 60U
 
-/* A driver NULL dereference on a W32 worker is a Linux oops, not a
- * KeBugCheckEx: report the call and its overlap from the die chain too.
- */
+/* When a driver reads a bad address, Linux reports a crash and knows nothing of drivers: say which one, and what called it. */
 static int gb_w32_die_notify(struct notifier_block *nb, unsigned long val, void *data)
 {
 	const struct die_args *args = data;
+	unsigned long rva = 0;
+	char image[64];
 
 	(void)nb;
 	if (val == DIE_OOPS && (current->flags & PF_KTHREAD)) {
 		gb_w32_report_current_call();
-		if (args && args->regs && gb_w32_current_frame())
+		if (args && args->regs) {
+			if (gb_host_describe_ptr((PVOID)args->regs->ip, image, sizeof(image), &rva))
+				pr_err("glassbone: the crash is at %s+0x%lx\n", image, rva);
 			gb_host_print_win_stack("fault", args->regs->sp, GB_FAULT_STACK_ENTRIES);
+		}
 	}
 	return NOTIFY_DONE;
 }
@@ -4585,6 +4588,7 @@ static const struct nt_export_entry gb_win32k_rt_exports[] = {
 	{ "PsGetHostSilo",                             (void *)rt_PsGetHostSilo },
 	{ "PsIsHostSilo",                              (void *)rt_PsIsHostSilo },
 	{ "PsGetCurrentServerSilo",                    (void *)rt_PsGetCurrentServerSilo },
+	{ "PsGetEffectiveServerSilo",                  (void *)rt_PsGetCurrentServerSilo },
 	{ "PsGetProcessServerSilo",                    (void *)rt_PsGetProcessServerSilo },
 	{ "PsIsCurrentThreadInServerSilo",             (void *)rt_PsIsCurrentThreadInServerSilo },
 	{ "PsGetServerSiloServiceSessionId",           (void *)rt_PsGetServerSiloServiceSessionId },

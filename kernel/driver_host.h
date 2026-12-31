@@ -52,13 +52,6 @@ struct gb_pool_alloc {
 	bool              mdl; /* a descriptor, which can have pages and mappings */
 };
 
-struct gb_nt_symlink {
-	struct list_head          list;
-	struct gb_loaded_driver  *owner;
-	char                      sym_name[GLASSBONE_MAX_NAME];
-	char                      dev_name[GLASSBONE_MAX_NAME];
-};
-
 struct page;
 
 /* SYSTEM_ENTROPY_TIMING_INFORMATION on x64, owned by the registering
@@ -115,7 +108,7 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 int gb_host_unload_driver(const char *name);
 /* Windows only unloads drivers that have a routine for it. */
 bool gb_host_can_unload(const char *name);
-int gb_host_list_drivers(struct gb_list_drivers *out);
+u32 gb_host_list_drivers(struct gb_driver_info *out, u32 room);
 /* `direct`: the driver has written its answer to the caller's own buffer, out_buf is unused. */
 int gb_host_device_ioctl(const struct file *opener, struct gb_device_ioctl *req,
 			 const void *in_buf, void *out_buf, bool *direct);
@@ -136,7 +129,7 @@ NTSTATUS gb_host_register_symlink(const char *sym_name, const char *dev_name);
 NTSTATUS gb_host_unregister_symlink(const char *sym_name);
 PDEVICE_OBJECT gb_host_find_device_object(const char *name);
 PDEVICE_OBJECT gb_host_reference_device(const char *name);
-PDEVICE_OBJECT gb_host_reference_device_below(const char *name, const char **rest);
+PDEVICE_OBJECT gb_host_find_device(const char *name, char *full, size_t cap, const char **rest);
 PDEVICE_OBJECT gb_host_reference_stack(PDEVICE_OBJECT device, bool base);
 bool gb_host_claim_request(PDEVICE_OBJECT device, struct hlist_node *request);
 void gb_host_release_request(struct hlist_node *request);
@@ -200,6 +193,7 @@ bool gb_host_pnp_wait_idle(unsigned int timeout_ms);
 
 /* Current driver context during DriverEntry / dispatch / system threads */
 struct gb_loaded_driver *gb_current_driver(void);
+struct gb_loaded_driver *gb_driver_of_routine(const void *routine);
 struct gb_driver_scope *gb_driver_scope_mark(void);
 void gb_driver_scope_unwind(struct gb_driver_scope *mark);
 void gb_driver_scope_leave(struct gb_driver_scope *scope);
@@ -277,6 +271,8 @@ const void *gb_host_get_apiset_schema(void);
 u32 gb_host_apiset_schema_bytes(void);
 
 /* Returns true when an API-set contract resolves to a host in apisetschema.dll or loaded drivers. */
+/* The image behind a contract ("ext-ms-win-..."), "" when this Windows has none. False: this Windows does not know the contract */
+bool gb_host_apiset_host(const char *contract, char *host, size_t room);
 bool gb_host_is_apiset_implemented(const char *contract);
 
 /* Address of a kernel symbol modules cannot link against, or NULL. */

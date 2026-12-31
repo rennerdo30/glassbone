@@ -29,6 +29,12 @@ IMPORT void NTAPI ExQueueWorkItem(PWORK_QUEUE_ITEM, ULONG);
 IMPORT PVOID NTAPI IoAllocateWorkItem(PDEVICE_OBJECT);
 IMPORT void NTAPI IoFreeWorkItem(PVOID);
 IMPORT void NTAPI IoQueueWorkItem(PVOID, PIO_WORKITEM_ROUTINE, ULONG, PVOID);
+IMPORT void NTAPI IoQueueWorkItemEx(PVOID, PIO_WORKITEM_ROUTINE_EX, ULONG, PVOID);
+IMPORT ULONG NTAPI IoSizeofWorkItem(void);
+IMPORT void NTAPI IoInitializeWorkItem(PVOID, PVOID);
+IMPORT void NTAPI IoUninitializeWorkItem(PVOID);
+IMPORT KIRQL NTAPI KeRaiseIrqlToDpcLevel(void);
+IMPORT void NTAPI KeLowerIrql(KIRQL);
 IMPORT void NTAPI RtlCopyMemory(PVOID, const void *, SIZE_T);
 
 #define RUN_OWNER   0x00222044U
@@ -37,7 +43,9 @@ IMPORT void NTAPI RtlCopyMemory(PVOID, const void *, SIZE_T);
 static PDEVICE_OBJECT endpoint;
 static HANDLE file_handle;
 static PVOID allocations[3];
-static KEVENT io_done, ex_done;
+static KEVENT io_done, ex_done, second_ran, own_done;
+static UCHAR own_item[256];
+static int second_was_first;
 static WORK_QUEUE_ITEM ex_item;
 static int busy, started;
 
@@ -53,6 +61,43 @@ static void NTAPI ex_worker(PVOID context)
 	if (context == &ex_done)
 		allocations[2] = ExAllocatePool2(0x40, 32, 0x334f4247);
 	KeSetEvent(&ex_done, 0, 0);
+}
+
+static void NTAPI second_worker(PVOID object, PVOID context, PVOID item)
+{
+	(void)object, (void)context, (void)item;
+	KeSetEvent(&second_ran, 0, 0);
+}
+
+/* The item is off the queue while its routine runs: it can be thrown away there, also at DISPATCH_LEVEL, and used again at once. */
+static void NTAPI own_worker(PVOID object, PVOID context, PVOID item)
+{
+	LARGE_INTEGER wait = { .QuadPart = -20000000LL };
+	KIRQL old = KeRaiseIrqlToDpcLevel();
+	unsigned int i;
+
+	IoUninitializeWorkItem(item);
+	for (i = 0; i < sizeof(own_item); i++)
+		((volatile UCHAR *)own_item)[i] = 0xcc;
+	KeLowerIrql(old);
+	IoInitializeWorkItem(endpoint, own_item);
+	IoQueueWorkItemEx(own_item, second_worker, 1, NULL);
+	second_was_first = object == endpoint && context == &own_done && item == own_item &&
+			   KeWaitForSingleObject(&second_ran, 0, KernelMode, 0, &wait) == STATUS_SUCCESS;
+	KeSetEvent(&own_done, 0, 0);
+}
+
+static int own_item_works(void)
+{
+	LARGE_INTEGER wait = { .QuadPart = -40000000LL };
+
+	if (IoSizeofWorkItem() > sizeof(own_item))
+		return 0;
+	KeInitializeEvent(&second_ran, NotificationEvent, 0);
+	KeInitializeEvent(&own_done, NotificationEvent, 0);
+	IoInitializeWorkItem(endpoint, own_item);
+	IoQueueWorkItemEx(own_item, own_worker, 1, &own_done);
+	return KeWaitForSingleObject(&own_done, 0, KernelMode, 0, &wait) == STATUS_SUCCESS && second_was_first;
 }
 
 static NTSTATUS run_peer(void)
@@ -85,6 +130,8 @@ static NTSTATUS run_peer(void)
 	IoFreeWorkItem(wi);
 	if (st != STATUS_SUCCESS ||
 	    KeWaitForSingleObject(&ex_done, 0, KernelMode, 0, &wait) != STATUS_SUCCESS)
+		return STATUS_UNSUCCESSFUL;
+	if (!own_item_works())
 		return STATUS_UNSUCCESSFUL;
 	return allocations[0] && allocations[1] && allocations[2] ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }

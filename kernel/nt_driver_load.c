@@ -32,6 +32,7 @@
 #define STATUS_NOT_AN_IMAGE        ((NTSTATUS)0xC000007BL) /* STATUS_INVALID_IMAGE_FORMAT */
 #define PRIVILEGE_LOAD_DRIVER      10U
 #define MOST_IMAGES                16U
+#define MOST_CONTRACTS             32U
 #define MOST_IMAGE_BYTES           (64U << 20)
 #define MOST_PATH                  260U
 #define PARTIAL_INFORMATION        2U
@@ -42,7 +43,8 @@
 struct image_set {
 	struct gb_image_set_entry entries[MOST_IMAGES];
 	char seen[MOST_IMAGES][GLASSBONE_MAX_NAME]; /* also those whose imports are still looked at: drivers import each other */
-	u32 count, seen_count;
+	struct gb_image_alias contracts[MOST_CONTRACTS]; /* and the images behind them */
+	u32 count, seen_count, contract_count;
 };
 
 /* What glassbone.ko stands for */
@@ -54,7 +56,29 @@ static bool is_kernel(const char *name)
 	for (i = 0; i < ARRAY_SIZE(names); i++)
 		if (!strcasecmp(name, names[i]))
 			return true;
-	return !strncasecmp(name, "ext-", 4) || !strncasecmp(name, "api-", 4); /* bound by the image that implements them */
+	return false;
+}
+
+/* "ext-ms-win-...": a contract, which some image fulfils */
+static bool is_contract(const char *name)
+{
+	return !strncasecmp(name, "ext-", 4) || !strncasecmp(name, "api-", 4);
+}
+
+/* The image behind a contract. NULL when this Windows has none: then the driver does without. */
+static const char *image_of(struct image_set *set, const char *contract)
+{
+	struct gb_image_alias *a = &set->contracts[set->contract_count];
+	u32 i;
+
+	for (i = 0; i < set->contract_count; i++)
+		if (!strcasecmp(set->contracts[i].from, contract))
+			return set->contracts[i].to[0] ? set->contracts[i].to : NULL;
+	if (set->contract_count == MOST_CONTRACTS || !gb_host_apiset_host(contract, a->to, sizeof(a->to)))
+		return NULL;
+	strscpy(a->from, contract, sizeof(a->from));
+	set->contract_count++;
+	return a->to[0] ? a->to : NULL;
 }
 
 static bool is_loaded(const char *name)
@@ -102,7 +126,9 @@ static int add_import(const char *module, void *context)
 	char path[MOST_PATH];
 	NTSTATUS st;
 
-	if (is_kernel(module) || is_loaded(module))
+	if (is_contract(module))
+		module = image_of(set, module);
+	if (!module || is_kernel(module) || is_loaded(module))
 		return 0;
 	snprintf(path, sizeof(path), DRIVERS_FOLDER "%s", module);
 	st = add_image(set, module, path);
@@ -196,7 +222,7 @@ static const char *last_part(const char *path)
 
 static NTSTATUS load(struct image_set *set)
 {
-	struct gb_load_image_set request = { .entry_count = set->count, .failed_index = -1 };
+	struct gb_load_image_set request = { .entry_count = set->count, .alias_count = set->contract_count, .failed_index = -1 };
 	char *report = kzalloc(PAGE_SIZE, GFP_KERNEL);
 	const struct gb_image_set_entry *root = &set->entries[set->count - 1];
 	int rc;
@@ -204,7 +230,7 @@ static NTSTATUS load(struct image_set *set)
 	if (!report)
 		return STATUS_INSUFFICIENT_RESOURCES;
 	request.report_len = PAGE_SIZE - 1;
-	rc = gb_host_load_image_set(&request, set->entries, NULL, report);
+	rc = gb_host_load_image_set(&request, set->entries, set->contracts, report);
 	if (request.missing_count)
 		pr_info("glassbone: %s needs functions that are not there: %s\n", root->name, report);
 	kfree(report);

@@ -42,6 +42,7 @@
 #include "nt_feature.h"
 #include "nt_file.h"
 #include "nt_cm.h"
+#include "nt_nls.h"
 #include "nt_ob.h"
 #include "nt_input.h"
 #include "nt_ke.h"
@@ -58,6 +59,7 @@
 #include "nt_win32k_exports.h"
 #include "win_fpu.h"
 #include "nt_worker.h"
+#include "nt_stream.h"
 
 struct gb_shutdown_entry {
 	struct list_head         list;
@@ -82,7 +84,6 @@ static DEFINE_SPINLOCK(gb_registry_lock);
 static LIST_HEAD(gb_drivers);
 static LIST_HEAD(gb_starting_drivers); /* DriverEntry still runs */
 static LIST_HEAD(gb_devices);
-static LIST_HEAD(gb_symlinks);
 static LIST_HEAD(gb_shutdowns);
 static LIST_HEAD(gb_file_objs);
 static DRIVER_OBJECT gb_pnp_root_drv;
@@ -1168,6 +1169,20 @@ static struct gb_loaded_driver *gb_driver_at_locked(uintptr_t addr)
 	return NULL;
 }
 
+/* Who a registration belongs to: the driver whose routine it names. A driver calls into others all the time, so the one that runs
+ * is often only the outermost of several.
+ */
+struct gb_loaded_driver *gb_driver_of_routine(const void *routine)
+{
+	struct gb_loaded_driver *drv;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	drv = routine ? gb_driver_at_locked((uintptr_t)routine) : NULL;
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	return drv ?: gb_current_driver();
+}
+
 PVOID gb_host_find_image_base_for_ptr(PVOID ptr)
 {
 	struct gb_loaded_driver *drv;
@@ -1513,23 +1528,15 @@ static void gb_exec_free(void *mem, struct page **pages, size_t nr_pages)
 	}
 }
 
-/* ---------------- Device & Symlink Registration ---------------- */
+/* ---------------- Devices and links to them ---------------- */
 
+/* By the name that it was made with. One without a name has one here for the tools. */
 static struct gb_nt_device *find_device_by_name_locked(const char *name)
 {
 	struct gb_nt_device *ndev;
-	struct gb_nt_symlink *sym;
-	const char *target = name;
-
-	list_for_each_entry(sym, &gb_symlinks, list) {
-		if (strcasecmp(sym->sym_name, name) == 0) {
-			target = sym->dev_name;
-			break;
-		}
-	}
 
 	list_for_each_entry(ndev, &gb_devices, list) {
-		if (strcasecmp(ndev->name, target) == 0)
+		if (strcasecmp(ndev->name, name) == 0)
 			return ndev;
 	}
 	return NULL;
@@ -1756,59 +1763,103 @@ void gb_host_unregister_device(PDEVICE_OBJECT dev_obj)
 	gb_ob_dereference(dev_obj); /* host's creation reference */
 }
 
+/* The text belongs to the caller of kfree(). */
+static bool to_unicode_string(const char *text, UNICODE_STRING *out)
+{
+	const size_t chars = gb_name_to_wide(text, strlen(text), NULL, 0);
+
+	if (chars > U16_MAX / sizeof(WCHAR))
+		return false;
+	out->Buffer = kmalloc_array(chars + 1, sizeof(WCHAR), GFP_KERNEL);
+	if (!out->Buffer)
+		return false;
+	gb_name_to_wide(text, strlen(text), out->Buffer, chars);
+	out->Length = out->MaximumLength = (USHORT)(chars * sizeof(WCHAR));
+	return true;
+}
+
+/* The module's own devices are for everybody, whoever is signed in where they are made: \?? would be the folder of that user. */
+static bool gb_name_for_everybody(const char *name, UNICODE_STRING *out)
+{
+	static const char *const users[] = { "\\??\\", "\\DosDevices\\" };
+	char *global;
+	bool made;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(users); i++)
+		if (!strncasecmp(name, users[i], strlen(users[i])))
+			break;
+	if (i == ARRAY_SIZE(users))
+		return to_unicode_string(name, out);
+	global = kasprintf(GFP_KERNEL, "\\GLOBAL??\\%s", name + strlen(users[i]));
+	made = global && to_unicode_string(global, out);
+	kfree(global);
+	return made;
+}
+
 NTSTATUS gb_host_register_symlink(const char *sym_name, const char *dev_name)
 {
-	struct gb_nt_symlink *sym, *iter;
-	unsigned long flags;
+	UNICODE_STRING name = { }, target = { };
+	NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
 
-	if (!sym_name || !sym_name[0] || !dev_name || !dev_name[0])
-		return STATUS_INVALID_PARAMETER;
-
-	sym = kzalloc(sizeof(*sym), GFP_KERNEL);
-	if (!sym)
-		return STATUS_INSUFFICIENT_RESOURCES;
-
-	sym->owner = gb_current_driver();
-	strscpy(sym->sym_name, sym_name, sizeof(sym->sym_name));
-	strscpy(sym->dev_name, dev_name, sizeof(sym->dev_name));
-
-	spin_lock_irqsave(&gb_registry_lock, flags);
-	list_for_each_entry(iter, &gb_symlinks, list) {
-		if (strcasecmp(iter->sym_name, sym_name) == 0) {
-			spin_unlock_irqrestore(&gb_registry_lock, flags);
-			kfree(sym);
-			return STATUS_OBJECT_NAME_COLLISION;
-		}
-	}
-	list_add_tail(&sym->list, &gb_symlinks);
-	spin_unlock_irqrestore(&gb_registry_lock, flags);
-
-	pr_info("glassbone: IoCreateSymbolicLink '%s' -> '%s'\n", sym_name, dev_name);
-	return STATUS_SUCCESS;
+	if (gb_name_for_everybody(sym_name, &name) && to_unicode_string(dev_name, &target))
+		st = gb_ob_link(&name, &target);
+	kfree(name.Buffer);
+	kfree(target.Buffer);
+	return st;
 }
 
 NTSTATUS gb_host_unregister_symlink(const char *sym_name)
 {
-	struct gb_nt_symlink *sym, *tmp;
+	UNICODE_STRING name;
+	NTSTATUS st;
+
+	if (!gb_name_for_everybody(sym_name, &name))
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_ob_unlink(&name);
+	kfree(name.Buffer);
+	return st;
+}
+
+/*
+ * A driver can have names below its device: \Device\MMCSS\MmThread belongs to the device \Device\MMCSS, whose driver finds
+ * \MmThread in the file object. @full gets the name without links, and @rest is that part of it, "" for the device itself.
+ */
+PDEVICE_OBJECT gb_host_find_device(const char *name, char *full, size_t cap, const char **rest)
+{
+	const struct gb_nt_device *dev;
+	PDEVICE_OBJECT device;
 	unsigned long flags;
-	bool found = false;
+	size_t behind;
+	bool lives;
 
-	if (!sym_name || !sym_name[0])
-		return STATUS_INVALID_PARAMETER;
-
+	if (!NT_SUCCESS(gb_ob_find_device(name, full, cap, &device, &behind)) || !device)
+		return NULL;
 	spin_lock_irqsave(&gb_registry_lock, flags);
-	list_for_each_entry_safe(sym, tmp, &gb_symlinks, list) {
-		if (strcasecmp(sym->sym_name, sym_name) == 0) {
-			list_del(&sym->list);
-			kfree(sym);
-			found = true;
-			break;
-		}
-	}
+	dev = gb_find_nt_device_locked(device);
+	lives = dev && (!dev->owner || !dev->owner->unloading);
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	if (!lives) {
+		gb_ob_dereference(device);
+		return NULL;
+	}
+	*rest = full + behind;
+	return device;
+}
 
-	pr_info("glassbone: IoDeleteSymbolicLink '%s' (found=%d)\n", sym_name, found);
-	return found ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
+/* The device itself, not a name below it */
+PDEVICE_OBJECT gb_host_reference_device(const char *name)
+{
+	char *full = kmalloc(PATH_MAX, GFP_KERNEL);
+	const char *rest;
+	PDEVICE_OBJECT device = full ? gb_host_find_device(name, full, PATH_MAX, &rest) : NULL;
+
+	if (device && *rest) {
+		gb_ob_dereference(device);
+		device = NULL;
+	}
+	kfree(full);
+	return device;
 }
 
 PDEVICE_OBJECT gb_host_find_device_object(const char *name)
@@ -1826,45 +1877,6 @@ PDEVICE_OBJECT gb_host_find_device_object(const char *name)
 		dobj = ndev->dev_obj;
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
 	return dobj;
-}
-
-PDEVICE_OBJECT gb_host_reference_device(const char *name)
-{
-	struct gb_nt_device *dev;
-	PDEVICE_OBJECT obj = NULL;
-	unsigned long flags;
-
-	if (!name || !name[0])
-		return NULL;
-	spin_lock_irqsave(&gb_registry_lock, flags);
-	dev = find_device_by_name_locked(name);
-	if (dev && dev->named && (!dev->owner || !dev->owner->unloading)) {
-		obj = dev->dev_obj;
-		gb_ob_reference(obj);
-	}
-	spin_unlock_irqrestore(&gb_registry_lock, flags);
-	return obj;
-}
-
-/*
- * A driver can have names below its device: \Device\MMCSS\MmThread belongs to the device \Device\MMCSS, whose driver finds
- * \MmThread in the file object. @rest: that part of @name, "" for the device itself
- */
-PDEVICE_OBJECT gb_host_reference_device_below(const char *name, const char **rest)
-{
-	PDEVICE_OBJECT device = NULL;
-	char *part = kstrdup(name, GFP_KERNEL), *cut;
-
-	*rest = "";
-	while (part && !(device = gb_host_reference_device(part))) {
-		cut = strrchr(part, '\\');
-		if (!cut || cut == part)
-			break;
-		*rest = name + (cut - part);
-		*cut = 0;
-	}
-	kfree(part);
-	return device;
 }
 
 /* An explicit unload must not race a driver-facing Zw dispatch or a pending
@@ -2137,7 +2149,7 @@ NTSTATUS gb_host_register_shutdown(PDEVICE_OBJECT dev_obj)
 	if (!entry)
 		return STATUS_INSUFFICIENT_RESOURCES;
 
-	entry->owner = gb_current_driver();
+	entry->owner = dev_obj->DriverObject ? (struct gb_loaded_driver *)dev_obj->DriverObject->gb_private : NULL;
 	entry->dev_obj = dev_obj;
 
 	spin_lock_irqsave(&gb_registry_lock, flags);
@@ -2495,7 +2507,6 @@ static void gb_file_obj_put(struct gb_nt_file_object *file)
 
 static void free_driver_locked(struct gb_loaded_driver *drv)
 {
-	struct gb_nt_symlink *sym, *sym_tmp;
 	struct gb_shutdown_entry *sd, *sd_tmp;
 	struct gb_nt_file_object *fobj, *fobj_tmp;
 	LIST_HEAD(dead_files);
@@ -2515,17 +2526,11 @@ static void free_driver_locked(struct gb_loaded_driver *drv)
 	}
 	gb_nt_exports_cleanup_driver(drv);
 
-	/* Clean up any symlinks, shutdown entries, or open FILE_OBJECTs owned by this driver */
+	/* Clean up any shutdown entries or open FILE_OBJECTs owned by this driver */
 	spin_lock_irqsave(&gb_registry_lock, flags);
 	/* Rollback and final module teardown bypass the explicit unload gate. */
 	while (!hlist_empty(&drv->device_requests))
 		hlist_del_init(drv->device_requests.first);
-	list_for_each_entry_safe(sym, sym_tmp, &gb_symlinks, list) {
-		if (sym->owner == drv) {
-			list_del(&sym->list);
-			kfree(sym);
-		}
-	}
 	list_for_each_entry_safe(sd, sd_tmp, &gb_shutdowns, list) {
 		if (sd->owner == drv) {
 			list_del(&sd->list);
@@ -2547,7 +2552,7 @@ static void free_driver_locked(struct gb_loaded_driver *drv)
 		gb_host_unregister_device(drv->drv_obj->DeviceObject);
 
 	gb_etw_forget_driver(drv->image_base);
-	gb_pool_free_all_for_driver(drv);
+	gb_pool_leave_behind(drv);
 
 	if (drv->drv_obj)
 		gb_free_driver_object(drv->drv_obj);
@@ -3066,7 +3071,8 @@ const void *gb_host_get_apiset_schema(void)
 	return READ_ONCE(gb_apiset_schema);
 }
 
-static bool gb_apiset_schema_lookup_locked(const char *contract, bool *matched_out)
+/* Whether an image stands behind the contract; @host gets its name. *@matched_out: the installation knows the contract */
+static bool gb_apiset_schema_lookup_locked(const char *contract, bool *matched_out, char *host, size_t room)
 {
 	const u8 *sec = gb_apiset_schema;
 	u32 slen = gb_apiset_schema_len;
@@ -3074,6 +3080,7 @@ static bool gb_apiset_schema_lookup_locked(const char *contract, bool *matched_o
 	size_t clen, hlen;
 
 	*matched_out = false;
+	host[0] = '\0';
 	if (!sec || slen < 28)
 		return false;
 
@@ -3141,7 +3148,10 @@ static bool gb_apiset_schema_lookup_locked(const char *contract, bool *matched_o
 			}
 			if (chosen > slen || slen - chosen < 20)
 				return false;
-			host_len = gb_apiset_u32(sec, slen, chosen + 16);
+			host_len = gb_apiset_u32(sec, slen, chosen + 16) / sizeof(u16);
+			for (j = 0; j < host_len && j + 1 < room; j++)
+				host[j] = (char)gb_apiset_u16(sec, slen, gb_apiset_u32(sec, slen, chosen + 12) + j * 2);
+			host[j] = '\0';
 			return host_len > 0;
 		}
 	}
@@ -3181,6 +3191,17 @@ static void gb_host_record_aliases(const struct gb_image_alias *aliases, u32 cou
 	}
 }
 
+bool gb_host_apiset_host(const char *contract, char *host, size_t room)
+{
+	unsigned long flags;
+	bool known;
+
+	spin_lock_irqsave(&gb_registry_lock, flags);
+	gb_apiset_schema_lookup_locked(contract, &known, host, room);
+	spin_unlock_irqrestore(&gb_registry_lock, flags);
+	return known;
+}
+
 bool gb_host_is_apiset_implemented(const char *contract)
 {
 	struct gb_apiset_rec *rec;
@@ -3195,7 +3216,7 @@ bool gb_host_is_apiset_implemented(const char *contract)
 	snprintf(with_dll, sizeof(with_dll), "%s.dll", contract);
 
 	spin_lock_irqsave(&gb_registry_lock, flags);
-	found = gb_apiset_schema_lookup_locked(contract, &schema_matched);
+	found = gb_apiset_schema_lookup_locked(contract, &schema_matched, host, sizeof(host));
 	if (schema_matched) {
 		spin_unlock_irqrestore(&gb_registry_lock, flags);
 		return found;
@@ -4213,7 +4234,8 @@ int gb_host_unload_driver(const char *name)
 	/* The unload gate includes idle Files as well as in-flight requests.
 	 * Only the opener or final descriptor release retires a host file ID.
 	 */
-	if (drv->drv_obj && drv->drv_obj->DriverUnload) {
+	/* A driver whose DriverEntry failed has cleaned up behind itself. Its DriverUnload would find nothing of what it wants to undo. */
+	if (drv->drv_obj && drv->drv_obj->DriverUnload && !(drv->init_flags & GB_DRIVER_INIT_FAILED)) {
 		pr_info("glassbone: invoking DriverUnload for '%s'\n", drv->name);
 		mutex_unlock(&gb_host_lock);
 		gb_run_in_system(drv, false, drv->drv_obj->DriverUnload, (u64)(uintptr_t)drv->drv_obj, 0);
@@ -4229,19 +4251,19 @@ int gb_host_unload_driver(const char *name)
 	return 0;
 }
 
-int gb_host_list_drivers(struct gb_list_drivers *out)
+/* How many drivers there are. The first ones are in `out`. */
+u32 gb_host_list_drivers(struct gb_driver_info *out, u32 room)
 {
 	struct gb_loaded_driver *drv;
-	u32 cap = out->count ? min_t(u32, out->count, GLASSBONE_MAX_DRIVERS) : GLASSBONE_MAX_DRIVERS;
 	u32 n = 0;
 
 	mutex_lock(&gb_host_lock);
 	list_for_each_entry(drv, &gb_drivers, list) {
 		struct gb_driver_info *info;
 
-		if (n >= cap)
-			break;
-		info = &out->drivers[n++];
+		if (n++ >= room)
+			continue;
+		info = &out[n - 1];
 		memset(info, 0, sizeof(*info));
 		info->driver_id = drv->id;
 		info->flags = READ_ONCE(drv->init_flags);
@@ -4261,14 +4283,17 @@ int gb_host_list_drivers(struct gb_list_drivers *out)
 			spin_unlock_irqrestore(&gb_registry_lock, flags);
 		}
 	}
-	out->count = n;
 	mutex_unlock(&gb_host_lock);
-	return 0;
+	return n;
 }
 
 static struct gb_nt_file_object *gb_alloc_file_obj(struct gb_nt_device *ndev,
 						    const struct file *opener)
 {
+	/* The host UAPI opens synchronous, shared read/write files. Use the same
+	 * File object and reference rules as driver-originated opens.
+	 */
+	const struct gb_device_open o = { .access = 0x100003, .share = 3, .options = 0x20, .disposition = 1 };
 	struct gb_nt_file_object *fobj, *iter;
 	unsigned long flags;
 	u32 id;
@@ -4280,11 +4305,7 @@ static struct gb_nt_file_object *gb_alloc_file_obj(struct gb_nt_device *ndev,
 	fobj->owner = ndev->owner;
 	fobj->ndev = ndev;
 	refcount_set(&fobj->refs, 1);
-	/* The host UAPI opens synchronous, shared read/write files. Use the same
-	 * File object and reference rules as driver-originated opens.
-	 */
-	if (!NT_SUCCESS(gb_file_new_device(ndev->dev_obj, ndev->name, "", 0x100003,
-					   3, 0x20, 1, 0, &fobj->fo))) {
+	if (!NT_SUCCESS(gb_file_new_device(ndev->dev_obj, &o, ndev->name, "", &fobj->fo))) {
 		kfree(fobj);
 		return NULL;
 	}
@@ -4573,8 +4594,8 @@ bool gb_host_fast_control(PDEVICE_OBJECT device, PVOID file, const struct gb_dev
 	iosb->Information = 0;
 	{
 		const u64 args[] = {
-			(uintptr_t)file, 1 /* may wait */, q->in, q->in_len, q->out,
-			q->out_len, q->code, (uintptr_t)iosb, (uintptr_t)device,
+			(uintptr_t)file, 1 /* may wait */, q->in, q->in_len, q->out, q->out_len,
+			q->sl.Parameters.DeviceIoControl.IoControlCode, (uintptr_t)iosb, (uintptr_t)device,
 		};
 		struct gb_fast_call call = { .routine = (PVOID)table->FastIoDeviceControl, .args = args,
 					     .nargs = ARRAY_SIZE(args) };
@@ -4590,6 +4611,7 @@ int gb_host_device_ioctl(const struct file *opener, struct gb_device_ioctl *req,
 	struct gb_nt_device *ndev;
 	struct gb_loaded_driver *drv;
 	struct gb_nt_file_object *fobj = NULL;
+	PDEVICE_OBJECT linked;
 	void *sys_buf = NULL;
 	size_t sys_len = 0;
 	u32 irp_op = req->reserved & GB_IRP_OP_MASK;
@@ -4625,16 +4647,20 @@ int gb_host_device_ioctl(const struct file *opener, struct gb_device_ioctl *req,
 	}
 
 	mutex_lock(&gb_host_lock);
+	linked = gb_host_reference_device(req->device_name);
 	spin_lock_irqsave(&gb_registry_lock, flags);
-	ndev = find_device_by_name_locked(req->device_name);
+	ndev = linked ? gb_find_nt_device_locked(linked) : find_device_by_name_locked(req->device_name);
 	if (!ndev || !ndev->owner || !ndev->owner->drv_obj || ndev->owner->unloading) {
 		spin_unlock_irqrestore(&gb_registry_lock, flags);
 		mutex_unlock(&gb_host_lock);
+		if (linked)
+			gb_ob_dereference(linked);
 		return -ENOENT;
 	}
 	drv = ndev->owner;
 	drv->active_device_io++;
-	gb_ob_reference(ndev->dev_obj);
+	if (!linked)
+		gb_ob_reference(ndev->dev_obj);
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
 
 	if (!file_id && (irp_op == GB_IRP_OP_CLOSE || irp_op == GB_IRP_OP_CLEANUP)) {
@@ -4659,8 +4685,8 @@ int gb_host_device_ioctl(const struct file *opener, struct gb_device_ioctl *req,
 
 	if (irp_op == GB_IRP_OP_IOCTL) {
 		const struct gb_device_question q = {
-			.code = req->ioctl_code, .in = req->in_ptr, .in_len = req->in_len, .out = req->out_ptr,
-			.out_len = req->out_len,
+			.sl.Parameters.DeviceIoControl.IoControlCode = req->ioctl_code,
+			.in = req->in_ptr, .in_len = req->in_len, .out = req->out_ptr, .out_len = req->out_len,
 		};
 		IO_STATUS_BLOCK iosb;
 
@@ -4857,6 +4883,7 @@ void gb_driver_host_exit(void)
 	 * joining threads in Phase 2, so rmmod never stalls on long-lived
 	 * session/GPU worker threads.
 	 */
+	gb_stream_end_all();
 	gb_wfp_stop();
 	gb_wmi_stop();
 	atomic_set(&gb_pnp_unloading, 1);

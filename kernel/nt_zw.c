@@ -111,6 +111,7 @@ unsigned long gb_clear_for_kernel_caller(void *to, unsigned long bytes)
 	X(QueryLicenseValue) \
 	X(QueryMutant) \
 	X(QueryObject) \
+	X(QuerySecurityAttributesToken) \
 	X(QuerySecurityObject) \
 	X(QuerySemaphore) \
 	X(QuerySystemEnvironmentValueEx) \

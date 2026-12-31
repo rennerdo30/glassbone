@@ -33,6 +33,9 @@ void gb_lock_returned(void *lock, enum gb_lock_kind kind);
 /* Gives back what the thread has taken since it had @mark of them. False when that was nothing. */
 u32  gb_locks_mark(void);
 bool gb_locks_abandon(u32 mark);
+/* ERESOURCE, for the kernel itself. Both do nothing with NULL. */
+void gb_ex_resource_take(PERESOURCE resource, bool alone);
+void gb_ex_resource_release(PERESOURCE resource);
 /* The same for one resource, with nt_ex_resource.c */
 bool gb_resource_abandon(void *resource, bool fast);
 

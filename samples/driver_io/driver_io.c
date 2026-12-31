@@ -42,6 +42,7 @@ IMPORT NTSTATUS NTAPI ZwReadFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK,
 IMPORT NTSTATUS NTAPI ZwDeviceIoControlFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK,
 					    ULONG, PVOID, ULONG, PVOID, ULONG);
 IMPORT NTSTATUS NTAPI ZwClose(HANDLE);
+IMPORT PVOID NTAPI MmMapLockedPagesSpecifyCache(PMDL, KPROCESSOR_MODE, ULONG, PVOID, ULONG, ULONG);
 
 #define RUN_IO          0x00222000U
 #define RUN_LATE        0x00222004U
@@ -174,6 +175,13 @@ static NTSTATUS NTAPI file_dispatch(PDEVICE_OBJECT device, PIRP irp)
 	return finish(irp, STATUS_SUCCESS, sl->MajorFunction == IRP_MJ_CREATE ? 1 : 0);
 }
 
+/* MmGetSystemAddressForMdlSafe */
+static PVOID address_of(PMDL mdl)
+{
+	return mdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL) ? mdl->MappedSystemVa :
+	       MmMapLockedPagesSpecifyCache(mdl, KernelMode, 1, NULL, 0, 16);
+}
+
 static NTSTATUS nested_control(PIRP irp, PIO_STACK_LOCATION sl, ULONG code)
 {
 	ULONG *input = irp->AssociatedIrp.SystemBuffer;
@@ -192,7 +200,7 @@ static NTSTATUS nested_control(PIRP irp, PIO_STACK_LOCATION sl, ULONG code)
 	} else if (method) {
 		if (!mdl || mdl->ByteCount != sizeof(ULONG))
 			return finish(irp, STATUS_INVALID_PARAMETER, 0);
-		output = mdl->MappedSystemVa;
+		output = address_of(mdl);
 	}
 	if (!input || !output || *input != INPUT)
 		return finish(irp, STATUS_INVALID_PARAMETER, 0);
@@ -220,14 +228,19 @@ static NTSTATUS nested_control(PIRP irp, PIO_STACK_LOCATION sl, ULONG code)
 	return finish(irp, STATUS_SUCCESS, sizeof(*output));
 }
 
-static NTSTATUS open_test(const WCHAR *path, PHANDLE handle, PIO_STATUS_BLOCK iosb)
+static NTSTATUS open_as(const WCHAR *path, ULONG attributes, PHANDLE handle, PIO_STATUS_BLOCK iosb)
 {
 	UNICODE_STRING object_name;
 	OBJECT_ATTRIBUTES oa = { .Length = sizeof(oa), .ObjectName = &object_name,
-				 .Attributes = 0x240 }; /* OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE */
+				 .Attributes = attributes };
 
 	RtlInitUnicodeString(&object_name, path);
 	return ZwCreateFile(handle, 0x00100003, &oa, iosb, NULL, 0, 3, 1, 0x20, NULL, 0);
+}
+
+static NTSTATUS open_test(const WCHAR *path, PHANDLE handle, PIO_STATUS_BLOCK iosb)
+{
+	return open_as(path, 0x240, handle, iosb); /* OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE */
 }
 
 #define CHECK(expr) do { if (!(expr)) { failed = __LINE__; goto cleanup; } } while (0)
@@ -433,13 +446,16 @@ static NTSTATUS input_lifetime(ULONG code)
 		KeInitializeEvent(&input_done, NotificationEvent, 0);
 		RtlInitUnicodeString(&path, L"\\Device\\PointerClass0");
 		st = ZwCreateFile(&input_handle, 1, &oa, &iosb, NULL, 0, 3, 1, 0, NULL, 0);
-		if (st != STATUS_SUCCESS || !input_handle)
+		if (st != STATUS_SUCCESS || !input_handle) {
+			DbgPrint("driver_io: the pointer does not open: 0x%x\n", (ULONG)st);
 			return STATUS_UNSUCCESSFUL;
+		}
 		input_status.Status = STATUS_PENDING;
 		st = ZwReadFile(input_handle, NULL, input_callback, &input_done, &input_status,
 				input_storage, sizeof(input_storage), NULL, NULL);
 		if (st == STATUS_PENDING && input_status.Status == STATUS_PENDING)
 			return STATUS_SUCCESS;
+		DbgPrint("driver_io: a read of the pointer: 0x%x, its status block 0x%x\n", (ULONG)st, (ULONG)input_status.Status);
 		ZwClose(input_handle);
 		input_handle = NULL;
 		return STATUS_UNSUCCESSFUL;
@@ -449,8 +465,9 @@ static NTSTATUS input_lifetime(ULONG code)
 			return STATUS_INVALID_HANDLE;
 		st = ZwClose(input_handle);
 		input_handle = NULL;
+		/* The callback is a kernel APC of this thread: it may have run already, and has at the next wait. */
 		return st == STATUS_SUCCESS && input_status.Status == STATUS_CANCELLED &&
-		       !input_status.Information && !__atomic_load_n(&input_callbacks, __ATOMIC_RELAXED)
+		       !input_status.Information && __atomic_load_n(&input_callbacks, __ATOMIC_RELAXED) <= 1
 		       ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 	}
 	if (!input_started || input_handle)
@@ -458,6 +475,40 @@ static NTSTATUS input_lifetime(ULONG code)
 	st = KeWaitForSingleObject(&input_done, 0, KernelMode, 0, &poll);
 	return st == STATUS_SUCCESS && __atomic_load_n(&input_callbacks, __ATOMIC_RELAXED) == 1
 	       ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+/* What a program passes on is looked at: the handle must be one of its own, and good for what the driver wants to do. */
+static NTSTATUS run_handles_of_programs(void)
+{
+	struct { ULONG attributes; ACCESS_MASK granted; } info = { 0 };
+	HANDLE ours = NULL, theirs = NULL;
+	IO_STATUS_BLOCK iosb = { 0 };
+	PVOID file = NULL;
+	NTSTATUS st;
+	int failed = 0;
+
+	st = open_test(name, &ours, &iosb);
+	CHECK(st == STATUS_SUCCESS && ours);
+	st = ObReferenceObjectByHandle(ours, 1, IoFileObjectType, UserMode, &file, NULL);
+	CHECK(st == STATUS_INVALID_HANDLE && !file);
+	st = open_as(name, 0x40, &theirs, &iosb);
+	CHECK(st == STATUS_SUCCESS && theirs);
+	st = ObReferenceObjectByHandle(theirs, 4, IoFileObjectType, UserMode, &file, NULL);
+	CHECK(st == STATUS_ACCESS_DENIED && !file); /* FILE_APPEND_DATA was not granted. */
+	st = ObReferenceObjectByHandle(theirs, 1, IoFileObjectType, UserMode, &file, &info);
+	CHECK(st == STATUS_SUCCESS && file && info.granted == 0x00100003);
+cleanup:
+	if (file)
+		ObfDereferenceObject(file);
+	if (theirs && ZwClose(theirs) != STATUS_SUCCESS && !failed)
+		failed = __LINE__;
+	if (ours && ZwClose(ours) != STATUS_SUCCESS && !failed)
+		failed = __LINE__;
+	if (failed) {
+		DbgPrint("driver_io handles failed at line %u, status 0x%x\n", (ULONG)failed, (ULONG)st);
+		return STATUS_UNSUCCESSFUL;
+	}
+	return STATUS_SUCCESS;
 }
 
 static NTSTATUS run_test(int late)
@@ -479,9 +530,9 @@ static NTSTATUS run_test(int late)
 	CHECK(IoFileObjectType && IoDeviceObjectType && IoDeviceObjectType != IoFileObjectType);
 	st = ObReferenceObjectByHandle(handle, 0, IoDeviceObjectType, KernelMode, &wrong, NULL);
 	CHECK(st == STATUS_OBJECT_TYPE_MISMATCH && !wrong);
-	st = ObReferenceObjectByHandle(handle, 4, IoFileObjectType, UserMode, &wrong, NULL);
-	CHECK(st == STATUS_ACCESS_DENIED && !wrong); /* FILE_APPEND_DATA was not granted. */
-	st = ObReferenceObjectByHandle(handle, 1, IoFileObjectType, UserMode, &file, &info);
+	st = run_handles_of_programs();
+	CHECK(st == STATUS_SUCCESS);
+	st = ObReferenceObjectByHandle(handle, 1, IoFileObjectType, KernelMode, &file, &info);
 	CHECK(st == STATUS_SUCCESS && file && info.granted == 0x00100003);
 	close_order = 0;
 	__atomic_store_n(&armed_file, file, __ATOMIC_RELEASE);
@@ -504,7 +555,8 @@ static NTSTATUS run_test(int late)
 		reply.value = GUARD;
 		st = ZwDeviceIoControlFile(handle, NULL, NULL, NULL, &iosb, FAIL_IO,
 					   &input, sizeof(input), &reply.value, sizeof(reply.value));
-		CHECK(st == STATUS_ACCESS_DENIED && iosb.Status == st && !iosb.Information);
+		/* What a driver refuses at once leaves the status block alone. */
+		CHECK(st == STATUS_ACCESS_DENIED && iosb.Status == STATUS_SUCCESS && iosb.Information == sizeof(ULONG));
 		CHECK(reply.value == GUARD);
 	}
 cleanup:

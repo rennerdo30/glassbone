@@ -54,6 +54,7 @@
 #include "nt_image.h"
 #include "nt_image_pages.h"
 #include "driver_host.h"
+#include "nt_stream.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
 struct file *gb_sec_shmem_setup(const char *name, loff_t size)
@@ -952,7 +953,8 @@ NTSTATUS gb_section_loader_image(HANDLE h, u32 protect, struct gb_image *out, ch
 		out->preferred = sec->preferred_base;
 		out->size = sec->max_size;
 		out->info = sec->image;
-		strscpy(path, sec->file_nt_path, room);
+		if (path)
+			strscpy(path, sec->file_nt_path, room);
 	}
 	gb_ob_dereference(obj);
 	return st;
@@ -992,6 +994,8 @@ static NTSTATUS gb_sec_file_size(struct file *file, u64 max_size, u32 page_prot,
 	if (max_size > file_size) {
 		if (base_prot != GB_PAGE_READWRITE && base_prot != GB_PAGE_EXECUTE_READWRITE)
 			return GB_STATUS_SECTION_TOO_BIG;
+		if (gb_stream_of_file(file))
+			return gb_stream_extend(gb_stream_of_file(file), max_size, size);
 		if (gb_vfs_truncate(&file->f_path, (loff_t)max_size))
 			return STATUS_ACCESS_DENIED;
 	}
@@ -1135,7 +1139,7 @@ static NTSTATUS gb_sec_create_user_image(u64 out_ptr, ACCESS_MASK desired, u64 o
 	}
 	st = gb_sec_check_image_rights(prot, granted, &gb_sec_file_rights);
 	if (NT_SUCCESS(st)) {
-		source = gb_file_ref_object_filp(file_obj, NULL);
+		source = gb_file_ref_for_section(file_obj, NULL);
 		if (gb_sec_needs_low_address(file_obj))
 			attrs |= GB_SEC_LOW;
 		st = gb_sec_alloc_object(has_name ? &name : NULL, oa_attrs, root, req_sz, prot, attrs, source, &obj);
@@ -1169,7 +1173,7 @@ NTSTATUS gb_section_create_handle_kernel(PHANDLE out_h, ACCESS_MASK access,
 {
 	const UNICODE_STRING *name = (oa && oa->ObjectName && oa->ObjectName->Length > 0) ?
 				     oa->ObjectName : NULL;
-	ULONG oa_attrs = (oa ? oa->Attributes : 0) | GB_OBJ_KERNEL_HANDLE;
+	ULONG oa_attrs = oa ? oa->Attributes : 0;
 	HANDLE root = oa ? oa->RootDirectory : NULL;
 	struct file *backing = NULL;
 	PVOID obj = NULL;
@@ -1181,7 +1185,7 @@ NTSTATUS gb_section_create_handle_kernel(PHANDLE out_h, ACCESS_MASK access,
 	*out_h = NULL;
 
 	if (file_h) {
-		backing = gb_file_ref_filp(file_h, NULL);
+		backing = gb_file_ref_handle_for_section(file_h, NULL);
 		if (!backing)
 			return STATUS_INVALID_HANDLE;
 	}
@@ -1213,7 +1217,7 @@ NTSTATUS gb_section_open_handle_kernel(PHANDLE out_h, ACCESS_MASK access, POBJEC
 	if (!oa || !oa->ObjectName || !oa->ObjectName->Buffer || oa->ObjectName->Length == 0)
 		return STATUS_OBJECT_NAME_INVALID;
 
-	attrs = oa->Attributes | GB_OBJ_KERNEL_HANDLE;
+	attrs = oa->Attributes;
 	if (oa->RootDirectory && oa->ObjectName->Buffer[0] != '\\') {
 		PVOID root_obj = NULL;
 		WCHAR *rbuf = NULL, *full = NULL;
@@ -3100,7 +3104,7 @@ NTSTATUS gb_svc_NtCreateSection(const u64 *a)
 	if (file_h != NULL) {
 		bool is_dir = false;
 
-		file = gb_file_ref_filp(file_h, &is_dir);
+		file = gb_file_ref_handle_for_section(file_h, &is_dir);
 		if (!file) {
 			st = STATUS_NOT_IMPLEMENTED;
 			goto out_free_name;
@@ -4496,7 +4500,9 @@ int gb_section_init(void)
 	init.ValidAccessMask = GB_SEC_ALL_ACCESS;
 
 	st = gb_ob_create_type(sec_name, &init, &gb_sec_procs, &gb_mm_section_object_type);
-	return NT_SUCCESS(st) ? gb_image_pages_init() : -ENOMEM;
+	if (!NT_SUCCESS(st))
+		return -ENOMEM;
+	return gb_image_pages_init() ?: gb_stream_init();
 }
 
 void gb_section_exit(void)

@@ -298,7 +298,7 @@ static NTSTATUS NTAPI nt_PsCreateSystemThread(PHANDLE thread_handle,
 	refcount_set(&st->refcnt, 1); /* the kthread trampoline's */
 	INIT_LIST_HEAD(&st->list);
 	init_completion(&st->done);
-	st->owner = gb_current_driver();
+	st->owner = gb_driver_of_routine(start_routine);
 	st->start_routine = start_routine;
 	st->start_context = start_context;
 
@@ -936,7 +936,7 @@ static NTSTATUS NTAPI nt_ZwOpenProcessTokenEx(HANDLE proc_h, ACCESS_MASK access,
 	*token_h = NULL;
 	st = gb_vm_reference_process(proc_h, &proc);
 	if (NT_SUCCESS(st)) {
-		st = gb_se_open_process_token_kernel(proc, access, handle_attrs | GB_OBJ_KERNEL_HANDLE, token_h);
+		st = gb_se_open_process_token_kernel(proc, access, handle_attrs, token_h);
 		gb_ps_dereference(proc);
 	}
 	if (unlikely(gb_trace_session && !NT_SUCCESS(st)))

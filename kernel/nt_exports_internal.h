@@ -286,7 +286,6 @@ PVOID gb_pool_alloc_impl(SIZE_T num_bytes, ULONG tag, bool zero_init, void *call
 PVOID gb_pool_alloc_common(SIZE_T num_bytes, ULONG tag, bool zero_init);
 void NTAPI nt_ExFreePool(PVOID ptr);
 void gb_pool_exit(void);
-bool gb_pool_is_of_driver(struct gb_loaded_driver *drv, const void *at);
 
 /* nt_ex_lock.c */
 void NTAPI nt_IoAcquireCancelSpinLock(KIRQL *old_irql);
@@ -412,10 +411,6 @@ NTSTATUS gb_vm_process_output(PVOID dst, ULONG capacity, PULONG ret_len,
 NTSTATUS gb_vm_process_basic(PEPROCESS proc, PVOID dst, ULONG capacity, PULONG ret_len);
 NTSTATUS gb_vm_process_filename(PEPROCESS proc, bool win32, PVOID dst, ULONG capacity,
 					PULONG ret_len);
-NTSTATUS gb_open_driver_file(const char *name, ACCESS_MASK access, ULONG share,
-				    ULONG options, ULONG disposition, ULONG attrs,
-				    PVOID *file, PDEVICE_OBJECT *device);
-NTSTATUS gb_create_driver_file(PDEVICE_OBJECT top, PVOID file, PIO_STATUS_BLOCK iosb);
 NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle, ACCESS_MASK desired_access, POBJECT_ATTRIBUTES obj_attr,
 				      PIO_STATUS_BLOCK iosb, PLARGE_INTEGER alloc_size, ULONG file_attr, ULONG share_access,
 				      ULONG create_disp, ULONG create_opts, PVOID ea_buf, ULONG ea_len);
@@ -434,9 +429,23 @@ PVOID NTAPI nt_RtlImageDirectoryEntryToData(PVOID base, BOOLEAN mapped_as_image,
 /* The functions for drivers of each file */
 extern const struct gb_export_table gb_feature_export_table;
 extern const struct gb_export_table gb_fsrtl_export_table;
+extern const struct gb_export_table gb_irp_ext_export_table;
+extern const struct gb_export_table gb_prefix_export_table;
+extern const struct gb_export_table gb_io_share_export_table;
+extern const struct gb_export_table gb_fsrtl_lock_export_table;
+extern const struct gb_export_table gb_fsrtl_oplock_export_table;
+extern const struct gb_export_table gb_fsrtl_misc_export_table;
+extern const struct gb_export_table gb_unc_export_table;
+extern const struct gb_export_table gb_se_session_export_table;
+extern const struct gb_export_table gb_power_request_export_table;
+
+/* nt_se_session.c */
+void gb_se_forget_listeners(struct gb_loaded_driver *drv);
+
 extern const struct gb_export_table gb_ex_pool_export_table;
 extern const struct gb_export_table gb_ex_lock_export_table;
 extern const struct gb_export_table gb_ex_resource_export_table;
+extern const struct gb_export_table gb_cache_export_table;
 void gb_locks_forget_range(const void *base, size_t size);
 extern const struct gb_export_table gb_ke_time_export_table;
 extern const struct gb_export_table gb_ke_dpc_export_table;

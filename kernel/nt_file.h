@@ -15,12 +15,28 @@ struct gb_file;
 struct gb_service_call;
 
 extern POBJECT_TYPE gb_io_file_object_type;
-/* Internal driver file. The returned Ob reference pins the selected device. */
-NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, const char *below, ACCESS_MASK access,
-			    ULONG share, ULONG options, ULONG disposition, ULONG attrs, PVOID *out);
+/* A name for the kernel's own use; the caller frees it. */
+NTSTATUS gb_file_name_alloc(const WCHAR *wide, size_t chars, char **out);
+
+struct gb_device_open;
+/*
+ * The File object of somebody who opens a file on a device, for the driver to look at; the file pins the device. @name is the
+ * full name, and @below the part that the driver sees. With o->root that is the name after the one of that file.
+ */
+NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const struct gb_device_open *o, const char *name, const char *below, PVOID *out);
 void gb_file_prepare_create(PVOID file, PIO_STACK_LOCATION stack);
 void gb_file_device_opened(PVOID file);
 PDEVICE_OBJECT gb_file_open_device(PVOID file);
+/* The file behind a handle, referenced, when it belongs to a loaded driver; else NULL (nt_fsfile.h) */
+PVOID gb_file_ref_on_driver(u64 handle, ACCESS_MASK *granted);
+/* A service that waited for a driver, and comes again after a Linux signal. *@st: its end */
+bool gb_file_wait_resumed(u64 handle, u64 iosb, NTSTATUS *st);
+/* Whether the object is a file that a driver's file system has opened */
+bool gb_file_is_of_file_system(PVOID object);
+/* What the I/O manager keeps about a file of a driver */
+u32 gb_file_mode(PVOID file);
+NTSTATUS gb_file_set_mode(PVOID file, u32 mode);
+ACCESS_MASK gb_file_granted(PVOID file);
 bool gb_file_begin_cleanup(PVOID file);
 bool gb_file_cleanup_started(PVOID file);
 void gb_nt_last_device_file_reference(PVOID file);
@@ -44,6 +60,9 @@ void gb_file_thread_ends(PETHREAD thread);
 struct file *gb_file_ref_filp(HANDLE file_h, bool *out_is_dir);
 /* As above, using a File object whose reference the caller already holds. */
 struct file *gb_file_ref_object_filp(PVOID object, bool *out_is_dir);
+/* The same for a section. A file of a driver's file system can be mapped too (nt_stream.c). */
+struct file *gb_file_ref_for_section(PVOID object, bool *out_is_dir);
+struct file *gb_file_ref_handle_for_section(HANDLE file_h, bool *out_is_dir);
 
 /*
  * The self-relative security descriptor stored with a file or folder, NULL when there is none or

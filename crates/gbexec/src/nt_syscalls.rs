@@ -378,6 +378,9 @@ fn host_path_to_win32(host: &str, windows_root: Option<&Path>) -> String {
 
 /// Public wrapper translating a Linux host path to its canonical Win32 DOS path
 pub fn host_path_to_windows_dos(host: &str) -> String {
+    if let Some((dos, _)) = creation::names_of(host) {
+        return dos.to_string();
+    }
     let win_root = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone());
     host_path_to_win32(host, win_root.as_deref())
 }
@@ -385,6 +388,9 @@ pub fn host_path_to_windows_dos(host: &str) -> String {
 /// Converts a Linux host executable path into its NT `\Device\HarddiskVolume1\...`
 /// image path using the active Windows root directory.
 pub fn nt_image_path_for_host(host: &str) -> String {
+    if let Some((_, nt)) = creation::names_of(host) {
+        return nt.to_string();
+    }
     let win_root = WINDOWS_ROOT_DIR.lock().ok().and_then(|g| g.clone());
     let win32 = host_path_to_win32(host, win_root.as_deref());
     if win32.len() >= 2 && win32.as_bytes()[1] == b':' {
@@ -400,9 +406,13 @@ pub fn dbgprint_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("GLASSBONE_DBGPRINT").is_some())
 }
 
-/// `C:\...` or `C:/...`
+/// `C:\...`, `C:/...` or `\\server\...`
 pub fn is_windows_path(name: &str) -> bool {
-    matches!(name.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic())
+    match name.as_bytes() {
+        [b'\\', b'\\', first, ..] => *first != b'\\',
+        [letter, b':', b'\\' | b'/', ..] => letter.is_ascii_alphabetic(),
+        _ => false,
+    }
 }
 
 /// Whether `csrss.exe` of this program's session is there. No program for Windows starts without it.

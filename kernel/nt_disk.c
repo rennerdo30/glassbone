@@ -320,7 +320,7 @@ static NTSTATUS geometry_ex(const struct disk *d, struct reply *r)
 		size = offsetof(typeof(g), detection_size);
 	if (r->room < size) {
 		/* Without what follows, but with the 8 bytes where it would begin */
-		memset(&g.partition_size, 0, sizeof(g) - offsetof(typeof(g), partition_size));
+		memset_startat(&g, 0, partition_size);
 		size = clamp_t(u32, r->room, offsetof(typeof(g), partition_size), offsetof(typeof(g), partition_size) + 8U);
 	}
 	return whole(r, &g, size, STATUS_BUFFER_TOO_SMALL);

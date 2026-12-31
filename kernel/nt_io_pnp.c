@@ -2359,7 +2359,7 @@ static NTSTATUS NTAPI nt_IoRegisterPlugPlayNotification(ULONG ev_cat, ULONG ev_f
 	if (!ne)
 		return STATUS_INSUFFICIENT_RESOURCES;
 
-	ne->owner = gb_current_driver();
+	ne->owner = gb_driver_of_routine(cb_fn);
 	ne->cat = ev_cat;
 	ne->cb_fn = cb_fn;
 	ne->ctx = ctx;

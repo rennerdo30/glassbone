@@ -2388,8 +2388,19 @@ static WCHAR *gb_ob_behind_link(struct gb_ob_object *link, const WCHAR *path, si
 	return next;
 }
 
+/* The name with what is behind the device apart: @rest is where that begins in @out. */
+static NTSTATUS gb_ob_put_device_name(const WCHAR *path, size_t end, size_t chars, char *out, size_t cap, size_t *rest)
+{
+	const int head = gb_name_from_wide(path, end, out, cap);
+
+	if (head < 0 || gb_name_from_wide(path + end, chars - end, out + head, cap - head) < 0)
+		return STATUS_OBJECT_NAME_INVALID;
+	*rest = head;
+	return STATUS_SUCCESS;
+}
+
 /* One name after the other, because an object on the way may be one that knows by itself what the rest of the path means. */
-NTSTATUS gb_ob_device_name(const char *name, char *out, size_t cap)
+NTSTATUS gb_ob_find_device(const char *name, char *out, size_t cap, PDEVICE_OBJECT *device, size_t *behind)
 {
 	size_t bytes = strlen(name), chars, end;
 	unsigned int links = 0;
@@ -2397,6 +2408,8 @@ NTSTATUS gb_ob_device_name(const char *name, char *out, size_t cap)
 	WCHAR *path, *next;
 	NTSTATUS st;
 
+	*device = NULL;
+	*behind = 0;
 	if (name[0] != '\\')
 		return STATUS_OBJECT_PATH_SYNTAX_BAD;
 	if (bytes == 1)
@@ -2437,11 +2450,15 @@ NTSTATUS gb_ob_device_name(const char *name, char *out, size_t cap)
 				break;
 			continue;
 		}
-		gb_ob_dereference(o->body);
 		if (type == gb_ob_device_type) {
-			st = gb_name_from_wide(path, chars, out, cap) < 0 ? STATUS_OBJECT_NAME_INVALID : STATUS_SUCCESS;
+			st = gb_ob_put_device_name(path, end, chars, out, cap, behind);
+			if (NT_SUCCESS(st))
+				*device = (PDEVICE_OBJECT)o->body;
+			else
+				gb_ob_dereference(o->body);
 			break;
 		}
+		gb_ob_dereference(o->body);
 		if (type != gb_ob_directory_type || end >= chars) {
 			st = STATUS_OBJECT_TYPE_MISMATCH;
 			break;
@@ -2449,6 +2466,17 @@ NTSTATUS gb_ob_device_name(const char *name, char *out, size_t cap)
 		end++;
 	}
 	kvfree(path);
+	return st;
+}
+
+NTSTATUS gb_ob_device_name(const char *name, char *out, size_t cap)
+{
+	PDEVICE_OBJECT device;
+	size_t rest;
+	const NTSTATUS st = gb_ob_find_device(name, out, cap, &device, &rest);
+
+	if (device)
+		gb_ob_dereference(device);
 	return st;
 }
 
@@ -2653,34 +2681,56 @@ static NTSTATUS gb_ob_make_dir(const WCHAR *path, struct gb_ob_object **out)
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS gb_ob_make_link(const WCHAR *path, const WCHAR *target)
+NTSTATUS gb_ob_link(const UNICODE_STRING *name, const UNICODE_STRING *target)
 {
 	struct gb_ob_symlink *sl;
-	UNICODE_STRING name;
 	PVOID body;
 	NTSTATUS st;
-	size_t chars = 0, tchars = 0;
 
-	while (path[chars])
-		chars++;
-	while (target[tchars])
-		tchars++;
-	if (tchars >= GB_OB_MAX_NAME)
+	if (!name->Length)
+		return STATUS_OBJECT_NAME_INVALID;
+	if (target->Length >= GB_OB_MAX_NAME * sizeof(WCHAR))
 		return STATUS_NAME_TOO_LONG;
-	name.Buffer = (WCHAR *)path;
-	name.Length = name.MaximumLength = (USHORT)(chars * sizeof(WCHAR));
-	st = gb_ob_create_object(gb_ob_symlink_type, &name,
+	st = gb_ob_create_object(gb_ob_symlink_type, name,
 				 GB_OBJ_PERMANENT | GB_OBJ_CASE_INSENSITIVE | GB_OBJ_KERNEL_HANDLE,
 				 NULL, sizeof(*sl), &body);
 	if (st)
 		return st;
 	sl = body;
-	memcpy(sl->buf, target, tchars * sizeof(WCHAR));
+	memcpy(sl->buf, target->Buffer, target->Length);
 	sl->target.Buffer = sl->buf;
-	sl->target.Length = (USHORT)(tchars * sizeof(WCHAR));
+	sl->target.Length = target->Length;
 	sl->target.MaximumLength = (USHORT)sizeof(sl->buf);
 	st = gb_ob_insert(body, 0, 0, NULL, NULL);
 	return st < 0 ? st : STATUS_SUCCESS;
+}
+
+NTSTATUS gb_ob_unlink(const UNICODE_STRING *name)
+{
+	PVOID link;
+	const NTSTATUS st = gb_ob_reference_by_name(name, GB_OBJ_CASE_INSENSITIVE | GB_OBJ_OPENLINK, gb_ob_symlink_type, &link);
+
+	if (!NT_SUCCESS(st))
+		return st;
+	gb_ob_unpublish_object(link);
+	gb_ob_dereference(link);
+	return STATUS_SUCCESS;
+}
+
+static UNICODE_STRING gb_ob_text(const WCHAR *text)
+{
+	USHORT bytes = 0;
+
+	while (text[bytes / sizeof(WCHAR)])
+		bytes += sizeof(WCHAR);
+	return (UNICODE_STRING){ .Length = bytes, .MaximumLength = bytes, .Buffer = (WCHAR *)text };
+}
+
+static NTSTATUS gb_ob_make_link(const WCHAR *path, const WCHAR *target)
+{
+	const UNICODE_STRING name = gb_ob_text(path), to = gb_ob_text(target);
+
+	return gb_ob_link(&name, &to);
 }
 
 PVOID gb_ob_make_folder(const WCHAR *path, PVOID behind, u32 session_id)
@@ -3497,7 +3547,7 @@ NTSTATUS gb_ob_create_directory_kernel(PHANDLE dir_h, ACCESS_MASK access,
 {
 	const UNICODE_STRING *name = (oa && oa->ObjectName && oa->ObjectName->Length > 0) ?
 				     oa->ObjectName : NULL;
-	ULONG attrs = (oa ? oa->Attributes : 0) | GB_OBJ_KERNEL_HANDLE;
+	ULONG attrs = oa ? oa->Attributes : 0;
 	HANDLE root = oa ? oa->RootDirectory : NULL;
 	PVOID body = NULL;
 	NTSTATUS st;
@@ -3591,7 +3641,7 @@ NTSTATUS gb_ob_open_symlink_kernel(PHANDLE link_h, ACCESS_MASK access,
 	if (!oa || !oa->ObjectName || oa->ObjectName->Length == 0)
 		return STATUS_OBJECT_NAME_INVALID;
 	name = oa->ObjectName;
-	attrs = oa->Attributes | GB_OBJ_KERNEL_HANDLE | GB_OBJ_OPENLINK;
+	attrs = oa->Attributes | GB_OBJ_OPENLINK;
 	if (oa->RootDirectory) {
 		PVOID root_obj = NULL;
 		WCHAR *rbuf = NULL, *full = NULL;

@@ -91,6 +91,16 @@ out:
 static const struct gb_export_table *const gb_ntoskrnl_tables[] = {
 	&gb_feature_export_table,
 	&gb_fsrtl_export_table,
+	&gb_irp_ext_export_table,
+	&gb_prefix_export_table,
+	&gb_io_share_export_table,
+	&gb_fsrtl_lock_export_table,
+	&gb_fsrtl_oplock_export_table,
+	&gb_fsrtl_misc_export_table,
+	&gb_unc_export_table,
+	&gb_cache_export_table,
+	&gb_se_session_export_table,
+	&gb_power_request_export_table,
 	&gb_ex_pool_export_table,
 	&gb_ex_lock_export_table,
 	&gb_ex_resource_export_table,
@@ -336,6 +346,7 @@ void gb_nt_exports_cleanup_driver(struct gb_loaded_driver *drv)
 	gb_sys_threads_stop(drv);
 	gb_notify_forget(drv);
 	gb_excb_forget(drv);
+	gb_se_forget_listeners(drv);
 	gb_pnp_forget(drv);
 	if (drv->drv_obj)
 		gb_drv_ext_forget(drv->drv_obj);

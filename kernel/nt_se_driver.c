@@ -279,7 +279,7 @@ static NTSTATUS NTAPI nt_SeQueryAuthenticationIdToken(PVOID token, PLUID auth_id
 
 static NTSTATUS NTAPI nt_SeQueryInformationToken(PVOID token, ULONG info_class, PVOID *out_info)
 {
-	NTSTATUS st = gb_se_query_information_kernel(token, info_class, gb_se_pool_alloc_zero, out_info);
+	NTSTATUS st = gb_se_query_information_kernel(token, info_class, gb_se_pool_alloc_zero, gb_nt_pool_free, out_info);
 
 	if (unlikely(gb_trace_nt ||
 		     (gb_trace_session && (!NT_SUCCESS(st) || (current->flags & PF_KTHREAD)))))

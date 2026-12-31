@@ -73,6 +73,7 @@ struct gb_bc_trap {
 	u64 attach_mark;
 	struct gb_driver_scope *driver_mark;
 	u32 lock_mark;
+	KPROCESSOR_MODE mode;
 	struct gb_ps_irql_state irql;
 	u8 *xstate;
 	bool triggered;
@@ -368,6 +369,7 @@ static bool gb_guard_enter(struct gb_bc_trap *guard, bool uac)
 	guard->attach_mark = gb_ke_attachment_mark();
 	guard->driver_mark = gb_driver_scope_mark();
 	guard->lock_mark = gb_locks_mark();
+	guard->mode = gb_ps_get_previous_mode();
 	gb_ps_save_irql(&guard->irql);
 	guard->xstate = NULL;
 	if (guard->frame.prior_depth) {
@@ -395,6 +397,7 @@ static void gb_guard_leave(struct gb_bc_trap *guard)
 	if (guard->triggered) {
 		t->thrown_away = true;
 		gb_locks_abandon(guard->lock_mark);
+		gb_ps_set_previous_mode(guard->mode);
 		gb_ps_restore_irql(&guard->irql);
 		gb_ke_unwind_attachments(guard->attach_mark);
 		if (guard->xstate)

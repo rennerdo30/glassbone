@@ -24,9 +24,9 @@ mod wim;
 use glassbone_uapi::{
     GLASSBONE_DEVICE_PATH, GLASSBONE_IOC_BOOT, GLASSBONE_IOC_DEVICE_IOCTL,
     GLASSBONE_IOC_LIST_DRIVERS, GLASSBONE_IOC_LOAD_DRIVER, GLASSBONE_IOC_REGISTER_WDDM_GPU,
-    GLASSBONE_IOC_UNLOAD_DRIVER, GLASSBONE_MAX_DRIVERS, GLASSBONE_MAX_IMAGE_SZ,
-    GLASSBONE_MAX_WIN_PATH, GbBoot, GbDeviceIoctl, GbDriverInfo, GbListDrivers, GbLoadDriver,
-    GbUnloadDriver, copy_str_to_fixed, fixed_bytes_to_str,
+    GLASSBONE_IOC_UNLOAD_DRIVER, GLASSBONE_MAX_IMAGE_SZ, GLASSBONE_MAX_WIN_PATH, GbBoot,
+    GbDeviceIoctl, GbDriverInfo, GbLoadDriver, GbUnloadDriver, copy_str_to_fixed,
+    fixed_bytes_to_str,
 };
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -279,37 +279,14 @@ fn cmd_unload(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-const EMPTY_DRIVER: GbDriverInfo = GbDriverInfo {
-    driver_id: 0,
-    image_size: 0,
-    image_base: 0,
-    entry_point: 0,
-    alloc_count: 0,
-    flags: 0,
-    name: [0; 128],
-    device_name: [0; 128],
-};
-
 fn list_drivers() -> Result<Vec<GbDriverInfo>, String> {
-    let mut resp = GbListDrivers {
-        count: GLASSBONE_MAX_DRIVERS as u32,
-        reserved: 0,
-        drivers: [EMPTY_DRIVER; GLASSBONE_MAX_DRIVERS],
-    };
-
     let file = open_gb()?;
-    let rc = unsafe { ioctl(file.as_raw_fd(), GLASSBONE_IOC_LIST_DRIVERS, &mut resp) };
-    if rc < 0 {
-        return Err(format!("list failed: {}", std::io::Error::last_os_error()));
-    }
-
-    let Some(drivers) = resp.drivers.get(..resp.count as usize) else {
-        return Err(format!(
-            "list returned an invalid driver count ({})",
-            resp.count
-        ));
-    };
-    Ok(drivers.to_vec())
+    glassbone_uapi::list_drivers(|request| {
+        match unsafe { ioctl(file.as_raw_fd(), GLASSBONE_IOC_LIST_DRIVERS, request) } {
+            rc if rc < 0 => Err(format!("list failed: {}", std::io::Error::last_os_error())),
+            _ => Ok(()),
+        }
+    })
 }
 
 fn cmd_list() -> Result<(), String> {

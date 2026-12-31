@@ -322,6 +322,20 @@ static void NTAPI nt_ExReleaseResourceLite(struct gb_resource *r)
 	nt_ExReleaseResourceForThreadLite(r, current_owner());
 }
 
+/* For the kernel itself. Both do nothing with NULL. */
+void gb_ex_resource_take(PERESOURCE resource, bool alone)
+{
+	struct gb_resource *r = (struct gb_resource *)resource;
+
+	if (r)
+		acquire(r, NULL, true, alone ? ALONE : SHARED, GB_LOCK_RESOURCE);
+}
+
+void gb_ex_resource_release(PERESOURCE resource)
+{
+	nt_ExReleaseResourceLite((struct gb_resource *)resource);
+}
+
 /* From now on it belongs to an address that the driver chose, and any thread may release it for that. */
 static void NTAPI nt_ExSetResourceOwnerPointer(struct gb_resource *r, PVOID new_owner)
 {

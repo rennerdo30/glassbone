@@ -4,10 +4,14 @@
 
 #![no_std]
 
+extern crate alloc;
+
+use alloc::vec;
+use alloc::vec::Vec;
+
 pub const GLASSBONE_DEVICE_PATH: &str = "/dev/glassbone\0";
 pub const GLASSBONE_SCMD_SOCK_PATH: &str = "/run/glassbone/scmd.sock";
 pub const GLASSBONE_MAX_NAME: usize = 128;
-pub const GLASSBONE_MAX_DRIVERS: usize = 32;
 pub const GLASSBONE_MAX_IMAGE_SZ: usize = 16 * 1024 * 1024;
 pub const GLASSBONE_MAX_IOCTL_BUF: usize = 64 * 1024;
 pub const GLASSBONE_MAX_WIN_PATH: usize = 512;
@@ -758,12 +762,47 @@ pub struct GbDriverInfo {
     pub device_name: [u8; GLASSBONE_MAX_NAME],
 }
 
+impl GbDriverInfo {
+    pub const EMPTY: Self = Self {
+        driver_id: 0,
+        image_size: 0,
+        image_base: 0,
+        entry_point: 0,
+        alloc_count: 0,
+        flags: 0,
+        name: [0; GLASSBONE_MAX_NAME],
+        device_name: [0; GLASSBONE_MAX_NAME],
+    };
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GbListDrivers {
     pub count: u32,
     pub reserved: u32,
-    pub drivers: [GbDriverInfo; GLASSBONE_MAX_DRIVERS],
+    pub drivers_ptr: u64,
+}
+
+/// The loaded drivers. `ask` makes the request `GLASSBONE_IOC_LIST_DRIVERS`; what it answers is an error of its own.
+pub fn list_drivers<E>(
+    mut ask: impl FnMut(&mut GbListDrivers) -> Result<(), E>,
+) -> Result<Vec<GbDriverInfo>, E> {
+    let mut room = 64;
+    loop {
+        let mut drivers = vec![GbDriverInfo::EMPTY; room];
+        let mut request = GbListDrivers {
+            count: room as u32,
+            reserved: 0,
+            drivers_ptr: drivers.as_mut_ptr() as u64,
+        };
+        ask(&mut request)?;
+        let there = request.count as usize;
+        if there <= room {
+            drivers.truncate(there);
+            return Ok(drivers);
+        }
+        room = there + 8;
+    }
 }
 
 #[repr(C)]

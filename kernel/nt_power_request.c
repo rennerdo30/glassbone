@@ -11,6 +11,7 @@
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 
+#include "nt_exports.h"
 #include "nt_ob.h"
 #include "nt_power_request.h"
 #include "nt_power_settings.h"
@@ -151,10 +152,58 @@ NTSTATUS gb_power_request_create(u64 reason, u32 reason_bytes, u64 handle, u32 r
 	return st;
 }
 
+static NTSTATUS change(struct gb_power_request *r, u32 type, bool set)
+{
+	if (type >= GB_REQUEST_TYPES || (!set && atomic_dec_if_positive(&r->set[type]) < 0))
+		return STATUS_NOT_SUPPORTED;
+	if (set)
+		atomic_inc(&r->set[type]);
+	want(type, set ? 1 : -1);
+	return STATUS_SUCCESS;
+}
+
+/* A driver keeps the object itself, without a handle. */
+static NTSTATUS NTAPI nt_PoCreatePowerRequest(PVOID *request, PDEVICE_OBJECT device, const struct gb_power_reason *reason)
+{
+	NTSTATUS st;
+
+	(void)device;
+	(void)reason;
+	*request = NULL;
+	st = gb_ob_create_object(gb_power_request_type, NULL, GB_OBJ_KERNEL_HANDLE, NULL, sizeof(struct gb_power_request), request);
+	if (NT_SUCCESS(st))
+		memset(*request, 0, sizeof(struct gb_power_request));
+	return st;
+}
+
+static NTSTATUS NTAPI nt_PoSetPowerRequest(PVOID request, ULONG type)
+{
+	return change(request, type, true);
+}
+
+static NTSTATUS NTAPI nt_PoClearPowerRequest(PVOID request, ULONG type)
+{
+	return change(request, type, false);
+}
+
+static void NTAPI nt_PoDeletePowerRequest(PVOID request)
+{
+	if (request)
+		gb_ob_dereference(request);
+}
+
+static const struct nt_export_entry exports[] = {
+	{ "PoClearPowerRequest", (void *)nt_PoClearPowerRequest },
+	{ "PoCreatePowerRequest", (void *)nt_PoCreatePowerRequest },
+	{ "PoDeletePowerRequest", (void *)nt_PoDeletePowerRequest },
+	{ "PoSetPowerRequest", (void *)nt_PoSetPowerRequest },
+};
+
+const struct gb_export_table gb_power_request_export_table = GB_EXPORT_TABLE(exports);
+
 NTSTATUS gb_power_request_action(u64 action, u32 bytes)
 {
 	struct gb_power_action a;
-	struct gb_power_request *r;
 	PVOID object;
 	NTSTATUS st;
 
@@ -167,17 +216,7 @@ NTSTATUS gb_power_request_action(u64 action, u32 bytes)
 	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a.request, gb_power_request_type, &object, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
-	r = object;
-	if (a.type >= GB_REQUEST_TYPES) {
-		st = STATUS_NOT_SUPPORTED;
-	} else if (a.set) {
-		atomic_inc(&r->set[a.type]);
-		want(a.type, 1);
-	} else if (atomic_dec_if_positive(&r->set[a.type]) >= 0) {
-		want(a.type, -1);
-	} else {
-		st = STATUS_NOT_SUPPORTED;
-	}
+	st = change(object, a.type, a.set);
 	gb_ob_dereference(object);
 	return st;
 }

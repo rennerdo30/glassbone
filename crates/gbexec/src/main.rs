@@ -3808,6 +3808,10 @@ fn main() -> ExitCode {
         }
     };
     GB_FD.store(file.into_raw_fd(), Ordering::Release);
+    if let Err(status) = nt_syscalls::creation::adopt_program(&exe) {
+        eprintln!("gbexec: the program was not handed over ({status:#x})");
+        return ExitCode::FAILURE;
+    }
     if nt_syscalls::is_windows_path(&exe) {
         match nt_syscalls::creation::path_of_program(&exe) {
             Some(path) => {
@@ -3899,7 +3903,8 @@ fn main() -> ExitCode {
     {
         const SYS_DUP2: i64 = 33;
         const STDERR_FD: i64 = 2;
-        let image = exe.rsplit(['/', '\\']).next().unwrap_or("image");
+        let name = nt_syscalls::host_path_to_windows_dos(&exe);
+        let image = name.rsplit('\\').next().unwrap_or("image");
         let path = PathBuf::from(&dir).join(format!("{}-{image}.log", std::process::id()));
         match fs::File::create(&path) {
             Ok(f) => unsafe {
@@ -3922,7 +3927,8 @@ fn main() -> ExitCode {
     // Set Linux task->comm to the Windows executable basename (max 15 bytes, matching
     // NT EPROCESS.ImageFileName[15]) so kernel ZwQuerySystemInformation(SystemProcessInformation),
     // PsGetProcessImageFileName, and ProcessImageFileName report the real Windows .exe name.
-    if let Some(fname) = exe.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()) {
+    let shown = nt_syscalls::host_path_to_windows_dos(&exe);
+    if let Some(fname) = shown.rsplit('\\').next().filter(|s| !s.is_empty()) {
         let mut comm = [0u8; 16];
         let n = fname.len().min(15);
         comm[..n].copy_from_slice(&fname.as_bytes()[..n]);

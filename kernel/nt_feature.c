@@ -14,6 +14,7 @@
  * layouts are those of the public phnt headers. The rule for groups (nt_feature_rules.h) explains all 2167 grouped features of a real
  * Windows 11.
  */
+#include <linux/srcu.h>
 #include <linux/rcupdate.h>
 
 #include "nt_exports_internal.h"
@@ -22,6 +23,7 @@
 #include "nt_section.h"
 #include "nt_se.h"
 #include "nt_wnf.h"
+#include "nt_worker.h"
 
 #define MANAGEMENT    "\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\FeatureManagement\\"
 #define POLICIES      "\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Policies\\Microsoft\\FeatureManagement\\Overrides"
@@ -129,6 +131,7 @@ static struct growing pairs = { .each = sizeof(struct pair) };
 static PVOID sections[TABLES];
 static u64 section_stamps[TABLES];
 static LIST_HEAD(listeners);
+DEFINE_STATIC_SRCU(telling); /* while listeners are called */
 
 /* ---- Reading the registry ---- */
 
@@ -900,23 +903,17 @@ static bool copy_table(struct growing *to, const struct tables *t, u32 which)
 }
 
 /* Programs and drivers hear of a change without a lock, so that they can ask. */
-static void tell_all(void)
+static void tell_all(void *unused)
 {
 	static const u64 changed = 0x0280032EA3BC0875ULL; /* WNF_CMFC_FEATURE_CONFIGURATION_CHANGED */
-	struct { void *function, *context; } all[32];
 	struct listener *l;
-	u32 n = 0, i;
+	int reading;
 
 	(void)gb_wnf_update_kernel(&changed, NULL, 0, NULL, 0, 0, false);
-	mutex_lock(&change_lock);
-	list_for_each_entry(l, &listeners, node)
-		if (n < ARRAY_SIZE(all)) {
-			all[n].function = l->function;
-			all[n++].context = l->context;
-		}
-	mutex_unlock(&change_lock);
-	for (i = 0; i < n; i++)
-		gb_win64_call3(all[i].function, (u64)(uintptr_t)all[i].context, 0, 0);
+	reading = srcu_read_lock(&telling);
+	list_for_each_entry_srcu(l, &listeners, node, srcu_read_lock_held(&telling))
+		gb_win64_call3(l->function, (u64)(uintptr_t)l->context, 0, 0);
+	srcu_read_unlock(&telling, reading);
 }
 
 /* @changes: of the kind @which; a @stamp that is not the last one means that the program does not know the present state */
@@ -950,7 +947,7 @@ static NTSTATUS change(u32 which, const void *changes, u32 count, u64 stamp)
 	forget(&own[RUNTIME]);
 	forget(&usage);
 	if (NT_SUCCESS(st))
-		tell_all();
+		gb_on_system_worker(tell_all, NULL);
 	return st;
 }
 
@@ -1030,7 +1027,7 @@ static NTSTATUS NTAPI nt_RtlRegisterFeatureConfigurationChangeNotification(PVOID
 	l->function = function;
 	l->context = context;
 	mutex_lock(&change_lock);
-	list_add_tail(&l->node, &listeners);
+	list_add_tail_rcu(&l->node, &listeners);
 	mutex_unlock(&change_lock);
 	/* There was a change since the driver looked. */
 	if (seen && *seen != nt_RtlQueryFeatureConfigurationChangeStamp())
@@ -1047,8 +1044,11 @@ static void NTAPI nt_RtlUnregisterFeatureConfigurationChangeNotification(PVOID r
 		if (l == registration)
 			found = l;
 	if (found)
-		list_del(&found->node);
+		list_del_rcu(&found->node);
 	mutex_unlock(&change_lock);
+	if (!found)
+		return;
+	synchronize_srcu(&telling); /* the driver may go away now, so nobody may be in its function any more */
 	kfree(found);
 }
 

@@ -969,6 +969,14 @@ static NTSTATUS NTAPI nt_RtlDecompressBufferEx(USHORT fmt, PUCHAR dst, ULONG dst
 	return nt_RtlDecompressBuffer(fmt, dst, dst_len, src, src_len, final_len);
 }
 
+static NTSTATUS NTAPI nt_RtlDecompressBufferEx2(USHORT fmt, PUCHAR dst, ULONG dst_len, const UCHAR *src, ULONG src_len, ULONG chunk,
+						PULONG final_len, PVOID workspace)
+{
+	(void)chunk;
+	(void)workspace;
+	return nt_RtlDecompressBuffer(fmt, dst, dst_len, src, src_len, final_len);
+}
+
 static ULONG NTAPI nt_RtlFindClearBits(PRTL_BITMAP bm, ULONG num, ULONG hint)
 {
 	ULONG start, i, run = 0;
@@ -1966,6 +1974,7 @@ static const struct nt_export_entry exports[] = {
 	{ "RtlGetNtGlobalFlags", (void *)nt_RtlGetNtGlobalFlags },
 	{ "RtlDecompressBuffer", (void *)nt_RtlDecompressBuffer },
 	{ "RtlDecompressBufferEx", (void *)nt_RtlDecompressBufferEx },
+	{ "RtlDecompressBufferEx2", (void *)nt_RtlDecompressBufferEx2 },
 	{ "RtlGetCompressionWorkSpaceSize", (void *)nt_RtlGetCompressionWorkSpaceSize },
 	{ "LpcPortObjectType", (void *)&gb_alpc_port_type },
 	{ "RtlUnwind", (void *)gb_seh_unwind },

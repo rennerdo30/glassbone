@@ -367,14 +367,20 @@ impl App {
             return;
         };
         self.spawn_action("module", move || {
-            system::run_privileged(&["/usr/bin/insmod".into(), ko.to_string_lossy().into_owned()])
-                .map(|o| {
-                    if o.is_empty() {
-                        "glassbone.ko loaded".into()
-                    } else {
-                        o
-                    }
-                })
+            // insmod does not look for what a module needs.
+            system::run_privileged(&[
+                "/bin/sh".into(),
+                "-c".into(),
+                "modprobe -q dns_resolver; exec insmod \"$0\"".into(),
+                ko.to_string_lossy().into_owned(),
+            ])
+            .map(|o| {
+                if o.is_empty() {
+                    "glassbone.ko loaded".into()
+                } else {
+                    o
+                }
+            })
         });
     }
 

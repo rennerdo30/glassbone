@@ -661,6 +661,20 @@ PMDL gb_nt_describe_memory(void *memory, u32 bytes)
 	return mdl;
 }
 
+/* Whole pages that belong to somebody else, who keeps them until the descriptor is freed. They have no address. */
+PMDL gb_nt_describe_pages(struct page *const *pages, u32 count)
+{
+	PMDL mdl = nt_IoAllocateMdl(NULL, count * PAGE_SIZE, 0, 0, NULL);
+	u32 i;
+
+	if (mdl) {
+		for (i = 0; i < count; i++)
+			page_numbers(mdl)[i] = page_to_pfn(pages[i]);
+		mdl->MdlFlags |= MDL_PAGES_LOCKED;
+	}
+	return mdl;
+}
+
 void gb_nt_free_mdl(PMDL mdl)
 {
 	nt_MmUnlockPages(mdl);

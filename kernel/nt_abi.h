@@ -92,6 +92,14 @@ typedef union _LARGE_INTEGER {
 #define STATUS_INVALID_VIEW_SIZE        ((NTSTATUS)0xC000001FL)
 #define STATUS_ACCESS_DENIED            ((NTSTATUS)0xC0000022L)
 #define STATUS_INVALID_PARAMETER_2      ((NTSTATUS)0xC00000F0L)
+#define STATUS_INVALID_PARAMETER_3      ((NTSTATUS)0xC00000F1L)
+#define STATUS_INVALID_PARAMETER_4      ((NTSTATUS)0xC00000F2L)
+#define STATUS_INVALID_FILE_FOR_SECTION ((NTSTATUS)0xC0000020L)
+#define STATUS_FILE_LOCK_CONFLICT       ((NTSTATUS)0xC0000054L)
+#define STATUS_CANT_WAIT                ((NTSTATUS)0xC00000D8L)
+#define STATUS_UNEXPECTED_IO_ERROR      ((NTSTATUS)0xC00000E9L)
+#define STATUS_FILE_CLOSED              ((NTSTATUS)0xC0000128L)
+#define STATUS_DEVICE_REMOVED           ((NTSTATUS)0xC00002B6L)
 #define STATUS_INVALID_PARAMETER_5      ((NTSTATUS)0xC00000F3L)
 #define STATUS_INVALID_BUFFER_SIZE      ((NTSTATUS)0xC0000206L)
 #define STATUS_DEVICE_NOT_READY         ((NTSTATUS)0xC00000A3L)
@@ -171,6 +179,7 @@ typedef union _LARGE_INTEGER {
 #define MDL_PARTIAL_HAS_BEEN_MAPPED     0x0020
 #define MDL_IO_PAGE_READ                0x0040
 #define MDL_WRITE_OPERATION             0x0080
+#define MDL_PAGE_CONTENTS_INVARIANT     0x4000
 
 /* MmCopyMemory flags */
 #define MM_COPY_MEMORY_PHYSICAL         0x00000001U
@@ -213,10 +222,22 @@ typedef union _LARGE_INTEGER {
 #define IRP_MJ_CLOSE                    0x02
 #define IRP_MJ_READ                     0x03
 #define IRP_MJ_WRITE                    0x04
+#define IRP_MJ_QUERY_INFORMATION        0x05
+#define IRP_MJ_SET_INFORMATION          0x06
+#define IRP_MJ_QUERY_EA                 0x07
+#define IRP_MJ_SET_EA                   0x08
+#define IRP_MJ_FLUSH_BUFFERS            0x09
+#define IRP_MJ_QUERY_VOLUME_INFORMATION 0x0A
+#define IRP_MJ_SET_VOLUME_INFORMATION   0x0B
+#define IRP_MJ_DIRECTORY_CONTROL        0x0C
+#define IRP_MJ_FILE_SYSTEM_CONTROL      0x0D
 #define IRP_MJ_DEVICE_CONTROL           0x0E
 #define IRP_MJ_INTERNAL_DEVICE_CONTROL  0x0F
 #define IRP_MJ_SHUTDOWN                 0x10
+#define IRP_MJ_LOCK_CONTROL             0x11
 #define IRP_MJ_CLEANUP                  0x12
+#define IRP_MJ_QUERY_SECURITY           0x14
+#define IRP_MJ_SET_SECURITY             0x15
 #define IRP_MJ_POWER                    0x16
 #define IRP_MJ_SYSTEM_CONTROL           0x17
 #define IRP_MJ_PNP                      0x1B
@@ -238,6 +259,42 @@ typedef union _LARGE_INTEGER {
 #define IRP_MN_QUERY_PNP_DEVICE_STATE        0x14
 #define IRP_MN_QUERY_BUS_INFORMATION         0x15
 #define IRP_MN_SURPRISE_REMOVAL              0x17
+
+/* Minor functions of requests to file systems */
+#define IRP_MN_QUERY_DIRECTORY               0x01
+#define IRP_MN_NOTIFY_CHANGE_DIRECTORY       0x02
+#define IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX    0x03
+#define IRP_MN_LOCK                          0x01
+#define IRP_MN_UNLOCK_SINGLE                 0x02
+#define IRP_MN_UNLOCK_ALL                    0x03
+#define IRP_MN_UNLOCK_ALL_BY_KEY             0x04
+#define IRP_MN_KERNEL_CALL                   0x04 /* a control request of the kernel itself */
+
+/* What a request is about: IRP.Flags */
+#define IRP_NOCACHE                     0x0001U
+#define IRP_PAGING_IO                   0x0002U
+#define IRP_SYNCHRONOUS_API             0x0004U
+#define IRP_BUFFERED_IO                 0x0010U
+#define IRP_DEALLOCATE_BUFFER           0x0020U
+#define IRP_INPUT_OPERATION             0x0040U
+#define IRP_SYNCHRONOUS_PAGING_IO       0x0040U
+#define IRP_CREATE_OPERATION            0x0080U
+#define IRP_READ_OPERATION              0x0100U
+#define IRP_WRITE_OPERATION             0x0200U
+#define IRP_CLOSE_OPERATION             0x0400U
+#define IRP_DEFER_IO_COMPLETION         0x0800U
+
+/* IO_STACK_LOCATION Flags of requests to file systems */
+#define SL_FORCE_ACCESS_CHECK                0x01 /* create */
+#define SL_OPEN_TARGET_DIRECTORY             0x04
+#define SL_CASE_SENSITIVE                    0x80
+#define SL_RESTART_SCAN                      0x01 /* folders and extended attributes */
+#define SL_RETURN_SINGLE_ENTRY               0x02
+#define SL_INDEX_SPECIFIED                   0x04
+#define SL_WATCH_TREE                        0x01
+#define SL_FAIL_IMMEDIATELY                  0x01 /* locks */
+#define SL_EXCLUSIVE_LOCK                    0x02
+#define SL_WRITE_THROUGH                     0x04 /* writes */
 
 /* IO_STACK_LOCATION Control flags */
 #define SL_PENDING_RETURNED                  0x01
@@ -348,6 +405,65 @@ typedef struct _IO_STACK_LOCATION {
 			int64_t ByteOffset;
 		} ReadWrite;
 		struct {
+			ULONG  Length;
+			ULONG  _pad_len;
+			PUNICODE_STRING FileName;
+			ULONG  FileInformationClass;
+			ULONG  _pad_class;
+			ULONG  FileIndex;
+		} QueryDirectory;
+		struct {
+			ULONG  Length;
+			ULONG  _pad_len;
+			ULONG  CompletionFilter;
+			ULONG  _pad_filter;
+			ULONG  InformationClass; /* of the Ex */
+		} NotifyDirectory;
+		struct {
+			ULONG  Length;
+			ULONG  _pad_len;
+			ULONG  InformationClass;
+		} Query; /* of a file or a volume, and setting of a volume */
+		struct {
+			ULONG  Length;
+			ULONG  _pad_len;
+			ULONG  FileInformationClass;
+			ULONG  _pad_class;
+			PVOID  FileObject;
+			union {
+				struct {
+					BOOLEAN ReplaceIfExists;
+					BOOLEAN AdvanceOnly;
+				};
+				ULONG  ClusterCount;
+				HANDLE DeleteHandle;
+			};
+		} SetFile;
+		struct {
+			ULONG  Length;
+			ULONG  _pad_len;
+			PVOID  EaList;
+			ULONG  EaListLength;
+			ULONG  _pad_list;
+			ULONG  EaIndex;
+		} QueryEa;
+		struct {
+			PLARGE_INTEGER Length;
+			ULONG  Key;
+			ULONG  _pad_key;
+			int64_t ByteOffset;
+		} LockControl;
+		struct {
+			ULONG  SecurityInformation;
+			ULONG  _pad_info;
+			ULONG  Length;
+		} QuerySecurity;
+		struct {
+			ULONG  SecurityInformation;
+			ULONG  _pad_info;
+			PVOID  SecurityDescriptor;
+		} SetSecurity;
+		struct {
 			PVOID Arg1;
 			PVOID Arg2;
 			PVOID Arg3;
@@ -398,7 +514,7 @@ typedef struct _IRP {
 		LIST_ENTRY         ListEntry;
 		PIO_STACK_LOCATION CurrentStackLocation;
 		PVOID              OriginalFileObject;
-		PVOID              _pad_tail;
+		PVOID              IrpExtension;
 	} Tail;
 } IRP, *PIRP;
 
@@ -456,7 +572,9 @@ typedef struct _DEVICE_OBJECT {
 	ULONG    DeviceType;
 	CCHAR    StackSize;
 	uint8_t  _pad[3];
-	uint8_t  _nt_reserved[0xE8];
+	uint8_t  _nt_queue[0x48];
+	ULONG    AlignmentRequirement; /* 0x98 */
+	uint8_t  _nt_reserved[0x9C];
 	PDEVOBJ_EXTENSION DeviceObjectExtension;
 	PVOID    Reserved;
 	PVOID    _nt_pad_148; /* Windows 11 x64 sizeof(DEVICE_OBJECT) == 0x150 */
@@ -523,6 +641,62 @@ typedef struct _GB_FAST_IO_DISPATCH {
 	PFAST_IO_DEVICE_CONTROL FastIoDeviceControl;
 } GB_FAST_IO_DISPATCH;
 
+/* FILE_OBJECT.Flags */
+#define FO_FILE_OPEN                    0x00000001U
+#define FO_SYNCHRONOUS_IO               0x00000002U
+#define FO_ALERTABLE_IO                 0x00000004U
+#define FO_NO_INTERMEDIATE_BUFFERING    0x00000008U
+#define FO_WRITE_THROUGH                0x00000010U
+#define FO_SEQUENTIAL_ONLY              0x00000020U
+#define FO_CACHE_SUPPORTED              0x00000040U
+#define FO_FILE_MODIFIED                0x00001000U
+#define FO_FILE_SIZE_CHANGED            0x00002000U
+#define FO_CLEANUP_COMPLETE             0x00004000U
+#define FO_TEMPORARY_FILE               0x00008000U
+#define FO_DELETE_ON_CLOSE              0x00010000U
+#define FO_OPENED_CASE_SENSITIVE        0x00020000U
+#define FO_HANDLE_CREATED               0x00040000U
+#define FO_RANDOM_ACCESS                0x00100000U
+#define FO_REMOTE_ORIGIN                0x01000000U
+
+typedef struct _FILE_OBJECT {
+	int16_t type;                         /* 0x00: IO_TYPE_FILE (5) */
+	int16_t size;                         /* 0x02: sizeof(FILE_OBJECT) = 0xD8 */
+	uint32_t _pad0;
+	PVOID device_object;              /* 0x08 */
+	PVOID vpb;                        /* 0x10 */
+	PVOID fs_context;                 /* 0x18 */
+	PVOID fs_context2;                /* 0x20 */
+	PVOID section_object_pointer;     /* 0x28 */
+	PVOID private_cache_map;          /* 0x30 */
+	NTSTATUS final_status;            /* 0x38 */
+	uint32_t _pad1;
+	PVOID related_file_object;        /* 0x40 */
+	uint8_t lock_operation;                /* 0x48 */
+	uint8_t delete_pending;                /* 0x49 */
+	uint8_t read_access;                   /* 0x4A */
+	uint8_t write_access;                  /* 0x4B */
+	uint8_t delete_access;                 /* 0x4C */
+	uint8_t shared_read;                   /* 0x4D */
+	uint8_t shared_write;                  /* 0x4E */
+	uint8_t shared_delete;                 /* 0x4F */
+	uint32_t flags;                        /* 0x50 */
+	uint32_t _pad2;
+	UNICODE_STRING file_name;         /* 0x58 (16 bytes) */
+	int64_t current_byte_offset;          /* 0x68 */
+	uint32_t waiters;                      /* 0x70 */
+	uint32_t busy;                         /* 0x74 */
+	PVOID last_lock;                  /* 0x78 */
+	KEVENT lock;                      /* 0x80 (24 bytes) */
+	KEVENT event;                     /* 0x98 (24 bytes) */
+	PVOID completion_context;         /* 0xB0 */
+	uint64_t irp_list_lock;                /* 0xB8 */
+	LIST_ENTRY irp_list;              /* 0xC0 (16 bytes) */
+	PVOID file_object_extension;      /* 0xD0 */
+} FILE_OBJECT, *PFILE_OBJECT;
+
+_Static_assert(sizeof(FILE_OBJECT) == 0xD8, "x64 FILE_OBJECT size");
+
 /* Sanity checks on critical x64 NT 10.0 ABI offsets */
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(offsetof(DRIVER_EXTENSION, AddDevice) == 0x08, "DRIVER_EXTENSION.AddDevice offset");
@@ -545,6 +719,10 @@ _Static_assert(sizeof(IO_SECURITY_CONTEXT) == 0x18, "IO_SECURITY_CONTEXT size");
 _Static_assert(offsetof(IO_SECURITY_CONTEXT, DesiredAccess) == 0x10, "DesiredAccess offset");
 _Static_assert(offsetof(IO_STACK_LOCATION, Parameters.Create.FileAttributes) == 0x18, "CREATE attributes");
 _Static_assert(offsetof(IO_STACK_LOCATION, Parameters.Create.EaLength) == 0x20, "CREATE EA length");
+_Static_assert(offsetof(IRP, Tail.IrpExtension) == 0xC8, "IRP.Tail.Overlay.IrpExtension offset");
+_Static_assert(offsetof(IO_STACK_LOCATION, Parameters.QueryDirectory.FileIndex) == 0x20, "QUERY_DIRECTORY FileIndex");
+_Static_assert(offsetof(IO_STACK_LOCATION, Parameters.SetFile.DeleteHandle) == 0x20, "SET_INFORMATION DeleteHandle");
+_Static_assert(offsetof(IO_STACK_LOCATION, Parameters.LockControl.ByteOffset) == 0x18, "LOCK_CONTROL ByteOffset");
 _Static_assert(offsetof(IO_STACK_LOCATION, DeviceObject) == 0x28, "IO_STACK_LOCATION.DeviceObject offset");
 #endif
 

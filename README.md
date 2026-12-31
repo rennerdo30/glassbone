@@ -177,7 +177,7 @@ Tried with Windows 11 (build 26300) in a virtual machine with a real graphics ca
 | 32-bit programs | Run with Windows' own WoW64 libraries. |
 | Graphics | Direct3D 9 to 11 on the graphics card, through OpenGL of Mesa. No Direct3D 12. |
 | Sound | Loudspeakers and microphone, through PipeWire or PulseAudio, with the volume controls of Windows. Linux records only while a program in Windows listens. |
-| Network | Connections of programs use Linux' network. Windows shows it as connected. |
+| Network | Connections of programs use Linux' network. Windows shows it as connected. Shared folders of other computers (SMB) open in Explorer and in programs; tried with Samba only. Folders that Linux has mounted are on drive Z:. |
 | Services | Windows' own service manager starts them. They run in the original program files. |
 | Drivers | Many of Windows' own kernel drivers run inside `glassbone.ko`, for example `win32k` and `dxgkrnl`. Drivers for USB and HID devices are not connected to Linux yet. |
 
@@ -185,7 +185,7 @@ What does not work:
 
 - Apps from the Microsoft Store, activation, and what depends on them: the search of the taskbar and the new context menu of the desktop. Their
   checks go through an encrypted interface of Windows' kernel, which Glassbone does not imitate.
-- Shared folders of Windows (SMB) from inside of Windows programs. Folders that Linux has mounted are on drive Z:.
+- Sharing folders of this Windows with other computers.
 - Games with an anti-cheat driver, and whatever else wants to look into the kernel.
 
 Application and game compatibility is experimental.
@@ -198,7 +198,7 @@ Requirements: kernel headers for your running kernel, `gcc`, `make`, Rust ≥ 1.
 git clone https://github.com/rennerdo30/glassbone.git && cd glassbone
 make module tools sample        # glassbone.ko, Rust tools, sample .exe/.sys
 cargo test --workspace          # host unit tests
-sudo insmod kernel/glassbone.ko
+sudo modprobe dns_resolver && sudo insmod kernel/glassbone.ko
 sudo ./target/release/gbctl register-binfmt "$PWD/target/release/gbexec"
 ./samples/hello_app/hello_nt.exe
 ```

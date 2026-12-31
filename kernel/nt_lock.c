@@ -22,6 +22,7 @@
 
 #include "nt_lock.h"
 #include "nt_caller.h"
+#include "nt_worker.h"
 
 #define GB_LOCK_HASH_BITS 6
 
@@ -31,8 +32,9 @@ struct gb_file_lock {
 	u64 offset, length;
 	bool exclusive;
 	bool granted;
+	u64 serial;
 	/* While it waits */
-	struct task_struct *task;
+	struct task_struct *task; /* NULL if a driver waits: it cancels by itself */
 	gb_lock_done_fn done;
 	void *ctx;
 	NTSTATUS status;
@@ -40,11 +42,12 @@ struct gb_file_lock {
 
 static struct list_head gb_locks[1 << GB_LOCK_HASH_BITS];
 static DEFINE_SPINLOCK(gb_locks_lock);
+static u64 gb_lock_serial;
 static atomic_t gb_locks_held = ATOMIC_INIT(0); /* lets reads and writes skip the search */
 
-static struct list_head *gb_lock_bucket(const struct inode *inode)
+static struct list_head *gb_lock_bucket(const void *file_id)
 {
-	return &gb_locks[hash_ptr(inode, GB_LOCK_HASH_BITS)];
+	return &gb_locks[hash_ptr(file_id, GB_LOCK_HASH_BITS)];
 }
 
 static bool gb_lock_same_owner(const struct gb_lock_owner *a, const struct gb_lock_owner *b)
@@ -74,8 +77,8 @@ static bool gb_lock_conflicts(const struct gb_file_lock *want)
 {
 	const struct gb_file_lock *l;
 
-	list_for_each_entry(l, gb_lock_bucket(want->owner.inode), node) {
-		if (!l->granted || l->owner.inode != want->owner.inode ||
+	list_for_each_entry(l, gb_lock_bucket(want->owner.file_id), node) {
+		if (!l->granted || l->owner.file_id != want->owner.file_id ||
 		    !gb_lock_overlaps(l->offset, l->length, want->offset, want->length))
 			continue;
 		if (want->exclusive ||
@@ -120,7 +123,7 @@ static void gb_lock_serve_waiters(struct list_head *bucket, struct list_head *fi
 		if (l->granted)
 			continue;
 		/* Windows cancels the requests of a thread that ends. */
-		if (READ_ONCE(l->task->flags) & PF_EXITING)
+		if (l->task && (READ_ONCE(l->task->flags) & PF_EXITING))
 			gb_lock_end_wait(l, GB_STATUS_CANCELLED, finished);
 		else if (!gb_lock_conflicts(l))
 			gb_lock_end_wait(l, STATUS_SUCCESS, finished);
@@ -134,7 +137,8 @@ static void gb_lock_report(struct list_head *finished)
 	list_for_each_entry_safe(l, tmp, finished, node) {
 		list_del(&l->node);
 		l->done(l->ctx, l->status);
-		put_task_struct(l->task);
+		if (l->task)
+			put_task_struct(l->task);
 		kfree(l);
 	}
 }
@@ -160,7 +164,7 @@ NTSTATUS gb_lock_range(const struct gb_lock_owner *owner, u64 offset, u64 length
 		l->granted = true;
 		atomic_inc(&gb_locks_held);
 	} else if (done) {
-		l->task = get_task_struct(current);
+		l->task = gb_call_current() ? NULL : get_task_struct(current); /* a worker is not who asks */
 		l->done = done;
 		l->ctx = ctx;
 		st = STATUS_PENDING;
@@ -168,7 +172,8 @@ NTSTATUS gb_lock_range(const struct gb_lock_owner *owner, u64 offset, u64 length
 		st = GB_STATUS_LOCK_NOT_GRANTED;
 	}
 	if (NT_SUCCESS(st)) {
-		list_add_tail(&l->node, gb_lock_bucket(owner->inode));
+		l->serial = ++gb_lock_serial;
+		list_add_tail(&l->node, gb_lock_bucket(owner->file_id));
 		l = NULL;
 	}
 	spin_unlock(&gb_locks_lock);
@@ -186,7 +191,7 @@ static void gb_lock_drop(struct gb_file_lock *l)
 
 NTSTATUS gb_unlock_range(const struct gb_lock_owner *owner, u64 offset, u64 length)
 {
-	struct list_head *bucket = gb_lock_bucket(owner->inode);
+	struct list_head *bucket = gb_lock_bucket(owner->file_id);
 	struct gb_file_lock *l, *found = NULL;
 	LIST_HEAD(finished);
 
@@ -194,7 +199,7 @@ NTSTATUS gb_unlock_range(const struct gb_lock_owner *owner, u64 offset, u64 leng
 		return GB_STATUS_INVALID_LOCK_RANGE;
 	spin_lock(&gb_locks_lock);
 	list_for_each_entry(l, bucket, node) {
-		if (!l->granted || l->owner.inode != owner->inode || l->offset != offset ||
+		if (!l->granted || l->owner.file_id != owner->file_id || l->offset != offset ||
 		    l->length != length || !gb_lock_same_owner(&l->owner, owner))
 			continue;
 		if (!found || l->exclusive)
@@ -238,6 +243,64 @@ void gb_unlock_all(PVOID file, PEPROCESS process)
 	gb_lock_report(&finished);
 }
 
+static struct gb_lock_info gb_lock_about(const struct gb_file_lock *l)
+{
+	return (struct gb_lock_info) {
+		.offset = l->offset, .length = l->length, .exclusive = l->exclusive, .key = l->owner.key,
+		.file = l->owner.file, .process = l->owner.process, .serial = l->serial,
+	};
+}
+
+unsigned int gb_unlock_file(const void *file_id, PVOID file, PEPROCESS process, const u32 *key,
+			    void (*tell)(void *ctx, const struct gb_lock_info *lock), void *ctx)
+{
+	struct list_head *bucket = gb_lock_bucket(file_id);
+	struct gb_file_lock *l, *tmp;
+	LIST_HEAD(finished);
+	LIST_HEAD(dropped);
+	unsigned int count = 0;
+
+	spin_lock(&gb_locks_lock);
+	list_for_each_entry_safe(l, tmp, bucket, node) {
+		if (l->owner.file_id != file_id || (file && (l->owner.file != file || l->owner.process != process)) ||
+		    (key && l->owner.key != *key))
+			continue;
+		if (l->granted) {
+			list_move_tail(&l->node, &dropped);
+			atomic_dec(&gb_locks_held);
+			count++;
+		} else {
+			gb_lock_end_wait(l, GB_STATUS_CANCELLED, &finished);
+		}
+	}
+	if (count)
+		gb_lock_serve_waiters(bucket, &finished);
+	spin_unlock(&gb_locks_lock);
+	list_for_each_entry_safe(l, tmp, &dropped, node) {
+		const struct gb_lock_info info = gb_lock_about(l);
+
+		if (tell)
+			tell(ctx, &info);
+		kfree(l);
+	}
+	gb_lock_report(&finished);
+	return count;
+}
+
+bool gb_lock_next(const void *file_id, u64 serial, struct gb_lock_info *lock)
+{
+	const struct gb_file_lock *l, *best = NULL;
+
+	spin_lock(&gb_locks_lock);
+	list_for_each_entry(l, gb_lock_bucket(file_id), node)
+		if (l->granted && l->owner.file_id == file_id && l->serial > serial && (!best || l->serial < best->serial))
+			best = l;
+	if (best)
+		*lock = gb_lock_about(best);
+	spin_unlock(&gb_locks_lock);
+	return best;
+}
+
 unsigned int gb_lock_cancel(PVOID file, gb_lock_match_fn match, void *arg)
 {
 	struct gb_file_lock *l, *tmp;
@@ -266,8 +329,8 @@ bool gb_lock_blocks_io(const struct gb_lock_owner *owner, u64 offset, u64 length
 	if (!length || !atomic_read(&gb_locks_held))
 		return false;
 	spin_lock(&gb_locks_lock);
-	list_for_each_entry(l, gb_lock_bucket(owner->inode), node) {
-		if (l->granted && l->owner.inode == owner->inode &&
+	list_for_each_entry(l, gb_lock_bucket(owner->file_id), node) {
+		if (l->granted && l->owner.file_id == owner->file_id &&
 		    gb_lock_overlaps(l->offset, l->length, offset, length) &&
 		    (l->exclusive ? !gb_lock_same_owner(&l->owner, owner) : write)) {
 			blocked = true;

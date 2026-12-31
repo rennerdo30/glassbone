@@ -95,6 +95,33 @@ static ULONG NTAPI nt_KeGetProcessorIndexFromNumber(PPROCESSOR_NUMBER proc_num)
 
 #define GB_BUGCHECK_STACK_ENTRIES 10U
 
+/* Many of these calls have an EXCEPTION_RECORD and a CONTEXT among their parameters: what went wrong in the first place. */
+static void say_exception(const ULONG_PTR *parameters, u32 count)
+{
+	struct {
+		u32 code, flags;
+		u64 next, address;
+		u32 count, unused;
+		u64 information[2];
+	} e;
+	u64 r[17]; /* rax rcx rdx rbx rsp rbp rsi rdi r8-r15 rip */
+	unsigned long rva;
+	char image[64];
+	u32 i;
+
+	for (i = 0; i < count; i++) {
+		if (copy_from_kernel_nofault(&e, (const void *)parameters[i], sizeof(e)) || !(e.code & BIT(31)) ||
+		    !gb_host_describe_ptr((void *)(uintptr_t)e.address, image, sizeof(image), &rva))
+			continue;
+		pr_err("glassbone: exception %08x at %s+0x%lx, %u parameters: %llx %llx\n", e.code, image, rva, e.count,
+		       e.information[0], e.information[1]);
+		if (i + 1 < count && !copy_from_kernel_nofault(r, (const void *)(parameters[i + 1] + 0x78), sizeof(r)) && r[16] == e.address)
+			pr_err("glassbone: rax %llx rcx %llx rdx %llx rbx %llx rsi %llx rdi %llx r8 %llx r9 %llx\n", r[0], r[1],
+			       r[2], r[3], r[6], r[7], r[8], r[9]);
+		return;
+	}
+}
+
 static void gb_bugcheck_common(ULONG code, ULONG_PTR p1, ULONG_PTR p2,
 			       ULONG_PTR p3, ULONG_PTR p4, void *ret_addr)
 {
@@ -115,6 +142,7 @@ static void gb_bugcheck_common(ULONG code, ULONG_PTR p1, ULONG_PTR p2,
 		       current->comm, task_pid_vnr(current),
 		       ret_addr, img_base,
 		       img_base ? (unsigned long)((u8 *)ret_addr - (u8 *)img_base) : 0UL);
+	say_exception((const ULONG_PTR[]){ p1, p2, p3, p4 }, 4);
 	gb_host_print_win_stack("bugcheck", (uintptr_t)&img_base, GB_BUGCHECK_STACK_ENTRIES);
 	gb_w32_report_current_call();
 	dump_stack();
@@ -284,6 +312,11 @@ static PVOID NTAPI nt_VfQueryDispatchTable(ULONG type)
 static USHORT NTAPI nt_KeGetCurrentNodeNumber(void)
 {
 	return 0;
+}
+
+static USHORT NTAPI nt_KeQueryNodeMaximumProcessorCount(USHORT node)
+{
+	return node ? 0 : (USHORT)num_possible_cpus();
 }
 
 static USHORT NTAPI nt_KeQueryHighestNodeNumber(void)
@@ -530,6 +563,7 @@ static const struct nt_export_entry exports[] = {
 	{ "VfQueryDispatchTable", (void *)nt_VfQueryDispatchTable },
 	{ "KeGetCurrentNodeNumber", (void *)nt_KeGetCurrentNodeNumber },
 	{ "KeQueryHighestNodeNumber", (void *)nt_KeQueryHighestNodeNumber },
+	{ "KeQueryNodeMaximumProcessorCount", (void *)nt_KeQueryNodeMaximumProcessorCount },
 	{ "KeSaveExtendedProcessorState", (void *)nt_KeSaveExtendedProcessorState },
 	{ "KeRestoreExtendedProcessorState", (void *)nt_KeRestoreExtendedProcessorState },
 	{ "KeSaveFloatingPointState", (void *)nt_KeSaveFloatingPointState },

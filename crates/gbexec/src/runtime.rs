@@ -8,10 +8,9 @@ use glassbone_uapi::{
     GB_HANDLE_OP_CLOSE, GB_SERVICE_MAX_ARGS, GB_SERVICE_NAME_MAX, GB_W32_STATUS_CALLBACK,
     GLASSBONE_DEVICE_PATH, GLASSBONE_IOC_BOOT, GLASSBONE_IOC_HANDLE, GLASSBONE_IOC_LIST_DRIVERS,
     GLASSBONE_IOC_SERVICE_CALL, GLASSBONE_IOC_SERVICE_LOOKUP, GLASSBONE_IOC_W32_CALLBACK_RETURN,
-    GLASSBONE_IOC_W32_SYSCALL, GLASSBONE_MAX_DRIVERS, GLASSBONE_MAX_WIN_PATH, GbBoot, GbDriverInfo,
-    GbHandleOp, GbListDrivers, GbServiceCall, GbServiceLookup, GbW32CallbackReturn, GbW32Syscall,
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
-    fixed_bytes_to_str, nt_success,
+    GLASSBONE_IOC_W32_SYSCALL, GLASSBONE_MAX_WIN_PATH, GbBoot, GbHandleOp, GbServiceCall,
+    GbServiceLookup, GbW32CallbackReturn, GbW32Syscall, STATUS_INSUFFICIENT_RESOURCES,
+    STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, fixed_bytes_to_str, nt_success,
 };
 use glassbone_uapi::{
     GB_PRIVATE_ALLOCATE, GB_PRIVATE_COMMIT, GB_PRIVATE_DECOMMIT, GB_PRIVATE_MAY_FREE,
@@ -538,28 +537,15 @@ pub fn kernel_win32k_active() -> bool {
                 raw
             }
         };
-        let zero_drv = GbDriverInfo {
-            driver_id: 0,
-            image_size: 0,
-            image_base: 0,
-            entry_point: 0,
-            alloc_count: 0,
-            flags: 0,
-            name: [0; 128],
-            device_name: [0; 128],
-        };
-        let mut resp = GbListDrivers {
-            count: GLASSBONE_MAX_DRIVERS as u32,
-            reserved: 0,
-            drivers: [zero_drv; GLASSBONE_MAX_DRIVERS],
-        };
-        let rc = unsafe { ioctl(fd, GLASSBONE_IOC_LIST_DRIVERS, &mut resp) };
+        let drivers = glassbone_uapi::list_drivers(|request| {
+            match unsafe { ioctl(fd, GLASSBONE_IOC_LIST_DRIVERS, request) } {
+                rc if rc < 0 => Err(()),
+                _ => Ok(()),
+            }
+        });
         drop(owned_file);
-        if rc < 0 {
-            return false;
-        }
-        let n = (resp.count as usize).min(GLASSBONE_MAX_DRIVERS);
-        resp.drivers[..n]
+        drivers
+            .unwrap_or_default()
             .iter()
             .any(|d| fixed_bytes_to_str(&d.name).eq_ignore_ascii_case("win32k.sys"))
     })

@@ -238,6 +238,7 @@ struct gb_ps_object {
 	WCHAR               *thread_name; /* threads: ThreadNameInformation */
 	u16                  thread_name_bytes;
 	const void          *activity_id; /* threads: Io{Get,Set,Clear}ActivityIdThread */
+	PVOID top_level_irp; /* what its work in file systems began with */
 	PVOID                primary_token; /* processes: referenced Token object, or NULL */
 	PVOID                impersonation_token; /* threads: referenced Token object, or NULL */
 	u32                  impersonation_level; /* threads: SECURITY_IMPERSONATION_LEVEL */
@@ -4422,6 +4423,21 @@ const void *gb_ps_get_thread_activity_id(PETHREAD thread)
 	if (!obj || obj->is_process)
 		return NULL;
 	return READ_ONCE(obj->activity_id);
+}
+
+PVOID gb_ps_top_level_irp(PETHREAD thread)
+{
+	const struct gb_ps_object *obj = gb_ps_from_body(thread);
+
+	return obj && !obj->is_process ? READ_ONCE(obj->top_level_irp) : NULL;
+}
+
+void gb_ps_set_top_level_irp(PETHREAD thread, PVOID irp)
+{
+	struct gb_ps_object *obj = gb_ps_from_body(thread);
+
+	if (obj && !obj->is_process)
+		WRITE_ONCE(obj->top_level_irp, irp);
 }
 
 const void *gb_ps_set_thread_activity_id(PETHREAD thread, const void *activity_id)

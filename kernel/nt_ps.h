@@ -376,6 +376,9 @@ u16      gb_ps_copy_thread_name(PETHREAD thread, WCHAR *buf, u16 cap_bytes);
 /* Per-thread I/O ETW activity ID pointer (Io{Get,Set,Clear}ActivityIdThread) */
 const void *gb_ps_get_thread_activity_id(PETHREAD thread);
 const void *gb_ps_set_thread_activity_id(PETHREAD thread, const void *activity_id);
+/* IoGetTopLevelIrp */
+PVOID gb_ps_top_level_irp(PETHREAD thread);
+void gb_ps_set_top_level_irp(PETHREAD thread, PVOID irp);
 void gb_ps_adjust_freeze_count(PEPROCESS process, bool freeze);
 
 /* The PWIN32_CALLOUTS_FPNS win32k registered with PsEstablishWin32Callouts, or NULL */

@@ -10,6 +10,7 @@
 #define ECHO_STATE  0x00222008U /* struct echo_state */
 #define ECHO_SERVE  0x0022200CU /* a server for one connection that asks for everything; returns the number of bytes */
 #define ECHO_ASK    0x00222010U /* a client: sends a text and waits for as many bytes */
+#define ECHO_FIND   0x00222014U /* looks for the computer with the name in the text; its first address takes the place of the text */
 
 #define ECHO_IPV4   2U /* the numbers of Windows */
 #define ECHO_IPV6   23U

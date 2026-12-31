@@ -41,6 +41,8 @@
 #include <linux/uio.h>
 
 #include "nt_devfile.h"
+#include "nt_fsfile.h"
+#include "nt_fsrtl.h"
 #include "nt_file.h"
 #include "nt_file_attrs.h"
 #include "nt_file_ea.h"
@@ -62,6 +64,7 @@
 #include "nt_rename.h"
 #include "nt_condrv.h"
 #include "nt_cm.h"
+#include "nt_stream.h"
 
 /* DeviceApi DevQuery hooks implemented in nt_cmnotify.c */
 extern bool gb_devquery_is_path(const char *nt_path);
@@ -89,6 +92,9 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 /* ---- NT File ABI constants ---- */
 
 #define GB_FILE_ALL_ACCESS            0x001F01FFU
+#define GB_TAG_FILE_NAME              0x6D4E6F49U /* IoNm */
+#define GB_DEVICE_DISK_FILES          0x08U /* FILE_DEVICE_x */
+#define GB_DEVICE_NETWORK_FILES       0x14U
 #define GB_OBJ_INHERIT                0x00000002U
 
 #define GB_FILE_SUPERSEDE             0U
@@ -106,6 +112,8 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 
 #define GB_FILE_DIRECTORY_FILE        0x00000001U
 #define GB_FILE_WRITE_THROUGH         0x00000002U
+#define GB_FILE_SEQUENTIAL_ONLY       0x00000004U
+#define GB_FILE_RANDOM_ACCESS         0x00000800U
 #define GB_FILE_NO_INTERMEDIATE_BUFFERING 0x00000008U
 #define GB_FILE_SYNCHRONOUS_IO_ALERT  0x00000010U
 #define GB_FILE_SYNCHRONOUS_IO_NONALT 0x00000020U
@@ -183,44 +191,6 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 POBJECT_TYPE gb_io_file_object_type;
 
 /* Exact x64 Windows `_FILE_OBJECT` layout (0xD8 = 216 bytes) */
-struct gb_nt_file_object {
-	s16 type;                         /* 0x00: IO_TYPE_FILE (5) */
-	s16 size;                         /* 0x02: sizeof(FILE_OBJECT) = 0xD8 */
-	u32 _pad0;
-	PVOID device_object;              /* 0x08 */
-	PVOID vpb;                        /* 0x10 */
-	PVOID fs_context;                 /* 0x18 */
-	PVOID fs_context2;                /* 0x20 */
-	PVOID section_object_pointer;     /* 0x28 */
-	PVOID private_cache_map;          /* 0x30 */
-	NTSTATUS final_status;            /* 0x38 */
-	u32 _pad1;
-	PVOID related_file_object;        /* 0x40 */
-	u8 lock_operation;                /* 0x48 */
-	u8 delete_pending;                /* 0x49 */
-	u8 read_access;                   /* 0x4A */
-	u8 write_access;                  /* 0x4B */
-	u8 delete_access;                 /* 0x4C */
-	u8 shared_read;                   /* 0x4D */
-	u8 shared_write;                  /* 0x4E */
-	u8 shared_delete;                 /* 0x4F */
-	u32 flags;                        /* 0x50 */
-	u32 _pad2;
-	UNICODE_STRING file_name;         /* 0x58 (16 bytes) */
-	s64 current_byte_offset;          /* 0x68 */
-	u32 waiters;                      /* 0x70 */
-	u32 busy;                         /* 0x74 */
-	PVOID last_lock;                  /* 0x78 */
-	KEVENT lock;                      /* 0x80 (24 bytes) */
-	KEVENT event;                     /* 0x98 (24 bytes) */
-	PVOID completion_context;         /* 0xB0 */
-	u64 irp_list_lock;                /* 0xB8 */
-	LIST_ENTRY irp_list;              /* 0xC0 (16 bytes) */
-	PVOID file_object_extension;      /* 0xD0 */
-};
-
-_Static_assert(sizeof(struct gb_nt_file_object) == 0xD8, "x64 FILE_OBJECT size");
-
 struct gb_dir_ent {
 	char *name;
 	u64 size;
@@ -240,7 +210,7 @@ struct gb_old_name {
 };
 
 struct gb_file {
-	struct gb_nt_file_object fo;      /* MUST be at offset 0 for Ring-0 drivers */
+	FILE_OBJECT fo;      /* MUST be at offset 0 for Ring-0 drivers */
 	PDEVICE_OBJECT held_device;       /* independent of the driver-visible FILE_OBJECT */
 	struct hlist_node driver_pin;     /* spans CREATE, all File references and final CLOSE */
 	IO_SECURITY_CONTEXT device_security;
@@ -1041,6 +1011,14 @@ static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 	gb_parked_requests_sweep();
 }
 
+static void gb_file_forget_related(struct gb_file *f)
+{
+	PVOID related = xchg(&f->fo.related_file_object, NULL);
+
+	if (related)
+		gb_ob_dereference(related);
+}
+
 static void gb_file_delete(PVOID obj)
 {
 	struct gb_file *f = obj;
@@ -1093,8 +1071,14 @@ static void gb_file_delete(PVOID obj)
 		kfree(f->device_access);
 		f->device_access = NULL;
 	}
+	if (f->dev_kind == GB_FILE_DEV_DRIVER) {
+		gb_file_forget_related(f);
+		if (f->fo.file_name.Buffer)
+			gb_nt_pool_free(f->fo.file_name.Buffer);
+	}
 	kfree(f->nt_name);
 	kfree(f->nt_name_w);
+	gb_fsrtl_forget_file(f);
 }
 
 void gb_file_prepare_create(PVOID file, PIO_STACK_LOCATION stack)
@@ -1121,9 +1105,16 @@ bool gb_file_cleanup_started(PVOID file)
 	return atomic_read(&f->cleanup_started) != 0;
 }
 
+/* The driver can have changed what the file may be used for. */
 void gb_file_device_opened(PVOID file)
 {
-	((struct gb_file *)file)->driver_opened = true;
+	struct gb_file *f = file;
+	const struct gb_access_state *access = f->device_access;
+
+	f->granted_access = (access->previously_granted_access | access->remaining_desired_access) &
+			    (GB_FILE_ALL_ACCESS | GB_ACCESS_SYSTEM_SECURITY);
+	gb_file_forget_related(f);
+	f->driver_opened = true;
 }
 
 /* Borrowed while the caller holds a File reference. */
@@ -1134,15 +1125,70 @@ PDEVICE_OBJECT gb_file_open_device(PVOID file)
 	return f->driver_opened ? f->held_device : NULL;
 }
 
-/* @below: what comes after the device in the name, see gb_host_reference_device_below() */
-NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, const char *below, ACCESS_MASK access,
-			    ULONG share, ULONG options, ULONG disposition, ULONG attrs, PVOID *out)
+/* A driver may put another text there, with its own memory for it. */
+static bool gb_file_give_name(FILE_OBJECT *fo, const char *name)
 {
+	const size_t chars = gb_name_to_wide(name, strlen(name), NULL, 0);
+
+	if (!chars)
+		return true;
+	if (chars >= U16_MAX / sizeof(WCHAR))
+		return false;
+	fo->file_name.Buffer = gb_nt_pool_alloc((chars + 1) * sizeof(WCHAR), GB_TAG_FILE_NAME, true);
+	if (!fo->file_name.Buffer)
+		return false;
+	gb_name_to_wide(name, strlen(name), fo->file_name.Buffer, chars);
+	fo->file_name.Length = (u16)(chars * sizeof(WCHAR));
+	fo->file_name.MaximumLength = (u16)((chars + 1) * sizeof(WCHAR));
+	return true;
+}
+
+/* A file system says itself what a user may do with a file, and what somebody gets who wants as much as possible. */
+static bool gb_device_has_files(const DEVICE_OBJECT *device)
+{
+	return device->DeviceType == GB_DEVICE_DISK_FILES || device->DeviceType == GB_DEVICE_NETWORK_FILES;
+}
+
+static bool gb_file_has_file_system(PVOID file)
+{
+	const struct gb_file *f = file;
+
+	return f->dev_kind == GB_FILE_DEV_DRIVER && f->driver_opened && gb_device_has_files(f->held_device);
+}
+
+/* Whether the driver says this about its file. The rest is about how a program hears of the end of its requests. */
+static bool gb_is_for_the_driver(const struct gb_file *f, u32 info_class)
+{
+	switch (info_class) {
+	case 30: /* completion port */
+	case 41: /* completion notification */
+	case 42: /* where the status blocks are */
+	case 43: /* priority */
+	case 61: /* another completion port */
+		return false;
+	}
+	return f->dev_kind == GB_FILE_DEV_DRIVER;
+}
+
+static ULONG gb_file_flags_of(ULONG options)
+{
+	return (options & (GB_FILE_SYNCHRONOUS_IO_ALERT | GB_FILE_SYNCHRONOUS_IO_NONALT) ? FO_SYNCHRONOUS_IO : 0) |
+	       (options & GB_FILE_SYNCHRONOUS_IO_ALERT ? FO_ALERTABLE_IO : 0) |
+	       (options & GB_FILE_NO_INTERMEDIATE_BUFFERING ? FO_NO_INTERMEDIATE_BUFFERING : 0) |
+	       (options & GB_FILE_WRITE_THROUGH ? FO_WRITE_THROUGH : 0) |
+	       (options & GB_FILE_SEQUENTIAL_ONLY ? FO_SEQUENTIAL_ONLY : 0) |
+	       (options & GB_FILE_RANDOM_ACCESS ? FO_RANDOM_ACCESS : 0);
+}
+
+NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const struct gb_device_open *o, const char *name, const char *below, PVOID *out)
+{
+	const u32 as_much_as_possible = o->access & GB_MAXIMUM_ALLOWED;
+	struct gb_access_state *access;
 	struct gb_file *f;
 	PVOID obj;
 	NTSTATUS st;
 
-	if (!out || !device || gb_ob_type_of(device) != gb_ob_device_type)
+	if (!device || gb_ob_type_of(device) != gb_ob_device_type)
 		return STATUS_INVALID_PARAMETER;
 	*out = NULL;
 	st = gb_ob_create_object(gb_io_file_object_type, NULL, GB_OBJ_KERNEL_HANDLE, NULL,
@@ -1150,20 +1196,18 @@ NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, const char 
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
+	f->dev_kind = GB_FILE_DEV_DRIVER;
 	mutex_init(&f->io_lock);
-	f->nt_name = kstrdup(name, GFP_KERNEL);
-	if (below[0]) {
-		const size_t chars = gb_name_to_wide(below, strlen(below), NULL, 0);
+	if (o->root) {
+		const char *folder = ((const struct gb_file *)o->root)->nt_name;
 
-		f->nt_name_w = kcalloc(chars + 1, sizeof(*f->nt_name_w), GFP_KERNEL);
-		if (f->nt_name_w) {
-			gb_name_to_wide(below, strlen(below), f->nt_name_w, chars);
-			f->fo.file_name.Length = (u16)(chars * sizeof(*f->nt_name_w));
-			f->fo.file_name.MaximumLength = (u16)((chars + 1) * sizeof(*f->nt_name_w));
-			f->fo.file_name.Buffer = f->nt_name_w;
-		}
+		f->nt_name = kasprintf(GFP_KERNEL, below[0] ? "%s\\%s" : "%s%s", folder, below);
+		gb_ob_reference(o->root);
+		f->fo.related_file_object = o->root;
+	} else {
+		f->nt_name = kstrdup(name, GFP_KERNEL);
 	}
-	if (!f->nt_name || (below[0] && !f->nt_name_w)) {
+	if (!f->nt_name || !gb_file_give_name(&f->fo, below)) {
 		gb_ob_dereference(obj);
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
@@ -1174,33 +1218,40 @@ NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const char *name, const char 
 		return STATUS_NO_SUCH_DEVICE;
 	}
 	gb_ob_on_last_release(obj, gb_nt_last_device_file_reference);
-	f->dev_kind = GB_FILE_DEV_DRIVER;
 	f->fo.device_object = device;
 	f->fo.type = 5;
 	f->fo.size = sizeof(f->fo);
-	f->granted_access = gb_ob_map_object_access(obj, access);
-	f->device_access = kzalloc(sizeof(*f->device_access), GFP_KERNEL);
-	st = f->device_access ? gb_se_begin_access(f->device_access, f->granted_access, 0) : STATUS_INSUFFICIENT_RESOURCES;
+	f->granted_access = gb_ob_map_object_access(obj, o->access);
+	access = kzalloc(sizeof(*access), GFP_KERNEL);
+	f->device_access = access;
+	st = access ? gb_se_begin_access(access, f->granted_access, 0) : STATUS_INSUFFICIENT_RESOURCES;
 	if (!NT_SUCCESS(st)) {
 		gb_ob_dereference(obj);
 		return st;
 	}
-	f->device_access->previously_granted_access = f->granted_access;
-	f->device_access->remaining_desired_access = 0;
-	f->device_security.AccessState = f->device_access;
-	f->device_security.DesiredAccess = f->granted_access;
-	f->device_security.FullCreateOptions = options;
-	f->create_options = (disposition << 24) | (options & 0xffffffU);
-	f->create_attributes = (USHORT)attrs;
-	f->create_share = (USHORT)share;
+	if (gb_device_has_files(device)) {
+		if (as_much_as_possible)
+			access->remaining_desired_access = access->original_desired_access =
+				gb_ob_map_object_access(obj, o->access & ~GB_MAXIMUM_ALLOWED) | GB_MAXIMUM_ALLOWED;
+	} else {
+		access->previously_granted_access = f->granted_access;
+		access->remaining_desired_access = 0;
+	}
+	f->device_security.AccessState = access;
+	f->device_security.DesiredAccess = access->original_desired_access;
+	f->device_security.FullCreateOptions = o->options;
+	f->create_options = (o->disposition << 24) | (o->options & 0xffffffU);
+	f->create_attributes = (USHORT)o->attributes;
+	f->create_share = (USHORT)o->share;
 	f->fo.read_access = !!(f->granted_access & (1U | 0x20U));
 	f->fo.write_access = !!(f->granted_access & (2U | 4U));
 	f->fo.delete_access = !!(f->granted_access & 0x10000U);
-	f->fo.shared_read = !!(share & 1U);
-	f->fo.shared_write = !!(share & 2U);
-	f->fo.shared_delete = !!(share & 4U);
-	f->sync_io = !!(options & (GB_FILE_SYNCHRONOUS_IO_ALERT | GB_FILE_SYNCHRONOUS_IO_NONALT));
-	f->fo.flags = f->sync_io ? 2U : 0; /* FO_SYNCHRONOUS_IO */
+	f->fo.shared_read = !!(o->share & 1U);
+	f->fo.shared_write = !!(o->share & 2U);
+	f->fo.shared_delete = !!(o->share & 4U);
+	f->mode = o->options & GB_FILE_MODE_OPTIONS;
+	f->fo.flags = gb_file_flags_of(o->options);
+	f->sync_io = f->fo.flags & FO_SYNCHRONOUS_IO;
 	f->fo.irp_list.Flink = &f->fo.irp_list;
 	f->fo.irp_list.Blink = &f->fo.irp_list;
 	gb_ke_initialize_event(&f->fo.lock, SynchronizationEvent, true);
@@ -1241,6 +1292,25 @@ struct file *gb_file_ref_object_filp(PVOID object, bool *out_is_dir)
 	return f->filp ? get_file(f->filp) : NULL;
 }
 
+struct file *gb_file_ref_for_section(PVOID object, bool *out_is_dir)
+{
+	struct file *filp = gb_file_ref_object_filp(object, out_is_dir);
+
+	return filp || !gb_file_open_device(object) ? filp : gb_stream_file_of(object);
+}
+
+struct file *gb_file_ref_handle_for_section(HANDLE file_h, bool *out_is_dir)
+{
+	struct file *filp;
+	PVOID obj;
+
+	if (!NT_SUCCESS(gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, NULL)))
+		return NULL;
+	filp = gb_file_ref_for_section(obj, out_is_dir);
+	gb_ob_dereference(obj);
+	return filp;
+}
+
 /*
  * ---- Security of files and folders ----
  *
@@ -1273,6 +1343,11 @@ static struct gb_pipe_end *gb_file_pipe_of(PVOID object)
 	return object && gb_ob_is_object(object) && gb_ob_type_of(object) == gb_io_file_object_type ? ((struct gb_file *)object)->pipe : NULL;
 }
 
+bool gb_file_is_of_file_system(PVOID object)
+{
+	return object && gb_ob_is_object(object) && gb_ob_type_of(object) == gb_io_file_object_type && gb_file_has_file_system(object);
+}
+
 NTSTATUS gb_file_load_security(PVOID object, u8 **out_sd, u32 *out_len)
 {
 	struct file *filp = gb_file_ref_secured(object);
@@ -1286,6 +1361,8 @@ NTSTATUS gb_file_load_security(PVOID object, u8 **out_sd, u32 *out_len)
 	*out_len = 0;
 	if (gb_file_pipe_of(object))
 		return gb_pipe_security(gb_file_pipe_of(object), out_sd, out_len);
+	if (gb_file_is_of_file_system(object))
+		return gb_fsfile_load_security(object, out_sd, out_len);
 	if (!filp)
 		return STATUS_SUCCESS;
 	idmap = mnt_idmap(filp->f_path.mnt);
@@ -1401,7 +1478,7 @@ const u64 *gb_file_own_iosb(const struct gb_service_call *req, u64 *own)
 #define GB_FILE_CLASS_CHARS     39U /* {xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}\ */
 
 /* A name as this file keeps it, in UTF-8. The caller frees it. */
-static NTSTATUS gb_file_name_alloc(const WCHAR *wide, size_t chars, char **out)
+NTSTATUS gb_file_name_alloc(const WCHAR *wide, size_t chars, char **out)
 {
 	size_t cap = min_t(size_t, GB_NAME_BYTES(chars), PATH_MAX);
 	char *name = kmalloc(cap, GFP_KERNEL);
@@ -2339,11 +2416,16 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 				    HANDLE *out_handle, u64 *out_info)
 {
 	const bool want_dir = create_opts & GB_FILE_DIRECTORY_FILE, want_nondir = create_opts & GB_FILE_NON_DIRECTORY_FILE;
+	struct gb_device_open device = {
+		.access = desired_access, .share = share_mode, .options = create_opts, .disposition = create_disp,
+		.attributes = file_attrs, .extras = ea, .extras_len = ea_len, .by_driver = oa_attrs & GB_OBJ_KERNEL_HANDLE,
+	};
 	char *norm, *nt_full;
 	PVOID obj = NULL;
 	struct gb_file *f;
 	HANDLE h = NULL;
 	u64 driver_info = 0;
+	bool on_device;
 	NTSTATUS st;
 
 	if (!nt_raw || (!root_h && nt_raw[0] != '\\'))
@@ -2428,6 +2510,10 @@ static NTSTATUS gb_file_open_common(HANDLE root_h, const char *nt_raw, ULONG oa_
 								 &parent_obj, NULL))) {
 				struct gb_file *pf = parent_obj;
 
+				if (pf->dev_kind == GB_FILE_DEV_DRIVER) {
+					device.root = parent_obj;
+					goto on_device;
+				}
 				if (pf->audio && gb_audio_is_pin_subpath(nt_raw)) {
 					audio_parent = pf->audio;
 					dk = GB_FILE_DEV_AUDIO;
@@ -2575,16 +2661,19 @@ device_fail:
 		}
 	}
 
-	if (!root_h && !(oa_attrs & GB_OBJ_KERNEL_HANDLE)) {
-		st = gb_devfile_open(nt_raw, desired_access, share_mode, create_opts, create_disp, file_attrs, ea, ea_len, &obj,
-				     &driver_info);
-		if (st != STATUS_OBJECT_NAME_NOT_FOUND) {
+on_device:
+	if (!root_h || device.root) {
+		device.name = nt_raw;
+		device.on_device = &on_device;
+		st = gb_devfile_open(&device, &obj, &driver_info);
+		if (device.root)
+			gb_ob_dereference(device.root);
+		if (on_device || device.root) {
 			if (!NT_SUCCESS(st))
 				goto out_free;
 			f = obj;
-			f->dev_kind = GB_FILE_DEV_DRIVER;
-			f->mode = create_opts & GB_FILE_MODE_OPTIONS;
-			st = gb_ob_create_handle(obj, f->granted_access, oa_attrs & GB_OBJ_INHERIT, &h);
+			f->fo.flags |= FO_HANDLE_CREATED;
+			st = gb_ob_create_handle(obj, f->granted_access, oa_attrs & (GB_OBJ_INHERIT | GB_OBJ_KERNEL_HANDLE), &h);
 			if (!NT_SUCCESS(st))
 				gb_nt_device_file_cleanup(f);
 			gb_ob_dereference(obj);
@@ -2653,13 +2742,11 @@ static NTSTATUS gb_file_query_info_buf(struct gb_file *f, u32 info_class, u8 *bu
 			if (len < need) {
 				u32 avail = len - 4;
 
-				if (avail && f->nt_name_w)
-					memcpy(buf + 4, f->nt_name_w, avail);
+				memcpy(buf + 4, f->fo.file_name.Buffer, avail);
 				*out_written = len;
 				return GB_STATUS_BUFFER_OVERFLOW;
 			}
-			if (name_bytes && f->nt_name_w)
-				memcpy(buf + 4, f->nt_name_w, name_bytes);
+			memcpy(buf + 4, f->fo.file_name.Buffer, name_bytes);
 			*out_written = need;
 			return STATUS_SUCCESS;
 		}
@@ -3652,7 +3739,7 @@ NTSTATUS gb_file_create_kernel(PHANDLE out_handle, ACCESS_MASK desired_access,
 
 	gb_with_real_root()
 		st = gb_file_open_common(obj_attr->RootDirectory, nt_path,
-					 obj_attr->Attributes | GB_OBJ_KERNEL_HANDLE,
+					 obj_attr->Attributes,
 					 desired_access, share_mode, create_disp, create_opts, file_attrs, 0, 0, false,
 					 (const u8 *)obj_attr->ObjectName->Buffer,
 					 obj_attr->ObjectName->Length, &h, &info);
@@ -3755,6 +3842,13 @@ NTSTATUS gb_file_write_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb, const void *
 	return gb_file_transfer_kernel(file_h, iosb, (void *)buf, len, byte_off, true);
 }
 
+static NTSTATUS gb_file_query_any(struct gb_file *f, u32 info_class, void *info, u32 len, u32 *written)
+{
+	if (gb_is_for_the_driver(f, info_class))
+		return gb_fsfile_ask(f, info_class, info, len, written);
+	return gb_file_query_info_buf(f, info_class, info, len, written);
+}
+
 NTSTATUS gb_file_query_info_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb,
 				   PVOID info, ULONG len, ULONG info_class)
 {
@@ -3770,7 +3864,7 @@ NTSTATUS gb_file_query_info_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb,
 		return st;
 	f = obj;
 	mutex_lock(&f->io_lock);
-	st = gb_file_query_info_buf(f, info_class, (u8 *)info, len, &written);
+	st = gb_file_query_any(f, info_class, info, len, &written);
 	mutex_unlock(&f->io_lock);
 	gb_ob_dereference(obj);
 	if (iosb) {
@@ -3815,6 +3909,15 @@ NTSTATUS gb_file_flush_kernel(HANDLE file_h, PIO_STATUS_BLOCK iosb)
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
+	if (gb_file_has_file_system(f)) {
+		const struct gb_fs_request ask = { .sl.MajorFunction = IRP_MJ_FLUSH_BUFFERS, .flags = IRP_SYNCHRONOUS_API };
+
+		st = gb_fs_ask(f, &ask, NULL);
+		gb_ob_dereference(obj);
+		if (iosb)
+			*iosb = (IO_STATUS_BLOCK){ .Status = st };
+		return st;
+	}
 	rc = f->filp ? vfs_fsync(f->filp, 0) : 0;
 	st = f->pipe ? gb_pipe_flush(f->pipe) : f->dev_kind == GB_FILE_DEV_NULL ? GB_STATUS_INVALID_DEV_REQ :
 	     (rc == 0 || rc == -EINVAL || rc == -EROFS) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
@@ -4130,7 +4233,7 @@ static void gb_file_complete_io(struct gb_file *f, HANDLE ev_h, u64 apc_routine,
 static bool gb_file_io_is_locked(struct gb_file *f, u64 key_ptr, loff_t pos, u64 len, bool write)
 {
 	struct gb_lock_owner owner = {
-		.inode = file_inode(f->filp), .file = f, .process = gb_ps_current_process(),
+		.file_id = file_inode(f->filp), .file = f, .process = gb_ps_current_process(),
 	};
 
 	if (key_ptr && get_user(owner.key, (const u32 __user *)(uintptr_t)key_ptr))
@@ -4367,7 +4470,6 @@ NTSTATUS gb_svc_NtWriteFile(const u64 *a)
 #define GB_FILE_SECTOR_SIZE   512U
 #define GB_SEGMENT_PAGES      32U /* moved at once */
 #define STATUS_INVALID_PARAMETER_1 ((NTSTATUS)0xC00000EFL)
-#define STATUS_INVALID_PARAMETER_4 ((NTSTATUS)0xC00000F2L)
 #define GB_STATUS_MISALIGNED  ((NTSTATUS)0xC00002C5L) /* STATUS_DATATYPE_MISALIGNMENT_ERROR */
 
 /* The list of pages of a scattered transfer, checked before anything is moved */
@@ -4404,48 +4506,73 @@ fault:
 	return STATUS_ACCESS_VIOLATION;
 }
 
-static NTSTATUS gb_file_move_pages(struct gb_file *f, const u64 *pages, u32 len, loff_t pos,
+/* Only files of Linux and of drivers' file systems have data that the kernel can move by itself. */
+static bool gb_file_can_move(const struct gb_file *f)
+{
+	return f->filp || gb_file_has_file_system((PVOID)f);
+}
+
+/* The rights are checked; for a file of Linux also its locks, and @at is a place in it. STATUS_END_OF_FILE when nothing is left */
+static NTSTATUS gb_file_move_part(struct gb_file *f, void *data, u32 len, s64 at, u32 key, bool write, u32 *moved)
+{
+	loff_t pos = at;
+	NTSTATUS st;
+	ssize_t n;
+
+	*moved = 0;
+	if (f->filp) {
+		n = gb_file_move_kernel(f->filp, data, len, &pos, write);
+		if (n < 0)
+			return gb_file_errno((int)n);
+		*moved = (u32)n;
+		st = n || write ? STATUS_SUCCESS : GB_STATUS_END_OF_FILE;
+	} else {
+		st = gb_fsfile_move(f, data, len, at, key, write, moved);
+	}
+	return NT_SUCCESS(st) && write && *moved != len ? GB_STATUS_DISK_FULL : st;
+}
+
+static NTSTATUS gb_file_move_pages(struct gb_file *f, const u64 *pages, u32 len, s64 pos, u32 key,
 				   bool write, u64 *moved)
 {
 	const u32 most = GB_SEGMENT_PAGES * PAGE_SIZE;
 	const u32 room = len < most ? round_up(len, PAGE_SIZE) : most;
 	u8 *buf = kvmalloc(room, GFP_KERNEL);
+	NTSTATUS st = STATUS_SUCCESS;
 	u32 done = 0;
 
 	if (!buf)
 		return STATUS_INSUFFICIENT_RESOURCES;
 	while (done < len) {
 		const u32 part = min(len - done, room);
-		ssize_t n = part;
-		u32 at;
+		u32 n = part, at;
 
 		if (!write)
-			n = gb_file_move_kernel(f->filp, buf, part, &pos, false);
-		for (at = 0; n > 0 && at < n; at += PAGE_SIZE) {
+			st = gb_file_move_part(f, buf, part, pos + done, key, false, &n);
+		for (at = 0; NT_SUCCESS(st) && at < n; at += PAGE_SIZE) {
 			void __user *page = (void __user *)(uintptr_t)pages[(done + at) / PAGE_SIZE];
 			const size_t bytes = min_t(size_t, n - at, PAGE_SIZE);
 
 			if (write ? copy_from_user(buf + at, page, bytes) :
-				    copy_to_user(page, buf + at, bytes)) {
-				kvfree(buf);
-				return STATUS_ACCESS_VIOLATION;
-			}
+				    copy_to_user(page, buf + at, bytes))
+				st = STATUS_ACCESS_VIOLATION;
 		}
-		if (write) {
-			n = gb_file_move_kernel(f->filp, buf, part, &pos, true);
-			gb_file_was_written(f);
+		if (write && NT_SUCCESS(st)) {
+			st = gb_file_move_part(f, buf, part, pos == GB_AT_THE_END ? pos : pos + done, key, true, &n);
+			if (f->filp)
+				gb_file_was_written(f);
 		}
-		if (n < 0) {
-			kvfree(buf);
-			return gb_file_errno((int)n);
-		}
+		if (!NT_SUCCESS(st))
+			break;
 		done += n;
 		if (n < part)
 			break;
 	}
 	kvfree(buf);
+	if (!NT_SUCCESS(st) && !(st == GB_STATUS_END_OF_FILE && done))
+		return st;
 	*moved = done;
-	return !write && len && !done ? GB_STATUS_END_OF_FILE : STATUS_SUCCESS;
+	return STATUS_SUCCESS;
 }
 
 /*
@@ -4462,27 +4589,30 @@ static NTSTATUS gb_file_move_segments(const u64 *a, bool write)
 	ACCESS_MASK access = 0;
 	struct gb_file *f;
 	u64 *pages = NULL, moved = 0;
+	bool at_the_end;
 	loff_t pos;
 	s64 offset;
+	u32 key = 0;
 	NTSTATUS st;
 
 	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_io_file_object_type, &obj, &access);
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
-	if (!f->filp) {
+	if (!gb_file_can_move(f)) {
 		st = GB_STATUS_INVALID_DEV_REQ;
 		goto out;
 	}
 	if (!(access & (write ? GB_FILE_WRITE_DATA | GB_FILE_APPEND_DATA : GB_FILE_READ_DATA)) ||
-	    (!f->is_dir && !(f->filp->f_mode & (write ? FMODE_WRITE : FMODE_READ)))) {
+	    (f->filp && !f->is_dir && !(f->filp->f_mode & (write ? FMODE_WRITE : FMODE_READ)))) {
 		st = STATUS_ACCESS_DENIED;
 		goto out;
 	}
 	st = STATUS_INVALID_PARAMETER;
 	if (f->sync_io || !(f->mode & GB_FILE_NO_INTERMEDIATE_BUFFERING) || !a[7])
 		goto out;
-	if (copy_from_user(&offset, (const void __user *)(uintptr_t)a[7], sizeof(offset))) {
+	if (copy_from_user(&offset, (const void __user *)(uintptr_t)a[7], sizeof(offset)) ||
+	    (a[8] && copy_from_user(&key, u64_to_user_ptr(a[8]), sizeof(key)))) {
 		st = STATUS_ACCESS_VIOLATION;
 		goto out;
 	}
@@ -4502,13 +4632,14 @@ static NTSTATUS gb_file_move_segments(const u64 *a, bool write)
 	if (f->is_dir) {
 		st = GB_STATUS_INVALID_DEV_REQ;
 	} else {
-		/* Two that add at the end of the file must not meet. */
-		if (offset == GB_AT_THE_END)
+		/* Two that add at the end of the file must not meet. The file system of a driver sees to that, and to locks, itself. */
+		at_the_end = f->filp && offset == GB_AT_THE_END;
+		if (at_the_end)
 			mutex_lock(&f->io_lock);
-		pos = offset == GB_AT_THE_END ? i_size_read(file_inode(f->filp)) : offset;
-		st = gb_file_io_is_locked(f, a[8], pos, len, write) ? GB_STATUS_FILE_LOCK_CONFLICT :
-		     len ? gb_file_move_pages(f, pages, len, pos, write, &moved) : STATUS_SUCCESS;
-		if (offset == GB_AT_THE_END)
+		pos = at_the_end ? i_size_read(file_inode(f->filp)) : offset;
+		st = f->filp && gb_file_io_is_locked(f, a[8], pos, len, write) ? GB_STATUS_FILE_LOCK_CONFLICT :
+		     len ? gb_file_move_pages(f, pages, len, pos, key, write, &moved) : STATUS_SUCCESS;
+		if (at_the_end)
 			mutex_unlock(&f->io_lock);
 	}
 	gb_file_write_iosb_user(iosb_ptr, st, moved);
@@ -4539,45 +4670,51 @@ NTSTATUS gb_svc_NtWriteFileGather(const u64 *a)
 
 /* Copies up to `len` bytes between two files; ends early at the end of the source. */
 static NTSTATUS gb_file_copy_range(struct gb_file *src, struct gb_file *dst, u32 len,
-				   loff_t src_off, loff_t dst_off, u32 *copied)
+				   loff_t src_off, loff_t dst_off, const u32 *keys, u32 *copied)
 {
+	const u32 room = min_t(u32, len, GB_COPY_BUFFER_SIZE);
 	NTSTATUS st = STATUS_SUCCESS;
-	ssize_t nr = 0, nw = 0;
+	u32 read = 0, written;
 	u8 *buf;
 
 	*copied = 0;
 	if (!len)
 		return STATUS_SUCCESS;
-	buf = kvmalloc(min_t(u32, len, GB_COPY_BUFFER_SIZE), GFP_KERNEL);
+	buf = kvmalloc(room, GFP_KERNEL);
 	if (!buf)
 		return STATUS_NO_MEMORY;
 
-	dst_off = gb_file_transfer_begins(dst, dst_off, dst_off == GB_AT_THE_END);
+	if (dst->filp)
+		dst_off = gb_file_transfer_begins(dst, dst_off, dst_off == GB_AT_THE_END);
 	while (*copied < len && !fatal_signal_pending(current)) {
-		loff_t from = src_off + *copied, to = dst_off + *copied;
-
-		nr = gb_file_move_kernel(src->filp, buf, min_t(u32, len - *copied, GB_COPY_BUFFER_SIZE), &from, false);
-		if (nr <= 0)
+		st = gb_file_move_part(src, buf, min(len - *copied, room), src_off + *copied, keys[0], false, &read);
+		if (!NT_SUCCESS(st) || !read)
 			break;
-		nw = gb_file_move_kernel(dst->filp, buf, (size_t)nr, &to, true);
-		if (nw != nr)
+		st = gb_file_move_part(dst, buf, read, dst_off == GB_AT_THE_END ? dst_off : dst_off + *copied, keys[1], true, &written);
+		if (!NT_SUCCESS(st))
 			break;
-		*copied += (u32)nr;
+		*copied += read;
 	}
-	gb_file_transfer_ends(dst, *copied, dst_off + *copied);
+	if (dst->filp)
+		gb_file_transfer_ends(dst, *copied, dst_off + *copied);
 	kvfree(buf);
 
-	if (nr < 0)
-		st = gb_file_errno((int)nr);
-	else if (nr > 0 && nw != nr)
-		st = nw < 0 ? gb_file_errno((int)nw) : GB_STATUS_DISK_FULL;
-	else if (!*copied)
-		st = GB_STATUS_END_OF_FILE;
-	if (NT_SUCCESS(st) || st == GB_STATUS_END_OF_FILE) {
+	if (st == GB_STATUS_END_OF_FILE && *copied)
+		st = STATUS_SUCCESS;
+	if (src->filp && (NT_SUCCESS(st) || st == GB_STATUS_END_OF_FILE)) {
 		(void)gb_file_transfer_begins(src, src_off, false);
 		gb_file_transfer_ends(src, true, src_off + *copied);
 	}
 	return st;
+}
+
+static bool gb_file_may_move(const struct gb_file *f, ACCESS_MASK granted, bool write)
+{
+	const fmode_t mode = write ? FMODE_WRITE | FMODE_CAN_WRITE : FMODE_READ | FMODE_CAN_READ;
+
+	/* The handles' rights decide; Linux may have opened a file for more than was granted. */
+	return (granted & (write ? GB_FILE_WRITE_DATA | GB_FILE_APPEND_DATA : GB_FILE_READ_DATA)) &&
+	       (!f->filp || (f->filp->f_mode & mode) == mode);
 }
 
 /*
@@ -4591,7 +4728,7 @@ NTSTATUS gb_svc_NtCopyFileChunk(const u64 *a)
 {
 	HANDLE ev_h = (HANDLE)(uintptr_t)a[2];
 	u64 iosb_ptr = a[3];
-	u32 len = (u32)a[4], copied = 0;
+	u32 len = (u32)a[4], copied = 0, keys[2] = {};
 	PVOID src_obj = NULL, dst_obj = NULL, ev_obj = NULL;
 	ACCESS_MASK src_access = 0, dst_access = 0;
 	struct gb_file *src, *dst;
@@ -4601,7 +4738,9 @@ NTSTATUS gb_svc_NtCopyFileChunk(const u64 *a)
 	if ((u32)a[9])
 		return STATUS_INVALID_PARAMETER;
 	if (copy_from_user(&src_off, (const void __user *)(uintptr_t)a[5], sizeof(src_off)) ||
-	    copy_from_user(&dst_off, (const void __user *)(uintptr_t)a[6], sizeof(dst_off)))
+	    copy_from_user(&dst_off, (const void __user *)(uintptr_t)a[6], sizeof(dst_off)) ||
+	    (a[7] && copy_from_user(&keys[0], u64_to_user_ptr(a[7]), sizeof(keys[0]))) ||
+	    (a[8] && copy_from_user(&keys[1], u64_to_user_ptr(a[8]), sizeof(keys[1]))))
 		return STATUS_ACCESS_VIOLATION;
 	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_io_file_object_type, &src_obj,
 				       &src_access);
@@ -4618,15 +4757,11 @@ NTSTATUS gb_svc_NtCopyFileChunk(const u64 *a)
 	}
 	src = src_obj;
 	dst = dst_obj;
-	if (!src->filp || !dst->filp) {
+	if (!gb_file_can_move(src) || !gb_file_can_move(dst)) {
 		st = GB_STATUS_INVALID_DEV_REQ;
 		goto out;
 	}
-	/* The handles' rights decide; Linux may have opened a file for more than was granted. */
-	if (!(src_access & GB_FILE_READ_DATA) ||
-	    !(dst_access & (GB_FILE_WRITE_DATA | GB_FILE_APPEND_DATA)) ||
-	    !(src->filp->f_mode & FMODE_READ) || !(src->filp->f_mode & FMODE_CAN_READ) ||
-	    !(dst->filp->f_mode & FMODE_WRITE) || !(dst->filp->f_mode & FMODE_CAN_WRITE)) {
+	if (!gb_file_may_move(src, src_access, false) || !gb_file_may_move(dst, dst_access, true)) {
 		st = STATUS_ACCESS_DENIED;
 		goto out;
 	}
@@ -4635,16 +4770,16 @@ NTSTATUS gb_svc_NtCopyFileChunk(const u64 *a)
 		st = STATUS_INVALID_PARAMETER;
 		goto out;
 	}
-	if (gb_file_io_is_locked(src, a[7], src_off, len, false) ||
-	    gb_file_io_is_locked(dst, a[8], dst_off == GB_AT_THE_END ?
-				 i_size_read(file_inode(dst->filp)) : dst_off, len, true)) {
+	if ((src->filp && gb_file_io_is_locked(src, a[7], src_off, len, false)) ||
+	    (dst->filp && gb_file_io_is_locked(dst, a[8], dst_off == GB_AT_THE_END ?
+					       i_size_read(file_inode(dst->filp)) : dst_off, len, true))) {
 		st = GB_STATUS_FILE_LOCK_CONFLICT;
 		goto out;
 	}
 
 	if (ev_obj)
 		gb_ke_unsignal_object((DISPATCHER_HEADER *)ev_obj);
-	st = gb_file_copy_range(src, dst, len, src_off, dst_off, &copied);
+	st = gb_file_copy_range(src, dst, len, src_off, dst_off, keys, &copied);
 	gb_file_write_iosb_user(iosb_ptr, st, NT_SUCCESS(st) ? copied : 0);
 	if (ev_obj)
 		gb_ke_signal_object((DISPATCHER_HEADER *)ev_obj);
@@ -4720,10 +4855,14 @@ NTSTATUS gb_svc_NtQueryInformationFile(const u64 *a)
 
 	if (!out_ptr)
 		return STATUS_INVALID_PARAMETER;
+	if (gb_file_wait_resumed(a[0], iosb_ptr, &st))
+		return st;
 	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, &granted);
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
+	if (gb_is_for_the_driver(f, info_class))
+		return gb_fsfile_query(f, granted, a);
 
 	len = min_t(u32, len, 65536U);
 	kbuf = kvzalloc(len ? len : 4, GFP_KERNEL);
@@ -4779,7 +4918,7 @@ NTSTATUS gb_svc_NtQueryInformationByName(const u64 *a)
 		struct gb_file *f = obj;
 
 		mutex_lock(&f->io_lock);
-		st = gb_file_query_info_buf(f, klass, answer, len, &written);
+		st = gb_file_query_any(f, klass, answer, len, &written);
 		mutex_unlock(&f->io_lock);
 		gb_ob_dereference(obj);
 	}
@@ -4806,10 +4945,14 @@ NTSTATUS gb_svc_NtSetInformationFile(const u64 *a)
 
 	if (!in_ptr)
 		return STATUS_INVALID_PARAMETER;
+	if (gb_file_wait_resumed(a[0], iosb_ptr, &st))
+		return st;
 	st = gb_ob_reference_by_handle(file_h, gb_io_file_object_type, &obj, &granted);
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
+	if (gb_is_for_the_driver(f, info_class))
+		return gb_fsfile_set(f, granted, a);
 
 	len = min_t(u32, len, 65536U);
 	kbuf = kvmalloc(len ? len : 4, GFP_KERNEL);
@@ -4847,9 +4990,14 @@ NTSTATUS gb_svc_NtFlushBuffersFile(const u64 *a)
 	IO_STATUS_BLOCK iosb;
 	bool console;
 	NTSTATUS st = gb_condrv_file_flush(file_h, iosb_ptr, &console);
+	ACCESS_MASK granted;
+	PVOID on_driver;
 
 	if (console)
 		return st;
+	on_driver = gb_file_ref_on_driver(a[0], &granted);
+	if (on_driver)
+		return gb_fsfile_flush(on_driver, granted, a[0], iosb_ptr);
 	st = gb_file_flush_kernel(file_h, &iosb);
 	if (NT_SUCCESS(st))
 		gb_file_write_iosb_user(iosb_ptr, iosb.Status, iosb.Information);
@@ -4863,9 +5011,14 @@ NTSTATUS gb_svc_NtFlushBuffersFileEx(const u64 *a)
 	IO_STATUS_BLOCK iosb;
 	bool console;
 	NTSTATUS st = gb_condrv_file_flush(file_h, iosb_ptr, &console);
+	ACCESS_MASK granted;
+	PVOID on_driver;
 
 	if (console)
 		return st;
+	on_driver = gb_file_ref_on_driver(a[0], &granted);
+	if (on_driver)
+		return gb_fsfile_flush(on_driver, granted, a[0], iosb_ptr);
 	st = gb_file_flush_kernel(file_h, &iosb);
 	if (NT_SUCCESS(st))
 		gb_file_write_iosb_user(iosb_ptr, iosb.Status, iosb.Information);
@@ -4931,8 +5084,12 @@ static NTSTATUS gb_file_query_dir_common(const u64 *a, bool is_ex)
 	struct gb_file *f;
 	u8 *kbuf;
 	size_t off = 0, prev_off = 0, written_count = 0;
+	struct gb_io_request *parked = gb_io_request_resumed(a);
+	ACCESS_MASK granted;
 	NTSTATUS st;
 
+	if (parked)
+		return gb_io_request_waited(parked);
 	if (is_ex) {
 		u32 qflags = (u32)a[8];
 
@@ -4944,6 +5101,11 @@ static NTSTATUS gb_file_query_dir_common(const u64 *a, bool is_ex)
 		pat_ptr = a[9];
 		restart = (a[10] & 0xFFU) != 0;
 	}
+
+	obj = gb_file_ref_on_driver(a[0], &granted);
+	if (obj)
+		return gb_fsfile_list(obj, granted, a,
+				      is_ex ? (u8)a[8] : (single ? SL_RETURN_SINGLE_ENTRY : 0) | (restart ? SL_RESTART_SCAN : 0), pat_ptr);
 
 	if (!out_ptr || out_len == 0)
 		return STATUS_INVALID_PARAMETER;
@@ -5077,9 +5239,27 @@ NTSTATUS gb_svc_NtQueryDirectoryFileEx(const u64 *a)
 	return gb_file_query_dir_common(a, true);
 }
 
+static NTSTATUS gb_file_stat_on_device(HANDLE root_h, const char *nt_name, bool full, void *out, bool *on_device)
+{
+	const u32 basic = 4, network_open = 34;
+	ACCESS_MASK granted;
+	PVOID root = root_h ? gb_file_ref_on_driver((u64)(uintptr_t)root_h, &granted) : NULL;
+	NTSTATUS st;
+
+	*on_device = root;
+	if (root_h && !root)
+		return STATUS_OBJECT_NAME_NOT_FOUND;
+	st = gb_fsfile_look(root, gb_file_strip_globalroot(nt_name), full ? network_open : basic, out,
+			    full ? sizeof(struct gb_file_network_open_info_u) : sizeof(FILE_BASIC_INFORMATION), on_device);
+	if (root)
+		gb_ob_dereference(root);
+	return st;
+}
+
 static NTSTATUS gb_file_stat_common(HANDLE root_h, const char *nt_name,
 				    bool full, void *out_buf)
 {
+	bool on_device;
 	struct gb_file_view view;
 	struct inode *inode;
 	struct gb_place p;
@@ -5088,6 +5268,9 @@ static NTSTATUS gb_file_stat_common(HANDLE root_h, const char *nt_name,
 
 	if (!root_h && nt_name[0] != '\\')
 		return STATUS_OBJECT_PATH_SYNTAX_BAD;
+	st = gb_file_stat_on_device(root_h, nt_name, full, out_buf, &on_device);
+	if (on_device)
+		return st;
 	st = gb_file_place(root_h, nt_name, GB_PLACE_LINK_ITSELF, &p);
 	if (!NT_SUCCESS(st))
 		return st;
@@ -5624,6 +5807,8 @@ NTSTATUS gb_svc_NtFsControlFile(const u64 *a)
 		return gb_pipe_file_control(f, granted, a);
 	if (f->dev_kind == GB_FILE_DEV_PIPES || f->dev_kind == GB_FILE_DEV_NPFS_DIR)
 		return gb_pipes_folder_control(f, a);
+	if (f->dev_kind == GB_FILE_DEV_DRIVER)
+		return gb_fsfile_control(f, granted, a);
 	st = gb_file_fs_control(f, granted, a, &info);
 	if (NT_SUCCESS(st)) {
 		gb_file_write_iosb_user(a[4], st, info);
@@ -5648,6 +5833,7 @@ struct gb_io_request {
 	struct list_head parked; /* gb_parked_requests */
 	struct hlist_node of_thread; /* gb_thread_requests or gb_thread_waits */
 	bool thread_gone;
+	bool alone; /* a service that always waits: whoever waits for the file does not hear of it */
 	unsigned int (*cancel)(PVOID file, gb_lock_match_fn match, void *arg);
 	/* What the end of the wait has to tell, and to whom */
 	struct mm_struct *mm; /* NULL: a driver has made the request, and its buffers are the kernel's */
@@ -5706,7 +5892,7 @@ static void gb_io_request_tell(struct gb_io_request *r, NTSTATUS st, u64 info)
 	(void)gb_iosb_put_in(r->mm, r->iosb, st, info);
 	if (r->event)
 		gb_ke_signal_object((DISPATCHER_HEADER *)r->event);
-	if ((!r->event || r->synchronous) && !(f->completion_modes & GB_SKIP_EVENT_ON_HANDLE))
+	if (!r->alone && (!r->event || r->synchronous) && !(f->completion_modes & GB_SKIP_EVENT_ON_HANDLE))
 		gb_ke_signal_object(&f->fo.event.Header);
 	if (port) {
 		gb_iocp_post(port, key, r->apc_ctx, st, info);
@@ -5954,9 +6140,8 @@ static struct gb_io_request *gb_io_request_resumed(const u64 *a)
  * A request that may wait: (FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, ...). It takes over
  * the caller's reference to the file, also when it fails.
  */
-static NTSTATUS gb_waiting_request(struct gb_file *f, const u64 *a,
-				   unsigned int (*cancel)(PVOID file, gb_lock_match_fn match, void *arg),
-				   struct gb_io_request **out)
+static NTSTATUS gb_request_for(struct gb_file *f, const u64 *a, bool always_waits,
+			       unsigned int (*cancel)(PVOID file, gb_lock_match_fn match, void *arg), struct gb_io_request **out)
 {
 	HANDLE ev_h = (HANDLE)(uintptr_t)(a[1] & ~1ULL);
 	struct gb_io_request *r = kzalloc(sizeof(*r), GFP_KERNEL);
@@ -5969,7 +6154,8 @@ static NTSTATUS gb_waiting_request(struct gb_file *f, const u64 *a,
 	r->file = f;
 	r->handle = a[0];
 	r->cancel = cancel;
-	r->synchronous = f->sync_io;
+	r->synchronous = f->sync_io || always_waits;
+	r->alone = always_waits && !f->sync_io;
 	init_completion(&r->over);
 	INIT_LIST_HEAD(&r->parked);
 	r->task = get_task_struct(current);
@@ -6001,7 +6187,8 @@ static NTSTATUS gb_waiting_request(struct gb_file *f, const u64 *a,
 		}
 		gb_ke_reset_event((PKEVENT)r->event);
 	}
-	gb_ke_reset_event(&f->fo.event);
+	if (!r->alone)
+		gb_ke_reset_event(&f->fo.event);
 	r->to_port = !r->synchronous && a[3] && !(a[1] & 1ULL);
 	if (r->thread && (r->synchronous || !(r->to_port && READ_ONCE(f->iocp_obj) && !r->event))) {
 		spin_lock(&gb_thread_requests_lock);
@@ -6013,6 +6200,13 @@ static NTSTATUS gb_waiting_request(struct gb_file *f, const u64 *a,
 	}
 	*out = r;
 	return STATUS_SUCCESS;
+}
+
+static NTSTATUS gb_waiting_request(struct gb_file *f, const u64 *a,
+				   unsigned int (*cancel)(PVOID file, gb_lock_match_fn match, void *arg),
+				   struct gb_io_request **out)
+{
+	return gb_request_for(f, a, false, cancel, out);
 }
 
 /* @st: how the request began; @sync: whether the handle is synchronous. Without that the request may be over and gone. */
@@ -6092,7 +6286,7 @@ static NTSTATUS gb_file_lock_target(u64 handle, u32 key, struct gb_file **out,
 		return st;
 	}
 	WRITE_ONCE(f->was_locked, true);
-	owner->inode = file_inode(f->filp);
+	owner->file_id = file_inode(f->filp);
 	owner->file = f;
 	owner->process = gb_ps_current_process();
 	owner->key = key;
@@ -6114,10 +6308,15 @@ NTSTATUS gb_svc_NtLockFile(const u64 *a)
 	struct gb_lock_owner owner;
 	struct gb_file *f;
 	u64 offset, length;
+	ACCESS_MASK granted;
+	PVOID on_driver;
 	NTSTATUS st;
 
 	if (r)
 		return gb_io_request_waited(r);
+	on_driver = gb_file_ref_on_driver(a[0], &granted);
+	if (on_driver)
+		return gb_fsfile_lock(on_driver, granted, a);
 	if (!a[4] || get_user(offset, (const u64 __user *)(uintptr_t)a[5]) ||
 	    get_user(length, (const u64 __user *)(uintptr_t)a[6]))
 		return STATUS_ACCESS_VIOLATION;
@@ -6160,6 +6359,8 @@ static NTSTATUS gb_file_watch_folder(const u64 *a, u32 form)
 	if (!NT_SUCCESS(st))
 		return st;
 	f = obj;
+	if (f->dev_kind == GB_FILE_DEV_DRIVER)
+		return gb_fsfile_watch(f, granted, a, form);
 	if (!(granted & GB_FILE_READ_DATA)) /* FILE_LIST_DIRECTORY */
 		st = STATUS_ACCESS_DENIED;
 	else if (!f->is_dir || !gb_file_on_volume(f))
@@ -6236,8 +6437,15 @@ NTSTATUS gb_svc_NtUnlockFile(const u64 *a)
 	struct gb_lock_owner owner;
 	struct gb_file *f;
 	u64 offset, length;
+	ACCESS_MASK granted;
+	PVOID on_driver;
 	NTSTATUS st;
 
+	if (gb_file_wait_resumed(a[0], a[1], &st))
+		return st;
+	on_driver = gb_file_ref_on_driver(a[0], &granted);
+	if (on_driver)
+		return gb_fsfile_unlock(on_driver, granted, a);
 	if (!a[1] || get_user(offset, (const u64 __user *)(uintptr_t)a[2]) ||
 	    get_user(length, (const u64 __user *)(uintptr_t)a[3]))
 		return STATUS_ACCESS_VIOLATION;
@@ -6724,10 +6932,10 @@ static unsigned int gb_driver_file_cancel(struct gb_file *f, PETHREAD thread, u6
 	return gb_device_request_cancel(f, gb_io_request_matches, &arg);
 }
 
-static NTSTATUS gb_driver_file_request(struct gb_file *f, const u64 *a, struct gb_io_request **out)
+static NTSTATUS gb_driver_file_request(struct gb_file *f, const u64 *a, bool waits, struct gb_io_request **out)
 {
 	struct gb_io_request *r;
-	NTSTATUS st = gb_waiting_request(f, a, gb_device_request_cancel, &r);
+	NTSTATUS st = gb_request_for(f, a, waits, gb_device_request_cancel, &r);
 
 	if (!NT_SUCCESS(st))
 		return st;
@@ -6738,11 +6946,38 @@ static NTSTATUS gb_driver_file_request(struct gb_file *f, const u64 *a, struct g
 	return STATUS_SUCCESS;
 }
 
-/* These two take over the reference to the file. */
+/* These three take over the reference to the file. */
+NTSTATUS gb_file_ask_driver(PVOID file, const u64 *a, const struct gb_device_question *q, bool waits)
+{
+	struct gb_file *f = file;
+	const bool sync = f->sync_io || waits;
+	struct gb_io_request *r;
+	NTSTATUS st;
+	u64 info;
+
+	if (a[4]) {
+		st = gb_driver_file_request(f, a, waits, &r);
+	} else {
+		gb_ob_dereference(f);
+		st = STATUS_ACCESS_VIOLATION;
+	}
+	if (!NT_SUCCESS(st)) {
+		gb_devfile_drop(q);
+		return st;
+	}
+	st = gb_devfile_ask(f, q, &r->device, &info);
+	return gb_pipe_request_begun(r, st, info, sync, false);
+}
+
 static NTSTATUS gb_driver_file_control(struct gb_file *f, ACCESS_MASK granted, const u64 *a)
 {
 	const struct gb_device_question q = {
-		.code = (u32)a[5], .in = a[6], .in_len = (u32)a[7], .out = a[8], .out_len = (u32)a[9],
+		.sl.MajorFunction = IRP_MJ_DEVICE_CONTROL,
+		.sl.Parameters.DeviceIoControl = {
+			.IoControlCode = (u32)a[5], .InputBufferLength = (u32)a[7], .OutputBufferLength = (u32)a[9],
+		},
+		.buffers = GB_BUFFERS_BY_CODE,
+		.in = a[6], .in_len = (u32)a[7], .out = a[8], .out_len = (u32)a[9],
 	};
 	const bool sync = f->sync_io;
 	struct gb_io_request *r;
@@ -6753,21 +6988,37 @@ static NTSTATUS gb_driver_file_control(struct gb_file *f, ACCESS_MASK granted, c
 		gb_ob_dereference(f);
 		return STATUS_ACCESS_VIOLATION;
 	}
-	st = gb_driver_file_request(f, a, &r);
+	st = gb_driver_file_request(f, a, false, &r);
 	if (!NT_SUCCESS(st))
 		return st;
 	st = gb_devfile_control(f, granted, &q, &r->device, &info);
 	return gb_pipe_request_begun(r, st, info, sync, false);
 }
 
+/* gb_file_transfer has looked at the rights and at the position. */
 static NTSTATUS gb_driver_file_transfer(struct gb_file *f, ACCESS_MASK granted, const u64 *a, bool write)
 {
-	struct gb_device_question q = { .position = f->fo.current_byte_offset };
-	const bool sync = f->sync_io;
-	struct gb_io_request *r;
-	NTSTATUS st = STATUS_SUCCESS;
-	u64 info;
+	struct gb_device_question q = {
+		.sl.MajorFunction = write ? IRP_MJ_WRITE : IRP_MJ_READ,
+		.sl.Flags = write && (f->fo.flags & FO_WRITE_THROUGH) ? SL_WRITE_THROUGH : 0,
+		.flags = (write ? IRP_WRITE_OPERATION : IRP_READ_OPERATION) | IRP_DEFER_IO_COMPLETION |
+			 (f->fo.flags & FO_NO_INTERMEDIATE_BUFFERING ? IRP_NOCACHE : 0),
+	};
+	s64 position = GB_AT_THE_POSITION;
+	u32 key = 0;
 
+	if ((a[7] && copy_from_user(&position, u64_to_user_ptr(a[7]), sizeof(position))) ||
+	    (a[8] && copy_from_user(&key, u64_to_user_ptr(a[8]), sizeof(key)))) {
+		gb_ob_dereference(f);
+		return STATUS_ACCESS_VIOLATION;
+	}
+	if (write && gb_file_only_appends(granted))
+		position = GB_AT_THE_END;
+	else if (position == GB_AT_THE_POSITION)
+		position = f->fo.current_byte_offset;
+	q.sl.Parameters.ReadWrite.Length = (u32)a[6];
+	q.sl.Parameters.ReadWrite.Key = key;
+	q.sl.Parameters.ReadWrite.ByteOffset = position;
 	if (write) {
 		q.in = a[5];
 		q.in_len = (u32)a[6];
@@ -6775,19 +7026,54 @@ static NTSTATUS gb_driver_file_transfer(struct gb_file *f, ACCESS_MASK granted, 
 		q.out = a[5];
 		q.out_len = (u32)a[6];
 	}
-	if (!a[4] || (a[7] && copy_from_user(&q.position, u64_to_user_ptr(a[7]), sizeof(q.position))))
-		st = STATUS_ACCESS_VIOLATION;
-	else if (!sync && !a[7]) /* every file for overlapped requests wants a position */
-		st = STATUS_INVALID_PARAMETER;
-	if (!NT_SUCCESS(st)) {
-		gb_ob_dereference(f);
-		return st;
-	}
-	st = gb_driver_file_request(f, a, &r);
-	if (!NT_SUCCESS(st))
-		return st;
-	st = gb_devfile_transfer(f, granted, write, &q, &r->device, &info);
-	return gb_pipe_request_begun(r, st, info, sync, false);
+	return gb_file_ask_driver(f, a, &q, false);
+}
+
+PVOID gb_file_ref_on_driver(u64 handle, ACCESS_MASK *granted)
+{
+	const HANDLE h = (HANDLE)(uintptr_t)handle;
+	PVOID obj;
+
+	if (gb_ob_is_out_of_reach(h) || !NT_SUCCESS(gb_ob_reference_by_handle(h, gb_io_file_object_type, &obj, granted)))
+		return NULL;
+	if (((const struct gb_file *)obj)->dev_kind == GB_FILE_DEV_DRIVER)
+		return obj;
+	gb_ob_dereference(obj);
+	return NULL;
+}
+
+bool gb_file_wait_resumed(u64 handle, u64 iosb, NTSTATUS *st)
+{
+	const u64 a[5] = { handle, 0, 0, 0, iosb };
+	struct gb_io_request *r = gb_io_request_resumed(a);
+
+	if (r)
+		*st = gb_io_request_waited(r);
+	return r;
+}
+
+u32 gb_file_mode(PVOID file)
+{
+	return ((const struct gb_file *)file)->mode;
+}
+
+/* What is synchronous stays so, and the other way round. */
+NTSTATUS gb_file_set_mode(PVOID file, u32 mode)
+{
+	const u32 waits = GB_FILE_SYNCHRONOUS_IO_ALERT | GB_FILE_SYNCHRONOUS_IO_NONALT, wait = mode & waits;
+	const u32 changes = FO_WRITE_THROUGH | FO_SEQUENTIAL_ONLY | FO_ALERTABLE_IO;
+	struct gb_file *f = file;
+
+	if (mode & ~(waits | GB_FILE_WRITE_THROUGH | GB_FILE_SEQUENTIAL_ONLY) || wait == waits || !!wait != f->sync_io)
+		return STATUS_INVALID_PARAMETER;
+	f->mode = (f->mode & GB_FILE_NO_INTERMEDIATE_BUFFERING) | mode;
+	f->fo.flags = (f->fo.flags & ~changes) | (gb_file_flags_of(mode) & changes);
+	return STATUS_SUCCESS;
+}
+
+ACCESS_MASK gb_file_granted(PVOID file)
+{
+	return ((const struct gb_file *)file)->granted_access;
 }
 
 /* NtFlushBuffersFile and its Ex: they wait, whatever the handle is. */
@@ -7236,9 +7522,13 @@ NTSTATUS gb_svc_NtQueryVolumeInformationFile(const u64 *a)
 	PVOID obj;
 	NTSTATUS st;
 
+	if (gb_file_wait_resumed(a[0], a[1], &st))
+		return st;
 	st = gb_ob_reference_by_handle((HANDLE)(uintptr_t)a[0], gb_io_file_object_type, &obj, NULL);
 	if (!NT_SUCCESS(st))
 		return st;
+	if (gb_file_has_file_system(obj))
+		return gb_fsfile_query_volume(obj, a);
 	st = gb_file_volume_information(obj, (u32)a[4], answer, min_t(u32, (u32)a[3], sizeof(answer)), &written);
 	gb_ob_dereference(obj);
 	if (!NT_SUCCESS(st) && st != STATUS_BUFFER_OVERFLOW)
@@ -7296,13 +7586,12 @@ int gb_file_init(void)
 	init.GenericMapping[2] = 0x001200A0U; /* FILE_GENERIC_EXECUTE */
 	init.GenericMapping[3] = GB_FILE_ALL_ACCESS;
 	init.ValidAccessMask = GB_FILE_ALL_ACCESS;
-	init.DefaultNonPagedPoolCharge = sizeof(struct gb_nt_file_object);
+	init.DefaultNonPagedPoolCharge = sizeof(FILE_OBJECT);
 
 	st = gb_ob_create_type(file_name, &init, &gb_file_procs, &gb_io_file_object_type);
 	if (!NT_SUCCESS(st))
 		return -ENOMEM;
 	gb_lock_init();
-	gb_host_register_builtin_fs_driver("Mup");
 	gb_host_register_builtin_driver("nsiproxy"); /* \Device\Nsi, see nt_nsi.c */
 	for (i = 0; i < ARRAY_SIZE(gb_own_file_systems); i++)
 		gb_host_register_builtin_fs_driver(gb_own_file_systems[i]);
@@ -7337,6 +7626,5 @@ void gb_file_exit(void)
 	for (i = 0; i < ARRAY_SIZE(gb_own_file_systems); i++)
 		gb_host_unregister_builtin_driver(gb_own_file_systems[i]);
 	gb_host_unregister_builtin_driver("nsiproxy");
-	gb_host_unregister_builtin_driver("Mup");
 	gb_io_file_object_type = NULL;
 }

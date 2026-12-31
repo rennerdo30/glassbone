@@ -33,6 +33,7 @@
 #include "nt_se_attr.h"
 #include "nt_cm.h"
 #include "nt_file.h"
+#include "nt_fsfile.h"
 #include "nt_ob.h"
 #include "nt_ps.h"
 #include "nt_services.h"
@@ -67,7 +68,6 @@
 #define GB_WRITE_DAC              0x00040000U
 #define GB_WRITE_OWNER            0x00080000U
 #define GB_SYNCHRONIZE            0x00100000U
-#define GB_ACCESS_SYSTEM_SECURITY 0x01000000U
 #define GB_MAXIMUM_ALLOWED        0x02000000U
 #define GB_GENERIC_ALL            0x10000000U
 #define GB_GENERIC_EXECUTE        0x20000000U
@@ -617,6 +617,7 @@ struct gb_se_logon {
 	u32 tokens;                /* that belong to it, including the next one */
 	struct gb_se_token *token; /* stands for this half of a pair: a copy that nobody else has */
 	struct gb_se_logon *half;  /* the other one, or NULL */
+	bool marked;               /* a driver wants to hear of its end */
 };
 
 static LIST_HEAD(gb_se_logons);
@@ -671,6 +672,7 @@ static void gb_se_leave_logon(struct gb_se_token *tok)
 	struct gb_se_token *gone[2] = { };
 	unsigned long flags;
 	u64 ended = 0;
+	bool marked = false;
 
 	if (!s)
 		return;
@@ -684,12 +686,32 @@ static void gb_se_leave_logon(struct gb_se_token *tok)
 	} else {
 		list_del(&s->node);
 		ended = s->luid;
+		marked = s->marked;
 	}
 	spin_unlock_irqrestore(&gb_se_logon_lock, flags);
 	kfree(s);
 	if (ended)
 		gb_dos_names_forget(ended);
+	if (marked)
+		gb_se_logon_has_ended(ended);
 	gb_se_put_tokens(gone, ARRAY_SIZE(gone));
+}
+
+bool gb_se_mark_logon(u64 luid)
+{
+	struct gb_se_logon *s;
+	unsigned long flags;
+	bool found = false;
+
+	spin_lock_irqsave(&gb_se_logon_lock, flags);
+	list_for_each_entry(s, &gb_se_logons, node) {
+		if (s->luid == luid) {
+			s->marked = found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gb_se_logon_lock, flags);
+	return found;
 }
 
 /* The token that stands for the other half, referenced, or NULL */
@@ -1355,6 +1377,25 @@ static bool gb_se_matches_app_locked(const struct gb_se_token *tok, const struct
 		if ((tok->capabilities[i].attributes & GB_SE_GROUP_ENABLED) && gb_se_sid_equal(&tok->capabilities[i].sid, sid))
 			return true;
 	return false;
+}
+
+bool gb_se_has_capability(PVOID token, const void *raw_sid)
+{
+	struct gb_se_token *tok = token;
+	struct gb_se_sid sid = { .len = (u8)(8 + 4 * ((const u8 *)raw_sid)[1]) };
+	bool has = false;
+	u32 i;
+
+	if (!tok->is_app_container)
+		return true;
+	if (sid.len > sizeof(sid.bytes))
+		return false;
+	memcpy(sid.bytes, raw_sid, sid.len);
+	down_read(&tok->lock);
+	for (i = 0; i < tok->capability_count && !has; i++)
+		has = (tok->capabilities[i].attributes & GB_SE_GROUP_ENABLED) && gb_se_sid_equal(&tok->capabilities[i].sid, &sid);
+	up_read(&tok->lock);
+	return has;
 }
 
 static bool gb_se_token_matches_sid_locked(const struct gb_se_token *tok,
@@ -3101,248 +3142,6 @@ BOOLEAN gb_se_privilege_check_kernel(const void *required_privs,
 	return ok ? 1 : 0;
 }
 
-NTSTATUS gb_se_query_information_kernel(PVOID token, u32 info_class,
-					PVOID (*alloc_zero)(size_t), PVOID *out_info)
-{
-	struct gb_se_token *tok = token;
-	u8 *buf;
-
-	if (!out_info || !alloc_zero)
-		return STATUS_INVALID_PARAMETER;
-	if (!tok || !gb_ob_is_object(tok))
-		return STATUS_INVALID_PARAMETER;
-
-	down_read(&tok->lock);
-	switch (info_class) {
-	case GB_TOKEN_INFO_USER:
-		*out_info = NULL;
-		buf = alloc_zero(16 + tok->user.len);
-		if (!buf) {
-			up_read(&tok->lock);
-			return STATUS_NO_MEMORY;
-		}
-		*(u64 *)buf = (u64)(uintptr_t)(buf + 16);
-		*(u32 *)(buf + 8) = tok->user_attributes;
-		memcpy(buf + 16, tok->user.bytes, tok->user.len);
-		*out_info = buf;
-		break;
-	case GB_TOKEN_INFO_GROUPS: {
-		size_t hdr_sz = 8 + (size_t)tok->group_count * 16;
-		size_t sids_sz = 0, off;
-		u32 i;
-
-		*out_info = NULL;
-		for (i = 0; i < tok->group_count; i++)
-			sids_sz += ALIGN((size_t)tok->groups[i].sid.len, 4);
-		buf = alloc_zero(hdr_sz + sids_sz);
-		if (!buf) {
-			up_read(&tok->lock);
-			return STATUS_NO_MEMORY;
-		}
-		*(u32 *)buf = tok->group_count;
-		off = hdr_sz;
-		for (i = 0; i < tok->group_count; i++) {
-			struct gb_sid_and_attrs_u *sa =
-				(struct gb_sid_and_attrs_u *)(buf + 8 + (size_t)i * 16);
-			memcpy(buf + off, tok->groups[i].sid.bytes, tok->groups[i].sid.len);
-			sa->sid = (u64)(uintptr_t)(buf + off);
-			sa->attributes = tok->groups[i].attributes;
-			off += ALIGN((size_t)tok->groups[i].sid.len, 4);
-		}
-		*out_info = buf;
-		break;
-	}
-	case GB_TOKEN_INFO_PRIVILEGES: {
-		size_t total = 4 + (size_t)tok->privilege_count * 12;
-		u32 i;
-
-		*out_info = NULL;
-		buf = alloc_zero(total);
-		if (!buf) {
-			up_read(&tok->lock);
-			return STATUS_NO_MEMORY;
-		}
-		*(u32 *)buf = tok->privilege_count;
-		for (i = 0; i < tok->privilege_count; i++) {
-			struct gb_luid_and_attrs_u *la =
-				(struct gb_luid_and_attrs_u *)(buf + 4 + (size_t)i * 12);
-			la->luid = tok->privileges[i].luid;
-			la->attributes = tok->privileges[i].attributes;
-		}
-		*out_info = buf;
-		break;
-	}
-	case GB_TOKEN_INFO_OWNER:
-		*out_info = NULL;
-		buf = alloc_zero(8 + tok->owner.len);
-		if (!buf) {
-			up_read(&tok->lock);
-			return STATUS_NO_MEMORY;
-		}
-		*(u64 *)buf = (u64)(uintptr_t)(buf + 8);
-		memcpy(buf + 8, tok->owner.bytes, tok->owner.len);
-		*out_info = buf;
-		break;
-	case GB_TOKEN_INFO_PRIMARY_GROUP:
-		*out_info = NULL;
-		buf = alloc_zero(8 + tok->primary_group.len);
-		if (!buf) {
-			up_read(&tok->lock);
-			return STATUS_NO_MEMORY;
-		}
-		*(u64 *)buf = (u64)(uintptr_t)(buf + 8);
-		memcpy(buf + 8, tok->primary_group.bytes, tok->primary_group.len);
-		*out_info = buf;
-		break;
-	case GB_TOKEN_INFO_INTEGRITY_LEVEL: {
-		/*
-		 * SeQueryInformationToken(TokenIntegrityLevel) writes the 4-byte
-		 * integrity RID directly into *(PULONG)TokenInformation (callers
-		 * pass &ULONG on the stack, unlike NtQueryInformationToken which
-		 * fills a TOKEN_MANDATORY_LABEL buffer).
-		 */
-		u32 rid = 0x2000U; /* SECURITY_MANDATORY_MEDIUM_RID */
-
-		if (tok->integrity.len >= 12 && tok->integrity.bytes[1] >= 1) {
-			u8 cnt = tok->integrity.bytes[1];
-			size_t off = 8 + (size_t)(cnt - 1) * 4;
-
-			if (off + 4 <= tok->integrity.len)
-				memcpy(&rid, tok->integrity.bytes + off, sizeof(rid));
-		}
-		*(u32 *)out_info = rid;
-		break;
-	}
-	case GB_TOKEN_INFO_APP_CONTAINER_SID:
-		*out_info = NULL;
-		if (tok->is_app_container && tok->app_container_sid.len >= 8) {
-			buf = alloc_zero(8 + tok->app_container_sid.len);
-			if (!buf) {
-				up_read(&tok->lock);
-				return STATUS_NO_MEMORY;
-			}
-			*(u64 *)buf = (u64)(uintptr_t)(buf + 8);
-			memcpy(buf + 8, tok->app_container_sid.bytes, tok->app_container_sid.len);
-		} else {
-			buf = alloc_zero(8); /* TOKEN_APPCONTAINER_INFORMATION { PSID = NULL } */
-			if (!buf) {
-				up_read(&tok->lock);
-				return STATUS_NO_MEMORY;
-			}
-		}
-		*out_info = buf;
-		break;
-	case GB_TOKEN_INFO_CAPABILITIES: {
-		size_t hdr_sz = 8 + (size_t)tok->capability_count * 16;
-		size_t sids_sz = 0, off;
-		u32 i;
-
-		*out_info = NULL;
-		for (i = 0; i < tok->capability_count; i++)
-			sids_sz += ALIGN((size_t)tok->capabilities[i].sid.len, 4);
-		buf = alloc_zero(hdr_sz + sids_sz);
-		if (!buf) {
-			up_read(&tok->lock);
-			return STATUS_NO_MEMORY;
-		}
-		*(u32 *)buf = tok->capability_count;
-		off = hdr_sz;
-		for (i = 0; i < tok->capability_count; i++) {
-			struct gb_sid_and_attrs_u *sa =
-				(struct gb_sid_and_attrs_u *)(buf + 8 + (size_t)i * 16);
-			memcpy(buf + off, tok->capabilities[i].sid.bytes,
-			       tok->capabilities[i].sid.len);
-			sa->sid = (u64)(uintptr_t)(buf + off);
-			sa->attributes = tok->capabilities[i].attributes;
-			off += ALIGN((size_t)tok->capabilities[i].sid.len, 4);
-		}
-		*out_info = buf;
-		break;
-	}
-	/*
-	 * Scalar ULONG classes in SeQueryInformationToken: Windows writes a 4-byte
-	 * ULONG directly into *TokenInformation (not a pool allocation and not an
-	 * 8-byte pointer write, since callers pass &ULONG on the stack).
-	 */
-	case GB_TOKEN_INFO_PROCESS_TRUST_LEVEL:
-		*out_info = NULL;
-		if (tok->trust_level_sid.len >= 8) {
-			buf = alloc_zero(8 + tok->trust_level_sid.len);
-			if (!buf) {
-				up_read(&tok->lock);
-				return STATUS_NO_MEMORY;
-			}
-			*(u64 *)buf = (u64)(uintptr_t)(buf + 8);
-			memcpy(buf + 8, tok->trust_level_sid.bytes, tok->trust_level_sid.len);
-		} else {
-			buf = alloc_zero(8);
-			if (!buf) {
-				up_read(&tok->lock);
-				return STATUS_NO_MEMORY;
-			}
-		}
-		*out_info = buf;
-		break;
-	case GB_TOKEN_INFO_TYPE:
-		*(u32 *)out_info = tok->token_type;
-		break;
-	case GB_TOKEN_INFO_IMPERSONATION_LEVEL:
-		*(u32 *)out_info = tok->impersonation_level;
-		break;
-	case GB_TOKEN_INFO_SESSION_ID:
-		*(u32 *)out_info = tok->session_id;
-		break;
-	case GB_TOKEN_INFO_SANDBOX_INERT:
-		*(u32 *)out_info = tok->sandbox_inert;
-		break;
-	case GB_TOKEN_INFO_ELEVATION_TYPE:
-		*(u32 *)out_info = gb_se_elevation_type(tok);
-		break;
-	case GB_TOKEN_INFO_ELEVATION:
-		*(u32 *)out_info = tok->elevated;
-		break;
-	case GB_TOKEN_INFO_HAS_RESTRICTIONS:
-	case GB_TOKEN_INFO_IS_RESTRICTED:
-		*(u32 *)out_info = tok->is_restricted;
-		break;
-	case GB_TOKEN_INFO_MANDATORY_POLICY:
-		*(u32 *)out_info = tok->mandatory_policy;
-		break;
-	case GB_TOKEN_INFO_VIRTUALIZATION_ALLOWED:
-		*(u32 *)out_info = tok->virtualization_allowed;
-		break;
-	case GB_TOKEN_INFO_VIRTUALIZATION_ENABLED:
-		*(u32 *)out_info = tok->virtualization_enabled;
-		break;
-	case GB_TOKEN_INFO_UI_ACCESS:
-		*(u32 *)out_info = tok->ui_access;
-		break;
-	case GB_TOKEN_INFO_IS_APP_CONTAINER:
-		*(u32 *)out_info = tok->is_app_container;
-		break;
-	case GB_TOKEN_INFO_APP_CONTAINER_NUMBER:
-		*(u32 *)out_info = tok->app_container_number;
-		break;
-	case GB_TOKEN_INFO_IS_LESS_PRIV_AC:
-		*(u32 *)out_info = tok->is_less_privileged_ac;
-		break;
-	case GB_TOKEN_INFO_IS_SANDBOXED:
-		*(u32 *)out_info = (tok->is_app_container || tok->is_restricted) ? 1U : 0U;
-		break;
-	case GB_TOKEN_INFO_IS_APP_SILO:
-	case GB_TOKEN_INFO_LEARNING_MODE:
-		*(u32 *)out_info = 0;
-		break;
-	default:
-		up_read(&tok->lock);
-		pr_info_ratelimited("glassbone: SeQueryInformationToken(class=%u) -> STATUS_INVALID_INFO_CLASS\n",
-				    info_class);
-		return STATUS_INVALID_INFO_CLASS;
-	}
-	up_read(&tok->lock);
-	return STATUS_SUCCESS;
-}
-
 static void gb_se_trace_kernel_access_denied(struct gb_se_token *tok,
 					     const struct gb_se_sid *owner_sid,
 					     u8 access_mode, u32 desired, u32 prev_granted,
@@ -4111,7 +3910,7 @@ NTSTATUS gb_se_open_process_token_kernel(PEPROCESS proc, ACCESS_MASK access,
 		return STATUS_NO_MEMORY;
 
 	st = gb_ob_create_handle(tok, access ? access : GB_TOKEN_ALL_ACCESS,
-				 (handle_attrs & GB_OBJ_INHERIT) | GB_OBJ_KERNEL_HANDLE, &h);
+				 handle_attrs & (GB_OBJ_INHERIT | GB_OBJ_KERNEL_HANDLE), &h);
 	gb_ob_dereference(tok);
 	if (!NT_SUCCESS(st)) {
 		if (unlikely(gb_trace_session))
@@ -5191,23 +4990,12 @@ static NTSTATUS gb_se_out_other_half(bool is_kernel, u64 out_ptr, u32 len, u64 r
 	return st;
 }
 
-static NTSTATUS gb_se_query_token_common(HANDLE tok_h, u32 info_class, u64 out_ptr,
-					 u32 len, u64 ret_ptr, bool is_kernel)
+static NTSTATUS query_token(struct gb_se_token *tok, u32 info_class, u64 out_ptr, u32 len, u64 ret_ptr, bool is_kernel)
 {
-	struct gb_se_token *tok = NULL;
 	NTSTATUS st;
 
-	if (!is_kernel && !ret_ptr)
-		return STATUS_ACCESS_VIOLATION;
-
-	st = gb_se_ref_token_handle(tok_h, &tok, NULL);
-	if (!NT_SUCCESS(st))
-		return st;
-	if (info_class == GB_TOKEN_INFO_LINKED_TOKEN) { /* looks at the caller's token, which may be this one */
-		st = gb_se_out_other_half(is_kernel, out_ptr, len, ret_ptr, tok);
-		gb_se_dereference_token(tok);
-		return st;
-	}
+	if (info_class == GB_TOKEN_INFO_LINKED_TOKEN) /* looks at the caller's token, which may be this one */
+		return gb_se_out_other_half(is_kernel, out_ptr, len, ret_ptr, tok);
 
 	down_read(&tok->lock);
 	switch (info_class) {
@@ -5653,7 +5441,77 @@ static NTSTATUS gb_se_query_token_common(HANDLE tok_h, u32 info_class, u64 out_p
 		break;
 	}
 	up_read(&tok->lock);
-	gb_ob_dereference(tok);
+	return st;
+}
+
+static NTSTATUS gb_se_query_token_common(HANDLE tok_h, u32 info_class, u64 out_ptr,
+					 u32 len, u64 ret_ptr, bool is_kernel)
+{
+	struct gb_se_token *tok = NULL;
+	NTSTATUS st;
+
+	if (!is_kernel && !ret_ptr)
+		return STATUS_ACCESS_VIOLATION;
+	st = gb_se_ref_token_handle(tok_h, &tok, NULL);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = query_token(tok, info_class, out_ptr, len, ret_ptr, is_kernel);
+	gb_se_dereference_token(tok);
+	return st;
+}
+
+static u32 integrity_of(struct gb_se_token *tok)
+{
+	const u8 count = tok->integrity.len > 1 ? tok->integrity.bytes[1] : 0;
+	u32 level = 0x2000; /* medium */
+
+	down_read(&tok->lock);
+	if (count && 8 + count * 4 <= tok->integrity.len)
+		memcpy(&level, tok->integrity.bytes + 4 + count * 4, sizeof(level));
+	up_read(&tok->lock);
+	return level;
+}
+
+/*
+ * SeQueryInformationToken. A few classes write a ULONG to where the caller wants the answer. All the others write a pointer to a
+ * buffer there, which the caller frees, also for the type and the impersonation level.
+ */
+#define VALUE(name) BIT_ULL(GB_TOKEN_INFO_##name)
+#define CLASSES_BY_VALUE (VALUE(SESSION_ID) | VALUE(SANDBOX_INERT) | VALUE(ELEVATION_TYPE) | VALUE(ELEVATION) | VALUE(HAS_RESTRICTIONS) | \
+			  VALUE(VIRTUALIZATION_ALLOWED) | VALUE(VIRTUALIZATION_ENABLED) | VALUE(INTEGRITY_LEVEL) | VALUE(UI_ACCESS) | \
+			  VALUE(MANDATORY_POLICY) | VALUE(IS_APP_CONTAINER) | VALUE(APP_CONTAINER_NUMBER) | VALUE(IS_RESTRICTED) | \
+			  VALUE(IS_LESS_PRIV_AC) | VALUE(IS_SANDBOXED) | VALUE(IS_APP_SILO) | VALUE(LEARNING_MODE))
+
+NTSTATUS gb_se_query_information_kernel(PVOID token, u32 info_class, PVOID (*alloc)(size_t), void (*release)(void *), PVOID *answer)
+{
+	struct gb_se_token *tok = token;
+	u32 value = 0, needed = 0, room;
+	void *buffer;
+	NTSTATUS st;
+
+	if (!answer || !tok || !gb_ob_is_object(tok))
+		return STATUS_INVALID_PARAMETER;
+	if (info_class < 64 && CLASSES_BY_VALUE & BIT_ULL(info_class)) {
+		if (info_class == GB_TOKEN_INFO_INTEGRITY_LEVEL)
+			value = integrity_of(tok);
+		else
+			st = query_token(tok, info_class, (uintptr_t)&value, sizeof(value), (uintptr_t)&needed, true);
+		*(u32 *)answer = value;
+		return STATUS_SUCCESS;
+	}
+	*answer = NULL;
+	st = query_token(tok, info_class, 0, 0, (uintptr_t)&needed, true);
+	while (st == STATUS_BUFFER_TOO_SMALL) { /* again when the token has grown meanwhile */
+		room = needed;
+		buffer = alloc(room);
+		if (!buffer)
+			return STATUS_NO_MEMORY;
+		st = query_token(tok, info_class, (uintptr_t)buffer, room, (uintptr_t)&needed, true);
+		if (NT_SUCCESS(st))
+			*answer = buffer;
+		else
+			release(buffer);
+	}
 	return st;
 }
 
@@ -7156,6 +7014,19 @@ NTSTATUS gb_svc_NtQuerySecurityAttributesToken(const u64 *a)
 	gb_ob_dereference(tok);
 	written = gb_se_write_ret_len(false, ret_ptr, need);
 	return NT_SUCCESS(written) ? st : written;
+}
+
+NTSTATUS gb_se_query_attributes(PVOID token, u64 names, u32 count, u64 buffer, u32 bytes, u32 *needed)
+{
+	struct gb_se_token *tok = token;
+	NTSTATUS st;
+
+	if (!count != !names)
+		return STATUS_INVALID_PARAMETER;
+	down_read(&tok->lock);
+	st = gb_se_attrs_copy_out(tok->attrs, names, count, false, buffer, bytes, needed);
+	up_read(&tok->lock);
+	return st;
 }
 
 /* ---- Thread impersonation & Process primary token helpers ---- */
@@ -8748,6 +8619,15 @@ NTSTATUS gb_svc_NtSetSecurityObject(const u64 *a)
 				     &new_sacl_present, &new_sacl, &new_sacl_len);
 	if (!NT_SUCCESS(st))
 		goto out_deref;
+	if (gb_file_is_of_file_system(obj)) { /* it puts the parts together itself */
+		u32 total;
+		u8 *packed = gb_se_pack_sd(new_ctrl | SE_SELF_RELATIVE, has_new_owner ? &new_owner : NULL,
+					   has_new_group ? &new_group : NULL, new_dacl, new_dacl_len, new_sacl, new_sacl_len, &total);
+
+		st = packed ? gb_fsfile_store_security(obj, packed, sec_info) : STATUS_NO_MEMORY;
+		kfree(packed);
+		goto out_free;
+	}
 
 	if (set_parts & GB_TRUST_LABEL_SECURITY_INFORMATION && !gb_se_may_give_trust(new_sacl, new_sacl_len, true)) {
 		st = STATUS_ACCESS_DENIED;

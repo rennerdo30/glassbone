@@ -170,6 +170,14 @@ NTSTATUS gb_ob_reference_by_name(const UNICODE_STRING *path, ULONG attributes,
  * wrong when somebody opens a file with it.
  */
 NTSTATUS gb_ob_device_name(const char *name, char *out, size_t cap);
+/*
+ * The same with the device, referenced, and with where in @out the name behind it begins. The device is NULL for one of the
+ * kernel's own volumes.
+ */
+NTSTATUS gb_ob_find_device(const char *name, char *out, size_t cap, PDEVICE_OBJECT *device, size_t *behind);
+/* A symbolic link that stays until somebody takes it away */
+NTSTATUS gb_ob_link(const UNICODE_STRING *name, const UNICODE_STRING *target);
+NTSTATUS gb_ob_unlink(const UNICODE_STRING *name);
 NTSTATUS gb_ob_query_name(PVOID object, UNICODE_STRING *name_out, WCHAR *buf, size_t buf_chars);
 NTSTATUS gb_ob_create_directory_kernel(PHANDLE dir_h, ACCESS_MASK access,
 				       POBJECT_ATTRIBUTES oa);

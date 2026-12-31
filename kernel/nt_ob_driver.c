@@ -468,7 +468,7 @@ static NTSTATUS NTAPI nt_ZwOpenDirectoryObject(PHANDLE dir_h, ACCESS_MASK access
 	if (!obj_attr || !obj_attr->ObjectName || obj_attr->ObjectName->Length == 0)
 		return STATUS_OBJECT_NAME_INVALID;
 	name = obj_attr->ObjectName;
-	attrs = obj_attr->Attributes | GB_OBJ_KERNEL_HANDLE;
+	attrs = obj_attr->Attributes;
 
 	if (obj_attr->RootDirectory) {
 		PVOID root_obj = NULL;

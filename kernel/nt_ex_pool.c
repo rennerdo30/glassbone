@@ -206,31 +206,19 @@ void gb_nt_pool_free(void *ptr)
 	nt_ExFreePool(ptr);
 }
 
-void gb_pool_free_all_for_driver(struct gb_loaded_driver *drv)
+/* Memory stays when the driver goes, as on Windows: other drivers may have it, or have allocated it for themselves while this one
+ * called them.
+ */
+void gb_pool_leave_behind(struct gb_loaded_driver *drv)
 {
-	LIST_HEAD(to_free);
-	struct gb_pool_alloc *rec, *tmp;
+	const u32 left = gb_pool_count_for_driver(drv);
 	unsigned long flags;
-	u32 leaked = 0;
 
 	spin_lock_irqsave(&gb_pool_lock, flags);
-	list_splice_init(&drv->allocs, &to_free);
-	list_for_each_entry(rec, &to_free, list)
-		hash_del(&rec->hnode);
+	list_splice_init(&drv->allocs, &gb_pool_orphans);
 	spin_unlock_irqrestore(&gb_pool_lock, flags);
-
-	list_for_each_entry_safe(rec, tmp, &to_free, list) {
-		list_del(&rec->list);
-		if (rec->mdl)
-			gb_mdl_let_go(rec->ptr);
-		kvfree(rec->ptr);
-		kfree(rec);
-		leaked++;
-	}
-
-	if (leaked > 0)
-		pr_warn("glassbone: driver '%s' leaked %u pool allocation(s); reclaimed\n",
-			drv->name, leaked);
+	if (left)
+		pr_info("glassbone: '%s' goes and leaves %u pieces of pool memory\n", drv->name, left);
 }
 
 u32 gb_pool_count_for_driver(struct gb_loaded_driver *drv)
@@ -244,23 +232,6 @@ u32 gb_pool_count_for_driver(struct gb_loaded_driver *drv)
 		count++;
 	spin_unlock_irqrestore(&gb_pool_lock, flags);
 	return count;
-}
-
-/* Whether an address is in memory that the driver has allocated */
-bool gb_pool_is_of_driver(struct gb_loaded_driver *drv, const void *at)
-{
-	const struct gb_pool_alloc *rec;
-	unsigned long flags;
-	bool found = false;
-
-	spin_lock_irqsave(&gb_pool_lock, flags);
-	list_for_each_entry(rec, &drv->allocs, list) {
-		found = (uintptr_t)at - (uintptr_t)rec->ptr < rec->size;
-		if (found)
-			break;
-	}
-	spin_unlock_irqrestore(&gb_pool_lock, flags);
-	return found;
 }
 
 /*

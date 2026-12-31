@@ -7,6 +7,10 @@ EXPORTS
     IoAllocateWorkItem
     IoFreeWorkItem
     IoQueueWorkItem
+    IoQueueWorkItemEx
+    IoSizeofWorkItem
+    IoInitializeWorkItem
+    IoUninitializeWorkItem
     IoCompleteRequest
     IoCreateDevice
     IoDeleteDevice
@@ -15,8 +19,11 @@ EXPORTS
     IoDeviceObjectType DATA
     KeInitializeEvent
     KeSetEvent
+    KeLowerIrql
+    KeRaiseIrqlToDpcLevel
     KeWaitForSingleObject
     PsGetCurrentThread
+    MmMapLockedPagesSpecifyCache
     ObReferenceObjectByHandle
     ObGetObjectType
     ObfReferenceObject

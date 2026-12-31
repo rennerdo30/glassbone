@@ -357,83 +357,15 @@ out:
 	return st;
 }
 
-/* The caller owns the returned File reference. Its device pointer remains
- * valid without holding the registry lock across any driver call.
+/*
+ * The handles that drivers ask for here and in the functions of the same kind belong to the kernel only when the driver says so
+ * (OBJ_KERNEL_HANDLE). Otherwise they belong to the program for which the driver works, which may well get them.
  */
-NTSTATUS gb_open_driver_file(const char *name, ACCESS_MASK access, ULONG share,
-				    ULONG options, ULONG disposition, ULONG attrs,
-				    PVOID *file, PDEVICE_OBJECT *device)
-{
-	PDEVICE_OBJECT top = gb_dev_iface_lookup_device(name);
-	const char *rest = "";
-	NTSTATUS st;
-
-	*file = NULL;
-	*device = NULL;
-	if (!top) {
-		PDEVICE_OBJECT base = gb_host_reference_device_below(name, &rest);
-
-		if (!base)
-			return STATUS_OBJECT_NAME_NOT_FOUND;
-		if (gb_volume_is_ours(base)) { /* nt_file.c opens it */
-			gb_ob_dereference(base);
-			return STATUS_OBJECT_NAME_NOT_FOUND;
-		}
-		top = gb_host_reference_stack(base, false);
-		gb_ob_dereference(base);
-		if (!top)
-			return STATUS_NO_SUCH_DEVICE;
-	}
-	st = gb_file_new_device(top, name, rest, access, share, options, disposition, attrs, file);
-	if (NT_SUCCESS(st))
-		*device = top;
-	gb_ob_dereference(top);
-	return st;
-}
-
-/* Consume the private File on failure. Publish it only after the driver's
- * actual CREATE accepts the open, for both handle and pointer callers.
- */
-NTSTATUS gb_create_driver_file(PDEVICE_OBJECT top, PVOID file, PIO_STATUS_BLOCK iosb)
-{
-	NTSTATUS st = gb_zw_file_request(top, file, iosb, IRP_MJ_CREATE);
-
-	if (NT_SUCCESS(st))
-		gb_file_device_opened(file);
-	else
-		gb_ob_dereference(file);
-	return st;
-}
-
-/* A device that a driver made, by its name or by the link of one of its interfaces */
-static NTSTATUS gb_zw_create_device_file(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES obj_attr, PIO_STATUS_BLOCK iosb,
-					 ULONG file_attr, ULONG share_access, ULONG create_disp, ULONG create_opts)
-{
-	char nt_path[GLASSBONE_MAX_WIN_PATH];
-	PDEVICE_OBJECT top;
-	NTSTATUS st;
-	PVOID fo;
-
-	if (gb_utf16_to_ascii(obj_attr->ObjectName, nt_path, sizeof(nt_path)) <= 0)
-		return STATUS_OBJECT_NAME_NOT_FOUND;
-	st = gb_open_driver_file(nt_path, access, share_access, create_opts, create_disp, file_attr, &fo, &top);
-	if (!NT_SUCCESS(st))
-		return st;
-	st = gb_create_driver_file(top, fo, iosb); /* which keeps the file only when it succeeds */
-	if (!NT_SUCCESS(st))
-		return st;
-	st = gb_ob_create_handle(fo, access, obj_attr->Attributes, handle);
-	if (!NT_SUCCESS(st))
-		gb_nt_device_file_cleanup(fo);
-	gb_ob_dereference(fo);
-	return st;
-}
-
 NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle, ACCESS_MASK desired_access, POBJECT_ATTRIBUTES obj_attr,
 				      PIO_STATUS_BLOCK iosb, PLARGE_INTEGER alloc_size, ULONG file_attr, ULONG share_access,
 				      ULONG create_disp, ULONG create_opts, PVOID ea_buf, ULONG ea_len)
 {
-	NTSTATUS st, device;
+	NTSTATUS st;
 
 	(void)alloc_size;
 	(void)ea_buf;
@@ -442,14 +374,7 @@ NTSTATUS NTAPI nt_ZwCreateFile(PHANDLE file_handle, ACCESS_MASK desired_access, 
 		return STATUS_INVALID_PARAMETER;
 	*file_handle = NULL;
 	st = gb_file_create_kernel(file_handle, desired_access, obj_attr, iosb, file_attr, share_access, create_disp, create_opts);
-	if (NT_SUCCESS(st) || st == STATUS_SHARING_VIOLATION || st == STATUS_DELETE_PENDING || st == STATUS_ACCESS_DENIED ||
-	    st == STATUS_OBJECT_NAME_COLLISION)
-		return st;
-	device = gb_zw_create_device_file(file_handle, desired_access, obj_attr, iosb, file_attr, share_access, create_disp,
-					  create_opts);
-	if (device != STATUS_OBJECT_NAME_NOT_FOUND)
-		return device;
-	if (unlikely(gb_trace_nt || gb_trace_session)) {
+	if (!NT_SUCCESS(st) && unlikely(gb_trace_nt || gb_trace_session)) {
 		char name[128];
 
 		gb_utf16_to_ascii(obj_attr->ObjectName, name, sizeof(name));
@@ -966,7 +891,7 @@ static NTSTATUS NTAPI nt_ZwOpenEvent(PHANDLE ev_h, ACCESS_MASK access, POBJECT_A
 		return st;
 	}
 	st = gb_ob_create_handle(obj, access ? access : 0x001F0003U,
-				 (oa->Attributes & GB_OBJ_INHERIT) | GB_OBJ_KERNEL_HANDLE, ev_h);
+				 oa->Attributes & (GB_OBJ_INHERIT | GB_OBJ_KERNEL_HANDLE), ev_h);
 	gb_ob_dereference(obj);
 	return st;
 }
@@ -1046,7 +971,7 @@ static NTSTATUS NTAPI nt_ZwCreateMutant(PHANDLE h, ACCESS_MASK access, POBJECT_A
 {
 	const UNICODE_STRING *name = (oa && oa->ObjectName && oa->ObjectName->Length > 0) ?
 				     oa->ObjectName : NULL;
-	ULONG attrs = (oa ? oa->Attributes : 0) | GB_OBJ_KERNEL_HANDLE;
+	ULONG attrs = oa ? oa->Attributes : 0;
 	HANDLE root = oa ? oa->RootDirectory : NULL;
 	PVOID obj = NULL;
 	NTSTATUS st;
@@ -1076,7 +1001,7 @@ static NTSTATUS NTAPI nt_ZwOpenMutant(PHANDLE h, ACCESS_MASK access, POBJECT_ATT
 	if (!NT_SUCCESS(st))
 		return st;
 	st = gb_ob_create_handle(obj, access ? access : 0x001F0001U,
-				 (oa->Attributes & GB_OBJ_INHERIT) | GB_OBJ_KERNEL_HANDLE, h);
+				 oa->Attributes & (GB_OBJ_INHERIT | GB_OBJ_KERNEL_HANDLE), h);
 	gb_ob_dereference(obj);
 	return st;
 }
@@ -1129,7 +1054,7 @@ static NTSTATUS NTAPI nt_ZwOpenSemaphore(PHANDLE h, ACCESS_MASK access, POBJECT_
 	if (!NT_SUCCESS(st))
 		return st;
 	st = gb_ob_create_handle(obj, access ? access : 0x001F0003U,
-				 (oa->Attributes & GB_OBJ_INHERIT) | GB_OBJ_KERNEL_HANDLE, h);
+				 oa->Attributes & (GB_OBJ_INHERIT | GB_OBJ_KERNEL_HANDLE), h);
 	gb_ob_dereference(obj);
 	return st;
 }

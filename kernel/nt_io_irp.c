@@ -3,6 +3,11 @@
  * Device objects, requests, completion and remove locks.
  */
 #include "nt_exports_internal.h"
+#include "nt_irp_ext.h"
+#include "nt_devfile.h"
+
+#define FILE_OPEN               1U
+#define FILE_NON_DIRECTORY_FILE 0x40U
 
 #define GB_FIRST_ERROR 0xC0000000U /* of an NTSTATUS */
 
@@ -208,8 +213,10 @@ NTSTATUS gb_zw_file_request(PDEVICE_OBJECT device, PVOID file, PIO_STATUS_BLOCK 
 	sl = io->irp->Tail.CurrentStackLocation - 1;
 	sl->MajorFunction = major;
 	sl->FileObject = file;
-	if (major == IRP_MJ_CREATE)
+	if (major == IRP_MJ_CREATE) {
+		io->irp->Flags = IRP_CREATE_OPERATION | IRP_SYNCHRONOUS_API | IRP_DEFER_IO_COMPLETION;
 		gb_file_prepare_create(file, sl);
+	}
 	st = gb_driver_request_wait(&io->request, device, io->irp, NULL);
 	if ((u32)st < GB_FIRST_ERROR)
 		info = io->irp->IoStatus.Information;
@@ -302,23 +309,18 @@ static void NTAPI nt_IoDeleteDevice(PDEVICE_OBJECT dev_obj)
 	gb_host_unregister_device(dev_obj);
 }
 
-static NTSTATUS NTAPI nt_IoCreateSymbolicLink(PUNICODE_STRING sym_name,
-					      PUNICODE_STRING dev_name)
+static NTSTATUS NTAPI nt_IoCreateSymbolicLink(PUNICODE_STRING name, PUNICODE_STRING target)
 {
-	char sym_a[GLASSBONE_MAX_NAME];
-	char dev_a[GLASSBONE_MAX_NAME];
+	const NTSTATUS st = gb_ob_link(name, target);
 
-	gb_utf16_to_ascii(sym_name, sym_a, sizeof(sym_a));
-	gb_utf16_to_ascii(dev_name, dev_a, sizeof(dev_a));
-	return gb_host_register_symlink(sym_a, dev_a);
+	if (unlikely(gb_trace_nt))
+		pr_info("glassbone[trace]: IoCreateSymbolicLink -> 0x%08x\n", (u32)st);
+	return st;
 }
 
-static NTSTATUS NTAPI nt_IoDeleteSymbolicLink(PUNICODE_STRING sym_name)
+static NTSTATUS NTAPI nt_IoDeleteSymbolicLink(PUNICODE_STRING name)
 {
-	char sym_a[GLASSBONE_MAX_NAME];
-
-	gb_utf16_to_ascii(sym_name, sym_a, sizeof(sym_a));
-	return gb_host_unregister_symlink(sym_a);
+	return gb_ob_unlink(name);
 }
 
 static void gb_irp_over(PIRP irp);
@@ -414,17 +416,14 @@ static NTSTATUS NTAPI nt_IoGetDeviceObjectPointer(PUNICODE_STRING obj_name,
 /* The File keeps the device. The caller owns a reference to the File. */
 NTSTATUS gb_nt_open_device(const char *name, ACCESS_MASK access, PVOID *out_file, PDEVICE_OBJECT *out_device)
 {
-	PDEVICE_OBJECT top;
-	PVOID file;
-	NTSTATUS st = gb_open_driver_file(name, access, 3, 0, 1, 0, &file, &top);
+	const struct gb_device_open o = {
+		.name = name, .access = access, .share = 3, .options = FILE_NON_DIRECTORY_FILE, .disposition = FILE_OPEN, .by_driver = true,
+	};
+	u64 info;
+	const NTSTATUS st = gb_devfile_open(&o, out_file, &info);
 
-	if (!NT_SUCCESS(st))
-		return st;
-	st = gb_create_driver_file(top, file, NULL);
-	if (NT_SUCCESS(st)) {
-		*out_file = file;
-		*out_device = top;
-	}
+	if (NT_SUCCESS(st))
+		*out_device = gb_file_open_device(*out_file);
 	return st;
 }
 
@@ -433,15 +432,19 @@ static NTSTATUS NTAPI nt_IoGetDeviceObjectPointer(PUNICODE_STRING obj_name,
 						  PVOID *out_file_obj,
 						  PDEVICE_OBJECT *out_dev_obj)
 {
-	char name_a[GLASSBONE_MAX_NAME];
+	char *name;
+	NTSTATUS st;
 
 	if (!obj_name || !out_dev_obj || !out_file_obj)
 		return STATUS_INVALID_PARAMETER;
 	*out_file_obj = NULL;
 	*out_dev_obj = NULL;
-	if (gb_utf16_to_ascii(obj_name, name_a, sizeof(name_a)) <= 0)
-		return STATUS_OBJECT_NAME_NOT_FOUND;
-	return gb_nt_open_device(name_a, desired_access, out_file_obj, out_dev_obj);
+	st = gb_file_name_alloc(obj_name->Buffer, obj_name->Length / sizeof(WCHAR), &name);
+	if (!NT_SUCCESS(st))
+		return st;
+	st = gb_nt_open_device(name, desired_access, out_file_obj, out_dev_obj);
+	kfree(name);
+	return st;
 }
 
 static NTSTATUS NTAPI nt_IoValidateDeviceIoControlAccess(PIRP irp, ULONG required_access)
@@ -516,12 +519,10 @@ static PIRP NTAPI nt_IoAllocateIrpEx(PDEVICE_OBJECT dev_obj, CCHAR stack_size, B
 	return nt_IoAllocateIrp(stack_size, charge_quota);
 }
 
-static void gb_irp_activity_clear(PIRP irp);
-
 static void NTAPI nt_IoFreeIrp(PIRP irp)
 {
 	if (irp)
-		gb_irp_activity_clear(irp);
+		gb_irp_ext_drop(irp);
 	kfree(irp);
 }
 
@@ -533,7 +534,7 @@ static void NTAPI nt_IoReuseIrp(PIRP irp, NTSTATUS status)
 
 	if (!irp)
 		return;
-	gb_irp_activity_clear(irp);
+	gb_irp_ext_drop(irp);
 	stack_count = irp->StackCount > 0 ? irp->StackCount : 1;
 	size = irp->Size;
 	memset(irp, 0, sizeof(*irp) + (size_t)stack_count * sizeof(IO_STACK_LOCATION));
@@ -712,9 +713,6 @@ static ULONG NTAPI nt_IoForwardIrpSynchronously(PDEVICE_OBJECT dev_obj, PIRP irp
 /* ---- Requests that a driver has built ---- */
 
 #define GB_IRP_OF_SYSTEM  0x80U /* in AllocationFlags: freed when it is over, and not by the driver */
-#define IRP_BUFFERED_IO       0x10U
-#define IRP_DEALLOCATE_BUFFER 0x20U
-#define IRP_INPUT_OPERATION   0x40U
 #define SYSTEM_BUFFER_TAG 0x66426F49U /* 'IoBf' */
 #define METHOD_OF(code)   ((code) & 3U)
 
@@ -1153,60 +1151,15 @@ static NTSTATUS NTAPI nt_IoQueryFileInformation(PVOID file_object,
 	return st;
 }
 
-/* Per-task TopLevelIrp storage (small fixed slot table keyed by current) */
-#define GB_MAX_TOPLEVEL_SLOTS 64
-
-struct gb_toplevel_slot {
-	struct task_struct *task;
-	PIRP                irp;
-};
-
-static DEFINE_SPINLOCK(gb_toplevel_lock);
-
-static struct gb_toplevel_slot gb_toplevel_slots[GB_MAX_TOPLEVEL_SLOTS];
-
+/* The request that a thread's work in file systems began with, or a small number of the file system instead */
 static PIRP NTAPI nt_IoGetTopLevelIrp(void)
 {
-	unsigned long flags;
-	PIRP res = NULL;
-	int i;
-
-	spin_lock_irqsave(&gb_toplevel_lock, flags);
-	for (i = 0; i < GB_MAX_TOPLEVEL_SLOTS; i++) {
-		if (gb_toplevel_slots[i].task == current) {
-			res = gb_toplevel_slots[i].irp;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&gb_toplevel_lock, flags);
-	return res;
+	return gb_ps_top_level_irp(gb_ps_current_thread());
 }
 
 static void NTAPI nt_IoSetTopLevelIrp(PIRP irp)
 {
-	unsigned long flags;
-	int i, free_idx = -1;
-
-	spin_lock_irqsave(&gb_toplevel_lock, flags);
-	for (i = 0; i < GB_MAX_TOPLEVEL_SLOTS; i++) {
-		if (gb_toplevel_slots[i].task == current) {
-			if (!irp) {
-				gb_toplevel_slots[i].task = NULL;
-				gb_toplevel_slots[i].irp = NULL;
-			} else {
-				gb_toplevel_slots[i].irp = irp;
-			}
-			spin_unlock_irqrestore(&gb_toplevel_lock, flags);
-			return;
-		}
-		if (free_idx < 0 && !gb_toplevel_slots[i].task)
-			free_idx = i;
-	}
-	if (irp && free_idx >= 0) {
-		gb_toplevel_slots[free_idx].task = current;
-		gb_toplevel_slots[free_idx].irp = irp;
-	}
-	spin_unlock_irqrestore(&gb_toplevel_lock, flags);
+	gb_ps_set_top_level_irp(gb_ps_current_thread(), irp);
 }
 
 static PDEVICE_OBJECT NTAPI nt_IoGetDeviceAttachmentBaseRef(PDEVICE_OBJECT dev_obj)
@@ -1433,138 +1386,6 @@ static PVOID NTAPI nt_IoGetInitialStack(void)
 
 	nt_IoGetStackLimits(&low, &high);
 	return (PVOID)high;
-}
-
-struct gb_irp_activity_entry {
-	struct list_head list;
-	PIRP irp;
-	GUID guid;
-};
-
-static DEFINE_SPINLOCK(gb_irp_act_lock);
-
-static LIST_HEAD(gb_irp_act_list);
-
-static void gb_irp_activity_clear(PIRP irp)
-{
-	struct gb_irp_activity_entry *e, *tmp;
-	unsigned long flags;
-
-	if (!irp)
-		return;
-	spin_lock_irqsave(&gb_irp_act_lock, flags);
-	list_for_each_entry_safe(e, tmp, &gb_irp_act_list, list) {
-		if (e->irp == irp) {
-			list_del(&e->list);
-			kfree(e);
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&gb_irp_act_lock, flags);
-}
-
-static const GUID * NTAPI nt_IoGetActivityIdThread(void)
-{
-	return (const GUID *)gb_ps_get_thread_activity_id(gb_ps_current_thread());
-}
-
-static const GUID * NTAPI nt_IoSetActivityIdThread(const GUID *activity_id)
-{
-	return (const GUID *)gb_ps_set_thread_activity_id(gb_ps_current_thread(), activity_id);
-}
-
-static void NTAPI nt_IoClearActivityIdThread(const GUID *original_id)
-{
-	(void)gb_ps_set_thread_activity_id(gb_ps_current_thread(), original_id);
-}
-
-static NTSTATUS NTAPI nt_IoGetActivityIdIrp(PIRP irp, GUID *guid)
-{
-	struct gb_irp_activity_entry *e;
-	unsigned long flags;
-	NTSTATUS st = (NTSTATUS)0xC0000225L; /* STATUS_NOT_FOUND */
-
-	if (!irp || !guid)
-		return STATUS_INVALID_PARAMETER;
-	spin_lock_irqsave(&gb_irp_act_lock, flags);
-	list_for_each_entry(e, &gb_irp_act_list, list) {
-		if (e->irp == irp) {
-			*guid = e->guid;
-			st = STATUS_SUCCESS;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&gb_irp_act_lock, flags);
-	return st;
-}
-
-static NTSTATUS NTAPI nt_IoSetActivityIdIrp(PIRP irp, const GUID *guid)
-{
-	const GUID *src = guid;
-	struct gb_irp_activity_entry *e, *fresh = NULL;
-	unsigned long flags;
-
-	if (!irp)
-		return STATUS_INVALID_PARAMETER;
-	if (!src)
-		src = nt_IoGetActivityIdThread();
-	if (!src) {
-		gb_irp_activity_clear(irp);
-		return STATUS_SUCCESS;
-	}
-
-	spin_lock_irqsave(&gb_irp_act_lock, flags);
-	list_for_each_entry(e, &gb_irp_act_list, list) {
-		if (e->irp == irp) {
-			e->guid = *src;
-			spin_unlock_irqrestore(&gb_irp_act_lock, flags);
-			return STATUS_SUCCESS;
-		}
-	}
-	fresh = kmalloc(sizeof(*fresh), GFP_ATOMIC);
-	if (!fresh) {
-		spin_unlock_irqrestore(&gb_irp_act_lock, flags);
-		return STATUS_INSUFFICIENT_RESOURCES;
-	}
-	fresh->irp = irp;
-	fresh->guid = *src;
-	list_add_tail(&fresh->list, &gb_irp_act_list);
-	spin_unlock_irqrestore(&gb_irp_act_lock, flags);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_IoPropagateActivityIdToThread(PIRP irp, GUID *propagated_id,
-						      const GUID **original_id)
-{
-	NTSTATUS st;
-
-	if (!irp || !propagated_id || !original_id)
-		return STATUS_INVALID_PARAMETER;
-	st = nt_IoGetActivityIdIrp(irp, propagated_id);
-	if (!NT_SUCCESS(st)) {
-		*original_id = NULL;
-		return st;
-	}
-	*original_id = nt_IoSetActivityIdThread(propagated_id);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_IoAllocateActivityIdIrp(PIRP irp, PVOID unused)
-{
-	(void)unused;
-	return nt_IoSetActivityIdIrp(irp, NULL);
-}
-
-static void NTAPI nt_IoFreeActivityIdIrp(PIRP irp)
-{
-	gb_irp_activity_clear(irp);
-}
-
-static void NTAPI nt_IoTransferActivityId(const GUID *activity_id,
-					  const GUID *related_activity_id)
-{
-	(void)activity_id;
-	(void)related_activity_id;
 }
 
 static PEPROCESS NTAPI nt_IoGetInitiatorProcess(PVOID file_obj)
@@ -1900,15 +1721,6 @@ void gb_drv_ext_forget(PDRIVER_OBJECT driver)
 
 void gb_irp_exit(void)
 {
-	struct gb_irp_activity_entry *a, *next;
-	unsigned long flags;
-
-	spin_lock_irqsave(&gb_irp_act_lock, flags);
-	list_for_each_entry_safe(a, next, &gb_irp_act_list, list) {
-		list_del(&a->list);
-		kfree(a);
-	}
-	spin_unlock_irqrestore(&gb_irp_act_lock, flags);
 	gb_drv_ext_forget(NULL);
 }
 
@@ -1971,15 +1783,6 @@ static const struct nt_export_entry exports[] = {
 	{ "IoCreateFileSpecifyDeviceObjectHint", (void *)nt_IoCreateFileSpecifyDeviceObjectHint },
 	{ "IoGetStackLimits", (void *)nt_IoGetStackLimits },
 	{ "IoGetInitialStack", (void *)nt_IoGetInitialStack },
-	{ "IoGetActivityIdIrp", (void *)nt_IoGetActivityIdIrp },
-	{ "IoSetActivityIdIrp", (void *)nt_IoSetActivityIdIrp },
-	{ "IoGetActivityIdThread", (void *)nt_IoGetActivityIdThread },
-	{ "IoSetActivityIdThread", (void *)nt_IoSetActivityIdThread },
-	{ "IoClearActivityIdThread", (void *)nt_IoClearActivityIdThread },
-	{ "IoPropagateActivityIdToThread", (void *)nt_IoPropagateActivityIdToThread },
-	{ "IoAllocateActivityIdIrp", (void *)nt_IoAllocateActivityIdIrp },
-	{ "IoFreeActivityIdIrp", (void *)nt_IoFreeActivityIdIrp },
-	{ "IoTransferActivityId", (void *)nt_IoTransferActivityId },
 	{ "IoGetInitiatorProcess", (void *)nt_IoGetInitiatorProcess },
 	{ "IoGetDriverObjectExtension", (void *)nt_IoGetDriverObjectExtension },
 	{ "IoAllocateDriverObjectExtension", (void *)nt_IoAllocateDriverObjectExtension },

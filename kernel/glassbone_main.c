@@ -5,7 +5,10 @@
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/fs.h>
+#include <linux/kthread.h>
 #include <linux/file.h>
 #include <linux/miscdevice.h>
 #include <linux/uaccess.h>
@@ -198,33 +201,33 @@ static long gb_ioctl_unload(unsigned long arg)
 	return gb_host_unload_driver(req.name);
 }
 
+#define GB_MOST_DRIVERS_LISTED 1024U
+
 static long gb_ioctl_list(unsigned long arg)
 {
-	struct gb_list_drivers *resp;
-	int rc;
+	struct gb_list_drivers req;
+	struct gb_driver_info *drivers = NULL;
+	u32 room, i;
+	int rc = 0;
 
-	resp = kzalloc(sizeof(*resp), GFP_KERNEL);
-	if (!resp)
-		return -ENOMEM;
-
-	if (copy_from_user(resp, (void __user *)arg, sizeof(*resp))) {
-		kfree(resp);
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 		return -EFAULT;
+	room = min_t(u32, req.count, GB_MOST_DRIVERS_LISTED);
+	if (room) {
+		drivers = kvcalloc(room, sizeof(*drivers), GFP_KERNEL);
+		if (!drivers)
+			return -ENOMEM;
 	}
-
-	rc = gb_host_list_drivers(resp);
-	if (!rc && !capable(CAP_SYS_ADMIN)) {
-		u32 i;
-
-		for (i = 0; i < resp->count && i < GLASSBONE_MAX_DRIVERS; i++) {
-			resp->drivers[i].image_base = 0;
-			resp->drivers[i].entry_point = 0;
-		}
+	req.count = gb_host_list_drivers(drivers, room);
+	room = min(room, req.count);
+	for (i = 0; i < room && !capable(CAP_SYS_ADMIN); i++) {
+		drivers[i].image_base = 0;
+		drivers[i].entry_point = 0;
 	}
-	if (!rc && copy_to_user((void __user *)arg, resp, sizeof(*resp)))
+	if (copy_to_user(u64_to_user_ptr(req.drivers_ptr), drivers, room * sizeof(*drivers)) ||
+	    copy_to_user((void __user *)arg, &req, sizeof(req)))
 		rc = -EFAULT;
-
-	kfree(resp);
+	kvfree(drivers);
 	return rc;
 }
 
@@ -822,7 +825,11 @@ static int __init glassbone_init(void)
 	return 0;
 }
 
-static void __exit glassbone_exit(void)
+/*
+ * A thread of the kernel, because Linux closes a file for good only when the thread that let go of it returns to its program. rmmod
+ * would wait here for files that it has let go of itself. For threads of the kernel there is flush_delayed_fput().
+ */
+static int __exit gb_end_everything(void *done)
 {
 	misc_deregister(&gb_misc_dev);
 	gb_netcards_stop();
@@ -843,6 +850,20 @@ static void __exit glassbone_exit(void)
 	gb_locale_exit();
 	gb_secured_forget(0);
 	pr_info("glassbone: unloaded cleanly\n");
+	kthread_complete_and_exit(done, 0);
+}
+
+static void __exit glassbone_exit(void)
+{
+	DECLARE_COMPLETION_ONSTACK(done);
+	struct task_struct *task;
+
+	do {
+		task = kthread_run(gb_end_everything, &done, "glassbone_exit");
+		if (IS_ERR(task))
+			msleep(100); /* there is no way back */
+	} while (IS_ERR(task));
+	wait_for_completion(&done);
 }
 
 module_init(glassbone_init);

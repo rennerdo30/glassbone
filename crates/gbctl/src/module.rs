@@ -11,6 +11,8 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const NAME: &str = "glassbone";
+/// The module of Linux that ours uses: the names of computers for Windows' drivers
+const NEEDS: &str = "dns_resolver";
 const FILE: &str = "glassbone.ko";
 const RELEASE: &str = "/proc/sys/kernel/osrelease";
 /// See `kernel/nt_shutdown.c`
@@ -68,6 +70,11 @@ fn load() -> Result<(), String> {
         .find(|place| place.is_file())
     {
         Some(file) => {
+            // `insmod` does not look for what a module needs. Whatever is missing, it says itself.
+            let _ = Command::new("modprobe")
+                .args(["-q", NEEDS])
+                .stdin(Stdio::null())
+                .status();
             let mut command = Command::new("insmod");
             command.arg(file);
             command

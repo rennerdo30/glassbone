@@ -2,6 +2,7 @@
 /*
  * Time and work items. Timers are in nt_ke_timer.c.
  */
+#include <linux/mempool.h>
 #include "nt_exports_internal.h"
 #include "nt_small_svc.h"
 
@@ -99,145 +100,102 @@ void gb_nt_flush_boot_work(void)
 	gb_dpc_flush();
 }
 
+/*
+ * Work items. What the driver has is only a name for the work: each time that it is queued makes a job of its own. Windows takes an
+ * item off the queue before its routine runs. From then on the driver may queue it again, free it or its memory, on any thread and at
+ * DISPATCH_LEVEL, while the routine is still running.
+ */
 struct gb_io_workitem {
-	struct work_struct      work;
-	struct gb_driver_activity *activity;
-	PVOID                   io_obj;
-	PIO_WORKITEM_ROUTINE    routine;
-	PIO_WORKITEM_ROUTINE_EX routine_ex;
-	PVOID                   context;
-	struct task_struct     *running_task;
-	bool                    free_deferred;
-	bool                    is_ex;
-	bool                    heap_alloc;
+	PVOID object;
+	struct gb_work_job *queued;   /* gb_io_work_lock */
+	bool allocated;
 };
 
-struct gb_ex_work_wrapper {
-	struct work_struct     work;
+struct gb_work_job {
+	struct work_struct work;
 	struct gb_driver_activity *activity;
-	PWORKER_THREAD_ROUTINE fn;
-	PVOID                  param;
+	PVOID routine;
+	u64 args[3];
+	struct gb_io_workitem *item;  /* gb_io_work_lock; NULL when it has none or is off the queue */
 };
 
+/* Queueing cannot fail, and drivers do it where nobody may sleep. */
+#define JOBS_IN_RESERVE 256
+static mempool_t *jobs;
 static DEFINE_SPINLOCK(gb_io_work_lock);
 
-static void gb_io_workitem_run(void *arg)
+static void run_job(void *arg)
 {
-	struct gb_io_workitem *wi = arg;
-	struct gb_driver_activity *activity;
+	struct gb_work_job *job = arg;
 	struct gb_driver_scope scope;
 	unsigned long flags;
-	bool heap_alloc;
-	bool is_ex;
-	PVOID io_obj;
-	PVOID context;
-	PIO_WORKITEM_ROUTINE routine;
-	PIO_WORKITEM_ROUTINE_EX routine_ex;
-	bool free_after;
 
-	/*
-	 * Snapshot fields before invoking the Windows callback: embedded workitems
-	 * (!heap_alloc) may legally be uninitialized and freed inside the callback
-	 * itself, so we must never touch `wi` after the callback returns unless
-	 * `heap_alloc` is true (where IoFreeWorkItem defers kfree via running_task).
-	 */
 	spin_lock_irqsave(&gb_io_work_lock, flags);
-	activity = wi->activity;
-	wi->activity = NULL;
-	heap_alloc = wi->heap_alloc;
-	is_ex = wi->is_ex;
-	io_obj = wi->io_obj;
-	context = wi->context;
-	routine = wi->routine;
-	routine_ex = wi->routine_ex;
-	if (heap_alloc)
-		WRITE_ONCE(wi->running_task, current);
+	if (job->item)
+		job->item->queued = NULL;
+	job->item = NULL;
 	spin_unlock_irqrestore(&gb_io_work_lock, flags);
 	if (gb_ke_is_unloading()) {
-		gb_driver_activity_put(activity);
-		goto done;
-	}
-	if (!gb_driver_activity_enter(&scope, activity))
-		goto done;
-	if (is_ex) {
-		if (routine_ex)
-			gb_win64_call3(routine_ex,
-				       (u64)(uintptr_t)io_obj,
-				       (u64)(uintptr_t)context,
-				       (u64)(uintptr_t)wi);
-	} else {
-		if (routine)
-			gb_win64_call2(routine,
-				       (u64)(uintptr_t)io_obj,
-				       (u64)(uintptr_t)context);
-	}
-	gb_driver_scope_leave(&scope);
-done:
-	if (!heap_alloc)
-		return;
-	spin_lock_irqsave(&gb_io_work_lock, flags);
-	WRITE_ONCE(wi->running_task, NULL);
-	free_after = READ_ONCE(wi->free_deferred) && !wi->activity;
-	spin_unlock_irqrestore(&gb_io_work_lock, flags);
-	if (free_after)
-		kfree(wi);
-}
-
-static void gb_io_workitem_fn(struct work_struct *w)
-{
-	gb_on_system_worker(gb_io_workitem_run, container_of(w, struct gb_io_workitem, work));
-}
-
-static void gb_ex_work_run(void *arg)
-{
-	struct gb_ex_work_wrapper *ww = arg;
-	struct gb_driver_scope scope;
-
-	if (gb_ke_is_unloading())
-		gb_driver_activity_put(ww->activity);
-	else if (gb_driver_activity_enter(&scope, ww->activity)) {
-		gb_win64_call1(ww->fn, (u64)(uintptr_t)ww->param);
+		gb_driver_activity_put(job->activity);
+	} else if (gb_driver_activity_enter(&scope, job->activity)) {
+		gb_win64_call3(job->routine, job->args[0], job->args[1], job->args[2]);
 		gb_driver_scope_leave(&scope);
 	}
-	kfree(ww);
+	mempool_free(job, jobs);
 }
 
-static void gb_ex_work_fn(struct work_struct *w)
+static void run_job_on_worker(struct work_struct *work)
 {
-	gb_on_system_worker(gb_ex_work_run, container_of(w, struct gb_ex_work_wrapper, work));
+	gb_on_system_worker(run_job, container_of(work, struct gb_work_job, work));
+}
+
+/* NULL when the driver goes away, or when nobody may sleep and the reserve is used up. */
+static struct gb_work_job *new_job(PVOID caller, PVOID routine)
+{
+	struct gb_work_job *job = mempool_alloc(jobs, in_atomic() || irqs_disabled() ? GFP_ATOMIC : GFP_KERNEL);
+
+	if (!job) {
+		pr_warn_ratelimited("glassbone: no memory for a driver's work item\n");
+		return NULL;
+	}
+	*job = (struct gb_work_job){ .routine = routine, .activity = gb_driver_activity_get(caller, routine) };
+	INIT_WORK(&job->work, run_job_on_worker);
+	if (!job->activity) {
+		mempool_free(job, jobs);
+		return NULL;
+	}
+	return job;
 }
 
 /* A work item that is queued later, when what it waits for has happened. NULL when there is no memory. */
-struct gb_ex_work_wrapper *gb_ex_work_prepare(const WORK_QUEUE_ITEM *item, PVOID caller)
+struct gb_work_job *gb_ex_work_prepare(const WORK_QUEUE_ITEM *item, PVOID caller)
 {
-	struct gb_ex_work_wrapper *ww;
+	struct gb_work_job *job = item->WorkerRoutine ? new_job(caller, item->WorkerRoutine) : NULL;
 
-	if (!item->WorkerRoutine)
-		return NULL;
-	ww = kmalloc(sizeof(*ww), in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
-	if (!ww)
-		return NULL;
-	INIT_WORK(&ww->work, gb_ex_work_fn);
-	ww->fn = item->WorkerRoutine;
-	ww->param = item->Parameter;
-	ww->activity = gb_driver_activity_get(caller, ww->fn);
-	if (!ww->activity) {
-		kfree(ww);
-		return NULL;
-	}
-	return ww;
+	if (job)
+		job->args[0] = (u64)(uintptr_t)item->Parameter;
+	return job;
 }
 
-void gb_ex_work_drop(struct gb_ex_work_wrapper *ww)
+void gb_ex_work_drop(struct gb_work_job *job)
 {
-	gb_driver_activity_put(ww->activity);
-	kfree(ww);
+	gb_driver_activity_put(job->activity);
+	mempool_free(job, jobs);
 }
 
-void gb_ex_work_queue(struct gb_ex_work_wrapper *ww)
+void gb_ex_work_queue(struct gb_work_job *job)
 {
-	if (!gb_work_wq || !queue_work(gb_work_wq, &ww->work))
-		gb_ex_work_drop(ww);
+	if (!gb_work_wq || !queue_work(gb_work_wq, &job->work))
+		gb_ex_work_drop(job);
+}
+
+static void NTAPI nt_ExQueueWorkItem(PWORK_QUEUE_ITEM item, ULONG queue_type)
+{
+	struct gb_work_job *job = item ? gb_ex_work_prepare(item, __builtin_return_address(0)) : NULL;
+
+	(void)queue_type;
+	if (job)
+		gb_ex_work_queue(job);
 }
 
 static ULONG NTAPI nt_IoSizeofWorkItem(void)
@@ -245,109 +203,78 @@ static ULONG NTAPI nt_IoSizeofWorkItem(void)
 	return (ULONG)sizeof(struct gb_io_workitem);
 }
 
-static void NTAPI nt_IoInitializeWorkItem(PVOID io_obj, PVOID wi_mem)
+static void NTAPI nt_IoInitializeWorkItem(PVOID object, struct gb_io_workitem *item)
 {
-	struct gb_io_workitem *wi = (struct gb_io_workitem *)wi_mem;
-
-	if (!wi)
-		return;
-	memset(wi, 0, sizeof(*wi));
-	wi->io_obj = io_obj;
-	wi->heap_alloc = false;
-	INIT_WORK(&wi->work, gb_io_workitem_fn);
+	*item = (struct gb_io_workitem){ .object = object };
 }
 
-static void NTAPI nt_IoUninitializeWorkItem(PVOID wi_mem)
+static struct gb_io_workitem *NTAPI nt_IoAllocateWorkItem(PDEVICE_OBJECT device)
 {
-	struct gb_io_workitem *wi = (struct gb_io_workitem *)wi_mem;
+	struct gb_io_workitem *item = kzalloc(sizeof(*item), in_atomic() || irqs_disabled() ? GFP_ATOMIC : GFP_KERNEL);
 
-	if (!wi)
-		return;
-	if (READ_ONCE(wi->running_task) == current)
-		return;
-	flush_work(&wi->work);
-}
-
-static PVOID NTAPI nt_IoAllocateWorkItem(PDEVICE_OBJECT dev_obj)
-{
-	struct gb_io_workitem *wi;
-
-	wi = kzalloc(sizeof(*wi), in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
-	if (!wi)
-		return NULL;
-	wi->io_obj = (PVOID)dev_obj;
-	wi->heap_alloc = true;
-	INIT_WORK(&wi->work, gb_io_workitem_fn);
-	return (PVOID)wi;
-}
-
-static void NTAPI nt_IoFreeWorkItem(PVOID wi_mem)
-{
-	struct gb_io_workitem *wi = (struct gb_io_workitem *)wi_mem;
-
-	if (!wi)
-		return;
-	if (READ_ONCE(wi->running_task) == current) {
-		WRITE_ONCE(wi->free_deferred, true);
-		return;
+	if (item) {
+		item->object = device;
+		item->allocated = true;
 	}
-	flush_work(&wi->work);
-	if (wi->heap_alloc)
-		kfree(wi);
+	return item;
 }
 
-static void gb_queue_io_work(struct gb_io_workitem *wi, PVOID source,
-			     PIO_WORKITEM_ROUTINE routine, PIO_WORKITEM_ROUTINE_EX routine_ex,
-			     PVOID context)
+/* A driver must not do this while the item is queued. If it does, the work is done all the same. */
+static void NTAPI nt_IoUninitializeWorkItem(struct gb_io_workitem *item)
 {
-	struct gb_driver_activity *activity;
 	unsigned long flags;
 
-	if (!wi || (!routine && !routine_ex) || !gb_work_wq)
-		return;
-	activity = gb_driver_activity_get(source, routine ? (PVOID)routine : (PVOID)routine_ex);
-	if (!activity)
-		return;
-	/* Only a worker that has taken its snapshot can be requeued. Do not
-	 * overwrite the owner or context of a still-pending invocation.
-	 */
 	spin_lock_irqsave(&gb_io_work_lock, flags);
-	if (!wi->activity && !wi->free_deferred) {
-		wi->routine = routine;
-		wi->routine_ex = routine_ex;
-		wi->context = context;
-		wi->is_ex = routine_ex != NULL;
-		wi->activity = activity;
-		if (queue_work(gb_work_wq, &wi->work))
-			activity = NULL;
-		else
-			wi->activity = NULL;
+	if (item->queued)
+		item->queued->item = NULL;
+	item->queued = NULL;
+	spin_unlock_irqrestore(&gb_io_work_lock, flags);
+}
+
+static void NTAPI nt_IoFreeWorkItem(struct gb_io_workitem *item)
+{
+	if (!item)
+		return;
+	nt_IoUninitializeWorkItem(item);
+	if (item->allocated)
+		kfree(item);
+}
+
+/* An item that is still on the queue is not queued a second time. */
+static void queue_item(struct gb_io_workitem *item, PVOID caller, PVOID routine, PVOID context)
+{
+	struct gb_work_job *job = item && routine ? new_job(caller, routine) : NULL;
+	unsigned long flags;
+	bool is_new;
+
+	if (!job)
+		return;
+	job->args[0] = (u64)(uintptr_t)item->object;
+	job->args[1] = (u64)(uintptr_t)context;
+	job->args[2] = (u64)(uintptr_t)item;
+	spin_lock_irqsave(&gb_io_work_lock, flags);
+	is_new = !item->queued;
+	if (is_new) {
+		item->queued = job;
+		job->item = item;
 	}
 	spin_unlock_irqrestore(&gb_io_work_lock, flags);
-	gb_driver_activity_put(activity);
+	if (is_new)
+		gb_ex_work_queue(job);
+	else
+		gb_ex_work_drop(job);
 }
 
-static void NTAPI nt_IoQueueWorkItem(PVOID wi_mem, PIO_WORKITEM_ROUTINE routine,
-				     ULONG queue_type, PVOID context)
+static void NTAPI nt_IoQueueWorkItem(struct gb_io_workitem *item, PIO_WORKITEM_ROUTINE routine, ULONG queue_type, PVOID context)
 {
 	(void)queue_type;
-	gb_queue_io_work(wi_mem, __builtin_return_address(0), routine, NULL, context);
+	queue_item(item, __builtin_return_address(0), routine, context);
 }
 
-static void NTAPI nt_IoQueueWorkItemEx(PVOID wi_mem, PIO_WORKITEM_ROUTINE_EX routine,
-				       ULONG queue_type, PVOID context)
+static void NTAPI nt_IoQueueWorkItemEx(struct gb_io_workitem *item, PIO_WORKITEM_ROUTINE_EX routine, ULONG queue_type, PVOID context)
 {
 	(void)queue_type;
-	gb_queue_io_work(wi_mem, __builtin_return_address(0), NULL, routine, context);
-}
-
-static void NTAPI nt_ExQueueWorkItem(PWORK_QUEUE_ITEM item, ULONG queue_type)
-{
-	struct gb_ex_work_wrapper *ww = item ? gb_ex_work_prepare(item, __builtin_return_address(0)) : NULL;
-
-	(void)queue_type;
-	if (ww)
-		gb_ex_work_queue(ww);
+	queue_item(item, __builtin_return_address(0), routine, context);
 }
 
 typedef ULONGLONG            *PULONGLONG;
@@ -502,13 +429,22 @@ void gb_work_flush(void)
 void gb_work_exit(void)
 {
 	destroy_workqueue(gb_work_wq);
+	mempool_destroy(jobs);
+	jobs = NULL;
 	gb_work_wq = NULL;
 }
 
 int gb_work_init(void)
 {
+	jobs = mempool_create_kmalloc_pool(JOBS_IN_RESERVE, sizeof(struct gb_work_job));
+	if (!jobs)
+		return -ENOMEM;
 	gb_work_wq = alloc_workqueue("glassbone_work", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
-	return gb_work_wq ? 0 : -ENOMEM;
+	if (gb_work_wq)
+		return 0;
+	mempool_destroy(jobs);
+	jobs = NULL;
+	return -ENOMEM;
 }
 
 static const struct nt_export_entry exports[] = {

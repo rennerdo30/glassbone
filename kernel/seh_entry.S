@@ -205,6 +205,44 @@ GB_PROBE gb_win64_probe_for_write, gb_probe_for_write
 GB_PROBE gb_win64_probe_and_lock, gb_mdl_probe_and_lock
 GB_PROBE gb_win64_probe_and_lock_process, gb_mdl_probe_and_lock_process
 
+/*
+ * Functions that can raise an exception: up to eight arguments. The status of the exception is the upper half of what they
+ * return, and the exception is raised at the call of the driver.
+ */
+.macro GB_RAISING name, function
+SYM_FUNC_START(\name)
+	ENDBR
+	subq	$0x48, %rsp
+	movq	0x70(%rsp), %rax
+	movq	%rax, 0x20(%rsp)
+	movq	0x78(%rsp), %rax
+	movq	%rax, 0x28(%rsp)
+	movq	0x80(%rsp), %rax
+	movq	%rax, 0x30(%rsp)
+	movq	0x88(%rsp), %rax
+	movq	%rax, 0x38(%rsp)
+	call	\function
+	addq	$0x48, %rsp
+	movq	%rax, %rcx
+	shrq	$32, %rcx
+	jnz	1f
+	RET
+1:
+	jmp	gb_win64_raise_status
+SYM_FUNC_END(\name)
+STACK_FRAME_NON_STANDARD(\name)
+.endm
+
+GB_RAISING gb_win64_cc_initialize, gb_cc_initialize
+GB_RAISING gb_win64_cc_copy_read, gb_cc_copy_read
+GB_RAISING gb_win64_cc_async_copy_read, gb_cc_async_copy_read
+GB_RAISING gb_win64_cc_fast_copy_read, gb_cc_fast_copy_read
+GB_RAISING gb_win64_cc_copy_write, gb_cc_copy_write
+GB_RAISING gb_win64_cc_fast_copy_write, gb_cc_fast_copy_write
+GB_RAISING gb_win64_cc_zero_data, gb_cc_zero_data
+GB_RAISING gb_win64_cc_mdl_read, gb_cc_mdl_read
+GB_RAISING gb_win64_cc_prepare_mdl_write, gb_cc_prepare_mdl_write
+
 SYM_FUNC_START(gb_win64_raise_access_violation)
 	ENDBR
 	movl	$0xC0000005, %ecx

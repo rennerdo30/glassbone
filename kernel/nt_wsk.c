@@ -4,12 +4,17 @@
  * them, here they are sockets of Linux. The interface is documented (wsk.h); a driver finds it through the registrar of
  * NETIO.SYS (NMR), which is Windows' own.
  *
- * Each socket has one worker, which does everything that may take time and calls the driver's event functions one after the
- * other, as the interface promises. A function of the interface only queues its request, and the request block (IRP) tells
- * the driver of the end. So these functions can be called at any level.
+ * Each socket has two workers, one for each direction of the data. They do everything that may take time. The incoming one also
+ * makes connections and calls the driver's event functions, one after the other, as the interface promises. A function of the
+ * interface only queues its request, and the request block (IRP) tells the driver of the end. So these functions can be called at
+ * any level.
  *
- * Not done: datagrams, asking for names (WskGetAddressInfo), who may connect to a socket (security descriptors), ports that
- * are reserved, TDI.
+ * A driver may wait for a request where it hears of the end of another one: SMB asks for its own address when the connection
+ * stands, and sends. So no worker may be needed for what a driver can reasonably wait for in a call of that worker. Whatever Linux
+ * answers at once (addresses, options, binding) is done in the caller, and by a third worker only for callers that must not sleep.
+ *
+ * Names of computers are in nt_wsk_names.c. Not done: datagrams, who may connect to a socket (security descriptors), ports that are
+ * reserved, TDI.
  */
 #include <linux/completion.h>
 #include <linux/file.h>
@@ -32,12 +37,12 @@
 #include "nt_afd.h"
 #include "nt_exports.h"
 #include "nt_ke.h"
+#include "nt_nmr.h"
 #include "nt_wsk.h"
 #include "pe_loader.h"
 
 #define REGISTRAR              "NETIO.SYS"
 #define VERSION_1_0            0x0100U
-#define MODULE_IS_GUID         1U
 
 #define STATUS_FORCED_CLOSED   ((NTSTATUS)0xC0000128L) /* STATUS_FILE_FORCED_CLOSED */
 #define STATUS_DATA_NOT_TAKEN  ((NTSTATUS)0xC000021BL) /* STATUS_DATA_NOT_ACCEPTED */
@@ -78,6 +83,12 @@
 #define SO_WSK_SECURITY        0x4001U
 #define SO_WSK_EVENT_CALLBACK  0x4002U
 #define SO_CONDITIONAL_ACCEPT  0x3002U
+
+#define SET_SECURITY           0x980000C8U /* SIO_SET_SECURITY (mstcpip.h) */
+#define SET_PEER_NAME          0x980000CAU
+#define DELETE_PEER_NAME       0x980000CBU
+#define ENCRYPTED_ONLY         0x1U
+#define MAY_BE_CLEAR           0x2U
 
 #define INSPECT_REJECT         0U
 #define INSPECT_ACCEPT         1U
@@ -129,27 +140,6 @@ struct transport {
 	GUID provider;
 };
 
-/* The registrar's */
-struct module_id {
-	u16 length, rest;
-	u32 type;
-	GUID guid;
-};
-struct npi_instance {
-	u16 version, size;
-	u32 rest;
-	const GUID *interface;
-	const struct module_id *module;
-	u32 number, rest2;
-	const void *specific;
-};
-struct npi_provider {
-	u16 version, length;
-	u32 rest;
-	PVOID attach, detach, cleanup;
-	struct npi_instance instance;
-};
-
 /* ---- Our side ---- */
 
 /* A driver that uses the interface */
@@ -166,7 +156,9 @@ struct wsk_data {
 	u8 *memory;
 };
 
-enum queue { QUICK, OUTGOING, INCOMING, ACCEPTS, QUEUES };
+/* What waits, in the order of the workers */
+enum queue { QUICK, OUTGOING, SETUP, ACCEPTS, INCOMING, QUEUES };
+enum worker { QUICKLY, OUT, IN, WORKERS };
 enum what { BIND, LISTEN, ACCEPT, CONNECT, SEND, RECEIVE, DISCONNECT, CONTROL, LOCAL_NAME, REMOTE_NAME, INSPECTED };
 
 struct wsk_socket;
@@ -175,6 +167,7 @@ struct wsk_request {
 	struct wsk_socket *socket;
 	PIRP irp;
 	enum what what;
+	enum queue queue;
 	bool cancelled;
 	bool cancel_seen; /* the cancel routine needs this request no more */
 	u32 flags;
@@ -225,7 +218,7 @@ struct wsk_socket {
 	void *context;
 	const struct listen_events *listen_events;
 	const struct connection_events *events;
-	struct work_struct work;
+	struct work_struct work[WORKERS];
 	wait_queue_entry_t wait;
 
 	spinlock_t lock; /* the queues, the mask and @closing */
@@ -235,10 +228,13 @@ struct wsk_socket {
 	bool is_closing;
 	bool quiet; /* a new connection: the driver does not know its socket yet */
 
-	/* Only the worker uses these. */
-	bool listening, conditional, connected, paused, over;
-	bool shut, ended, end_told; /* our end of the connection, the other one, and whether the driver knows of that */
+	bool listening, conditional, connected;
 	NTSTATUS broken;
+	bool shut; /* our end of the connection */
+
+	/* Only the incoming worker uses these. */
+	bool paused, over;
+	bool ended, end_told; /* the other end of the connection, and whether the driver knows of that */
 	struct wsk_data *held; /* what the driver did not take yet */
 	struct list_head guests;
 	u32 serial;
@@ -266,8 +262,8 @@ struct wsk_birth {
 
 /* {2227E803-8D8B-11D4-ABAD-009027719E09}, NPI_WSK_INTERFACE_ID */
 static const GUID wsk_interface = { 0x2227E803, 0x8D8B, 0x11D4, { 0xAB, 0xAD, 0x00, 0x90, 0x27, 0x71, 0x9E, 0x09 } };
-static const struct module_id wsk_module = {
-	.length = sizeof(struct module_id), .type = MODULE_IS_GUID,
+static const struct gb_nmr_module wsk_module = {
+	.length = sizeof(struct gb_nmr_module), .type = GB_NMR_BY_GUID,
 	.guid = { 0x47425753, 0x6B31, 0x4F0E, { 0x9A, 0x2C, 0x5D, 0x11, 0x83, 0x4E, 0x70, 0x01 } },
 };
 static const u16 wsk_versions[] = { VERSION_1_0, VERSION_1_0 }; /* the highest, the lowest */
@@ -314,9 +310,22 @@ static NTSTATUS answer(PIRP irp, NTSTATUS st, u64 info)
 	return st;
 }
 
-static void kick(struct wsk_socket *s)
+static enum worker worker_of(enum queue queue)
 {
-	queue_work(wsk_workers, &s->work);
+	return queue == QUICK ? QUICKLY : queue == OUTGOING ? OUT : IN;
+}
+
+static void kick(struct wsk_socket *s, enum worker worker)
+{
+	queue_work(wsk_workers, &s->work[worker]);
+}
+
+static void stop_workers(struct wsk_socket *s)
+{
+	int i;
+
+	for (i = 0; i < WORKERS; i++)
+		cancel_work_sync(&s->work[i]);
 }
 
 /* IoCancelIrp calls this with its lock held. The worker waits for @cancel_seen before the request goes away. */
@@ -327,7 +336,7 @@ static void NTAPI cancel_request(PDEVICE_OBJECT device, PIRP irp)
 	(void)device;
 	gb_nt_release_cancel_lock(irp->CancelIrql);
 	WRITE_ONCE(r->cancelled, true);
-	kick(r->socket);
+	kick(r->socket, worker_of(r->queue));
 	smp_store_release(&r->cancel_seen, true);
 }
 
@@ -343,13 +352,14 @@ static struct wsk_request *new_request(struct wsk_socket *s, enum what what, PIR
 	return r;
 }
 
-/* The worker takes it from here. */
+/* The worker of the queue takes it from here. */
 static void queue_request(struct wsk_request *r, enum queue queue)
 {
 	struct wsk_socket *s = r->socket;
 	PIRP irp = r->irp;
 	unsigned long flags;
 
+	r->queue = queue;
 	irp->Tail.DriverContext[0] = r;
 	spin_lock_irqsave(&s->lock, flags);
 	list_add_tail(&r->node, &s->queue[queue]);
@@ -360,7 +370,7 @@ static void queue_request(struct wsk_request *r, enum queue queue)
 		r->cancel_seen = true;
 	}
 	spin_unlock_irqrestore(&s->lock, flags);
-	kick(s);
+	kick(s, worker_of(queue));
 }
 
 static NTSTATUS put(struct wsk_request *r, enum queue queue)
@@ -370,7 +380,7 @@ static NTSTATUS put(struct wsk_request *r, enum queue queue)
 	return STATUS_PENDING;
 }
 
-/* Only the worker ends requests. */
+/* Only the worker of its queue ends a request. */
 static void end_request(struct wsk_request *r, NTSTATUS st, u64 info)
 {
 	struct wsk_socket *s = r->socket;
@@ -398,21 +408,32 @@ static struct wsk_request *first_request(struct wsk_socket *s, enum queue queue)
 	return r;
 }
 
-static struct wsk_request *first_cancelled(struct wsk_socket *s)
+static struct wsk_request *first_cancelled(struct wsk_socket *s, enum worker worker)
 {
 	struct wsk_request *r, *found = NULL;
 	unsigned long flags;
 	int q;
 
 	spin_lock_irqsave(&s->lock, flags);
-	for (q = 0; q < QUEUES && !found; q++)
+	for (q = 0; q < QUEUES && !found; q++) {
+		if (worker_of(q) != worker)
+			continue;
 		list_for_each_entry(r, &s->queue[q], node)
 			if (READ_ONCE(r->cancelled)) {
 				found = r;
 				break;
 			}
+	}
 	spin_unlock_irqrestore(&s->lock, flags);
 	return found;
+}
+
+static void end_cancelled(struct wsk_socket *s, enum worker worker)
+{
+	struct wsk_request *r;
+
+	while ((r = first_cancelled(s, worker)))
+		end_request(r, STATUS_CANCELLED, 0);
 }
 
 static void end_queue(struct wsk_socket *s, enum queue queue, NTSTATUS st)
@@ -513,14 +534,20 @@ static void free_client(struct kref *refs)
 /* Something happened on the socket of Linux. This runs under the lock of its wait queue. */
 static int wake(wait_queue_entry_t *w, unsigned int mode, int sync, void *key)
 {
+	struct wsk_socket *s = container_of(w, struct wsk_socket, wait);
+
 	(void)mode;
 	(void)sync;
 	(void)key;
-	kick(container_of(w, struct wsk_socket, wait));
+	if (!list_empty_careful(&s->queue[OUTGOING]))
+		kick(s, OUT);
+	kick(s, IN);
 	return 0;
 }
 
-static void work_on(struct work_struct *work);
+static void work_quickly(struct work_struct *work);
+static void work_out(struct work_struct *work);
+static void work_in(struct work_struct *work);
 
 static NTSTATUS make_socket(struct wsk_client *client, u16 family, int type, int protocol, u32 category, struct socket *accepted,
 			    struct wsk_socket **out)
@@ -556,7 +583,9 @@ static NTSTATUS make_socket(struct wsk_client *client, u16 family, int type, int
 		INIT_LIST_HEAD(&s->queue[q]);
 	INIT_LIST_HEAD(&s->guests);
 	INIT_LIST_HEAD(&s->lent);
-	INIT_WORK(&s->work, work_on);
+	INIT_WORK(&s->work[QUICKLY], work_quickly);
+	INIT_WORK(&s->work[OUT], work_out);
+	INIT_WORK(&s->work[IN], work_in);
 	s->mask = client->static_events;
 	init_waitqueue_func_entry(&s->wait, wake);
 	spin_lock_irq(&all_lock);
@@ -570,7 +599,7 @@ static NTSTATUS make_socket(struct wsk_client *client, u16 family, int type, int
 static void open_ears(struct wsk_socket *s)
 {
 	add_wait_queue(&s->sock->wq.wait, &s->wait);
-	kick(s);
+	kick(s, IN);
 }
 
 /* Gives back what belongs to Linux. Nothing wakes the worker any more. */
@@ -616,11 +645,14 @@ static void put_socket(struct wsk_socket *s)
 	kref_put(&s->refs, free_socket);
 }
 
-/* ---- What the worker does ---- */
+/* ---- What the workers do ---- */
 
 static NTSTATUS break_with(struct wsk_socket *s, int err)
 {
-	s->broken = gb_afd_error(err);
+	WRITE_ONCE(s->broken, gb_afd_error(err));
+	/* Both directions have to know. */
+	kick(s, OUT);
+	kick(s, IN);
 	return s->broken;
 }
 
@@ -685,10 +717,9 @@ static NTSTATUS do_disconnect(struct wsk_socket *s, struct wsk_request *r, u64 *
 	if (!s->connected)
 		return STATUS_WRONG_STATE;
 	if (r->flags & FLAG_ABORTIVE) {
-		if (!s->broken)
-			kernel_connect(s->sock, (void *)&nowhere, sizeof(nowhere), O_NONBLOCK);
-		s->broken = STATUS_CLOSED_HERE;
 		s->end_told = true;
+		if (!xchg(&s->broken, STATUS_CLOSED_HERE))
+			kernel_connect(s->sock, (void *)&nowhere, sizeof(nowhere), O_NONBLOCK);
 		return STATUS_SUCCESS;
 	}
 	st = r->data.length ? do_send(s, r, info) : s->broken;
@@ -809,6 +840,19 @@ static bool is_events_option(u32 type, u32 level, u32 code, u64 bytes)
 	return type == SET_OPTION && level == WIN_SOL_SOCKET && code == SO_WSK_EVENT_CALLBACK && bytes >= sizeof(struct event_control);
 }
 
+/*
+ * What a driver wants from IPsec for its socket. There is none here, and that is fine for a driver that takes a connection without
+ * it. All others hear that it does not work, so nobody sends in clear what should be secret.
+ */
+static NTSTATUS secure(u32 code, const u32 *settings, u64 bytes)
+{
+	if (code != SET_SECURITY)
+		return STATUS_SUCCESS; /* the name that the other side would have to prove */
+	if (bytes < 2 * sizeof(u32))
+		return STATUS_INVALID_PARAMETER;
+	return (settings[1] & (ENCRYPTED_ONLY | MAY_BE_CLEAR)) == MAY_BE_CLEAR ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+}
+
 /* May sleep */
 static NTSTATUS control(struct wsk_socket *s, u32 type, u32 code, u32 level, const void *in, u64 in_bytes, void *out, u64 out_bytes,
 			u64 *info)
@@ -825,6 +869,8 @@ static NTSTATUS control(struct wsk_socket *s, u32 type, u32 code, u32 level, con
 	}
 	if (type != IO_CONTROL && level == WIN_SOL_SOCKET && code == SO_WSK_SECURITY)
 		return type == SET_OPTION ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+	if (type == IO_CONTROL && (code == SET_SECURITY || code == SET_PEER_NAME || code == DELETE_PEER_NAME))
+		return secure(code, in, in_bytes);
 	if (type == SET_OPTION && level == WIN_SOL_SOCKET && code == SO_CONDITIONAL_ACCEPT && in_bytes)
 		s->conditional = *(const u8 *)in;
 	st = gb_afd_ask(s->ep, kinds[type], level, code, in, in_bytes, out, out_bytes, info);
@@ -852,6 +898,13 @@ static NTSTATUS do_inspected(struct wsk_socket *s, struct wsk_request *r)
 	return STATUS_INVALID_PARAMETER; /* gone meanwhile */
 }
 
+static void hear_guests(struct wsk_socket *s)
+{
+	WRITE_ONCE(s->listening, true);
+	kick(s, IN);
+}
+
+/* In the caller, or in the worker for callers that must not sleep */
 static NTSTATUS do_quick(struct wsk_socket *s, struct wsk_request *r, u64 *info)
 {
 	NTSTATUS st;
@@ -862,11 +915,13 @@ static NTSTATUS do_quick(struct wsk_socket *s, struct wsk_request *r, u64 *info)
 		st = gb_afd_bind(s->ep, &r->connect.to);
 		if (NT_SUCCESS(st) && s->category == FOR_LISTENING)
 			st = gb_afd_listen(s->ep);
-		s->listening |= NT_SUCCESS(st) && s->category == FOR_LISTENING;
+		if (NT_SUCCESS(st) && s->category == FOR_LISTENING)
+			hear_guests(s);
 		return st;
 	case LISTEN:
 		st = gb_afd_listen(s->ep);
-		s->listening |= NT_SUCCESS(st);
+		if (NT_SUCCESS(st))
+			hear_guests(s);
 		return st;
 	case CONTROL:
 		return control(s, r->control.type, r->control.code, r->control.level, r->control.in, r->control.in_bytes, r->control.out,
@@ -874,13 +929,30 @@ static NTSTATUS do_quick(struct wsk_socket *s, struct wsk_request *r, u64 *info)
 	case LOCAL_NAME:
 	case REMOTE_NAME:
 		return gb_afd_name(s->sock, r->what == REMOTE_NAME, r->address);
-	case INSPECTED:
-		return do_inspected(s, r);
 	case DISCONNECT:
-		return do_disconnect(s, r, info);
+		st = do_disconnect(s, r, info);
+		/* What still waits ends now. */
+		kick(s, OUT);
+		kick(s, IN);
+		return st;
 	default:
 		return STATUS_NOT_SUPPORTED;
 	}
+}
+
+static NTSTATUS put_quick(struct wsk_request *r)
+{
+	PIRP irp = r->irp;
+	NTSTATUS st;
+	u64 info;
+
+	if (in_atomic() || irqs_disabled())
+		return put(r, QUICK);
+	take_irp(irp);
+	st = do_quick(r->socket, r, &info);
+	kfree(r);
+	end_irp(irp, st, info);
+	return st;
 }
 
 static void run_quick(struct wsk_socket *s)
@@ -903,12 +975,25 @@ static void run_outgoing(struct wsk_socket *s)
 
 	while ((r = first_request(s, OUTGOING))) {
 		info = 0;
-		st = r->what == CONNECT ? do_connect(s, r, &info) : r->what == SEND ? do_send(s, r, &info) : do_disconnect(s, r, &info);
+		st = r->what == SEND ? do_send(s, r, &info) : do_disconnect(s, r, &info);
 		if (st == STATUS_PENDING)
 			return;
-		if (r->what == CONNECT)
-			info = r->connect.gives_socket ? ARG(s) : 0;
 		end_request(r, st, info);
+	}
+}
+
+static void run_setup(struct wsk_socket *s)
+{
+	struct wsk_request *r;
+	NTSTATUS st;
+	u64 info;
+
+	while ((r = first_request(s, SETUP))) {
+		info = 0;
+		st = r->what == CONNECT ? do_connect(s, r, &info) : do_inspected(s, r);
+		if (st == STATUS_PENDING)
+			return;
+		end_request(r, st, r->what == CONNECT && r->connect.gives_socket ? ARG(s) : 0);
 	}
 }
 
@@ -1081,7 +1166,7 @@ static struct socket *next_connection(struct wsk_socket *s)
 static void throw_away(struct wsk_socket *s)
 {
 	drop_linux(s);
-	cancel_work_sync(&s->work);
+	stop_workers(s);
 	put_socket(s);
 }
 
@@ -1089,7 +1174,7 @@ static void throw_away(struct wsk_socket *s)
 static void end_quiet(struct wsk_socket *s)
 {
 	WRITE_ONCE(s->quiet, false);
-	kick(s);
+	kick(s, IN);
 	put_socket(s);
 }
 
@@ -1146,30 +1231,60 @@ static void run_accepts(struct wsk_socket *s)
 	}
 }
 
-/* ---- The worker ---- */
+/* ---- The workers ---- */
 
+static bool is_end(void)
+{
+	return READ_ONCE(wsk_stopping) || gb_ke_is_unloading();
+}
+
+static void work_quickly(struct work_struct *work)
+{
+	struct wsk_socket *s = container_of(work, struct wsk_socket, work[QUICKLY]);
+
+	if (is_end() || smp_load_acquire(&s->is_closing))
+		return;
+	end_cancelled(s, QUICKLY);
+	run_quick(s);
+}
+
+static void work_out(struct work_struct *work)
+{
+	struct wsk_socket *s = container_of(work, struct wsk_socket, work[OUT]);
+
+	if (is_end() || smp_load_acquire(&s->is_closing))
+		return;
+	end_cancelled(s, OUT);
+	run_outgoing(s);
+}
+
+/* The incoming worker does this. The other two see @is_closing and leave the queues alone. */
 static void close_down(struct wsk_socket *s)
 {
 	PIRP irp = s->closing;
 	int q;
 
+	cancel_work_sync(&s->work[QUICKLY]);
+	cancel_work_sync(&s->work[OUT]);
 	for (q = 0; q < QUEUES; q++)
 		end_queue(s, q, STATUS_CANCELLED);
 	drop_linux(s);
+	/* Requests that were cancelled meanwhile have started them again. */
+	cancel_work_sync(&s->work[QUICKLY]);
+	cancel_work_sync(&s->work[OUT]);
 	s->over = true;
-	if (work_pending(&s->work)) /* one more run, which only frees it */
+	if (work_pending(&s->work[IN])) /* one more run, which only frees it */
 		return;
 	put_socket(s);
 	end_irp(irp, STATUS_SUCCESS, 0);
 }
 
-static void work_on(struct work_struct *work)
+static void work_in(struct work_struct *work)
 {
-	struct wsk_socket *s = container_of(work, struct wsk_socket, work);
-	struct wsk_request *r;
+	struct wsk_socket *s = container_of(work, struct wsk_socket, work[IN]);
 	PIRP irp;
 
-	if (READ_ONCE(wsk_stopping) || gb_ke_is_unloading())
+	if (is_end())
 		return;
 	if (s->over) {
 		irp = s->closing;
@@ -1177,11 +1292,9 @@ static void work_on(struct work_struct *work)
 		end_irp(irp, STATUS_SUCCESS, 0);
 		return;
 	}
-	while ((r = first_cancelled(s)))
-		end_request(r, STATUS_CANCELLED, 0);
+	end_cancelled(s, IN);
 	if (!s->is_closing) {
-		run_quick(s);
-		run_outgoing(s);
+		run_setup(s);
 		run_accepts(s);
 		run_incoming(s);
 		tell_data(s);
@@ -1198,7 +1311,7 @@ static NTSTATUS NTAPI wsk_close(struct wsk_socket *s, PIRP irp)
 	take_irp_for_later(irp);
 	s->closing = irp;
 	smp_store_release(&s->is_closing, true);
-	kick(s);
+	kick(s, IN);
 	return STATUS_PENDING;
 }
 
@@ -1220,14 +1333,14 @@ static NTSTATUS NTAPI wsk_control(struct wsk_socket *s, u32 type, u32 code, u32 
 		r->control.in = in;
 		r->control.out_bytes = out_bytes;
 		r->control.out = out;
-		return put(r, QUICK);
+		return put_quick(r);
 	}
 	if (is_events_option(type, level, code, in_bytes)) {
 		const bool off = ((const struct event_control *)in)->mask & EVENT_DISABLE;
 
 		set_events(s, in);
-		kick(s);
-		return off && (work_busy(&s->work) & WORK_BUSY_RUNNING) ? STATUS_EVENT_RUNS : STATUS_SUCCESS;
+		kick(s, IN);
+		return off && (work_busy(&s->work[IN]) & WORK_BUSY_RUNNING) ? STATUS_EVENT_RUNS : STATUS_SUCCESS;
 	}
 	if (in_atomic() || irqs_disabled())
 		return STATUS_INVALID_DEVICE_REQUEST;
@@ -1247,14 +1360,14 @@ static NTSTATUS NTAPI wsk_bind(struct wsk_socket *s, const void *address, u32 fl
 		return answer(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
 	/* As Windows writes it */
 	memcpy(&r->connect.to, address, family == WIN_AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in));
-	return put(r, QUICK);
+	return put_quick(r);
 }
 
 static NTSTATUS NTAPI wsk_listen(struct wsk_socket *s, PIRP irp)
 {
 	struct wsk_request *r = new_request(s, LISTEN, irp);
 
-	return r ? put(r, QUICK) : answer(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
+	return r ? put_quick(r) : answer(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
 }
 
 static NTSTATUS NTAPI wsk_accept(struct wsk_socket *s, u32 flags, void *context, const struct connection_events *events, void *local,
@@ -1280,7 +1393,7 @@ static NTSTATUS NTAPI wsk_inspect_complete(struct wsk_socket *s, const struct in
 		return answer(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
 	r->inspected.id = *id;
 	r->inspected.action = action;
-	return put(r, QUICK);
+	return put(r, SETUP);
 }
 
 static NTSTATUS NTAPI wsk_connect_ex(struct wsk_socket *s, const void *address, const struct wsk_buf *buffer, u32 flags, PIRP irp)
@@ -1297,7 +1410,7 @@ static NTSTATUS NTAPI wsk_connect_ex(struct wsk_socket *s, const void *address, 
 	}
 	if (buffer)
 		r->data = *buffer;
-	return put(r, OUTGOING);
+	return put(r, SETUP);
 }
 
 static NTSTATUS NTAPI wsk_connect(struct wsk_socket *s, const void *address, u32 flags, PIRP irp)
@@ -1312,7 +1425,7 @@ static NTSTATUS ask_name(struct wsk_socket *s, enum what what, void *address, PI
 	if (!r)
 		return answer(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
 	r->address = address;
-	return put(r, QUICK);
+	return put_quick(r);
 }
 
 static NTSTATUS NTAPI wsk_local_address(struct wsk_socket *s, void *address, PIRP irp)
@@ -1325,7 +1438,7 @@ static NTSTATUS NTAPI wsk_remote_address(struct wsk_socket *s, void *address, PI
 	return ask_name(s, REMOTE_NAME, address, irp);
 }
 
-static NTSTATUS transfer(struct wsk_socket *s, enum what what, const struct wsk_buf *buffer, u32 flags, PIRP irp, enum queue queue)
+static NTSTATUS transfer(struct wsk_socket *s, enum what what, const struct wsk_buf *buffer, u32 flags, PIRP irp)
 {
 	struct wsk_request *r = new_request(s, what, irp);
 
@@ -1334,23 +1447,25 @@ static NTSTATUS transfer(struct wsk_socket *s, enum what what, const struct wsk_
 	if (buffer)
 		r->data = *buffer;
 	r->flags = flags;
-	return put(r, queue);
+	if (what == RECEIVE)
+		return put(r, INCOMING);
+	/* An abort does not wait for what is still to be sent. */
+	return what == DISCONNECT && (flags & FLAG_ABORTIVE) ? put_quick(r) : put(r, OUTGOING);
 }
 
 static NTSTATUS NTAPI wsk_send(struct wsk_socket *s, const struct wsk_buf *buffer, u32 flags, PIRP irp)
 {
-	return transfer(s, SEND, buffer, flags, irp, OUTGOING);
+	return transfer(s, SEND, buffer, flags, irp);
 }
 
 static NTSTATUS NTAPI wsk_receive(struct wsk_socket *s, const struct wsk_buf *buffer, u32 flags, PIRP irp)
 {
-	return transfer(s, RECEIVE, buffer, flags, irp, INCOMING);
+	return transfer(s, RECEIVE, buffer, flags, irp);
 }
 
-/* An abort does not wait for what is still to be sent. */
 static NTSTATUS NTAPI wsk_disconnect(struct wsk_socket *s, const struct wsk_buf *buffer, u32 flags, PIRP irp)
 {
-	return transfer(s, DISCONNECT, buffer, flags, irp, flags & FLAG_ABORTIVE ? QUICK : OUTGOING);
+	return transfer(s, DISCONNECT, buffer, flags, irp);
 }
 
 static NTSTATUS NTAPI wsk_release(struct wsk_socket *s, struct data_indication *told)
@@ -1368,7 +1483,7 @@ static NTSTATUS NTAPI wsk_release(struct wsk_socket *s, struct data_indication *
 		spin_unlock_irqrestore(&s->lent_lock, flags);
 		free_data(d);
 	}
-	kick(s);
+	kick(s, IN);
 	return STATUS_SUCCESS;
 }
 
@@ -1453,7 +1568,7 @@ static void give_birth(struct work_struct *work)
 		r->connect.length = b->remote_length;
 		r->connect.gives_socket = true;
 		open_ears(s);
-		queue_request(r, OUTGOING);
+		queue_request(r, SETUP);
 	} else {
 		if (NT_SUCCESS(st))
 			open_ears(s);
@@ -1578,40 +1693,84 @@ static NTSTATUS NTAPI wsk_control_client(struct wsk_client *client, u32 code, u6
 	}
 }
 
-static NTSTATUS NTAPI wsk_get_address_info(struct wsk_client *client, PUNICODE_STRING node, PUNICODE_STRING service, u32 space, GUID *provider,
-					   PVOID hints, PVOID *result, PEPROCESS process, PETHREAD thread, PIRP irp)
+/* A driver that waits for the address of a name */
+struct name_question {
+	struct work_struct work;
+	struct gb_wsk_name ask;
+	PVOID *result;
+	PIRP irp;
+};
+
+static void find_name(struct work_struct *work)
 {
-	(void)client;
-	(void)node;
-	(void)service;
-	(void)space;
-	(void)provider;
-	(void)hints;
-	(void)process;
-	(void)thread;
+	struct name_question *q = container_of(work, struct name_question, work);
+
+	end_irp(q->irp, gb_wsk_find_name(&q->ask, q->result), 0);
+	kfree(q);
+}
+
+/* ADDRINFOEXW up to where the hints end */
+struct name_hints {
+	s32 flags, family, type, protocol;
+};
+
+static NTSTATUS read_name(struct gb_wsk_name *ask, const UNICODE_STRING *node, const UNICODE_STRING *service, const struct name_hints *hints)
+{
+	u32 i, port = 0;
+
+	if (hints)
+		*ask = (struct gb_wsk_name){ .flags = hints->flags, .family = hints->family, .type = hints->type, .protocol = hints->protocol };
+	if (node && node->Buffer)
+		ask->length = node->Length / sizeof(WCHAR);
+	if (ask->length >= GB_WSK_NAME_MOST)
+		return STATUS_INVALID_PARAMETER;
+	if (ask->length)
+		memcpy(ask->name, node->Buffer, ask->length * sizeof(WCHAR));
+	for (i = 0; service && service->Buffer && i < service->Length / sizeof(WCHAR) && service->Buffer[i]; i++) {
+		if (service->Buffer[i] < '0' || service->Buffer[i] > '9' || port > U16_MAX)
+			return STATUS_NOT_FOUND;
+		port = port * 10 + service->Buffer[i] - '0';
+	}
+	ask->port = htons((u16)port);
+	return ask->length || i ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS NTAPI wsk_get_address_info(struct wsk_client *client, PUNICODE_STRING node, PUNICODE_STRING service, u32 space, GUID *provider,
+					   const struct name_hints *hints, PVOID *result, PEPROCESS process, PETHREAD thread, PIRP irp)
+{
+	struct name_question *q;
+	NTSTATUS st;
+
 	*result = NULL;
-	pr_info_ratelimited("glassbone[wsk]: a driver asks for the address of a name, which is not done\n");
-	return answer(irp, STATUS_NOT_SUPPORTED, 0);
+	q = kzalloc(sizeof(*q), GFP_ATOMIC);
+	if (!q)
+		return answer(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
+	st = read_name(&q->ask, node, service, hints);
+	if (NT_SUCCESS(st) && (!irp || gb_wsk_name_is_text(&q->ask)))
+		st = gb_wsk_find_name(&q->ask, result);
+	else if (NT_SUCCESS(st))
+		goto later;
+	kfree(q);
+	return answer(irp, st, 0);
+later:
+	INIT_WORK(&q->work, find_name);
+	q->result = result;
+	q->irp = irp;
+	take_irp_for_later(irp);
+	queue_work(wsk_workers, &q->work);
+	return STATUS_PENDING;
 }
 
 static void NTAPI wsk_free_address_info(struct wsk_client *client, PVOID info)
 {
-	(void)client;
-	(void)info;
+	if (info)
+		gb_nt_pool_free(info);
 }
 
 static NTSTATUS NTAPI wsk_get_name_info(struct wsk_client *client, const void *address, u32 length, PUNICODE_STRING node,
 					PUNICODE_STRING service, u32 flags, PEPROCESS process, PETHREAD thread, PIRP irp)
 {
-	(void)client;
-	(void)address;
-	(void)length;
-	(void)node;
-	(void)service;
-	(void)flags;
-	(void)process;
-	(void)thread;
-	return answer(irp, STATUS_NOT_SUPPORTED, 0);
+	return answer(irp, gb_wsk_address_text(address, length, node, service, flags), 0);
 }
 
 static const struct {
@@ -1627,7 +1786,7 @@ static const struct {
 /* ---- The registrar ---- */
 
 /* A driver that looks for the interface. What it gets as its client goes with every call that makes a socket. */
-static NTSTATUS NTAPI attach_client(HANDLE binding, PVOID context, const struct npi_instance *instance, PVOID client_context,
+static NTSTATUS NTAPI attach_client(HANDLE binding, PVOID context, const struct gb_nmr_instance *instance, PVOID client_context,
 				    const struct client_dispatch *dispatch, PVOID *provider_context, const void **provider_dispatch)
 {
 	struct wsk_client *client = kzalloc(sizeof(*client), GFP_KERNEL);
@@ -1656,37 +1815,47 @@ static void NTAPI cleanup_client(PVOID provider_context)
 	kref_put(&((struct wsk_client *)provider_context)->refs, free_client);
 }
 
-static struct npi_provider wsk_npi = {
-	.length = sizeof(struct npi_provider),
+static struct gb_nmr_provider wsk_npi = {
+	.length = sizeof(struct gb_nmr_provider),
 	.attach = (PVOID)attach_client,
 	.detach = (PVOID)detach_client,
 	.cleanup = (PVOID)cleanup_client,
-	.instance = { .size = sizeof(struct npi_instance), .interface = &wsk_interface, .module = &wsk_module, .specific = wsk_versions },
+	.instance = { .size = sizeof(struct gb_nmr_instance), .interface = &wsk_interface, .module = &wsk_module, .specific = wsk_versions },
 };
 
-void gb_wsk_start(void)
+NTSTATUS gb_nmr_offer(const struct gb_nmr_provider *provider, PVOID context, HANDLE *registration)
 {
 	PVOID base = NULL, function;
 	u32 size = 0;
 	NTSTATUS st;
 
-	BUILD_BUG_ON(sizeof(struct wsk_buf) != 24 || sizeof(struct transport) != 28 || sizeof(struct module_id) != 24);
-	BUILD_BUG_ON(offsetof(struct npi_instance, specific) != 0x20 || sizeof(struct npi_provider) != 72);
-	mutex_lock(&start_lock);
-	if (wsk_registration || !gb_host_find_loaded_image(REGISTRAR, &base, &size, NULL))
-		goto out;
-	function = gb_pe_find_export(base, size, "NmrRegisterProvider");
+	*registration = NULL;
+	function = gb_host_find_loaded_image(REGISTRAR, &base, &size, NULL) ? gb_pe_find_export(base, size, "NmrRegisterProvider") : NULL;
 	if (!function)
+		return STATUS_NOT_FOUND;
+	st = (NTSTATUS)gb_win64_call3(function, ARG(provider), ARG(context), ARG(registration));
+	if (!NT_SUCCESS(st))
+		*registration = NULL;
+	return st;
+}
+
+void gb_wsk_start(void)
+{
+	NTSTATUS st;
+
+	BUILD_BUG_ON(sizeof(struct wsk_buf) != 24 || sizeof(struct transport) != 28 || sizeof(struct gb_nmr_module) != 24);
+	BUILD_BUG_ON(offsetof(struct gb_nmr_instance, specific) != 0x20 || sizeof(struct gb_nmr_provider) != 72);
+	mutex_lock(&start_lock);
+	if (wsk_registration || !gb_host_find_loaded_image(REGISTRAR, NULL, NULL, NULL))
 		goto out;
 	if (!wsk_workers)
 		wsk_workers = alloc_workqueue("glassbone_wsk", WQ_UNBOUND, 0);
 	if (!wsk_workers)
 		goto out;
-	st = (NTSTATUS)gb_win64_call3(function, ARG(&wsk_npi), 0, ARG(&wsk_registration));
-	if (!NT_SUCCESS(st)) {
-		wsk_registration = NULL;
+	st = gb_nmr_offer(&wsk_npi, NULL, &wsk_registration);
+	if (!NT_SUCCESS(st))
 		pr_warn("glassbone: no sockets for drivers: %08x\n", (u32)st);
-	}
+	gb_nsi_offer_to_drivers();
 out:
 	mutex_unlock(&start_lock);
 }
@@ -1701,7 +1870,7 @@ void gb_wsk_stop(void)
 		flush_workqueue(wsk_workers);
 		list_for_each_entry_safe(s, next, &all_sockets, all) {
 			drop_linux(s);
-			cancel_work_sync(&s->work);
+			stop_workers(s);
 			put_socket(s);
 		}
 		destroy_workqueue(wsk_workers);

@@ -126,6 +126,7 @@ struct gb_access_state {
 #ifndef STATUS_NOT_APPCONTAINER
 #define STATUS_NOT_APPCONTAINER        ((NTSTATUS)0xC000A200L)
 #endif
+#define GB_ACCESS_SYSTEM_SECURITY      0x01000000U
 #define GB_SE_DEBUG_PRIVILEGE          20U
 #define GB_SE_TIME_ZONE_PRIVILEGE      34U
 
@@ -141,6 +142,14 @@ PVOID gb_se_reference_primary_token(PEPROCESS process);
 /* The one that counts for the calling thread: whose it stands for, else the one of its process. NULL: there is none */
 PVOID gb_se_reference_effective_token(void);
 u32 gb_se_token_session(PVOID token);
+/* Whether a token has a capability of apps in containers. Tokens of other programs have all. */
+bool gb_se_has_capability(PVOID token, const void *sid);
+/* TOKEN_SECURITY_ATTRIBUTES_INFORMATION for a caller in kernel mode */
+NTSTATUS gb_se_query_attributes(PVOID token, u64 names, u32 count, u64 buffer, u32 bytes, u32 *needed);
+/* A driver wants to hear when the last token of a sign-in is gone. False if there is no such sign-in. */
+bool gb_se_mark_logon(u64 luid);
+/* It is (nt_se_session.c) */
+void gb_se_logon_has_ended(u64 luid);
 /* Whether a program without the rights to write somewhere shall get a place of its own instead. The token remembers it, nobody does it yet. */
 NTSTATUS gb_se_set_virtualization(PEPROCESS process, bool on);
 PVOID gb_se_reference_impersonation_token(PETHREAD thread, BOOLEAN *copy_on_open,
@@ -189,8 +198,7 @@ NTSTATUS gb_se_may_audit(void);
 BOOLEAN  gb_se_privilege_check_kernel(const void *required_privs,
 				      struct gb_se_subject_context *ctx,
 				      u8 access_mode);
-NTSTATUS gb_se_query_information_kernel(PVOID token, u32 info_class,
-					PVOID (*alloc_zero)(size_t), PVOID *out_info);
+NTSTATUS gb_se_query_information_kernel(PVOID token, u32 info_class, PVOID (*alloc)(size_t), void (*release)(void *), PVOID *answer);
 BOOLEAN  gb_se_access_check_kernel(PVOID sd, struct gb_se_subject_context *ctx,
 				   BOOLEAN subject_locked, u32 desired_access,
 				   u32 previously_granted, PVOID *privileges_out,

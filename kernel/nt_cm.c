@@ -1992,7 +1992,7 @@ struct gb_cm_watch {
 	PVOID              event;
 	u64                iosb, apc_routine, apc_context;
 	bool               of_driver;
-	struct gb_ex_work_wrapper *driver_work; /* tells the driver instead of the APC */
+	struct gb_work_job *driver_work; /* tells the driver instead of the APC */
 };
 
 /* A session has thousands of these, so there is no limit besides the memory of who asks. */

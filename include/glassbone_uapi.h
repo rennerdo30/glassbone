@@ -18,7 +18,6 @@
 #define GLASSBONE_IOC_MAGIC     'G'
 
 #define GLASSBONE_MAX_NAME      128
-#define GLASSBONE_MAX_DRIVERS   32
 #define GLASSBONE_MAX_IMAGE_SZ  (16U * 1024U * 1024U)
 #define GLASSBONE_MAX_IOCTL_BUF (64U * 1024U)
 
@@ -71,9 +70,9 @@ struct gb_driver_info {
 };
 
 struct gb_list_drivers {
-	__u32 count; /* in: capacity, out: actual count */
+	__u32 count; /* in: for how many there is room, out: how many there are */
 	__u32 reserved;
-	struct gb_driver_info drivers[GLASSBONE_MAX_DRIVERS];
+	__u64 drivers_ptr; /* struct gb_driver_info */
 };
 
 /*

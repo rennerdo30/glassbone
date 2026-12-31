@@ -214,6 +214,8 @@ const BOOT_DRIVERS: &[(&str, &[&str])] = &[
     ("pcw.sys", &[]),
     ("cng.sys", &[]),
     ("ksecdd.sys", &[]),
+    // The sign-in packages for drivers (NTLM, Kerberos, TLS), which the client of network shares uses
+    ("ksecpkg.sys", &[]),
     // The tables of the mainboard for WMI, and what kind of computer this is
     ("mssmbios.sys", &[]),
     (
@@ -237,6 +239,8 @@ const BOOT_DRIVERS: &[(&str, &[&str])] = &[
     ("BasicRender.sys", &[]),
     // Network interfaces and, in NETIO.SYS, the engine that filters connections
     ("NDIS.SYS", &["fwpkclnt.sys"]),
+    // Names like \\server\share: it knows which network file system has a server
+    ("mup.sys", &[]),
 ];
 
 /// Libraries for tcpip.sys, whose place glassbone.ko has: nothing else that is loaded here imports them.
@@ -524,7 +528,7 @@ mod tests {
     fn row(image: &str, device: &str, flags: u32) -> GbDriverInfo {
         let mut d = GbDriverInfo {
             flags,
-            ..crate::EMPTY_DRIVER
+            ..GbDriverInfo::EMPTY
         };
         copy_str_to_fixed(&mut d.name, image);
         copy_str_to_fixed(&mut d.device_name, device);

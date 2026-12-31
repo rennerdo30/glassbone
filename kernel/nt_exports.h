@@ -46,10 +46,10 @@ u64 gb_nt_image_commit(struct task_struct *task, struct mm_struct *mm);
 
 /* Driver lookup for system threads spawned via PsCreateSystemThread */
 struct gb_loaded_driver *gb_nt_thread_driver(void);
-struct gb_ex_work_wrapper;
-struct gb_ex_work_wrapper *gb_ex_work_prepare(const WORK_QUEUE_ITEM *item, PVOID caller);
-void gb_ex_work_drop(struct gb_ex_work_wrapper *ww);
-void gb_ex_work_queue(struct gb_ex_work_wrapper *ww);
+struct gb_work_job;
+struct gb_work_job *gb_ex_work_prepare(const WORK_QUEUE_ITEM *item, PVOID caller);
+void gb_ex_work_drop(struct gb_work_job *job);
+void gb_ex_work_queue(struct gb_work_job *job);
 void gb_maybe_terminate_stopping_kthread(NTSTATUS status);
 u64 gb_ke_attachment_mark(void);
 void gb_ke_unwind_attachments(u64 mark);
@@ -91,7 +91,7 @@ struct vm_area_struct;
 /* Tracked pool helpers (called by driver_host / win32k during alloc & unload cleanup) */
 void *gb_nt_pool_alloc(size_t size, u32 tag, bool zero);
 void  gb_nt_pool_free(void *ptr);
-void  gb_pool_free_all_for_driver(struct gb_loaded_driver *drv);
+void  gb_pool_leave_behind(struct gb_loaded_driver *drv);
 u32   gb_pool_count_for_driver(struct gb_loaded_driver *drv);
 
 /* UTF-16LE <-> ASCII helpers for NT UNICODE_STRING */
@@ -180,6 +180,8 @@ void gb_nt_free_mdl(PMDL mdl);
 void *gb_nt_mdl_vmap(PMDL mdl);
 void gb_nt_mdl_vunmap(void *mapping);
 PMDL gb_nt_describe_memory(void *memory, u32 bytes); /* of the kernel */
+struct page;
+PMDL gb_nt_describe_pages(struct page *const *pages, u32 count);
 
 /* Drain boot-queued ExQueueWorkItem / PoRegisterPowerSettingCallback / DPC work. */
 void gb_nt_flush_boot_work(void);

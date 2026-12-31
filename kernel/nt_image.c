@@ -35,6 +35,7 @@
 #include "nt_ob.h"
 #include "nt_file.h"
 #include "pe_loader.h"
+#include "nt_stream.h"
 
 #define GB_STATUS_INVALID_FILE_SEC   ((NTSTATUS)0xC0000020L)
 #define GB_STATUS_INVALID_IMAGE      ((NTSTATUS)0xC000007BL)
@@ -517,6 +518,7 @@ found:
 		out->file = NULL;
 		st = STATUS_NO_MEMORY;
 	}
+	gb_stream_has_image(source);
 out:
 	mutex_unlock(&gb_images_lock);
 	return st;
@@ -540,7 +542,8 @@ bool gb_image_runs(const struct inode *inode)
 	return runs;
 }
 
-static NTSTATUS gb_image_open_source(const struct gb_image_layout *req, struct file **out)
+/* @name: room for the NT name of a file that is given by a handle, or NULL */
+static NTSTATUS gb_image_open_source(const struct gb_image_layout *req, struct file **out, char *name)
 {
 	ACCESS_MASK granted;
 	PVOID file_obj;
@@ -557,7 +560,9 @@ static NTSTATUS gb_image_open_source(const struct gb_image_layout *req, struct f
 	if (!(granted & (GB_FILE_READ_DATA | GB_FILE_EXECUTE)))
 		st = STATUS_ACCESS_DENIED;
 	else
-		*out = gb_file_ref_object_filp(file_obj, NULL);
+		*out = gb_file_ref_for_section(file_obj, NULL);
+	if (NT_SUCCESS(st) && name)
+		gb_file_query_object_name(file_obj, name, GLASSBONE_MAX_WIN_PATH);
 	gb_ob_dereference(file_obj);
 	if (NT_SUCCESS(st) && !*out)
 		st = GB_STATUS_INVALID_FILE_SEC;
@@ -590,19 +595,16 @@ long gb_image_layout_ioctl(unsigned long arg)
 	if (req.flags & ~(GB_IMAGE_LAYOUT_PREFERRED | GB_IMAGE_LAYOUT_SECTION | GB_IMAGE_LAYOUT_FILE))
 		return -EINVAL;
 	req.fd = -1;
-	if (req.flags & GB_IMAGE_LAYOUT_SECTION) {
+	if (req.name && req.name_room) {
 		name = kzalloc(GLASSBONE_MAX_WIN_PATH, GFP_KERNEL);
-		req.status = name ? gb_section_loader_image((HANDLE)(uintptr_t)req.file_handle, req.protect, &image, name,
-							   GLASSBONE_MAX_WIN_PATH) : STATUS_NO_MEMORY;
-		if (NT_SUCCESS(req.status) && req.name && req.name_room &&
-		    copy_to_user(u64_to_user_ptr(req.name), name, min_t(size_t, strlen(name) + 1, req.name_room))) {
-			fput(image.file);
-			req.status = STATUS_ACCESS_VIOLATION;
-		}
-		kfree(name);
-	} else {
-		req.status = gb_image_open_source(&req, &source);
+		if (!name)
+			return -ENOMEM;
 	}
+	if (req.flags & GB_IMAGE_LAYOUT_SECTION)
+		req.status = gb_section_loader_image((HANDLE)(uintptr_t)req.file_handle, req.protect, &image, name,
+						     GLASSBONE_MAX_WIN_PATH);
+	else
+		req.status = gb_image_open_source(&req, &source, name);
 	if (source) {
 		req.status = req.flags & GB_IMAGE_LAYOUT_FILE ?
 				     gb_image_reopen(source, &image) :
@@ -610,6 +612,12 @@ long gb_image_layout_ioctl(unsigned long arg)
 										     GB_IMAGE_SHARED, &image);
 		fput(source);
 	}
+	if (NT_SUCCESS(req.status) && name &&
+	    copy_to_user(u64_to_user_ptr(req.name), name, min_t(size_t, strlen(name) + 1, req.name_room))) {
+		fput(image.file);
+		req.status = STATUS_ACCESS_VIOLATION;
+	}
+	kfree(name);
 	if (NT_SUCCESS(req.status)) {
 		fd = get_unused_fd_flags(O_CLOEXEC);
 		if (fd < 0) {
@@ -639,4 +647,5 @@ void gb_image_exit(void)
 	gb_image_trim(true);
 	mutex_unlock(&gb_images_lock);
 	gb_image_pages_exit();
+	gb_stream_exit();
 }

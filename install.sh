@@ -251,7 +251,7 @@ install_deps() {
             as_root apt-get update -q </dev/null
             req=(build-essential git curl ca-certificates kmod)
             [ "$DO_MODULE" -eq 1 ] && req+=("linux-headers-${KVER}")
-            opt=(wimtools)
+            opt=(wimtools keyutils)
             [ "$DO_MODULE" -eq 1 ] && opt+=(linux-headers-amd64 linux-headers-generic)
             [ "$DO_GUI" -eq 1 ] && opt+=(libfreetype6 libxkbcommon0 libpulse0 fonts-noto-core fonts-dejavu-core pkexec policykit-1)
             [ "$DO_SAMPLES" -eq 1 ] && opt+=(gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64)
@@ -259,7 +259,7 @@ install_deps() {
         dnf)
             req=(gcc make git curl kmod elfutils-libelf-devel)
             [ "$DO_MODULE" -eq 1 ] && req+=("kernel-devel-${KVER}")
-            opt=(wimlib-utils)
+            opt=(wimlib-utils keyutils)
             [ "$DO_MODULE" -eq 1 ] && opt+=(kernel-devel)
             [ "$DO_GUI" -eq 1 ] && opt+=(freetype libxkbcommon pulseaudio-libs dejavu-sans-fonts dejavu-sans-mono-fonts polkit)
             [ "$DO_SAMPLES" -eq 1 ] && opt+=(mingw64-gcc)
@@ -268,14 +268,14 @@ install_deps() {
             req=(base-devel git curl kmod)
             [ "$DO_MODULE" -eq 1 ] && req+=("$(arch_headers_pkg)")
             have cargo || req+=(rust)
-            opt=(wimlib)
+            opt=(wimlib keyutils)
             [ "$DO_GUI" -eq 1 ] && opt+=(freetype2 libxkbcommon libpulse inter-font noto-fonts ttf-dejavu polkit)
             [ "$DO_SAMPLES" -eq 1 ] && opt+=(mingw-w64-gcc)
             ;;
         zypper)
             req=(gcc make git curl kmod)
             [ "$DO_MODULE" -eq 1 ] && req+=("kernel-${KVER##*-}-devel")
-            opt=(wimtools)
+            opt=(wimtools keyutils)
             [ "$DO_GUI" -eq 1 ] && opt+=(libfreetype6 libxkbcommon0 libpulse0 dejavu-fonts noto-sans-fonts polkit)
             [ "$DO_SAMPLES" -eq 1 ] && opt+=(cross-x86_64-w64-mingw32-gcc)
             ;;
@@ -501,8 +501,9 @@ install_module_immutable() {
     as_root install -Dm644 "$SRC/kernel/glassbone.ko" "$ko"
     MODULE_MODE="insmod"
     if [ "$DO_AUTOLOAD" -eq 1 ] && have systemctl; then
-        local insmod unit
+        local insmod modprobe unit
         insmod="$(command -v insmod || echo /usr/bin/insmod)"
+        modprobe="$(command -v modprobe || echo /usr/bin/modprobe)"
         unit="$(basename "$GB_MODULE_UNIT")"
         {
             echo "[Unit]"
@@ -513,6 +514,7 @@ install_module_immutable() {
             echo "[Service]"
             echo "Type=oneshot"
             echo "RemainAfterExit=yes"
+            echo "ExecStartPre=-$modprobe -q dns_resolver"
             echo "ExecStart=$insmod $PREFIX/lib/glassbone/%v/glassbone.ko"
             echo
             echo "[Install]"
@@ -536,6 +538,7 @@ load_module_now() {
     fi
     local ok=1
     if [ "$MODULE_MODE" = "insmod" ]; then
+        as_root modprobe -q dns_resolver || true
         as_root insmod "$PREFIX/lib/glassbone/${KVER}/glassbone.ko" 2>/dev/null || ok=0
     else
         as_root modprobe glassbone 2>/dev/null || ok=0

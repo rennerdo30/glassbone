@@ -411,7 +411,7 @@ static bool is_of_driver(struct gb_loaded_driver *drv, KTIMER *t)
 	struct ex_timer *ex = ex_timer_of(t);
 	PDEVICE_OBJECT device;
 
-	if (is_inside(t, drv->image_base, drv->image_size) || gb_pool_is_of_driver(drv, t))
+	if (is_inside(t, drv->image_base, drv->image_size))
 		return true;
 	if (t->Dpc && is_inside(ex ? (void *)ex->callback : (void *)t->Dpc->DeferredRoutine, drv->image_base, drv->image_size))
 		return true;

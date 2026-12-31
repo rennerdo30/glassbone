@@ -222,6 +222,7 @@ pub(crate) fn join_user() -> Option<Vec<u16>> {
 
 fn spawn(
     cmd: &mut Command,
+    program: Option<i32>,
     attr: &Attributes,
     flags: u32,
     protection: u8,
@@ -288,12 +289,13 @@ fn spawn(
     let ticket = prepare()?;
     cmd.env("GLASSBONE_CHILD_FD", ticket.as_raw_fd().to_string());
     transfer.push(ticket);
+    // `program` is the file of the program, which its path names by this number.
     // No allocation or locks after fork. Only this child may inherit our
     // copies. A concurrently launching child sees every copy as CLOEXEC.
     unsafe {
         cmd.pre_exec(move || {
-            for file in &transfer {
-                if fcntl(file.as_raw_fd(), F_SETFD, 0i32) != 0 {
+            for fd in transfer.iter().map(File::as_raw_fd).chain(program) {
+                if fcntl(fd, F_SETFD, 0i32) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
             }
@@ -662,18 +664,101 @@ impl Drop for PendingChild {
     }
 }
 
-/// Where Linux has the program that somebody names as in Windows. All rules about names and links are the kernel's.
-pub(crate) fn path_of_program(name: &str) -> Option<String> {
+/// The NT form of a name for Windows
+fn nt_name(name: &str) -> String {
     let name = name.replace('/', "\\");
-    let path = linux_path(&format!(r"\??\{}", name.trim_start_matches(r"\??\"))).ok()?;
-    path.into_os_string().into_string().ok()
+    for whole in [r"\??\", r"\\?\"] {
+        if let Some(rest) = name.strip_prefix(whole) {
+            return format!(r"\??\{rest}");
+        }
+    }
+    match name.strip_prefix(r"\\") {
+        Some(rest) => format!(r"\??\UNC\{rest}"),
+        None => format!(r"\??\{name}"),
+    }
 }
 
-fn linux_path(image: &str) -> Result<PathBuf, i32> {
+/// And back
+fn dos_name(image: &str) -> String {
+    let name = image.strip_prefix(r"\??\").unwrap_or(image);
+    match name.strip_prefix(r"UNC\") {
+        Some(rest) if name.len() < image.len() => format!(r"\\{rest}"),
+        _ => name.to_string(),
+    }
+}
+
+/// The program of this process when Linux has no name for its file, which is the case on a network share. The loader opens it by
+/// `path`, a descriptor of this process.
+struct Nameless {
+    path: String,
+    dos: String,
+    nt: String,
+}
+
+static NAMELESS: std::sync::OnceLock<Nameless> = std::sync::OnceLock::new();
+
+/// The names for Windows of the program that the loader knows as `path`: as Win32 has them, and as NT has them
+pub(super) fn names_of(path: &str) -> Option<(&'static str, &'static str)> {
+    let program = NAMELESS.get().filter(|program| program.path == path)?;
+    Some((&program.dos, &program.nt))
+}
+
+const PROGRAM_NAMES: &str = "GLASSBONE_PROGRAM_NAMES";
+
+/// Takes over the file that the creator of this process has opened for it.
+pub(crate) fn adopt_program(path: &str) -> Result<(), i32> {
+    let Some(names) = std::env::var_os(PROGRAM_NAMES) else {
+        return Ok(());
+    };
+    unsafe { std::env::remove_var(PROGRAM_NAMES) };
+    let names = names.to_str().and_then(|names| names.split_once('\n'));
+    let (Some((dos, nt)), Some(fd)) = (names, path.strip_prefix("/proc/self/fd/")) else {
+        return Err(STATUS_INVALID_PARAMETER);
+    };
+    inherited_fd(fd)?;
+    let _ = NAMELESS.set(Nameless {
+        path: path.to_string(),
+        dos: dos.to_string(),
+        nt: nt.to_string(),
+    });
+    Ok(())
+}
+
+/// The file of a program: under the name that it has for Linux, or else open
+struct ProgramFile {
+    path: PathBuf,
+    open: Option<(PendingHandle, File, Nameless)>,
+}
+
+/// All rules about names and links are the kernel's.
+fn program_file(image: &str) -> Result<ProgramFile, i32> {
     let handle = open_image(image, SYNCHRONIZE_AND_EXECUTE)?;
-    let file = ImageLayout::file_of_handle(handle.0)?;
-    std::fs::read_link(format!("/proc/thread-self/fd/{}", file.as_raw_fd()))
-        .map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)
+    let (file, nt) = ImageLayout::file_of_handle(handle.0)?;
+    let path = std::fs::read_link(format!("/proc/thread-self/fd/{}", file.as_raw_fd()))
+        .map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
+    if path.exists() {
+        return Ok(ProgramFile { path, open: None });
+    }
+    let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    let names = Nameless {
+        path: path.clone(),
+        dos: dos_name(image),
+        nt,
+    };
+    Ok(ProgramFile {
+        path: path.into(),
+        open: Some((handle, file, names)),
+    })
+}
+
+/// Where the loader finds the program that somebody names as in Windows. It stays open when it has no name for Linux.
+pub(crate) fn path_of_program(name: &str) -> Option<String> {
+    let program = program_file(&nt_name(name)).ok()?;
+    if let Some((handle, file, names)) = program.open {
+        NAMELESS.set(names).ok()?;
+        std::mem::forget((handle, file));
+    }
+    program.path.into_os_string().into_string().ok()
 }
 
 const SYNCHRONIZE_AND_EXECUTE: u32 = 0x0010_0020;
@@ -1051,7 +1136,8 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     if attr.image.is_empty() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let exe = linux_path(&attr.image)?;
+    let program = program_file(&attr.image)?;
+    let exe = &program.path;
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         eprintln!(
             "[gbexec-nt] NtCreateUserProcess('{}' -> '{}', flags={flags:#x}, selected={}, token={:#x})",
@@ -1088,11 +1174,15 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     if TRACE_SYSCALLS.load(Ordering::Relaxed) != 0 {
         cmd.arg("--trace");
     }
-    cmd.arg(&exe)
+    cmd.arg(exe)
         .args(parse_windows_cmdline(&cmdline).into_iter().skip(1));
     cmd.env_remove("GLASSBONE_WIN_CMDLINE")
         .env_remove("GLASSBONE_WIN_DESKTOP");
-    let level = protection(&exe, &root, flags, attr.protection)?;
+    let given = program.open.as_ref().map(|(_, file, names)| {
+        cmd.env(PROGRAM_NAMES, format!("{}\n{}", names.dos, names.nt));
+        file.as_raw_fd()
+    });
+    let level = protection(exe, &root, flags, attr.protection)?;
     if level != 0 {
         eprintln!(
             "[gbexec-proc] {} starts protected, level {level:#x}",
@@ -1101,6 +1191,7 @@ fn create(a: &[u64; 11]) -> Result<(), i32> {
     }
     let child = spawn(
         &mut cmd,
+        given,
         &attr,
         flags,
         level,
@@ -1261,6 +1352,20 @@ pub(super) fn nt_create_user_process(args: &[u64; 11]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_of_programs_go_both_ways() {
+        for (dos, nt) in [
+            (r"C:\a\b.exe", r"\??\C:\a\b.exe"),
+            (r"\\server\share\b.exe", r"\??\UNC\server\share\b.exe"),
+        ] {
+            assert_eq!(nt_name(dos), nt);
+            assert_eq!(dos_name(nt), dos);
+        }
+        assert_eq!(nt_name("C:/a"), r"\??\C:\a");
+        assert_eq!(nt_name(r"\\?\C:\a"), r"\??\C:\a");
+        assert_eq!(dos_name(r"\Device\x"), r"\Device\x");
+    }
 
     #[test]
     fn environment_is_private_sealed_and_double_terminated() {

@@ -22,6 +22,7 @@
 #include "nt_etw_drivers.h"
 #include "nt_ke.h"
 #include "nt_ps.h"
+#include "nt_worker.h"
 
 #define GUID_BYTES        16U
 #define MAX_DATA_ITEMS    128U    /* as documented for EtwWrite */
@@ -105,7 +106,7 @@ static void tell(struct provider *p)
 	mutex_unlock(&p->calling);
 }
 
-static void tell_all(struct work_struct *work)
+static void tell_all(void *unused)
 {
 	struct provider *p;
 	unsigned long id;
@@ -118,7 +119,12 @@ static void tell_all(struct work_struct *work)
 		put(p);
 	}
 }
-static DECLARE_WORK(tell_work, tell_all);
+
+static void tell_all_work(struct work_struct *work)
+{
+	gb_on_system_worker(tell_all, NULL);
+}
+static DECLARE_WORK(tell_work, tell_all_work);
 
 void gb_etw_sessions_changed(void)
 {

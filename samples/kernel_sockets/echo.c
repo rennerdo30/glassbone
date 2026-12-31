@@ -102,7 +102,9 @@ struct connection;
 struct connection_functions {
 	PVOID control;
 	NTSTATUS(NTAPI *close)(struct connection *, PIRP);
-	PVOID bind, connect, local_address, remote_address;
+	PVOID bind, connect;
+	NTSTATUS(NTAPI *local_address)(struct connection *, struct address *, PIRP);
+	NTSTATUS(NTAPI *remote_address)(struct connection *, struct address *, PIRP);
 	NTSTATUS(NTAPI *send)(struct connection *, const struct wsk_buf *, ULONG flags, PIRP);
 	NTSTATUS(NTAPI *receive)(struct connection *, const struct wsk_buf *, ULONG flags, PIRP);
 	NTSTATUS(NTAPI *disconnect)(struct connection *, const struct wsk_buf *, ULONG flags, PIRP);
@@ -110,6 +112,16 @@ struct connection_functions {
 };
 struct connection {
 	const struct connection_functions *f;
+};
+struct found { /* ADDRINFOEXW */
+	LONG flags, family, type, protocol;
+	SIZE_T length;
+	WCHAR *name;
+	const struct address *address;
+	PVOID blob;
+	SIZE_T blob_length;
+	GUID *provider;
+	struct found *next;
 };
 struct provider {
 	PVOID client;
@@ -122,6 +134,9 @@ struct provider {
 						PVOID process, PVOID thread, PVOID security, PIRP);
 		NTSTATUS(NTAPI *control_client)(PVOID client, ULONG code, SIZE_T in, PVOID input, SIZE_T out, PVOID output, SIZE_T *returned,
 						PIRP);
+		NTSTATUS(NTAPI *find_name)(PVOID client, PUNICODE_STRING node, PUNICODE_STRING service, ULONG space, const GUID *provider,
+					   const void *hints, struct found **result, PVOID process, PVOID thread, PIRP);
+		void(NTAPI *free_found)(PVOID client, struct found *);
 	} *f;
 };
 struct client_npi {
@@ -477,11 +492,85 @@ free_memory:
 
 /* ---- The client ---- */
 
+/* The two ends of a new connection. The routine for its end waits for them, as the client of Windows' network shares does. */
+struct greeting {
+	struct step connect, question;
+	struct address here, there;
+	NTSTATUS st;
+};
+
+static NTSTATUS NTAPI is_connected(PDEVICE_OBJECT device, PIRP irp, PVOID context)
+{
+	struct greeting *g = context;
+	struct connection *socket = (struct connection *)irp->IoStatus.Information;
+
+	(void)device;
+	g->st = irp->IoStatus.Status;
+	if (NT_SUCCESS(g->st)) {
+		socket->f->local_address(socket, &g->here, prepare(&g->question));
+		g->st = finish(&g->question, 0);
+	}
+	if (NT_SUCCESS(g->st)) {
+		socket->f->remote_address(socket, &g->there, prepare(&g->question));
+		g->st = finish(&g->question, 0);
+	}
+	KeSetEvent(&g->connect.over, 0, 0);
+	return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+/* The greeting's second request block is of our own; the first is the one of `s`. */
+static NTSTATUS meet(struct step *s, const struct address *there, ULONG patience)
+{
+	struct greeting *g = ExAllocatePoolWithTag(NON_PAGED_NX, sizeof(*g), TAG);
+	struct address any = { .family = there->family };
+	NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
+
+	if (!g)
+		return st;
+	*g = (struct greeting){ .connect.irp = s->irp, .question.irp = IoAllocateIrp(1, 0) };
+	if (!g->question.irp)
+		goto free;
+	prepare(&g->connect);
+	when_over(s->irp, is_connected, g);
+	provider.f->socket_connect(provider.client, SOCK_STREAM, PROTOCOL_TCP, &any, there, 0, NULL, NULL, NULL, NULL, NULL, s->irp);
+	st = finish(&g->connect, patience);
+	if (NT_SUCCESS(st))
+		st = g->st;
+	if (NT_SUCCESS(st) && (g->there.port != there->port || g->there.first != there->first || !g->here.port || g->here.first != there->first))
+		st = STATUS_UNSUCCESSFUL;
+	IoFreeIrp(g->question.irp);
+free:
+	ExFreePoolWithTag(g, TAG);
+	return st;
+}
+
+static NTSTATUS find(struct step *s, struct echo_where *where)
+{
+	WCHAR text[ECHO_LONGEST];
+	UNICODE_STRING node = { .Length = (USHORT)(where->length * sizeof(WCHAR)), .MaximumLength = sizeof(text), .Buffer = text };
+	struct found *found = NULL;
+	NTSTATUS st;
+
+	for (ULONG i = 0; i < where->length; i++)
+		text[i] = where->text[i];
+	provider.f->find_name(provider.client, &node, NULL, 0, NULL, NULL, &found, NULL, NULL, prepare(s));
+	st = finish(s, where->patience);
+	if (!NT_SUCCESS(st))
+		return st;
+	if (!found || found->length > sizeof(where->text))
+		return STATUS_UNSUCCESSFUL;
+	where->family = found->address->family;
+	where->length = (uint32_t)found->length;
+	for (ULONG i = 0; i < where->length; i++)
+		where->text[i] = ((const uint8_t *)found->address)[i];
+	provider.f->free_found(provider.client, found);
+	return STATUS_SUCCESS;
+}
+
 /* The answer takes the place of the text. */
 static NTSTATUS ask(struct step *s, const struct echo_where *where, uint8_t *text)
 {
 	const struct address there = loopback(where->family, where->port);
-	struct address here = { .family = (USHORT)where->family };
 	struct connection *socket;
 	struct wsk_buf b;
 	NTSTATUS st;
@@ -489,8 +578,7 @@ static NTSTATUS ask(struct step *s, const struct echo_where *where, uint8_t *tex
 	st = lend(&b, text, where->length);
 	if (!NT_SUCCESS(st))
 		return st;
-	provider.f->socket_connect(provider.client, SOCK_STREAM, PROTOCOL_TCP, &here, &there, 0, NULL, NULL, NULL, NULL, NULL, prepare(s));
-	st = finish(s, where->patience);
+	st = meet(s, &there, where->patience);
 	if (!NT_SUCCESS(st))
 		goto free_list;
 	socket = (struct connection *)s->irp->IoStatus.Information;
@@ -543,6 +631,11 @@ static NTSTATUS answer(PIRP irp, struct step *s, ULONG *length)
 			break;
 		*length = sizeof(*where);
 		return ask(s, where, where->text);
+	case ECHO_FIND:
+		if (out < sizeof(*where) || !where->length)
+			break;
+		*length = sizeof(*where);
+		return find(s, where);
 	}
 	*length = 0;
 	return STATUS_INVALID_PARAMETER;

@@ -6,9 +6,8 @@ use crate::sys;
 use crate::{log_debug, log_info};
 use glassbone_uapi::{
     GLASSBONE_DEVICE_PATH, GLASSBONE_IOC_LIST_DRIVERS, GLASSBONE_IOC_LOAD_DRIVER,
-    GLASSBONE_IOC_UNLOAD_DRIVER, GLASSBONE_MAX_DRIVERS, GLASSBONE_MAX_IMAGE_SZ, GLASSBONE_MAX_NAME,
-    GbDriverInfo, GbListDrivers, GbLoadDriver, GbUnloadDriver, copy_str_to_fixed,
-    fixed_bytes_to_str,
+    GLASSBONE_IOC_UNLOAD_DRIVER, GLASSBONE_MAX_IMAGE_SZ, GLASSBONE_MAX_NAME, GbLoadDriver,
+    GbUnloadDriver, copy_str_to_fixed, fixed_bytes_to_str,
 };
 use std::fs::{self, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -412,33 +411,13 @@ fn open_dev() -> Result<fs::File, String> {
 
 pub fn list_drivers() -> Result<Vec<DriverRow>, String> {
     let f = open_dev()?;
-    let zero = GbDriverInfo {
-        driver_id: 0,
-        image_size: 0,
-        image_base: 0,
-        entry_point: 0,
-        alloc_count: 0,
-        flags: 0,
-        name: [0; GLASSBONE_MAX_NAME],
-        device_name: [0; GLASSBONE_MAX_NAME],
-    };
-    let mut resp = Box::new(GbListDrivers {
-        count: GLASSBONE_MAX_DRIVERS as u32,
-        reserved: 0,
-        drivers: [zero; GLASSBONE_MAX_DRIVERS],
-    });
-    let rc = unsafe {
-        sys::ioctl(
-            f.as_raw_fd(),
-            GLASSBONE_IOC_LIST_DRIVERS,
-            &mut *resp as *mut GbListDrivers,
-        )
-    };
-    if rc < 0 {
-        return Err(format!("LIST_DRIVERS: {}", std::io::Error::last_os_error()));
-    }
-    let n = (resp.count as usize).min(GLASSBONE_MAX_DRIVERS);
-    Ok(resp.drivers[..n]
+    let drivers = glassbone_uapi::list_drivers(|request| {
+        match unsafe { sys::ioctl(f.as_raw_fd(), GLASSBONE_IOC_LIST_DRIVERS, request as *mut _) } {
+            rc if rc < 0 => Err(format!("LIST_DRIVERS: {}", std::io::Error::last_os_error())),
+            _ => Ok(()),
+        }
+    })?;
+    Ok(drivers
         .iter()
         .map(|d| DriverRow {
             id: d.driver_id,

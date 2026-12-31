@@ -27,15 +27,24 @@ pub struct ImageLayout {
     size: usize,
 }
 
+/// What the kernel has written, up to its zero
+fn text(name: &[u8]) -> String {
+    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    String::from_utf8_lossy(&name[..end]).into_owned()
+}
+
 impl ImageLayout {
-    /// The image file itself, to read. A program that starts another one may only have the right to execute it.
-    pub fn file_of_handle(file: u64) -> Result<File, i32> {
-        Self::request(glassbone_uapi::GbImageLayout {
+    /// The image file itself, to read, and its NT path. A program that starts another one may only have the right to execute it.
+    pub fn file_of_handle(file: u64) -> Result<(File, String), i32> {
+        let mut name = [0u8; glassbone_uapi::GLASSBONE_MAX_WIN_PATH];
+        let image = Self::request(glassbone_uapi::GbImageLayout {
             file_handle: file,
             flags: glassbone_uapi::GB_IMAGE_LAYOUT_FILE,
+            name: name.as_mut_ptr() as u64,
+            name_room: name.len() as u32,
             ..Default::default()
-        })
-        .map(|image| File::from(image.fd))
+        })?;
+        Ok((File::from(image.fd), text(&name)))
     }
 
     /// The layout behind an image section and the NT path of its file. `None` for all other sections; an error if
@@ -55,11 +64,7 @@ impl ImageLayout {
             Err(st @ (STATUS_ACCESS_DENIED | STATUS_INVALID_PAGE_PROTECTION)) => return Err(st),
             Err(_) => return Ok(None),
         };
-        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        Ok(Some((
-            layout,
-            String::from_utf8_lossy(&name[..end]).into_owned(),
-        )))
+        Ok(Some((layout, text(&name))))
     }
 
     /// The layout of a file at the address the file asks for.

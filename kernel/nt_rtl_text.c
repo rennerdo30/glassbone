@@ -3,6 +3,7 @@
  * Text: strings, the C library, formatting, debug output.
  */
 #include "nt_exports_internal.h"
+#include <linux/hex.h>
 
 int gb_utf16_to_ascii(const UNICODE_STRING *ustr, char *dst, size_t dst_size)
 {
@@ -1219,21 +1220,32 @@ static int NTAPI nt_swscanf_s(const WCHAR *text, const WCHAR *fmt, ...)
 	return sscanf(ascii, format, out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]);
 }
 
-static void *NTAPI nt_bsearch(const void *key, const void *base, SIZE_T nmemb,
-			      SIZE_T size, void *compar)
-{
-	SIZE_T lo = 0, hi = nmemb;
+/* How a driver compares. bsearch_s and qsort_s give it something of the caller first. */
+struct gb_order {
+	PVOID compare;
+	PVOID context;
+	bool with_context;
+};
 
-	if (!key || !base || size == 0 || !compar)
+static int gb_compare(const struct gb_order *o, const void *a, const void *b)
+{
+	return (int)(s32)(o->with_context ? gb_win64_call3(o->compare, (uintptr_t)o->context, (uintptr_t)a, (uintptr_t)b) :
+					    gb_win64_call2(o->compare, (uintptr_t)a, (uintptr_t)b));
+}
+
+static void *gb_search(const void *key, const void *base, SIZE_T count, SIZE_T size, const struct gb_order *o)
+{
+	SIZE_T lo = 0, hi = count;
+
+	if (!key || !base || !size || !o->compare)
 		return NULL;
 	while (lo < hi) {
-		SIZE_T mid = lo + (hi - lo) / 2;
-		const void *elem = (const u8 *)base + mid * size;
-		int cmp = (int)(s32)gb_win64_call2(compar,
-						   (u64)(uintptr_t)key,
-						   (u64)(uintptr_t)elem);
-		if (cmp == 0)
-			return (void *)elem;
+		const SIZE_T mid = lo + (hi - lo) / 2;
+		const u8 *at = (const u8 *)base + mid * size;
+		const int cmp = gb_compare(o, key, at);
+
+		if (!cmp)
+			return (void *)at;
 		if (cmp < 0)
 			hi = mid;
 		else
@@ -1242,13 +1254,23 @@ static void *NTAPI nt_bsearch(const void *key, const void *base, SIZE_T nmemb,
 	return NULL;
 }
 
-static void NTAPI nt_qsort(void *base, SIZE_T nmemb, SIZE_T size, void *compar)
+static void *NTAPI nt_bsearch(const void *key, const void *base, SIZE_T count, SIZE_T size, void *compare)
+{
+	return gb_search(key, base, count, size, &(struct gb_order) { .compare = compare });
+}
+
+static void *NTAPI nt_bsearch_s(const void *key, const void *base, SIZE_T count, SIZE_T size, void *compare, void *context)
+{
+	return gb_search(key, base, count, size, &(struct gb_order) { .compare = compare, .context = context, .with_context = true });
+}
+
+static void gb_order_items(void *base, SIZE_T nmemb, SIZE_T size, const struct gb_order *o)
 {
 	u8 *arr = (u8 *)base;
 	u8 *tmp;
 	SIZE_T i, j;
 
-	if (!arr || nmemb < 2 || size == 0 || !compar)
+	if (!arr || nmemb < 2 || size == 0 || !o->compare)
 		return;
 	if (in_atomic()) {
 		if (size > (2UL * 1024UL * 1024UL))
@@ -1263,9 +1285,7 @@ static void NTAPI nt_qsort(void *base, SIZE_T nmemb, SIZE_T size, void *compar)
 		memcpy(tmp, arr + i * size, size);
 		j = i;
 		while (j > 0) {
-			int cmp = (int)(s32)gb_win64_call2(compar,
-							   (u64)(uintptr_t)(arr + (j - 1) * size),
-							   (u64)(uintptr_t)tmp);
+			int cmp = gb_compare(o, arr + (j - 1) * size, tmp);
 			if (cmp <= 0)
 				break;
 			memcpy(arr + j * size, arr + (j - 1) * size, size);
@@ -1274,6 +1294,16 @@ static void NTAPI nt_qsort(void *base, SIZE_T nmemb, SIZE_T size, void *compar)
 		memcpy(arr + j * size, tmp, size);
 	}
 	kvfree(tmp);
+}
+
+static void NTAPI nt_qsort(void *base, SIZE_T count, SIZE_T size, void *compare)
+{
+	gb_order_items(base, count, size, &(struct gb_order) { .compare = compare });
+}
+
+static void NTAPI nt_qsort_s(void *base, SIZE_T count, SIZE_T size, void *compare, void *context)
+{
+	gb_order_items(base, count, size, &(struct gb_order) { .compare = compare, .context = context, .with_context = true });
 }
 
 static const char *NTAPI nt_strrchr(const char *s, int c)
@@ -1324,6 +1354,16 @@ static ULONG NTAPI nt_RtlPrefixUnicodeString(const UNICODE_STRING *prefix,
 	return 1;
 }
 
+static ULONG NTAPI nt_RtlSuffixUnicodeString(const UNICODE_STRING *suffix, const UNICODE_STRING *str, BOOLEAN case_insensitive)
+{
+	const UNICODE_STRING tail = {
+		.Length = suffix->Length, .MaximumLength = suffix->Length,
+		.Buffer = str->Length >= suffix->Length ? str->Buffer + (str->Length - suffix->Length) / sizeof(WCHAR) : NULL,
+	};
+
+	return tail.Buffer || !suffix->Length ? nt_RtlPrefixUnicodeString(suffix, &tail, case_insensitive) : 0;
+}
+
 static NTSTATUS NTAPI nt_RtlAppendUnicodeStringToString(PUNICODE_STRING dst,
 							const UNICODE_STRING *src)
 {
@@ -1353,65 +1393,68 @@ static NTSTATUS NTAPI nt_RtlAppendUnicodeToString(PUNICODE_STRING dst, const WCH
 	return nt_RtlAppendUnicodeStringToString(dst, &tmp);
 }
 
-static NTSTATUS NTAPI nt_RtlUnicodeStringToInteger(const UNICODE_STRING *str,
-						   ULONG base,
-						   PULONG value)
+/* @end: how many characters were read */
+static NTSTATUS gb_text_to_number(const UNICODE_STRING *str, ULONG base, u64 *value, unsigned int *end)
 {
-	USHORT i = 0, n;
-	ULONG acc = 0;
+	const unsigned int n = str->Buffer ? str->Length / sizeof(WCHAR) : 0;
+	const WCHAR *s = str->Buffer;
+	unsigned int i = 0;
 	bool neg = false;
+	u64 acc = 0;
 
-	if (!str || !value)
-		return STATUS_INVALID_PARAMETER;
 	*value = 0;
-	if (!str->Buffer || str->Length == 0)
-		return STATUS_SUCCESS;
-
-	n = str->Length / sizeof(WCHAR);
-	while (i < n && (str->Buffer[i] == ' ' || str->Buffer[i] == '\t'))
+	*end = 0;
+	while (i < n && (s[i] == ' ' || s[i] == '\t'))
 		i++;
-	if (i < n && (str->Buffer[i] == '+' || str->Buffer[i] == '-')) {
-		neg = (str->Buffer[i] == '-');
-		i++;
-	}
-	if (base == 0) {
-		base = 10;
-		if (i + 1 < n && str->Buffer[i] == '0') {
-			WCHAR p = str->Buffer[i + 1];
+	if (i < n && (s[i] == '+' || s[i] == '-'))
+		neg = s[i++] == '-';
+	if (!base) {
+		const WCHAR kind = i + 1 < n && s[i] == '0' ? s[i + 1] | 0x20 : 0;
 
-			if (p == 'x' || p == 'X') {
-				base = 16;
-				i += 2;
-			} else if (p == 'o' || p == 'O') {
-				base = 8;
-				i += 2;
-			} else if (p == 'b' || p == 'B') {
-				base = 2;
-				i += 2;
-			}
-		}
+		base = kind == 'x' ? 16 : kind == 'o' ? 8 : kind == 'b' ? 2 : 10;
+		if (base != 10)
+			i += 2;
 	}
 	if (base != 2 && base != 8 && base != 10 && base != 16)
 		return STATUS_INVALID_PARAMETER;
-
 	for (; i < n; i++) {
-		WCHAR c = str->Buffer[i];
-		ULONG d;
+		const int digit = s[i] < 0x80 ? hex_to_bin((char)s[i]) : -1;
 
-		if (c >= '0' && c <= '9')
-			d = (ULONG)(c - '0');
-		else if (c >= 'a' && c <= 'f')
-			d = (ULONG)(c - 'a' + 10);
-		else if (c >= 'A' && c <= 'F')
-			d = (ULONG)(c - 'A' + 10);
-		else
+		if (digit < 0 || digit >= (int)base)
 			break;
-		if (d >= base)
-			break;
-		acc = acc * base + d;
+		acc = acc * base + digit;
 	}
-	*value = neg ? (ULONG)(-(LONG)acc) : acc;
+	*value = neg ? -acc : acc;
+	*end = i;
 	return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI nt_RtlUnicodeStringToInteger(const UNICODE_STRING *str, ULONG base, PULONG value)
+{
+	unsigned int end;
+	NTSTATUS st;
+	u64 v;
+
+	if (!str || !value)
+		return STATUS_INVALID_PARAMETER;
+	st = gb_text_to_number(str, base, &v, &end);
+	*value = (ULONG)v;
+	return st;
+}
+
+static NTSTATUS NTAPI nt_RtlUnicodeStringToInt64(const UNICODE_STRING *str, ULONG base, s64 *value, WCHAR **end_at)
+{
+	unsigned int end;
+	NTSTATUS st;
+	u64 v;
+
+	if (!str || !value)
+		return STATUS_INVALID_PARAMETER;
+	st = gb_text_to_number(str, base, &v, &end);
+	*value = (s64)v;
+	if (end_at)
+		*end_at = str->Buffer + end;
+	return st;
 }
 
 static NTSTATUS NTAPI nt_RtlIntegerToUnicodeString(ULONG value,
@@ -2116,8 +2159,12 @@ static const struct nt_export_entry exports[] = {
 	{ "swprintf_s", (void *)nt_swprintf_s },
 	{ "swscanf_s", (void *)nt_swscanf_s },
 	{ "bsearch", (void *)nt_bsearch },
+	{ "bsearch_s", (void *)nt_bsearch_s },
 	{ "qsort", (void *)nt_qsort },
+	{ "qsort_s", (void *)nt_qsort_s },
 	{ "RtlPrefixUnicodeString", (void *)nt_RtlPrefixUnicodeString },
+	{ "RtlSuffixUnicodeString", (void *)nt_RtlSuffixUnicodeString },
+	{ "RtlUnicodeStringToInt64", (void *)nt_RtlUnicodeStringToInt64 },
 	{ "RtlAppendUnicodeStringToString", (void *)nt_RtlAppendUnicodeStringToString },
 	{ "RtlAppendUnicodeToString", (void *)nt_RtlAppendUnicodeToString },
 	{ "RtlUnicodeStringToInteger", (void *)nt_RtlUnicodeStringToInteger },

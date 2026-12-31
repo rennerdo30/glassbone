@@ -17,6 +17,7 @@
 
 #include "nt_caller.h"
 #include "nt_file.h"
+#include "nt_fsfile.h"
 #include "nt_file_attrs.h"
 #include "nt_file_ea.h"
 #include "nt_folder_watch.h"
@@ -360,11 +361,18 @@ static NTSTATUS file_of(u64 handle, ACCESS_MASK right, PVOID *object, struct fil
 NTSTATUS gb_svc_NtSetEaFile(const u64 *a)
 {
 	struct file *filp;
+	ACCESS_MASK granted;
 	PVOID object;
 	u32 bad = 0;
 	u8 *list;
-	NTSTATUS st = file_of(a[0], FILE_WRITE_EA, &object, &filp);
+	NTSTATUS st;
 
+	if (gb_file_wait_resumed(a[0], a[1], &st))
+		return st;
+	object = gb_file_ref_on_driver(a[0], &granted);
+	if (object)
+		return gb_fsfile_set_ea(object, granted, a);
+	st = file_of(a[0], FILE_WRITE_EA, &object, &filp);
 	if (!NT_SUCCESS(st))
 		return st;
 	st = read_list(a[2], (u32)a[3], full_size, &list, &bad);
@@ -482,9 +490,15 @@ NTSTATUS gb_svc_NtQueryEaFile(const u64 *a)
 	u32 bad = 0, index = 0, position;
 	u8 *names = NULL, *list = NULL;
 	struct file *filp;
+	ACCESS_MASK granted;
 	PVOID object;
 	NTSTATUS st;
 
+	if (gb_file_wait_resumed(a[0], a[1], &st))
+		return st;
+	object = gb_file_ref_on_driver(a[0], &granted);
+	if (object)
+		return gb_fsfile_query_ea(object, granted, a);
 	if (a[7] && get_user(index, (u32 __user *)u64_to_user_ptr(a[7])))
 		return STATUS_ACCESS_VIOLATION;
 	st = file_of(a[0], FILE_READ_EA, &object, &filp);

@@ -91,7 +91,7 @@ static NTSTATUS gb_notify_add_or_remove(enum gb_notify_kind kind,
 	if (!ent)
 		return STATUS_INSUFFICIENT_RESOURCES;
 
-	ent->owner = gb_current_driver();
+	ent->owner = gb_driver_of_routine(routine);
 	ent->kind = kind;
 	ent->routine = routine;
 
@@ -181,7 +181,9 @@ static NTSTATUS NTAPI nt_ObRegisterCallbacks(POB_CALLBACK_REGISTRATION reg,
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
 
-	entry->owner = gb_current_driver();
+	entry->owner = gb_driver_of_routine(reg->OperationRegistration->PreOperation ?
+						    (void *)reg->OperationRegistration->PreOperation :
+						    (void *)reg->OperationRegistration->PostOperation);
 	entry->reg_context = reg->RegistrationContext;
 	entry->op_count = reg->OperationRegistrationCount;
 	memcpy(entry->ops, reg->OperationRegistration,
@@ -310,7 +312,7 @@ static PVOID NTAPI nt_ExRegisterCallback(PVOID cb_obj, PCALLBACK_FUNCTION fn, PV
 	if (!reg)
 		return NULL;
 
-	reg->owner = gb_current_driver();
+	reg->owner = gb_driver_of_routine(fn);
 	reg->fn = fn;
 	reg->ctx = ctx;
 

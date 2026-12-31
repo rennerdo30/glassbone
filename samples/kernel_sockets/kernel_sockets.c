@@ -343,6 +343,33 @@ static void test_client(void)
 	check(st == REFUSED, "a server that is not there", st);
 }
 
+static uint32_t find(const char *name, struct echo_where *got)
+{
+	struct echo_where where = { .patience = PATIENCE, .length = (uint32_t)strlen(name) };
+
+	memcpy(where.text, name, where.length);
+	memset(got, 0, sizeof(*got));
+	return control(g_echo, ECHO_FIND, &where, sizeof(where), got, sizeof(*got));
+}
+
+static void test_names(void)
+{
+	static const uint8_t home[] = { 127, 0, 0, 1 }, home6[16] = { [15] = 1 };
+	char name[64] = "";
+	struct echo_where got;
+	uint32_t st;
+
+	st = find("127.0.0.1", &got);
+	check(!st && got.family == ECHO_IPV4 && !memcmp(got.text + 4, home, 4), "an address as text", st);
+	st = find("::1", &got);
+	check(!st && got.family == ECHO_IPV6 && !memcmp(got.text + 8, home6, 16), "an address of IPv6 as text", st);
+	st = find("no-such-computer.invalid", &got);
+	check(st >> 30 == 3, "a computer that is not there", st);
+	gethostname(name, sizeof(name) - 1);
+	st = find(name, &got);
+	check(!st && (got.family == ECHO_IPV4 || got.family == ECHO_IPV6), "the name of this computer", st);
+}
+
 int main(void)
 {
 	g_fd = open("/dev/glassbone", O_RDWR | O_CLOEXEC);
@@ -359,6 +386,7 @@ int main(void)
 	test_events(ECHO_IPV6);
 	test_requests();
 	test_client();
+	test_names();
 	CALL("NtClose", g_echo);
 	printf("kernel_sockets: %u passed, %u failed\n", g_passed, g_failed);
 	return g_failed != 0;

@@ -258,13 +258,17 @@ bound to it (`CompletionContext`) and sends its messages there. The driver hears
   `NtCancelIoFileEx` works for requests that a driver keeps.
 - Direct I/O gives the driver the program's own pages. `ksecdd` encrypts in place: with a copy that began empty no
   password was right. `METHOD_NEITHER` carries the program's own pointers.
+- What a driver refuses at once leaves the status block of the program as it was.
 - How a file announces the end of a request (`FileIoCompletionNotificationInformation`) is for every kind of file. As
   on Windows 11 modes are only ever added, and a synchronous file refuses them (`samples/null_device`).
 - `samples/device_requests` tests all this with a driver that keeps requests.
 - A driver that is asked to open its device gets the caller's token and rights (`ACCESS_STATE`) and may refuse. The
   extended attributes of the open are in the request's system buffer: programs tell `http.sys` this way what they want.
 - A driver may read and write the memory of the program whose request it works on, with every kind of request.
-- Not done: names behind the name of a device.
+- A name can go on behind the name of a device: the rest is in the File object, and the driver makes of it what it wants.
+  This is how file systems work, see "File systems of drivers".
+- `gbctl` and the tests can talk to a device without a Windows process (`GLASSBONE_IOC_DEVICE_IOCTL`). Only a program that
+  somebody ends leaves such a request; the driver keeps it as long as it likes.
 
 The end of a request, of whatever kind, is in the program's memory when the program can know of it: `NtCancelIoFile` and
 `NtClose` return after the status has been written. A thread that ends takes its requests along, except those without an
@@ -428,6 +432,10 @@ Pixels that invert the screen are black with a white edge there. Not done: a pro
 files offer the same function. What these files share is in `nt_exports_internal.h`. Each topic cleans up what a driver leaves behind
 (`gb_..._forget`), and `nt_exports.c` has the order of start and end.
 
+- What a driver registers belongs to the driver that has the routine, not to the one that makes the call: `mrxsmb.sys` registers
+  functions of others. Memory from the pool stays when a driver goes, as on Windows, and the log says how much.
+- A work item is off the queue while its routine runs. The routine can throw it away or use it again.
+
 ### Services for drivers
 
 - A driver calls a service as `ZwXxx`. That is the same function that serves the programs (`nt_zw.c`, one list of names), called with the
@@ -437,8 +445,10 @@ files offer the same function. What these files share is in `nt_exports_internal
   whose system call led there. Some services still have a function of their own for drivers: opening files and devices, sections,
   virtual memory, waiting, and ports.
 - There is one handle table for each process and one for the kernel, for drivers as well. What a program passes to a driver has to be
-  its own handle, with the rights that the driver asks for.
+  its own handle, with the rights that the driver asks for. A driver gets a handle of the kernel when it asks for one
+  (`OBJ_KERNEL_HANDLE`), and otherwise one of the process for which it works.
 - `ZwCreateFile` looks for a file first and then for a device of a driver, and its status is final.
+- An IRP can carry more than its fixed part: the activity it belongs to, extra create parameters, and a priority (`nt_irp_ext.c`).
 - What opening a file says about a name that leads to none comes from the object namespace (`gb_ob_path_status`): no backslash in
   front, no such name, no such folder on the way, an object of another kind. "." and ".." are no names, `kernel32.dll` resolves them.
 - A kernel thread has an empty root since Linux 7. Whoever looks up a path where Windows code can lead asks for the real one
@@ -944,7 +954,10 @@ the moment of the question. The layouts and the refusals are measured on Windows
 - A program can reserve ports and gets a number for them (`nt_afd_ports.c`). Only a socket that shows this number can be
   bound to them. Programs of Linux know nothing of it: if one of them has the port already it cannot be reserved, but
   nothing keeps them away afterwards.
-- Not done: other changes to the network, multicast addresses, and paths (`GetIpPathTable`).
+- Drivers ask for the same tables through `NETIO.SYS`, which finds ours in its registrar (`nt_nsi_driver.c`). On Windows
+  `tcpip.sys` has them.
+- Not done: other changes to the network, multicast addresses, and paths (`GetIpPathTable`). A driver that wants to hear of
+  changes is registered and never called, and the cards are missing where `NDIS.SYS` answers.
 
 #### Sockets for drivers
 
@@ -954,15 +967,39 @@ reached like any other of this computer.
 
 - A driver finds the interface through the registrar of the real `NETIO.SYS`. This one takes it only from a module whose
   name is `afd.sys`, so the list of loaded modules has our own code for sockets under this name.
-- Each socket has one worker. It does everything that may take time and calls the driver's event functions one after the
-  other. The driver's calls only leave their request in a queue, so they work at every level.
+- Each socket has two workers, one for each direction of the data. They do everything that may take time, and the incoming
+  one calls the driver's event functions one after the other. The driver's calls only leave their request in a queue, so they
+  work at every level.
+- A driver may wait where it hears of the end of a request. The client for shares asks for its own address when a connection
+  stands, and waits for the answer right there. So whatever Linux knows at once (addresses, options, binding) is answered in
+  the call itself.
+- Names of computers (`WskGetAddressInfo`, `nt_wsk_names.c`) come from Linux, by the way its own network file systems have: the
+  module `dns_resolver` asks a program of the package keyutils. So our module needs that one, and `insmod` does not load it by
+  itself. An address as text needs nobody.
+- Settings for IPsec are taken and refused where a driver insists on them: there is no IPsec here.
 - Events for new connections, received data, and the end of a connection, the inspection of a connection before it is
   taken, and the requests that ask for these things instead.
 - Received data is lent to the driver, which may keep it for a while (`STATUS_PENDING`, `WskRelease`). After 1 MB of it
   the socket waits.
 - `samples/kernel_sockets` has a driver with two servers and a client, and talks to it with sockets of Linux.
-- Not done: datagrams, asking for names and addresses (`WskGetAddressInfo`), who may connect to a socket (security
-  descriptors), news about the list of transports, and TDI.
+- Not done: datagrams, the name of an address, who may connect to a socket (security descriptors), news about the list of
+  transports, and TDI. A driver that waits for received data where it hears that a connection stands would wait forever.
+
+#### Network shares
+
+`\\server\share` works with Windows' own drivers: `mup.sys` finds out who knows a server, `rdbss.sys` has what all file systems of
+the network have in common, and `mrxsmb.sys` with `mrxsmb20.sys` speaks SMB 2 and 3. The service `LanmanWorkstation` starts them,
+except `mup.sys`, which `gbctl` loads with the first drivers. Glassbone has nothing that knows SMB. It only offers what these
+drivers expect of the kernel: sockets, the cache, requests, locks.
+
+- Explorer opens a share, `net use` gives it a letter, and programs start from there. `samples/kernel_sockets` tests the sockets;
+  the rest was tried with Samba on the same computer.
+- `\??\UNC` leads to MUP. A file system of the network tells the kernel its name (`FsRtlRegisterUncProvider`), and the kernel
+  tells MUP by a request that is measured with the real one (`nt_unc.c`).
+- Signing in needs `ksecdd.sys` with `ksecpkg.sys`: with the second one missing no server was good enough.
+- Not done: the other direction. The server (`srvnet.sys`, `srv2.sys`) and DFS (`dfsc.sys`) lack 21 functions, so nobody can
+  open a folder of this Windows from outside, and Explorer calls every folder shared. A server that does not exist gives
+  "The specified network name is no longer available" where Windows says that it does not find the path.
 
 #### The filter engine
 
@@ -1274,6 +1311,24 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
     protections and reports the module. The display drivers `gbexec` generates are its own.
   Some DLLs of Windows (`mf.dll`) have a few pieces of encrypted code, `?g_Encry`, that only the
   kernel of Microsoft decrypts. They are mapped as they are in the file; calling one fails.
+
+### File systems of drivers
+
+A file can belong to the file system of a driver, like those of the network. Then the services for files make one request of each
+call (`nt_fsfile.c`), and everything else is up to the driver.
+
+- **Pages** (`nt_stream.c`): the pages of such a file are in a file system of Linux without a mount point, one file there for each
+  file of the driver. Linux finds pages, reads ahead, writes later and maps them; what it misses it gets from the driver by paging
+  requests. The cache manager for drivers (`CcXxx`, `nt_cache.c`) and sections work on the same pages. So a program that maps a
+  file and one that writes to it see the same.
+- **Locks**: a file system takes its locks before the lock of a page. Whoever begins with pages, like the late writer or a section
+  that is made, asks the driver for its locks first (`nt_fsreq.c`), and keeps the file open until it has given them back.
+- `FsRtlXxx` are the helpers for file systems: locks of byte ranges (`nt_fsrtl_lock.c`), names with wildcards, what filters hang on
+  files (`nt_fsrtl_misc.c`), and who may open a file together with whom (`nt_io_share.c`).
+- **Programs** start from there, too. Linux has no path for the file, so the program that starts another one hands over the open
+  file and its two names, the one of Windows and the one of the kernel (`GLASSBONE_PROGRAM_NAMES`).
+- Not done: nobody gets an opportunistic lock (`nt_fsrtl_oplock.c`), and the driver does not hear how far the late writer has
+  written (the valid data length).
 
 ### Memory that a driver holds
 
