@@ -318,31 +318,11 @@ static bool gb_visit_name(const struct gb_hive *h, u32 nk, u32 index, void *ctx)
 			       f->name, f->chars);
 }
 
-/*
- * A name lookup reads a key cell only for entries whose list hint can match:
- * "lh" lists keep a hash of the upcased name (h = h * 37 + c), "lf" lists the
- * first four characters. Hints are used for ASCII names only, where upcasing
- * is exact; other names are compared in full.
- */
-#define GB_LH_HASH_MUL  37U
-#define GB_LF_HINT_LEN  4
-
 struct gb_lookup {
 	const WCHAR *name;
 	size_t       chars;
-	bool         hinted;  /* the name is ASCII: hints are reliable */
-	u32          hash;
+	bool         damaged; /* a key could not be read: its place says nothing about the others */
 };
-
-static bool gb_lf_hint_differs(const u8 *hint, const struct gb_lookup *q)
-{
-	size_t i;
-
-	for (i = 0; i < GB_LF_HINT_LEN && i < q->chars; i++)
-		if (hint[i] && gb_upcase_wchar(hint[i]) != gb_upcase_wchar(q->name[i]))
-			return true;
-	return false;
-}
 
 static bool gb_name_matches(const struct gb_hive *h, u32 nk, const struct gb_lookup *q)
 {
@@ -351,69 +331,102 @@ static bool gb_name_matches(const struct gb_hive *h, u32 nk, const struct gb_loo
 	return gb_visit_name(h, nk, 0, &f);
 }
 
-static u32 gb_hive_find_in_list(const struct gb_hive *h, u32 list, int depth,
-				const struct gb_lookup *q)
+/* Where a key stands to the name that is looked for, as gb_cm_name_cmp() orders them */
+static int gb_name_order(const struct gb_hive *h, u32 nk, struct gb_lookup *q)
 {
-	u32 sz, count, i, cell;
+	const u8 *c, *raw;
+	bool ascii;
+	size_t n, i;
+	u32 sz;
+
+	c = gb_nk(h, nk, &sz);
+	n = c ? gb_u16(c, sz, GB_NK_NAME_LEN) : 0;
+	if (!c || GB_NK_NAME + n > sz) {
+		q->damaged = true;
+		return -1;
+	}
+	raw = c + GB_NK_NAME;
+	ascii = gb_u16(c, sz, GB_NK_FLAGS) & GB_NK_FLAG_ASCII;
+	if (!ascii)
+		n /= 2;
+	for (i = 0; i < n && i < q->chars; i++) {
+		WCHAR x = gb_upcase_wchar(ascii ? raw[i] : raw[2 * i] | raw[2 * i + 1] << 8);
+		WCHAR y = gb_upcase_wchar(q->name[i]);
+
+		if (x != y)
+			return x < y ? -1 : 1;
+	}
+	return n == q->chars ? 0 : n < q->chars ? -1 : 1;
+}
+
+/* The first key of a subkey list */
+static u32 gb_hive_first_of_list(const struct gb_hive *h, u32 list)
+{
 	const u8 *c;
+	u32 sz;
+	int depth;
 
-	if (depth > GB_LIST_MAX_DEPTH)
-		return GB_HCELL_NIL;
-	c = gb_cell(h, list, &sz);
-	if (!c || sz < 4)
-		return GB_HCELL_NIL;
-	count = gb_u16(c, sz, 2);
-	if (c[0] == 'r' && c[1] == 'i') {
-		for (i = 0; i < count; i++) {
-			cell = gb_hive_find_in_list(h, gb_u32(c, sz, 4 + i * 4, GB_HCELL_NIL),
-						    depth + 1, q);
-			if (cell != GB_HCELL_NIL)
-				return cell;
-		}
-		return GB_HCELL_NIL;
+	for (depth = 0; depth <= GB_LIST_MAX_DEPTH; depth++) {
+		c = gb_cell(h, list, &sz);
+		if (!c || sz < 4 || c[0] == 'l')
+			return c && sz >= 4 && gb_u16(c, sz, 2) ? gb_u32(c, sz, 4, GB_HCELL_NIL) : GB_HCELL_NIL;
+		list = gb_u32(c, sz, 4, GB_HCELL_NIL);
 	}
-	if (c[0] == 'l' && c[1] == 'i') {
-		for (i = 0; i < count; i++) {
-			cell = gb_u32(c, sz, 4 + i * 4, GB_HCELL_NIL);
-			if (gb_name_matches(h, cell, q))
-				return cell;
-		}
-		return GB_HCELL_NIL;
-	}
-	if (c[0] != 'l' || (c[1] != 'f' && c[1] != 'h'))
-		return GB_HCELL_NIL;
-	for (i = 0; i < count; i++) {
-		u32 off = 4 + i * 8;
+	return GB_HCELL_NIL;
+}
 
-		if (off + 8 > sz)
-			break;
-		if (q->hinted &&
-		    (c[1] == 'h' ? gb_u32(c, sz, off + 4, 0) != q->hash :
-				   gb_lf_hint_differs(c + off + 4, q)))
-			continue;
-		cell = gb_u32(c, sz, off, GB_HCELL_NIL);
-		if (gb_name_matches(h, cell, q))
-			return cell;
+/*
+ * Subkeys are sorted by name (see gb_cm_name_cmp), also over the parts of an "ri" list. Classes and interfaces have
+ * more than ten thousand brothers, and programs ask for many keys that do not exist: so each step halves the rest.
+ */
+static u32 gb_hive_find_in_list(const struct gb_hive *h, u32 list, struct gb_lookup *q)
+{
+	int depth;
+
+	for (depth = 0; depth <= GB_LIST_MAX_DEPTH; depth++) {
+		u32 sz, low = 0, high, step;
+		const u8 *c = gb_cell(h, list, &sz);
+		bool parts;
+
+		if (!c || sz < 4)
+			return GB_HCELL_NIL;
+		parts = c[0] == 'r' && c[1] == 'i';
+		if (!parts && (c[0] != 'l' || (c[1] != 'f' && c[1] != 'h' && c[1] != 'i')))
+			return GB_HCELL_NIL;
+		step = parts || c[1] == 'i' ? 4 : 8;
+		high = min_t(u32, gb_u16(c, sz, 2), (sz - 4) / step);
+		while (low < high) {
+			u32 mid = low + (high - low) / 2;
+			u32 entry = gb_u32(c, sz, 4 + mid * step, GB_HCELL_NIL);
+			int order = gb_name_order(h, parts ? gb_hive_first_of_list(h, entry) : entry, q);
+
+			if (!parts && !order)
+				return entry;
+			if (order < 0 || (parts && !order))
+				low = mid + 1;
+			else
+				high = mid;
+		}
+		/* It can only be in the last part that does not begin behind it. */
+		if (!parts || !low)
+			return GB_HCELL_NIL;
+		list = gb_u32(c, sz, 4 + (low - 1) * step, GB_HCELL_NIL);
 	}
 	return GB_HCELL_NIL;
 }
 
 u32 gb_hive_find_subkey(const struct gb_hive *h, u32 nk, const WCHAR *name, size_t chars)
 {
-	struct gb_lookup q = { .name = name, .chars = chars, .hinted = true };
-	u32 sz, cell, *hint;
+	struct gb_lookup q = { .name = name, .chars = chars };
+	u32 sz, cell, list, index = 0, hash = 0, *hint;
 	size_t i;
 	const u8 *c = gb_nk(h, nk, &sz);
 
 	if (!c || !gb_u32(c, sz, GB_NK_SUBKEYS, 0))
 		return GB_HCELL_NIL;
-	for (i = 0; i < chars; i++) {
-		if (name[i] >= 0x80)
-			q.hinted = false;
-		q.hash = q.hash * GB_LH_HASH_MUL + gb_upcase_wchar(name[i]);
-	}
-	/* Classes and interfaces have thousands of brothers. */
-	hint = h->found ? &h->found[hash_32(q.hash ^ nk, GB_HIVE_FOUND_BITS)] : NULL;
+	for (i = 0; i < chars; i++)
+		hash = hash * 37 + gb_upcase_wchar(name[i]);
+	hint = h->found ? &h->found[hash_32(hash ^ nk, GB_HIVE_FOUND_BITS)] : NULL;
 	cell = hint ? READ_ONCE(*hint) : 0;
 	if (cell) {
 		c = gb_nk(h, cell, &sz);
@@ -421,7 +434,13 @@ u32 gb_hive_find_subkey(const struct gb_hive *h, u32 nk, const WCHAR *name, size
 			return cell;
 		c = gb_nk(h, nk, &sz);
 	}
-	cell = gb_hive_find_in_list(h, gb_u32(c, sz, GB_NK_SUBKEY_LIST, GB_HCELL_NIL), 0, &q);
+	list = gb_u32(c, sz, GB_NK_SUBKEY_LIST, GB_HCELL_NIL);
+	cell = gb_hive_find_in_list(h, list, &q);
+	if (cell == GB_HCELL_NIL && q.damaged) {
+		struct gb_find_ctx f = { .name = name, .chars = chars };
+
+		cell = gb_hive_walk_list(h, list, 0, &index, gb_visit_name, &f);
+	}
 	if (hint && cell != GB_HCELL_NIL)
 		WRITE_ONCE(*hint, cell);
 	return cell;

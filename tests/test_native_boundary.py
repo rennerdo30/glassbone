@@ -178,7 +178,7 @@ class Architecture(unittest.TestCase):
         self.assertIn("GB_SEC_PROCESS_VM_OPERATION, &proc, &target)", core)
         runtime = (EXEC / "runtime.rs").read_text(encoding="utf-8")
         self.assertIn('kernel_service("NtProtectVirtualMemory")', runtime)
-        self.assertIn("gb_nt_query_registered_image(target->task, mm, addr, info,", core)
+        self.assertIn("gb_nt_query_registered_image(target->task, mm, addr,", core)
         self.assertIn("gb_private_query(mm, task_tgid_vnr(target->task)", core)
 
     def test_job_objects_belong_to_the_kernel(self):

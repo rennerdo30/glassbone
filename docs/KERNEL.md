@@ -405,6 +405,13 @@ reads their ids, names them (`nt_devnode.c`) and starts the driver that fits, fo
 original `monitor.sys`. The name is the instance path, `DISPLAY\GBN1050\1&a4c23889&0&UID256`. The paths
 of the device's interfaces and its registry key come from it.
 
+A device that its bus no longer reports has been pulled out, and what was connected to it as well. Each of them gets
+`IRP_MN_SURPRISE_REMOVAL`, the lower ones first, and leaves the tree and the list of interfaces; programs no longer find it, and the
+next device can have its name. `IRP_MN_REMOVE_DEVICE` follows when nobody has it open any more (`ReferenceCount` of the device), and
+with that the drivers delete their devices. The test is `samples/driver_devices`. It happens all the time: every new size of the
+window is a new monitor. As long as the old ones stayed, their names were in the tree several times, and a program that goes from one
+device to the next (games do, to find gamepads) never came to its end.
+
 - The request for the children passes every driver of the graphics card, then its bus device in
   `nt_wddm.c`. A bus device leaves the status of a request that it does not know alone. Otherwise the
   answers of the drivers above it are lost.
@@ -489,9 +496,14 @@ two seconds. A picture is taken when its drawing is done. So a thread that repor
 
 The graphics driver (`nt_wddm.c`) has one connector with one monitor, and the monitor is as large as the window in which Linux shows the
 desktop. When that window gets another size, `gbctl display` says so (`GLASSBONE_IOC_SET_SCREEN_SIZE`). The driver reports that the
-monitor was pulled out and another one plugged in; Windows reads its description and switches to its size. The size is in the
-serial number of the monitor, so Windows keeps settings for each size, as for monitors that are used in turns. Other modes, chosen in the
-Settings, work as well; the window shows them in its middle.
+monitor was pulled out and another one plugged in; Windows reads its description and switches to its size. The size and the rate
+are in the serial number of the monitor, so Windows keeps settings for each of them, as for monitors that are used in turns. Other
+modes, chosen in the Settings, work as well; the window shows them in its middle.
+
+The monitor also has the rate of the screen on which Linux shows the window (`refresh` of the same request, from the `wl_output` the
+window is on). A monitor that is faster than 60 Hz offers every size with its own rate and with 60. The rate has to agree in
+four places: the monitor's description (EDID), the target modes, the vertical interrupts, and what `DxgkDdiDescribeAllocation` answers
+for a surface. When only the last one is wrong, the desktop manager shows nothing at all and no call fails.
 
 On a screen with high resolution the window has the dots of the screen and not what Linux enlarges (`wp_fractional_scale_v1` and
 `wp_viewporter` in `gbctl display`). The monitor's description then says how close the dots are, and Windows chooses the scale: 144 dots
@@ -681,6 +693,8 @@ others. `gbexec` gets a descriptor and maps it, also for `NtGetNlsSectionPtr` an
 - What a key means is found out once: a key object keeps its place in the hive, until some key or hive goes away
   (`gb_cm_generation`). Lists are made once for each change of them: the subkeys sorted as Windows has them, and the values in
   the order in which they were made. A changed value keeps its place, so programs can change values while they go through them.
+- Subkeys in a hive file are sorted by name, so a key is found, or found missing, by halving its list. Only where a list is damaged is
+  every entry looked at.
 - A handle can do what it was opened for, call by call as on Windows 11 (`registry_files` has the table). Writing the value that
   is there already changes nothing: the key keeps its time and nobody is told. Deleting a deleted key is a success.
 - `NtNotifyChangeKey`: the first request on a key object says for good of which changes it wants to hear. A change while nobody
@@ -1175,8 +1189,13 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
   shared writing and executing need a view that was mapped with these rights, while
   `PAGE_WRITECOPY` works on any view and maps the pages again with `MAP_PRIVATE`, so a write
   never reaches the file (database engines keep their page cache this way). `gbexec` keeps
-  only the guard page record that its fault handler needs. Known difference: a copied page
-  is still reported as `PAGE_WRITECOPY`, where Windows reports `PAGE_READWRITE`. Connects directly into `NtAlpcCreatePortSection`
+  only the guard page record that its fault handler needs. What the query calls one region is measured too
+  (`samples/memory_regions`, and `samples/image_regions` for program files, which only a Windows program under `gbexec`
+  can map): it goes on over all pages of the allocation that have the same rights, no matter in how many pieces Linux
+  keeps them (start code of programs unlocks one region and then writes all over it). A page that is copied on write is
+  `PAGE_WRITECOPY` until it is written and `PAGE_READWRITE` from then on, also after its protection was changed and
+  changed back. With `PAGE_READWRITE` again, pages of a shared view that were not written belong to the section again.
+  Missing: pages of a `SEC_RESERVE` section count as committed from the start. Connects directly into `NtAlpcCreatePortSection`
   (`gb_section_ref_file`), wires `MmCreateSection` / `MmMapViewInSystemSpace` /
   `MmMapViewInSessionSpace` / `MmUnmapViewInSystemSpace`, and cleans per-process view records
   in `gb_ps_teardown_handles`.

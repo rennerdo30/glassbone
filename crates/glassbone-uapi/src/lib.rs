@@ -445,7 +445,7 @@ pub struct GbScreenSize {
     pub width: u32,
     pub height: u32,
     pub dpi: u32,
-    pub reserved: u32,
+    pub refresh: u32,
 }
 
 pub const GLASSBONE_IOC_SET_SCREEN_SIZE: u64 =

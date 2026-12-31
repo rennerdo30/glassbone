@@ -133,6 +133,9 @@ PDEVICE_OBJECT gb_host_find_device(const char *name, char *full, size_t cap, con
 PDEVICE_OBJECT gb_host_reference_stack(PDEVICE_OBJECT device, bool base);
 bool gb_host_claim_request(PDEVICE_OBJECT device, struct hlist_node *request);
 void gb_host_release_request(struct hlist_node *request);
+/* Around the life of every file of a device: a device that was pulled out stays until the last one is closed. */
+void gb_host_device_opened(PDEVICE_OBJECT device);
+void gb_host_device_closed(PDEVICE_OBJECT device);
 /* A caller and the I/O completion routine each own a reference. The release
  * method disposes the request-specific payload and its device/file pins. */
 struct gb_driver_request {

@@ -286,6 +286,9 @@ pub fn of_linux(
     })
 }
 
+/// What Settings > Gaming > Game Bar switches off, for every new user: their registry begins as a copy of this file
+const NO_GAME_BAR: &str = r#"cmd.exe /c reg.exe load HKU\NewUser C:\Users\Default\NTUSER.DAT &amp;&amp; reg.exe add HKU\NewUser\Software\Microsoft\GameBar /v ShowStartupPanel /t REG_DWORD /d 0 /f &amp; reg.exe unload HKU\NewUser"#;
+
 impl Answers {
     pub fn describe(&self) -> String {
         format!(
@@ -313,6 +316,15 @@ impl Answers {
   <settings pass="specialize">
     <component name="Microsoft-Windows-Shell-Setup" {COMPONENT}>
       <ComputerName>{computer}</ComputerName>{time_zone}
+    </component>
+    <component name="Microsoft-Windows-Deployment" {COMPONENT}>
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add">
+          <Order>1</Order>
+          <Description>Game Bar is an app from the Store and cannot start: no message about it with each game</Description>
+          <Path>{NO_GAME_BAR}</Path>
+        </RunSynchronousCommand>
+      </RunSynchronous>
     </component>
   </settings>
   <settings pass="oobeSystem">

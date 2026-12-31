@@ -17,7 +17,7 @@
 /* Register and start the clean-room Ring-0 WDDM GPU adapter with dxgkrnl.sys. */
 int  gb_wddm_register_gpu(void);
 /* The monitor of this size takes the place of the one before */
-void gb_wddm_connect_monitor(u32 width, u32 height, u32 dpi);
+void gb_wddm_connect_monitor(const struct gb_screen_size *wanted);
 u32 gb_wddm_monitor_dpi(void);
 
 /*

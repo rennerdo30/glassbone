@@ -260,6 +260,7 @@ typedef union _LARGE_INTEGER {
 #define IRP_MN_QUERY_PNP_DEVICE_STATE        0x14
 #define IRP_MN_QUERY_BUS_INFORMATION         0x15
 #define IRP_MN_SURPRISE_REMOVAL              0x17
+#define IRP_MN_DEVICE_ENUMERATED             0x19
 
 /* Minor functions of requests to file systems */
 #define IRP_MN_QUERY_DIRECTORY               0x01

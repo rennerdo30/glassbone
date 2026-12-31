@@ -2,6 +2,7 @@
 /*
  * Programs: which processes are registered, and the images in their memory.
  */
+#include "nt_section.h"
 #include "nt_exports_internal.h"
 #include "nt_peb.h"
 
@@ -868,14 +869,14 @@ u64 gb_nt_image_commit(struct task_struct *task, struct mm_struct *mm)
 }
 
 bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm,
-				  unsigned long addr, struct gb_registered_image_info *out, u64 *commit)
+				  unsigned long addr, bool whole, struct gb_registered_image_info *out, u64 *commit)
 {
 	struct gb_image_watch *image;
 	struct gb_win_proc *wp;
 	struct vm_area_struct *vma;
 	unsigned long flags, page = addr & PAGE_MASK;
-	u32 i, rva, end = 0;
-	u64 charge = 0;
+	u32 i, rva, protect, end = 0;
+	u64 charge = 0, region;
 	bool valid = false;
 
 	if (!task || !mm || !out || addr >= TASK_SIZE_MAX)
@@ -902,6 +903,7 @@ bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm
 	if (!gb_image_vma(vma, addr) || (commit && !gb_image_extent(mm, image, &charge)) ||
 	    !gb_image_header_bytes(mm, image->base, image->header, image->header_len, true))
 		goto unlock;
+	region = gb_section_region_end(mm, page, image->base + end, true, whole, &protect) - page;
 	spin_lock_irqsave(&gb_win_proc_lock, flags);
 	valid = gb_win_proc_find_locked(wp->tgid) == wp && gb_win_proc_matches(wp, task, mm) &&
 		!READ_ONCE(image->retired);
@@ -916,9 +918,9 @@ bool gb_nt_query_registered_image(struct task_struct *task, struct mm_struct *mm
 		out->basic.BaseAddress = (PVOID)page;
 		out->basic.AllocationBase = (PVOID)image->base;
 		out->basic.AllocationProtect = 0x80; /* PAGE_EXECUTE_WRITECOPY */
-		out->basic.RegionSize = min_t(u64, vma->vm_end, image->base + end) - page;
+		out->basic.RegionSize = region;
 		out->basic.State = MEM_COMMIT;
-		out->basic.Protect = gb_vm_flags_to_nt_protect(vma->vm_flags);
+		out->basic.Protect = protect;
 		out->basic.Type = MEM_IMAGE;
 	}
 unlock:

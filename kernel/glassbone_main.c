@@ -655,7 +655,7 @@ static long gb_ioctl_set_screen_size(unsigned long arg)
 		return -EFAULT;
 	if (!size.width || !size.height)
 		return -EINVAL;
-	gb_wddm_connect_monitor(size.width, size.height, size.dpi);
+	gb_wddm_connect_monitor(&size);
 	return 0;
 }
 

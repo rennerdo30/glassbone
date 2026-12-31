@@ -10,6 +10,7 @@ use crate::mouse_look::{self, MouseLook};
 use crate::pointer::{Pointer, Shape};
 use crate::presenter::{Events, Frames, View};
 use crate::readback::Reader;
+use crate::screens::{self, Screens};
 use crate::seat::{self, Keyboard, Mouse};
 use crate::wayland::{self, Wire, poll_for_input, push_str, read_str, read_u32, remaining_ms};
 use glassbone_uapi::{
@@ -233,13 +234,19 @@ impl MappedFb {
         (self.info.width, self.info.height) == (other.info.width, other.info.height)
     }
 
-    /// Tells Windows how large the window is, in dots, and how close they are. It switches its screen a moment later.
-    fn ask_for_size(&self, (width, height): (u32, u32), dpi: u32) -> Result<(), String> {
+    /// Tells Windows how large the window is, in dots, how close they are, and how many pictures the screen shows in 1000 seconds.
+    /// It switches its screen a moment later.
+    fn ask_for_size(
+        &self,
+        (width, height): (u32, u32),
+        dpi: u32,
+        refresh: u32,
+    ) -> Result<(), String> {
         let mut size = GbScreenSize {
             width,
             height,
             dpi,
-            reserved: 0,
+            refresh,
         };
         let rc = unsafe {
             ioctl(
@@ -500,6 +507,7 @@ struct WlClient {
     deco_mgr_id: u32,
     frame: Frame,
     full_screen: FullScreen,
+    screens: Screens,
     seat_id: u32,
     seat_ver: u32,
     data_mgr_id: u32,
@@ -559,6 +567,7 @@ impl WlClient {
             deco_mgr_id: 0,
             frame: Frame::default(),
             full_screen: FullScreen::default(),
+            screens: Screens::default(),
             seat_id: 0,
             seat_ver: 0,
             data_mgr_id: 0,
@@ -668,6 +677,11 @@ impl WlClient {
                         self.bind_global(name, &iface, 1, id)?;
                         self.full_screen.manager = id;
                     }
+                    screens::INTERFACE => {
+                        let id = self.wire.new_id();
+                        self.bind_global(name, &iface, 1, id)?;
+                        self.screens.add(name, id);
+                    }
                     "wp_viewporter" if self.viewporter_id == 0 => {
                         let id = self.wire.new_id();
                         self.bind_global(name, &iface, 1, id)?;
@@ -706,10 +720,25 @@ impl WlClient {
             return Ok(());
         }
 
+        if sender == self.registry_id {
+            // wl_registry::global_remove(name)
+            self.screens.remove(read_u32(payload, 0).unwrap_or(0));
+            return Ok(());
+        }
+
         if self
             .clipboard
             .event(&mut self.wire, sender, opcode, payload)?
         {
+            return Ok(());
+        }
+
+        if self.screens.event(sender, opcode, payload) {
+            return Ok(());
+        }
+
+        if sender == self.surface_id && self.surface_id != 0 {
+            self.screens.window(opcode, payload);
             return Ok(());
         }
 
@@ -1503,6 +1532,7 @@ fn run_desktop(
     let mut slots = new_slots(&mut wl, dots)?;
     let mut resized =
         (dots != (fb.info.width, fb.info.height) || wl.scale != scale_before).then(Instant::now);
+    let mut refresh = 0;
     let mut pointer = Pointer::default();
     let mut shown = None; // the number of the picture in the window
     let mut shown_at = Instant::now();
@@ -1541,9 +1571,13 @@ fn run_desktop(
             shown = None;
             resized = Some(Instant::now());
         }
+        if ![0, refresh].contains(&wl.screens.refresh()) {
+            refresh = wl.screens.refresh();
+            resized = Some(Instant::now());
+        }
         if resized.is_some_and(|at| at.elapsed() >= SETTLED) {
             resized = None;
-            fb.ask_for_size(dots, wl.scale.dpi())?;
+            fb.ask_for_size(dots, wl.scale.dpi(), refresh)?;
         }
         wl.origin = (
             placed(dots.0, fb.info.width).0 as i32,

@@ -24,7 +24,7 @@ typedef LONG(NTAPI *nt_call)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, u
 
 static uint32_t call(const char *name, const uint64_t *a)
 {
-	nt_call f = (nt_call)GetProcAddress(GetModuleHandleA("ntdll.dll"), name);
+	nt_call f = (nt_call)(void (*)(void))GetProcAddress(GetModuleHandleA("ntdll.dll"), name);
 
 	return f ? (uint32_t)f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12],
 			       a[13], a[14], a[15]) : 0xC0000139U;

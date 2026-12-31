@@ -683,7 +683,7 @@ int main(void)
 			struct vm_basic basic;
 
 			check(!query_vm(UINT64_MAX, base3, 0, &basic, sizeof(basic), NULL) &&
-			      basic.protect == PAGE_WRITECOPY && basic.type == MEM_MAPPED &&
+			      basic.protect == PAGE_READWRITE && basic.type == MEM_MAPPED &&
 			      !query_vm(UINT64_MAX, base3, 7, &region, 32, NULL) &&
 			      region.commit == vsz3 && region.type == 8,
 			      "copy-on-write commit is charged without losing the mapped type");

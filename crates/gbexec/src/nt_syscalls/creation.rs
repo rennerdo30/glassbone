@@ -664,6 +664,19 @@ impl Drop for PendingChild {
     }
 }
 
+/// A path without `.` and `..`. The first `root` parts stay: a drive, or a server and what it shares.
+fn without_dots(path: &str, root: usize) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('\\') {
+        match part {
+            "." => {}
+            ".." => parts.truncate(parts.len().saturating_sub(1).max(root)),
+            _ => parts.push(part),
+        }
+    }
+    parts.join("\\")
+}
+
 /// The NT form of a name for Windows
 fn nt_name(name: &str) -> String {
     let name = name.replace('/', "\\");
@@ -673,8 +686,8 @@ fn nt_name(name: &str) -> String {
         }
     }
     match name.strip_prefix(r"\\") {
-        Some(rest) => format!(r"\??\UNC\{rest}"),
-        None => format!(r"\??\{name}"),
+        Some(rest) => format!(r"\??\UNC\{}", without_dots(rest, 2)),
+        None => format!(r"\??\{}", without_dots(&name, 1)),
     }
 }
 
@@ -1363,6 +1376,8 @@ mod tests {
             assert_eq!(dos_name(nt), dos);
         }
         assert_eq!(nt_name("C:/a"), r"\??\C:\a");
+        assert_eq!(nt_name(r"C:\.\a\..\..\b\.\c"), r"\??\C:\b\c");
+        assert_eq!(nt_name(r"\\server\share\..\a"), r"\??\UNC\server\share\a");
         assert_eq!(nt_name(r"\\?\C:\a"), r"\??\C:\a");
         assert_eq!(dos_name(r"\Device\x"), r"\Device\x");
     }

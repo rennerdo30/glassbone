@@ -22,6 +22,7 @@ mod pointer;
 mod presenter;
 mod readback;
 mod registry;
+mod screens;
 mod seamless;
 mod seat;
 mod session;

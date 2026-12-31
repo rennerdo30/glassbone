@@ -1,0 +1,14 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    RtlInitUnicodeString
+    RtlFreeUnicodeString
+    ExAllocatePool2
+    IoCreateDevice
+    IoDeleteDevice
+    IoAttachDeviceToDeviceStack
+    IofCompleteRequest
+    IofCallDriver
+    IoInvalidateDeviceRelations
+    IoRegisterDeviceInterface
+    IoSetDeviceInterfaceState
+    ObfReferenceObject

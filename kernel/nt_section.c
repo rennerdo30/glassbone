@@ -1528,7 +1528,8 @@ struct gb_sec_mm_work {
 	bool is_unmap;
 	bool is_remap;
 	bool is_protect;
-	bool is_copy; /* with is_protect: pages shared with a file or section become copies on write */
+	bool is_copy;   /* with is_protect: pages shared with a file or section become copies on write */
+	bool is_shared; /* with is_protect: copies on write that were not written are shared again */
 	unsigned long unmap_addr;
 	unsigned long unmap_len;
 };
@@ -1661,6 +1662,8 @@ unsigned long gb_section_map_shared(struct file *file, u64 offset, u64 len, unsi
 typedef long (*gb_mprotect_fn)(const struct pt_regs *regs);
 static gb_mprotect_fn gb_mprotect_entry;
 
+static bool gb_sec_page_is_copied(struct vm_area_struct *vma, u64 address);
+
 /*
  * PAGE_WRITECOPY for pages of a shared view: map the same pages of the file again, private to this
  * view, so that a write makes a copy. Pages that are private already stay: they may have been copied.
@@ -1699,6 +1702,48 @@ static int gb_sec_make_private(u64 start, u64 end, unsigned long prot)
 	return 0;
 }
 
+/*
+ * The other direction, PAGE_READWRITE in a view that shares its pages: those that were copy-on-write in between and
+ * were not written are the pages of the section again. The written ones keep their copy.
+ */
+static int gb_sec_make_shared(u64 start, u64 end, unsigned long prot)
+{
+	struct mm_struct *mm = current->mm;
+	u64 pos = start;
+
+	while (pos < end) {
+		struct vm_area_struct *vma;
+		struct file *file = NULL;
+		unsigned long offset = 0, mapped;
+		u64 next = end;
+
+		mmap_read_lock(mm);
+		vma = find_vma(mm, pos);
+		if (vma && vma->vm_start <= pos) {
+			next = min_t(u64, end, vma->vm_end);
+			if (vma->vm_file && !(vma->vm_flags & VM_MAYSHARE)) {
+				if (vma->anon_vma)
+					next = pos + PAGE_SIZE;
+				if (!gb_sec_page_is_copied(vma, pos)) {
+					file = get_file(vma->vm_file);
+					offset = (vma->vm_pgoff << PAGE_SHIFT) + (pos - vma->vm_start);
+				}
+			}
+		}
+		mmap_read_unlock(mm);
+		if (!vma || vma->vm_start > pos)
+			return -ENOMEM;
+		if (file) {
+			mapped = vm_mmap(file, pos, next - pos, prot, MAP_SHARED | MAP_FIXED, offset);
+			fput(file);
+			if (IS_ERR_VALUE(mapped))
+				return (int)(long)mapped;
+		}
+		pos = next;
+	}
+	return 0;
+}
+
 static long gb_sec_protect_current(const struct gb_sec_mm_work *req)
 {
 	struct pt_regs regs = {
@@ -1710,6 +1755,10 @@ static long gb_sec_protect_current(const struct gb_sec_mm_work *req)
 
 	if (req->is_copy) {
 		err = gb_sec_make_private(req->req_base, req->req_base + req->aligned_len, req->prot);
+		if (err)
+			return err;
+	} else if (req->is_shared) {
+		err = gb_sec_make_shared(req->req_base, req->req_base + req->aligned_len, req->prot);
 		if (err)
 			return err;
 	}
@@ -3749,6 +3798,67 @@ static u32 gb_sec_current_protect(const struct vm_area_struct *vma)
 	return exec ? GB_PAGE_EXECUTE : GB_PAGE_NOACCESS;
 }
 
+/* mmap_read_lock held. A write has given this copy-on-write page a copy of its own. */
+static bool gb_sec_page_is_copied(struct vm_area_struct *vma, u64 address)
+{
+	struct page *page;
+	bool copied;
+
+	if (!vma->anon_vma)
+		return false; /* nothing was written in the whole area */
+	/* Without a page there it was not written, or it is swapped out. Only then it has to be read. */
+	if (get_user_pages_remote(vma->vm_mm, address, 1, FOLL_NOFAULT, &page, NULL) != 1 &&
+	    (!get_mm_counter(vma->vm_mm, MM_SWAPENTS) ||
+	     get_user_pages_remote(vma->vm_mm, address, 1, 0, &page, NULL) != 1))
+		return false;
+	copied = PageAnon(page);
+	put_page(page);
+	return copied;
+}
+
+/*
+ * mmap_read_lock held. The rights of the page at @page as Windows names them, and where the pages with the same rights end, at most at
+ * @limit. Linux keeps areas apart that are one region for Windows, for example after a change that was taken back. In a view that is
+ * copied on write each page is copy-on-write until it is written; for @image also in the parts that are not in the file. Without @whole
+ * the end is that of Linux' area: enough for callers that only go on from there.
+ */
+u64 gb_section_region_end(struct mm_struct *mm, u64 page, u64 limit, bool image, bool whole, u32 *protect)
+{
+	struct vm_area_struct *vma = NULL;
+	u64 pos = page;
+
+	*protect = GB_PAGE_NOACCESS;
+	while (pos < limit) {
+		u64 next;
+		u32 rights;
+
+		if (!vma || pos >= vma->vm_end)
+			vma = find_vma(mm, pos);
+		if (!vma || vma->vm_start > pos)
+			break;
+		next = vma->vm_end;
+		rights = gb_sec_current_protect(vma);
+		if ((vma->vm_flags & VM_WRITE) && !(vma->vm_flags & VM_MAYSHARE) && (vma->vm_file || image)) {
+			bool exec = vma->vm_flags & VM_EXEC;
+
+			if (vma->anon_vma)
+				next = pos + PAGE_SIZE;
+			if (gb_sec_page_is_copied(vma, pos))
+				rights = exec ? GB_PAGE_EXECUTE_READWRITE : GB_PAGE_READWRITE;
+			else
+				rights = exec ? GB_PAGE_EXECUTE_WRITECOPY : GB_PAGE_WRITECOPY;
+		}
+		if (pos == page)
+			*protect = rights;
+		else if (rights != *protect)
+			break;
+		if (!whole)
+			return min_t(u64, vma->vm_end, limit);
+		pos = min(next, limit);
+	}
+	return pos;
+}
+
 /* Intersect the original allocation, NT state runs and the current VMA
  * permissions in a single snapshot. Report a contiguous run from page for
  * class 0 and the entire allocation plus exact commit charge for 3/7.
@@ -3932,7 +4042,8 @@ static bool gb_sec_query_span(struct mm_struct *mm, struct gb_sec_vm_query *q,
 	return true;
 }
 
-static NTSTATUS gb_sec_query_mm(struct gb_ps_vm_target *target, u64 addr, u32 cls,
+/* @whole: the region has to be complete, see gb_section_region_end */
+static NTSTATUS gb_sec_query_mm(struct gb_ps_vm_target *target, u64 addr, u32 cls, bool whole,
 				struct gb_sec_vm_query *q)
 {
 	struct gb_registered_image_info *info = &q->info;
@@ -3945,7 +4056,7 @@ static NTSTATUS gb_sec_query_mm(struct gb_ps_vm_target *target, u64 addr, u32 cl
 	bool saved, foreign = false;
 
 	/* The image watcher validates and counts under one mmap read lock. */
-	if (gb_nt_query_registered_image(target->task, mm, addr, info,
+	if (gb_nt_query_registered_image(target->task, mm, addr, whole, info,
 					 cls == 3 || cls == 7 ? &q->commit : NULL)) {
 		q->region_type = GB_REGION_IMAGE;
 		return STATUS_SUCCESS;
@@ -4001,8 +4112,13 @@ static NTSTATUS gb_sec_query_mm(struct gb_ps_vm_target *target, u64 addr, u32 cl
 		if (q->region_type & GB_REGION_PLACEHOLDER || foreign) {
 			basic->State = MEM_RESERVE;
 		} else {
+			u32 rights;
+			u64 end = gb_section_region_end(mm, page, info->base + info->size, basic->Type == MEM_IMAGE,
+							whole, &rights);
+
 			basic->State = MEM_COMMIT;
-			basic->Protect = gb_sec_current_protect(vma);
+			basic->Protect = rights;
+			basic->RegionSize = end - page;
 		}
 	}
 	mmap_read_unlock(mm);
@@ -4074,7 +4190,7 @@ static NTSTATUS gb_sec_query_process(struct task_struct *driver_task, HANDLE han
 		if (!NT_SUCCESS(st))
 			return st;
 	}
-	st = gb_sec_query_mm(&target, addr, cls, q);
+	st = gb_sec_query_mm(&target, addr, cls, cls == 0 || cls == 8, q);
 	if (READ_ONCE(target.task->mm) != target.mm || (READ_ONCE(target.task->flags) & PF_EXITING))
 		st = STATUS_PROCESS_IS_TERMINATING;
 	if (driver_task) {
@@ -4237,7 +4353,7 @@ static NTSTATUS gb_sec_check_new_protect(const struct gb_sec_vm_query *q, u32 pr
  * rights of the first page, as NtProtectVirtualMemory reports them.
  */
 static NTSTATUS gb_sec_check_protect_range(struct gb_ps_vm_target *target, u64 start, u64 end,
-					   u32 protect, u32 *old)
+					   u32 protect, u32 *old, bool *shared)
 {
 	PVOID allocation = NULL;
 	bool raw = false;
@@ -4245,7 +4361,7 @@ static NTSTATUS gb_sec_check_protect_range(struct gb_ps_vm_target *target, u64 s
 
 	while (pos < end) {
 		struct gb_sec_vm_query q = { };
-		NTSTATUS st = gb_sec_query_mm(target, pos, 0, &q);
+		NTSTATUS st = gb_sec_query_mm(target, pos, 0, false, &q);
 
 		if (!NT_SUCCESS(st))
 			return st;
@@ -4256,6 +4372,8 @@ static NTSTATUS gb_sec_check_protect_range(struct gb_ps_vm_target *target, u64 s
 		if (pos == start) {
 			allocation = q.info.basic.AllocationBase;
 			raw = q.raw;
+			*shared = !raw && q.info.basic.Type == MEM_MAPPED && (protect & GB_PAGE_SHARED_WRITE) &&
+				  (q.info.basic.AllocationProtect & GB_PAGE_SHARED_WRITE);
 			*old = q.info.basic.Protect;
 		} else if (q.info.basic.AllocationBase != allocation && !(raw && q.raw)) {
 			return GB_SEC_CONFLICTING_ADDRESSES;
@@ -4318,7 +4436,7 @@ NTSTATUS gb_svc_NtProtectVirtualMemory(const u64 *a)
 	/* Kernel-side commit, decommit and release of this range must not interleave. */
 	mutex_lock(&gb_sec_private_vm_lock);
 	st = gb_memory_is_secured(target.mm, start, end, protect) ? GB_STATUS_INVALID_PAGE_PROT :
-	     gb_sec_check_protect_range(&target, start, end, protect, &old);
+	     gb_sec_check_protect_range(&target, start, end, protect, &old, &req.is_shared);
 	if (NT_SUCCESS(st)) {
 		gb_sec_prot_to_linux(protect, &req.prot, &flags);
 		req.mm = target.mm;
@@ -4387,6 +4505,7 @@ static u64 gb_sec_page_attributes(struct mm_struct *mm, u64 address)
 	struct vm_area_struct *vma;
 	struct folio *folio;
 	struct page *page;
+	u32 rights;
 
 	if (address >= min_t(u64, TASK_SIZE_MAX, GB_VM_USER_END))
 		return 0;
@@ -4394,9 +4513,10 @@ static u64 gb_sec_page_attributes(struct mm_struct *mm, u64 address)
 	if (!vma || get_user_pages_remote(mm, page_address, 1, FOLL_NOFAULT, &page, NULL) != 1)
 		return 0;
 	folio = page_folio(page);
+	gb_section_region_end(mm, page_address, page_address + PAGE_SIZE, false, false, &rights);
 	attributes = GB_WS_VALID |
 		     (u64)clamp(gb_page_mapcount(page), 1, GB_WS_SHARE_COUNT_MAX) << GB_WS_SHARE_COUNT_SHIFT |
-		     (u64)gb_sec_current_protect(vma) << GB_WS_PROTECTION_SHIFT |
+		     (u64)rights << GB_WS_PROTECTION_SHIFT |
 		     ((u64)folio_nid(folio) & GB_WS_NODE_MASK) << GB_WS_NODE_SHIFT;
 	if (!folio_test_anon(folio))
 		attributes |= GB_WS_SHARED | GB_WS_SHARED_ORIGINAL;

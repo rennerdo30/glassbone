@@ -27,6 +27,8 @@ samples/driver_locks/*.sys
 samples/driver_locks/*.a
 samples/driver_services/*.sys
 samples/driver_services/*.a
+samples/driver_devices/*.sys
+samples/driver_devices/*.a
 samples/kernel_sockets/*.sys
 samples/kernel_sockets/*.a
 samples/hello_app/*.exe

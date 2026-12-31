@@ -1030,6 +1030,7 @@ static void gb_file_delete(PVOID obj)
 		kfree(old);
 	}
 	if (f->held_device) {
+		gb_host_device_closed(f->held_device);
 		gb_ob_dereference(f->held_device);
 		gb_host_release_request(&f->driver_pin);
 	}
@@ -1212,6 +1213,7 @@ NTSTATUS gb_file_new_device(PDEVICE_OBJECT device, const struct gb_device_open *
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
 	gb_ob_reference(device);
+	gb_host_device_opened(device);
 	f->held_device = device;
 	if (!gb_host_claim_request(device, &f->driver_pin)) {
 		gb_ob_dereference(obj);

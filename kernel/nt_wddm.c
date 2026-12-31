@@ -17,6 +17,7 @@
 #include <linux/wait.h>
 #include <linux/ktime.h>
 #include <linux/version.h>
+#include <linux/hash.h>
 #include <linux/hrtimer.h>
 #include <linux/workqueue.h>
 #include <linux/math64.h>
@@ -73,7 +74,6 @@
 /* Single virtual display output (VidPn Source 0 -> Child/Target 0x100, 60Hz) */
 #define GB_WDDM_VIDPN_SOURCE_ID             0U
 #define GB_WDDM_VIDPN_TARGET_ID             0x100U
-#define GB_WDDM_VSYNC_PERIOD_NS             16666667ULL
 #define GB_WDDM_HIDDEN_FLIP_MS              100
 
 /* WDK DXGKARG_ESCAPE private protocol for reading non-CPU-visible shared allocations */
@@ -338,41 +338,73 @@ static const struct {
 
 #define GB_WDDM_HZ 60U
 
-/* The monitor: its size, and how close its dots are */
-#define GB_WDDM_MONITOR(width, height, dpi) ((u64)(dpi) << 32 | (u64)(width) << 16 | (height))
-static atomic64_t gb_wddm_monitor = ATOMIC64_INIT(GB_WDDM_MONITOR(GB_BOOT_FB_WIDTH, GB_BOOT_FB_HEIGHT, GB_SCREEN_USUAL_DPI));
+/* The monitor that is connected, all in one number: struct gb_screen_size */
+#define GB_WDDM_MONITOR(width, height, dpi, refresh) ((u64)(refresh) << 40 | (u64)(dpi) << 24 | (u64)(width) << 12 | (height))
+static atomic64_t gb_wddm_monitor = ATOMIC64_INIT(GB_WDDM_MONITOR(GB_BOOT_FB_WIDTH, GB_BOOT_FB_HEIGHT, GB_SCREEN_USUAL_DPI,
+								  GB_SCREEN_USUAL_REFRESH));
+
+static struct gb_screen_size gb_wddm_monitor_of(u64 number)
+{
+	BUILD_BUG_ON(GB_SCREEN_MAX_WIDTH >= 1U << 12 || GB_SCREEN_MAX_HEIGHT >= 1U << 12 || GB_SCREEN_MAX_REFRESH >= 1U << 24);
+	return (struct gb_screen_size) {
+		.width = number >> 12 & 0xfffU, .height = number & 0xfffU, .dpi = (u16)(number >> 24), .refresh = number >> 40,
+	};
+}
+
+static u32 gb_wddm_monitor_hz(const struct gb_screen_size *monitor)
+{
+	return DIV_ROUND_CLOSEST(monitor->refresh, 1000U);
+}
 
 /* The timing of VESA CVT with reduced blanking: 160 pixels, and lines for 460 microseconds */
-static void gb_wddm_time_mode(struct gb_wddm_display_mode *m, u32 width, u32 height, bool preferred)
+static void gb_wddm_time_mode(struct gb_wddm_display_mode *m, u32 width, u32 height, u32 hz, bool preferred)
 {
 	const u32 blank_us = 460U, second_us = 1000000U;
 
 	m->width = width;
 	m->height = height;
 	m->htotal = width + 160U;
-	m->vtotal = height + DIV_ROUND_UP(height * blank_us * GB_WDDM_HZ, second_us - blank_us * GB_WDDM_HZ);
-	m->vsync_hz = GB_WDDM_HZ;
+	m->vtotal = height + DIV_ROUND_UP(height * blank_us * hz, second_us - blank_us * hz);
+	m->vsync_hz = hz;
 	m->preferred = preferred ? GB_D3DKMDT_MP_PREFERRED : GB_D3DKMDT_MP_NOTPREFERRED;
 }
 
-/* Mode number @at: first that of the monitor, then the others. False after the last one */
+/*
+ * Mode number @at: first the size of the monitor, then the others. False after the last one. A fast monitor shows each size also with
+ * the usual rate, because some games ask for that.
+ */
 static bool gb_wddm_mode_at(size_t at, struct gb_wddm_display_mode *m)
 {
-	const u64 monitor = atomic64_read(&gb_wddm_monitor);
-	const u32 width = (u16)(monitor >> 16), height = (u16)monitor;
-	size_t i;
+	const struct gb_screen_size monitor = gb_wddm_monitor_of(atomic64_read(&gb_wddm_monitor));
+	const u32 fast = gb_wddm_monitor_hz(&monitor), rates = fast > GB_WDDM_HZ ? 2 : 1;
+	const u32 hz = at % rates ? GB_WDDM_HZ : fast;
+	size_t size = at / rates, i;
 
-	if (!at) {
-		gb_wddm_time_mode(m, width, height, true);
+	if (!size) {
+		gb_wddm_time_mode(m, monitor.width, monitor.height, hz, !at);
 		return true;
 	}
 	for (i = 0; i < ARRAY_SIZE(gb_wddm_sizes); i++) {
-		if ((gb_wddm_sizes[i].width == width && gb_wddm_sizes[i].height == height) || --at)
+		if ((gb_wddm_sizes[i].width == monitor.width && gb_wddm_sizes[i].height == monitor.height) || --size)
 			continue;
-		gb_wddm_time_mode(m, gb_wddm_sizes[i].width, gb_wddm_sizes[i].height, false);
+		gb_wddm_time_mode(m, gb_wddm_sizes[i].width, gb_wddm_sizes[i].height, hz, false);
 		return true;
 	}
 	return false;
+}
+
+/* For how many nanoseconds the monitor shows a picture in a mode with this rate. Its own rate is not always a whole number. */
+static u64 gb_wddm_picture_ns(u32 hz)
+{
+	const struct gb_screen_size monitor = gb_wddm_monitor_of(atomic64_read(&gb_wddm_monitor));
+
+	return div_u64(1000ULL * NSEC_PER_SEC, gb_wddm_monitor_hz(&monitor) == hz ? monitor.refresh : hz * 1000U);
+}
+
+/* In 10 kHz, as an EDID has it */
+static u32 gb_wddm_mode_clock(const struct gb_wddm_display_mode *m)
+{
+	return div_u64((u64)m->htotal * m->vtotal * m->vsync_hz, 10000U);
 }
 
 #define GB_EDID_BYTES 128U
@@ -400,8 +432,9 @@ static void gb_wddm_monitor_size(const struct gb_wddm_display_mode *m, u32 dpi, 
 }
 
 /*
- * What the monitor says of itself (VESA EDID 1.3): maker "GBN", a serial number made of its size, so that each size is another monitor
- * for Windows and gets settings of its own, and one timing.
+ * What the monitor says of itself (VESA EDID 1.3): maker "GBN", a serial number made of its size and its rate, so that each of them is
+ * another monitor for Windows and gets settings of its own, and one timing. That has no room for large and fast monitors. They say
+ * the usual rate there, and Windows knows the other one from gb_ddi_recommend_monitor_modes().
  */
 static void gb_wddm_make_edid(u8 edid[GB_EDID_BYTES])
 {
@@ -417,19 +450,27 @@ static void gb_wddm_make_edid(u8 edid[GB_EDID_BYTES])
 	};
 	struct gb_wddm_display_mode m;
 	const u32 dpi = gb_wddm_monitor_dpi();
-	u32 clock, hblank, vblank, mm_wide, mm_high, serial, i;
+	u32 hz, clock, hblank, vblank, mm_wide, mm_high, serial, i;
 	u8 *t = edid + sizeof(head), sum = 0;
 
 	gb_wddm_mode_at(0, &m);
 	memset(edid, 0, GB_EDID_BYTES);
 	memcpy(edid, head, sizeof(head));
 	memcpy(edid + 72, tail, sizeof(tail));
-	serial = m.height | m.width << 12 | dpi / 4U << 24;
+	hz = m.vsync_hz;
+	clock = gb_wddm_mode_clock(&m);
+	edid[77] = min_t(u32, edid[77], hz);
+	edid[78] = clamp_t(u32, hz + 1U, edid[78], 0xffU);
+	edid[80] = clamp_t(u32, DIV_ROUND_UP(m.vtotal * hz, 1000U), edid[80], 0xffU);
+	edid[81] = clamp_t(u32, DIV_ROUND_UP(clock, 1000U), edid[81], 0xffU);
+	if (clock > U16_MAX)
+		gb_wddm_time_mode(&m, m.width, m.height, GB_WDDM_HZ, true);
+	clock = gb_wddm_mode_clock(&m);
+	serial = (m.height | m.width << 12 | dpi / 4U << 24) ^ (hz - GB_WDDM_HZ) * GOLDEN_RATIO_32;
 	memcpy(edid + 12, &serial, sizeof(serial));
 	gb_wddm_monitor_size(&m, dpi, &mm_wide, &mm_high);
 	edid[21] = mm_wide / 10U;
 	edid[22] = mm_high / 10U;
-	clock = (u32)((u64)m.htotal * m.vtotal * m.vsync_hz / 10000U);
 	hblank = m.htotal - m.width;
 	vblank = m.vtotal - m.height;
 	t[0] = clock;
@@ -518,7 +559,8 @@ struct gb_wddm_adapter {
 	u64                     next_alloc_id;
 	u64                     faults;
 	u32                     cur_width, cur_height;
-	u32                     cur_htotal, cur_vtotal;
+	u32                     cur_htotal, cur_vtotal, cur_hz;
+	ktime_t                 vsync_at; /* when the last picture was over */
 	u32                     cur_format;
 	u32                     primary_segment;
 	u64                     primary_addr;
@@ -776,6 +818,7 @@ static NTSTATUS NTAPI gb_ddi_add_device(PDEVICE_OBJECT pdo, PVOID *miniport_ctx)
 	adp->cur_height = first.height;
 	adp->cur_htotal = first.htotal;
 	adp->cur_vtotal = first.vtotal;
+	adp->cur_hz = first.vsync_hz;
 	adp->cur_format = 21U; /* D3DDDIFMT_A8R8G8B8 */
 	adp->primary_addr = GB_WDDM_SEG1_BASE_ADDR;
 	*miniport_ctx = adp;
@@ -1831,7 +1874,7 @@ static NTSTATUS NTAPI gb_ddi_describe_allocation(PVOID miniport_ctx, PVOID p_des
 		*(u32 *)(arg + 0x0c) = al->surface.height;
 		*(u32 *)(arg + 0x10) = al->format;
 		memset(arg + 0x14, 0, 0x18);
-		*(u32 *)(arg + 0x1c) = 60U;
+		*(u32 *)(arg + 0x1c) = adp->cur_hz; /* Windows only shows a surface made for the rate of the screen. */
 		*(u32 *)(arg + 0x20) = 1U;
 		*(u32 *)(arg + 0x2c) = 1U;
 	}
@@ -2690,7 +2733,8 @@ static enum hrtimer_restart gb_wddm_vsync_timer_cb(struct hrtimer *timer)
 	if (!READ_ONCE(adp->started) || !READ_ONCE(adp->vsync_enabled) || gb_ke_is_unloading())
 		return HRTIMER_NORESTART;
 	queue_work(gb_wddm_dfl_wq(), &adp->vsync_work);
-	hrtimer_forward_now(timer, ns_to_ktime(GB_WDDM_VSYNC_PERIOD_NS));
+	WRITE_ONCE(adp->vsync_at, hrtimer_get_expires(timer));
+	hrtimer_forward_now(timer, ns_to_ktime(gb_wddm_picture_ns(READ_ONCE(adp->cur_hz))));
 	return HRTIMER_RESTART;
 }
 
@@ -3281,11 +3325,13 @@ static NTSTATUS NTAPI gb_ddi_enum_vidpn_cofunc_modality(PVOID miniport_ctx, PVOI
 					(u64)(uintptr_t)&h_src_set, (u64)(uintptr_t)&src_iface);
 				if (NT_SUCCESS(st) && h_src_set && src_iface) {
 					bool seen_tgt = false;
+					u32 w = 0, h = 0;
 
 					for (mi = 0; gb_wddm_mode_at(mi, &mode); mi++) {
-						u32 w = mode.width;
-						u32 h = mode.height;
-
+						if (mode.width == w && mode.height == h)
+							continue; /* the same size with another rate */
+						w = mode.width;
+						h = mode.height;
 						if (w == pin_tgt_w && h == pin_tgt_h)
 							seen_tgt = true;
 						gb_wddm_add_source_mode(h_src_set, src_iface,
@@ -3543,6 +3589,8 @@ static NTSTATUS NTAPI gb_ddi_commit_vidpn(PVOID miniport_ctx, PVOID arg_ptr)
 						adp->cur_htotal = pinned_tgt->signal.total_cx;
 					if (pinned_tgt->signal.total_cy)
 						adp->cur_vtotal = pinned_tgt->signal.total_cy;
+					if (pinned_tgt->signal.vsync_num && pinned_tgt->signal.vsync_den)
+						adp->cur_hz = max(pinned_tgt->signal.vsync_num / pinned_tgt->signal.vsync_den, 1U);
 					spin_unlock_irqrestore(&adp->lock, flags);
 					gb_win64_call4_raw(tgt_iface->pfn_release_mode_info,
 							   (u64)(uintptr_t)h_tgt_set,
@@ -3557,9 +3605,9 @@ static NTSTATUS NTAPI gb_ddi_commit_vidpn(PVOID miniport_ctx, PVOID arg_ptr)
 
 	gb_screen_resize(READ_ONCE(adp->cur_width), READ_ONCE(adp->cur_height));
 	gb_wddm_scanout_present(adp, NULL);
-	pr_info("glassbone: gbwddm: CommitVidPn(src=%u primary=%p) -> %ux%u fmt=%u\n",
+	pr_info("glassbone: gbwddm: CommitVidPn(src=%u primary=%p) -> %ux%u@%u fmt=%u\n",
 		src_id, h_primary, READ_ONCE(adp->cur_width),
-		READ_ONCE(adp->cur_height), READ_ONCE(adp->cur_format));
+		READ_ONCE(adp->cur_height), READ_ONCE(adp->cur_hz), READ_ONCE(adp->cur_format));
 	return STATUS_SUCCESS;
 }
 
@@ -3635,7 +3683,7 @@ static NTSTATUS NTAPI gb_ddi_get_scan_line(PVOID miniport_ctx, PVOID arg_ptr)
 	struct gb_wddm_adapter *adp = miniport_ctx;
 	u8 *arg = arg_ptr;
 	u32 vtotal, vactive, line;
-	u64 phase_ns;
+	u64 picture_ns, over_for;
 
 	if (!adp || !arg)
 		return STATUS_INVALID_PARAMETER;
@@ -3649,8 +3697,10 @@ static NTSTATUS NTAPI gb_ddi_get_scan_line(PVOID miniport_ctx, PVOID arg_ptr)
 	if (!vactive || vactive > vtotal)
 		vactive = 720U;
 
-	phase_ns = ktime_get_ns() % GB_WDDM_VSYNC_PERIOD_NS;
-	line = (u32)div64_u64(phase_ns * (u64)vtotal, GB_WDDM_VSYNC_PERIOD_NS);
+	/* The interrupt comes when the last line is done, and the lines that nobody sees follow. */
+	picture_ns = gb_wddm_picture_ns(READ_ONCE(adp->cur_hz));
+	div64_u64_rem(ktime_get_ns() - ktime_to_ns(READ_ONCE(adp->vsync_at)), picture_ns, &over_for);
+	line = (vactive + (u32)div64_u64(over_for * vtotal, picture_ns)) % vtotal;
 	if (line >= vactive) {
 		arg[0x04] = 1U; /* InVerticalBlank = TRUE */
 		*(u32 *)(arg + 0x08) = 0U;
@@ -3671,7 +3721,7 @@ static NTSTATUS NTAPI gb_ddi_control_interrupt(PVOID miniport_ctx, ULONG irq_typ
 		if (enable && READ_ONCE(adp->started)) {
 			WRITE_ONCE(adp->vsync_enabled, true);
 			hrtimer_start(&adp->vsync_timer,
-				      ns_to_ktime(GB_WDDM_VSYNC_PERIOD_NS),
+				      ns_to_ktime(gb_wddm_picture_ns(READ_ONCE(adp->cur_hz))),
 				      HRTIMER_MODE_REL);
 		} else {
 			WRITE_ONCE(adp->vsync_enabled, false);
@@ -3930,7 +3980,6 @@ static int gb_wddm_start_gpu(void)
 
 	gb_wddm_pdo->Type = 3;
 	gb_wddm_pdo->Size = sizeof(*gb_wddm_pdo);
-	gb_wddm_pdo->ReferenceCount = 1;
 	gb_wddm_pdo->DriverObject = gb_wddm_bus_drv;
 	gb_wddm_pdo->DeviceType = 0x22; /* FILE_DEVICE_UNKNOWN */
 	gb_wddm_pdo->StackSize = 1;
@@ -4132,17 +4181,21 @@ static void gb_wddm_plug(void *arg)
 
 u32 gb_wddm_monitor_dpi(void)
 {
-	return atomic64_read(&gb_wddm_monitor) >> 32;
+	return gb_wddm_monitor_of(atomic64_read(&gb_wddm_monitor)).dpi;
 }
 
-void gb_wddm_connect_monitor(u32 width, u32 height, u32 dpi)
+void gb_wddm_connect_monitor(const struct gb_screen_size *wanted)
 {
-	const u64 size = GB_WDDM_MONITOR(clamp(width, GB_SCREEN_MIN_WIDTH, GB_SCREEN_MAX_WIDTH),
-					 clamp(height, GB_SCREEN_MIN_HEIGHT, GB_SCREEN_MAX_HEIGHT),
-					 clamp(dpi ?: GB_SCREEN_USUAL_DPI, GB_SCREEN_USUAL_DPI, GB_SCREEN_MAX_DPI));
+	const u64 number = GB_WDDM_MONITOR(clamp(wanted->width, GB_SCREEN_MIN_WIDTH, GB_SCREEN_MAX_WIDTH),
+					   clamp(wanted->height, GB_SCREEN_MIN_HEIGHT, GB_SCREEN_MAX_HEIGHT),
+					   clamp(wanted->dpi ?: GB_SCREEN_USUAL_DPI, GB_SCREEN_USUAL_DPI, GB_SCREEN_MAX_DPI),
+					   clamp(wanted->refresh ?: GB_SCREEN_USUAL_REFRESH, GB_SCREEN_MIN_REFRESH,
+						 GB_SCREEN_MAX_REFRESH));
+	const struct gb_screen_size is = gb_wddm_monitor_of(number);
+	const struct gb_screen_size was = gb_wddm_monitor_of(atomic64_xchg(&gb_wddm_monitor, number));
 
-	if (atomic64_xchg(&gb_wddm_monitor, size) == size)
-		return;
+	if (is.width == was.width && is.height == was.height && is.dpi == was.dpi && gb_wddm_monitor_hz(&is) == gb_wddm_monitor_hz(&was))
+		return; /* 59.95 pictures per second are 60 for Windows; only the interrupt knows */
 	mutex_lock(&gb_wddm_mutex);
 	if (gb_wddm_cur_adapter && READ_ONCE(gb_wddm_cur_adapter->started) && gb_wddm_cur_adapter->pfn_child_status)
 		gb_on_system_worker(gb_wddm_plug, gb_wddm_cur_adapter);

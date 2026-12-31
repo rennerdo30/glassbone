@@ -1,0 +1,176 @@
+== private memory
+16 pages at 0 allocated, 3000, 04 -> 00000000
+  page  0: 16 pages, state 1000, protection 04, type 20000, first protection 04
+pages 4 to 5 get 02 -> 00000000, had 04
+  page  0: 4 pages, state 1000, protection 04, type 20000, first protection 04
+  page  4: 2 pages, state 1000, protection 02, type 20000, first protection 04
+  page  6: 10 pages, state 1000, protection 04, type 20000, first protection 04
+asked at 2123 -> 00000000 from 2000, 2 pages, protection 04
+asked at 5fff -> 00000000 from 5000, 1 pages, protection 02
+page 9 written
+  page  0: 4 pages, state 1000, protection 04, type 20000, first protection 04
+  page  4: 2 pages, state 1000, protection 02, type 20000, first protection 04
+  page  6: 10 pages, state 1000, protection 04, type 20000, first protection 04
+pages 4 to 5 get 04 -> 00000000, had 02
+  page  0: 16 pages, state 1000, protection 04, type 20000, first protection 04
+pages 0 to 15 get 20 -> 00000000, had 04
+  page  0: 16 pages, state 1000, protection 20, type 20000, first protection 04
+pages 7 to 7 get 01 -> 00000000, had 20
+  page  0: 7 pages, state 1000, protection 20, type 20000, first protection 04
+  page  7: 1 pages, state 1000, protection 01, type 20000, first protection 04
+  page  8: 8 pages, state 1000, protection 20, type 20000, first protection 04
+pages 7 to 7 get 20 -> 00000000, had 01
+  page  0: 16 pages, state 1000, protection 20, type 20000, first protection 04
+16 pages at 0 allocated, 2000, 04 -> 00000000
+  page  0: 16 pages, state 2000, protection 00, type 20000, first protection 04
+4 pages at 2 allocated, 1000, 04 -> 00000000
+  page  0: 2 pages, state 2000, protection 00, type 20000, first protection 04
+  page  2: 4 pages, state 1000, protection 04, type 20000, first protection 04
+  page  6: 10 pages, state 2000, protection 00, type 20000, first protection 04
+2 pages at 8 allocated, 1000, 04 -> 00000000
+  page  0: 2 pages, state 2000, protection 00, type 20000, first protection 04
+  page  2: 4 pages, state 1000, protection 04, type 20000, first protection 04
+  page  6: 2 pages, state 2000, protection 00, type 20000, first protection 04
+  page  8: 2 pages, state 1000, protection 04, type 20000, first protection 04
+  page 10: 6 pages, state 2000, protection 00, type 20000, first protection 04
+2 pages at 6 allocated, 1000, 04 -> 00000000
+  page  0: 2 pages, state 2000, protection 00, type 20000, first protection 04
+  page  2: 8 pages, state 1000, protection 04, type 20000, first protection 04
+  page 10: 6 pages, state 2000, protection 00, type 20000, first protection 04
+1 pages at 10 allocated, 1000, 02 -> 00000000
+  page  0: 2 pages, state 2000, protection 00, type 20000, first protection 04
+  page  2: 8 pages, state 1000, protection 04, type 20000, first protection 04
+  page 10: 1 pages, state 1000, protection 02, type 20000, first protection 04
+  page 11: 5 pages, state 2000, protection 00, type 20000, first protection 04
+== page file, view 02 -> 00000000, 12 pages
+new
+  page  0: 12 pages, state 1000, protection 02, type 40000, first protection 02
+pages 4 to 5 get 08 -> 00000000, had 02
+  page  0: 4 pages, state 1000, protection 02, type 40000, first protection 02
+  page  4: 2 pages, state 1000, protection 08, type 40000, first protection 02
+  page  6: 6 pages, state 1000, protection 02, type 40000, first protection 02
+page 4 written
+  page  0: 4 pages, state 1000, protection 02, type 40000, first protection 02
+  page  4: 1 pages, state 1000, protection 04, type 40000, first protection 02
+  page  5: 1 pages, state 1000, protection 08, type 40000, first protection 02
+  page  6: 6 pages, state 1000, protection 02, type 40000, first protection 02
+pages 4 to 5 get 02 -> 00000000, had 04
+  page  0: 12 pages, state 1000, protection 02, type 40000, first protection 02
+pages 3 to 7 get 08 -> 00000000, had 02
+  page  0: 3 pages, state 1000, protection 02, type 40000, first protection 02
+  page  3: 1 pages, state 1000, protection 08, type 40000, first protection 02
+  page  4: 1 pages, state 1000, protection 04, type 40000, first protection 02
+  page  5: 3 pages, state 1000, protection 08, type 40000, first protection 02
+  page  8: 4 pages, state 1000, protection 02, type 40000, first protection 02
+== page file, view 08 -> 00000000, 12 pages
+new
+  page  0: 12 pages, state 1000, protection 08, type 40000, first protection 08
+page 3 written
+  page  0: 3 pages, state 1000, protection 08, type 40000, first protection 08
+  page  3: 1 pages, state 1000, protection 04, type 40000, first protection 08
+  page  4: 8 pages, state 1000, protection 08, type 40000, first protection 08
+page 4 written
+  page  0: 3 pages, state 1000, protection 08, type 40000, first protection 08
+  page  3: 2 pages, state 1000, protection 04, type 40000, first protection 08
+  page  5: 7 pages, state 1000, protection 08, type 40000, first protection 08
+pages 2 to 7 get 02 -> 00000000, had 08
+  page  0: 2 pages, state 1000, protection 08, type 40000, first protection 08
+  page  2: 6 pages, state 1000, protection 02, type 40000, first protection 08
+  page  8: 4 pages, state 1000, protection 08, type 40000, first protection 08
+pages 2 to 7 get 08 -> 00000000, had 02
+  page  0: 3 pages, state 1000, protection 08, type 40000, first protection 08
+  page  3: 2 pages, state 1000, protection 04, type 40000, first protection 08
+  page  5: 7 pages, state 1000, protection 08, type 40000, first protection 08
+asked at 3010 -> 00000000 from 3000, 2 pages, protection 04
+== page file, view 04 -> 00000000, 12 pages
+new
+  page  0: 12 pages, state 1000, protection 04, type 40000, first protection 04
+page 3 written
+  page  0: 12 pages, state 1000, protection 04, type 40000, first protection 04
+pages 3 to 3 get 02 -> 00000000, had 04
+  page  0: 3 pages, state 1000, protection 04, type 40000, first protection 04
+  page  3: 1 pages, state 1000, protection 02, type 40000, first protection 04
+  page  4: 8 pages, state 1000, protection 04, type 40000, first protection 04
+pages 3 to 3 get 04 -> 00000000, had 02
+  page  0: 12 pages, state 1000, protection 04, type 40000, first protection 04
+pages 6 to 7 get 08 -> 00000000, had 04
+  page  0: 6 pages, state 1000, protection 04, type 40000, first protection 04
+  page  6: 2 pages, state 1000, protection 08, type 40000, first protection 04
+  page  8: 4 pages, state 1000, protection 04, type 40000, first protection 04
+page 6 written
+  page  0: 7 pages, state 1000, protection 04, type 40000, first protection 04
+  page  7: 1 pages, state 1000, protection 08, type 40000, first protection 04
+  page  8: 4 pages, state 1000, protection 04, type 40000, first protection 04
+pages 6 to 7 get 04 -> 00000000, had 04
+  page  0: 12 pages, state 1000, protection 04, type 40000, first protection 04
+page 7 written
+  page  0: 12 pages, state 1000, protection 04, type 40000, first protection 04
+another view -> 00000000
+  page 3 is written there
+  page 7 is written there
+== file, view 02 -> 00000000, 12 pages
+new
+  page  0: 12 pages, state 1000, protection 02, type 40000, first protection 02
+pages 4 to 5 get 08 -> 00000000, had 02
+  page  0: 4 pages, state 1000, protection 02, type 40000, first protection 02
+  page  4: 2 pages, state 1000, protection 08, type 40000, first protection 02
+  page  6: 6 pages, state 1000, protection 02, type 40000, first protection 02
+page 4 written
+  page  0: 4 pages, state 1000, protection 02, type 40000, first protection 02
+  page  4: 1 pages, state 1000, protection 04, type 40000, first protection 02
+  page  5: 1 pages, state 1000, protection 08, type 40000, first protection 02
+  page  6: 6 pages, state 1000, protection 02, type 40000, first protection 02
+pages 4 to 5 get 02 -> 00000000, had 04
+  page  0: 12 pages, state 1000, protection 02, type 40000, first protection 02
+pages 3 to 7 get 08 -> 00000000, had 02
+  page  0: 3 pages, state 1000, protection 02, type 40000, first protection 02
+  page  3: 1 pages, state 1000, protection 08, type 40000, first protection 02
+  page  4: 1 pages, state 1000, protection 04, type 40000, first protection 02
+  page  5: 3 pages, state 1000, protection 08, type 40000, first protection 02
+  page  8: 4 pages, state 1000, protection 02, type 40000, first protection 02
+== file, view 08 -> 00000000, 12 pages
+new
+  page  0: 12 pages, state 1000, protection 08, type 40000, first protection 08
+page 3 written
+  page  0: 3 pages, state 1000, protection 08, type 40000, first protection 08
+  page  3: 1 pages, state 1000, protection 04, type 40000, first protection 08
+  page  4: 8 pages, state 1000, protection 08, type 40000, first protection 08
+page 4 written
+  page  0: 3 pages, state 1000, protection 08, type 40000, first protection 08
+  page  3: 2 pages, state 1000, protection 04, type 40000, first protection 08
+  page  5: 7 pages, state 1000, protection 08, type 40000, first protection 08
+pages 2 to 7 get 02 -> 00000000, had 08
+  page  0: 2 pages, state 1000, protection 08, type 40000, first protection 08
+  page  2: 6 pages, state 1000, protection 02, type 40000, first protection 08
+  page  8: 4 pages, state 1000, protection 08, type 40000, first protection 08
+pages 2 to 7 get 08 -> 00000000, had 02
+  page  0: 3 pages, state 1000, protection 08, type 40000, first protection 08
+  page  3: 2 pages, state 1000, protection 04, type 40000, first protection 08
+  page  5: 7 pages, state 1000, protection 08, type 40000, first protection 08
+asked at 3010 -> 00000000 from 3000, 2 pages, protection 04
+== file, view 04 -> 00000000, 12 pages
+new
+  page  0: 12 pages, state 1000, protection 04, type 40000, first protection 04
+page 3 written
+  page  0: 12 pages, state 1000, protection 04, type 40000, first protection 04
+pages 3 to 3 get 02 -> 00000000, had 04
+  page  0: 3 pages, state 1000, protection 04, type 40000, first protection 04
+  page  3: 1 pages, state 1000, protection 02, type 40000, first protection 04
+  page  4: 8 pages, state 1000, protection 04, type 40000, first protection 04
+pages 3 to 3 get 04 -> 00000000, had 02
+  page  0: 12 pages, state 1000, protection 04, type 40000, first protection 04
+pages 6 to 7 get 08 -> 00000000, had 04
+  page  0: 6 pages, state 1000, protection 04, type 40000, first protection 04
+  page  6: 2 pages, state 1000, protection 08, type 40000, first protection 04
+  page  8: 4 pages, state 1000, protection 04, type 40000, first protection 04
+page 6 written
+  page  0: 7 pages, state 1000, protection 04, type 40000, first protection 04
+  page  7: 1 pages, state 1000, protection 08, type 40000, first protection 04
+  page  8: 4 pages, state 1000, protection 04, type 40000, first protection 04
+pages 6 to 7 get 04 -> 00000000, had 04
+  page  0: 12 pages, state 1000, protection 04, type 40000, first protection 04
+page 7 written
+  page  0: 12 pages, state 1000, protection 04, type 40000, first protection 04
+another view -> 00000000
+  page 3 is written there
+  page 7 is written there

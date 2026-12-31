@@ -40,6 +40,7 @@ struct gb_section_usage {
 	u64 shared_commit;       /* the sections of the page file that it has made */
 };
 void gb_section_usage(struct mm_struct *mm, u32 tgid, struct gb_section_usage *out);
+u64 gb_section_region_end(struct mm_struct *mm, u64 page, u64 limit, bool image, bool whole, u32 *protect);
 void gb_section_unmap_shared_file(struct mm_struct *mm, struct file *file, u64 offset,
 				  unsigned long base, unsigned long length);
 
