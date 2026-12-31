@@ -50,7 +50,7 @@ enum mode { RUNDOWN, RUNDOWN_PENDING, PSEUDO, REAL, LAST_PSEUDO, LAST_REAL, REMO
 static int fd;
 static sigset_t drain;
 static pthread_barrier_t ready, release;
-static _Thread_local uint8_t teb[128];
+static _Thread_local uint8_t teb[2 * 4096];
 
 #define CHECK(expr) do { \
 	if (!(expr)) { \

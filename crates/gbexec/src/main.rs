@@ -3616,14 +3616,7 @@ fn spawn_win32_thread_cb(start: runtime::ThreadStart) -> Option<u32> {
                                         w32p(ctx32, 0xCC + 0x18, 0x1F80);
                                         w32p(ctx32, 0xCC + 0x1C, 0xFFFF);
 
-                                        // TEB32
-                                        w32p(teb32, 0x00, 0xFFFF_FFFF);
-                                        stack32.describe(teb32, true);
-                                        w32p(teb32, 0x18, teb32 as u32);
-                                        w32p(teb32, 0x20, pid);
-                                        w32p(teb32, 0x24, tid);
-                                        w32p(teb32, 0x30, peb32);
-                                        w32p(teb32, 0xFDC, (-0x2000i32) as u32);
+                                        stack32.describe_narrow_side(teb, peb32, pid, tid);
 
                                         // TEB64 WoW64 linkage & bridge stack slots
                                         w64p(teb, 0x00, teb32 as u64);
@@ -4382,14 +4375,7 @@ fn main() -> ExitCode {
                     w32(peb32, 0x254, tp_head);
                     w32(peb32, 0x258, tp_head);
 
-                    // Populate TEB32 (contiguous at TEB64 + 0x2000)
-                    w32(teb32, 0x00, 0xFFFF_FFFF); // NtTib.ExceptionList
-                    stack32.describe(teb32, true);
-                    w32(teb32, 0x18, teb32 as u32); // NtTib.Self
-                    w32(teb32, 0x20, main_pid); // ClientId.UniqueProcess
-                    w32(teb32, 0x24, main_tid); // ClientId.UniqueThread
-                    w32(teb32, 0x30, peb32 as u32); // ProcessEnvironmentBlock
-                    w32(teb32, 0xFDC, (-0x2000i32) as u32); // WowTebOffset (TEB64 - TEB32, Win11 x86 TEB32+0xFDC)
+                    stack32.describe_narrow_side(teb_ptr, peb32 as u32, main_pid, main_tid);
 
                     // Link TEB64 <-> TEB32 and WOW64_TLS_CPURESERVED (TlsSlots[1] @ +0x1488)
                     w64(teb_ptr, 0x00, teb32 as u64); // TEB64.NtTib.ExceptionList = TEB32

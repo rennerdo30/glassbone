@@ -515,6 +515,7 @@ struct gb_ps_thread_attrs {
 };
 
 struct gb_ps_thread_attrs *gb_ps_thread_attrs(PETHREAD thread);
+void gb_ps_set_ideal_processor(PETHREAD thread, u8 number);
 struct gb_ps_proc_attrs *gb_ps_process_attrs(PEPROCESS process);
 NTSTATUS gb_ps_query_mitigation(PEPROCESS process, u32 policy, u32 *flags);
 NTSTATUS gb_ps_set_mitigation(PEPROCESS process, u32 policy, u32 flags);

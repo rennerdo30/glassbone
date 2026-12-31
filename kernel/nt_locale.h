@@ -5,6 +5,8 @@
 #include "nt_abi.h"
 #include "nt_exports.h"
 
+/* The region of the user in the caller's session, as NtQueryDefaultLocale tells it. May sleep */
+u32 gb_locale_user(void);
 /* The language of the user interface in the caller's session */
 USHORT gb_locale_ui_language(void);
 /* The one Windows was installed in */

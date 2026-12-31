@@ -1087,8 +1087,7 @@ static void gb_wddm_seed_driver_key(PDEVICE_OBJECT pdo)
 			   "<>|" GB_SYSTEM32 "venera_d3d11.dll|" GB_SYSTEM32 "venera_d3d11.dll|" GB_SYSTEM32 "venera_d3d12.dll" :
 			   GB_FOUR_TIMES(GB_SYSTEM32 "glassbone_umd64.dll"), 7U);
 	gb_wddm_set_reg_sz(kh, "UserModeDriverNameWow", GB_FOUR_TIMES("C:\\Windows\\SysWOW64\\glassbone_umd32.dll"), 7U);
-	if (gb_wddm_second) /* for them only: it has no windows for other programs yet */
-		gb_wddm_set_reg_sz(kh, "VulkanDriverName", GB_SYSTEM32 "glassbone_vk64.json", 7U);
+	gb_wddm_set_reg_sz(kh, "VulkanDriverName", GB_SYSTEM32 "glassbone_vk64.json", 7U);
 	gb_wddm_set_reg_sz(kh, "UserModeDriverGUID", "{67627764-646D-41AF-1050-000000000001}", 1U);
 	gb_wddm_set_reg_sz(kh, "InstalledDisplayDrivers", gb_wddm_second ?
 			   "venera_d3d11|venera_d3d11|venera_d3d11|venera_d3d12" :
@@ -2080,7 +2079,12 @@ static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_creat
 			status = gb_wddm_linux_take(priv, &linux_memory, &surface, &format);
 			if (!NT_SUCCESS(status))
 				goto rollback;
-			blittable = format == 21U || format == 22U;
+			if (format == 32U || format == 33U)
+				surface.pixels = GB_WDDM_RGBA8;
+			else if (format == 31U)
+				surface.pixels = GB_WDDM_RGB10A2;
+			else
+				blittable = format == 21U || format == 22U;
 			goto known;
 		}
 		if (!priv || len < 16U || priv[0] != GB_WDDM_ALLOC_MAGIC) {
@@ -2176,7 +2180,8 @@ known:
 		ai_flags = al->is_primary ? 0x01U : (al->existing_sysmem ? 0x15U : 0x05U);
 		if (al->linux_memory.buf) { /* Windows has nothing to keep for it but its place. */
 			*(u64 *)(ai + 0x10) = PAGE_SIZE;
-			ai_flags = 0x01U;
+			/* Before WDDM 2.0 "no video memory" is the answer to one that is not Cached. */
+			ai_flags = gb_wddm_second ? 0x01U : 0x05U;
 		}
 		if (gb_wddm_second)
 			ai_flags |= 0x8000U; /* AccessedPhysically: DxgkDdiPresent and DxgkDdiRender name it in lists. */

@@ -41,6 +41,7 @@ EXPORTS
     KeSetEvent
     KeWaitForSingleObject
     KeDelayExecutionThread
+    KeQueryInterruptTimePrecise
     ExInterlockedInsertTailList
     ExInterlockedRemoveHeadList
     ExInitializeRundownProtection

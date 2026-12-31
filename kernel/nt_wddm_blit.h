@@ -2,7 +2,7 @@
 #ifndef GB_NT_WDDM_BLIT_H
 #define GB_NT_WDDM_BLIT_H
 
-/* Private to the glassbone WDDM miniport. All surfaces have 32-bit pixels. */
+/* Private to the glassbone WDDM miniport. All surfaces have 32-bit pixels. Copies end in blue, green, red. */
 #define GB_WDDM_ALLOC_MAGIC       0x4742414CU
 #define GB_WDDM_DMA_PRESENT_MAGIC 0x47425052U
 #define GB_WDDM_DMA_NOOP_MAGIC    0x47424E50U
@@ -25,8 +25,16 @@
 #endif
 #define GB_STATUS_INSUFFICIENT_DMA_BUFFER ((NTSTATUS)0xc01e0001)
 
+/* The order in which a pixel has its colours, from the lowest bit on */
+enum gb_wddm_pixels {
+	GB_WDDM_BGRA8,
+	GB_WDDM_RGBA8,
+	GB_WDDM_RGB10A2,
+};
+
 struct gb_wddm_surface {
 	u32 width, height, pitch, size;
+	enum gb_wddm_pixels pixels;
 	u8 *kva;
 	size_t kva_len;
 };
@@ -184,6 +192,8 @@ static inline NTSTATUS gb_wddm_validate_copy(const struct gb_wddm_dma_present *c
 	if (cmd->flags == GB_WDDM_BLT) {
 		if (!gb_wddm_valid_surface(src) || !gb_wddm_inside(&cmd->from, src))
 			return STATUS_INVALID_PARAMETER;
+		if (dst->pixels != GB_WDDM_BGRA8)
+			return STATUS_NOT_SUPPORTED;
 		/* A stretched or fragmented in-place copy requires a snapshot. */
 		if (cmd->src == cmd->dst &&
 		    (cmd->count != 1 ||
@@ -200,6 +210,30 @@ static inline NTSTATUS gb_wddm_validate_copy(const struct gb_wddm_dma_present *c
 			return STATUS_INVALID_PARAMETER;
 	}
 	return STATUS_SUCCESS;
+}
+
+static inline u32 gb_wddm_pixel(u32 p, enum gb_wddm_pixels pixels)
+{
+	switch (pixels) {
+	case GB_WDDM_RGBA8:
+		return (p & 0xff00ff00U) | (p & 0xffU) << 16 | (p >> 16 & 0xffU);
+	case GB_WDDM_RGB10A2:
+		return 0xff000000U | (p >> 2 & 0xffU) << 16 | (p >> 12 & 0xffU) << 8 | (p >> 22 & 0xffU);
+	default:
+		return p;
+	}
+}
+
+static inline void gb_wddm_row(u32 *d, const u32 *s, u32 n, enum gb_wddm_pixels pixels)
+{
+	u32 x;
+
+	if (pixels == GB_WDDM_BGRA8) {
+		memmove(d, s, (size_t)n * 4U);
+		return;
+	}
+	for (x = 0; x < n; x++)
+		d[x] = gb_wddm_pixel(s[x], pixels);
 }
 
 /* Validate every clip and both complete mappings before the first store. */
@@ -242,10 +276,10 @@ static inline NTSTATUS gb_wddm_blit(const struct gb_wddm_dma_present *cmd,
 			sy = cmd->from.top + (dy - cmd->to.top) * sh / dh;
 			s = (const u32 *)(src->kva + (size_t)sy * src->pitch) + cmd->from.left;
 			if (sw == dw)
-				memmove(d, s + x0, (size_t)n * 4U);
+				gb_wddm_row(d, s + x0, n, src->pixels);
 			else
 				for (x = 0; x < n; x++)
-					d[x] = s[(x0 + x) * sw / dw];
+					d[x] = gb_wddm_pixel(s[(x0 + x) * sw / dw], src->pixels);
 		}
 	}
 	return STATUS_SUCCESS;

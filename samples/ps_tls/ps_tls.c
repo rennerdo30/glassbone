@@ -163,7 +163,7 @@ static void check_access(void)
 
 enum role { ACTIVE, EMPTY, HELPER, LEAVING, EXITED };
 struct worker {
-	_Alignas(8) uint8_t teb[0x100];
+	_Alignas(8) uint8_t teb[0x2000];
 	uint64_t data[4], next[4], tid;
 	enum role role;
 };

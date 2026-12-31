@@ -30,6 +30,7 @@ enum locker_kind {
 struct locker_job {
 	uint32_t kind, rounds;
 	uint32_t naps; /* one of so many rounds sleeps while it has the lock; 0: none */
+	uint32_t most_ms; /* then it is enough: a mutex goes to a thread that sleeps, which takes long on a busy computer */
 };
 
 struct locker_result {

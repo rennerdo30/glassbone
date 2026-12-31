@@ -133,7 +133,7 @@ static void block(int on)
 
 static void begin(struct thread *t)
 {
-	static uint8_t tebs[16][4096];
+	static uint8_t tebs[16][2 * 4096];
 	static int next;
 
 	block(1);

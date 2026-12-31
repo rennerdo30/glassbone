@@ -3802,7 +3802,7 @@ NTSTATUS gb_svc_NtSetInformationThread(const u64 *a)
 		else {
 			st = (NTSTATUS)READ_ONCE(own->ideal_processor);
 			if (wanted < num_online_cpus())
-				WRITE_ONCE(own->ideal_processor, (u8)wanted);
+				gb_ps_set_ideal_processor(thread, (u8)wanted);
 		}
 		break;
 	}

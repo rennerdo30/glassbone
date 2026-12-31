@@ -416,8 +416,16 @@ and which one is on the screen.
 
 **Vulkan.** `glassbone_vk64.dll` is the driver that `vulkan-1.dll` finds through the registry, and it has no code. The functions are in
 `crates/gbexec/src/vulkan`: they hand the calls to the Vulkan driver of Linux. The structures of Vulkan are the same for 64-bit programs
-of both systems, so nearly every function goes over as it is and only the registers change. Not done: windows (`VK_KHR_win32_surface` and
-the swapchain) and 32-bit programs.
+of both systems, so nearly every function goes over as it is and only the registers change. Not done: 32-bit programs.
+
+The windows are ours (`surface.rs`), because the driver knows only those of Linux. A program draws into ordinary images. When it shows
+one, the card copies it into memory that the processor can read, and a thread of the swapchain gives that to the desktop as every
+Windows driver does: with `D3DKMTPresent` for the window (`screen.rs`). The kernel half copies it from there. It also turns the colours
+around if the program has red first. Mapped memory of the card that the processor may not cache makes this copy a thousand times slower.
+In a virtual machine the firmware can forbid it for the whole card (`/proc/mtrr`: an "uncachable" range over the window of the card).
+
+`vulkan-1.dll` itself is not a part of Windows. Drivers bring it along, or the program has its own. Glassbone takes one from the folder
+with the Direct3D drivers, see below.
 
 **Two models.** The kernel half speaks WDDM 1.3 with the Direct3D DLLs of Glassbone, which draw with OpenGL. When DLLs are installed that
 need the newer model (`gb_wddm_second`), it speaks WDDM 2.0. Then
@@ -1339,6 +1347,11 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
   - System calls and signals run on a stack of the loader. They ran on the program's, which may be nearly full.
   - A thread that ends goes back to where it began and gives up its stacks. Its TEB is kept by the kernel until
     win32k has cleaned up and then given to a new thread (`GB_HANDLE_OP_TAKE_TEB`).
+  - The loader writes stack, ids and PEB into a TEB. The rest of what Windows' kernel puts there comes from the
+    module when the thread registers (`gb_ps_fill_teb`, compared with Windows 11 by `samples/thread_block`): region,
+    second id, file view, ideal processor, structure version and the static string. user32's functions for 8-bit
+    texts write their UTF-16 there: without it `EnumDisplaySettingsA` found no mode, and Direct3D 9 no device. So a
+    registered TEB has two pages, also in a test.
 - The pages of an image view have the protection that the image's section table says. What a program asks for only
   decides which rights the section's handle needs (`samples/section_image`). .NET asks for "no access".
 - `MEM_WRITE_WATCH` (`crates/gbexec/src/write_watch.rs`): Linux keeps the record of written pages, with

@@ -71,7 +71,7 @@ static u32 system_locale(void)
 	return read_id(NLS_KEY "Locale", "(Default)") ?: ENGLISH_US;
 }
 
-static u32 user_locale(void)
+u32 gb_locale_user(void)
 {
 	return of_session(&session_locales) ?: read_id(USERS_KEY ".DEFAULT" REGION_KEY, "Locale") ?: system_locale();
 }
@@ -96,7 +96,7 @@ void gb_locale_exit(void)
 
 NTSTATUS gb_svc_NtQueryDefaultLocale(const u64 *a)
 {
-	const u32 id = (u8)a[0] ? user_locale() : system_locale();
+	const u32 id = (u8)a[0] ? gb_locale_user() : system_locale();
 
 	return put_user(id, (u32 __user *)a[1]) ? STATUS_ACCESS_VIOLATION : STATUS_SUCCESS;
 }

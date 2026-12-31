@@ -43,6 +43,18 @@ pub const WOW64_STACK: Size = Size {
 /// libraries behind it need more than some programs give their threads.
 const HOST_ROOM: usize = MEGABYTE;
 
+/// Fields that the kernel fills in when it learns of a thread (`gb_ps_fill_teb`) and that are the same in both
+/// TEBs of a 32-bit program's thread: where they are in each
+const SHARED_FIELDS: [(usize, usize); 4] = [
+    (0x20, 0x10),    // NtTib.Version
+    (0x108, 0xC4),   // CurrentLocale
+    (0x2E8, 0x1D0),  // TxFsContext
+    (0x1744, 0xF74), // CurrentIdealProcessor
+];
+const TEB32_STATIC_STRING: usize = 0xBF8;
+const TEB32_STATIC_BUFFER: usize = 0xC00;
+const TEB32_STATIC_BYTES: u16 = 261 * 2;
+
 const TEB_BASE: usize = 0x08;
 const TEB_LIMIT: usize = 0x10;
 const TEB_START: usize = 0x1478;
@@ -270,6 +282,37 @@ impl Stack {
                 ] {
                     ptr::write_unaligned(teb.add(at).cast::<u64>(), value as u64);
                 }
+            }
+        }
+    }
+
+    /// Fills in the TEB for the 32-bit side, which lies behind the 64-bit one, for a thread that has this stack
+    /// there.
+    ///
+    /// # Safety
+    /// `teb` is the registered 64-bit TEB of a thread of a 32-bit program, with room behind it.
+    pub unsafe fn describe_narrow_side(&self, teb: *mut u8, peb32: u32, pid: u32, tid: u32) {
+        const NO_EXCEPTION_HANDLER: u32 = u32::MAX;
+        unsafe {
+            let teb32 = teb.add(TEB32_AT);
+            let put =
+                |at: usize, value: u32| ptr::write_unaligned(teb32.add(at).cast::<u32>(), value);
+            put(0x00, NO_EXCEPTION_HANDLER);
+            self.describe(teb32, true);
+            put(0x18, teb32 as u32); // NtTib.Self
+            for at in [0x20, 0x6B4] {
+                put(at, pid); // ClientId, RealClientId
+                put(at + 4, tid);
+            }
+            put(0x30, peb32);
+            put(0xFDC, (TEB32_AT as u32).wrapping_neg()); // WowTebOffset
+            put(TEB32_STATIC_STRING, u32::from(TEB32_STATIC_BYTES) << 16);
+            put(
+                TEB32_STATIC_STRING + 4,
+                (teb32 as usize + TEB32_STATIC_BUFFER) as u32,
+            );
+            for (wide, narrow) in SHARED_FIELDS {
+                put(narrow, ptr::read_unaligned(teb.add(wide).cast::<u32>()));
             }
         }
     }

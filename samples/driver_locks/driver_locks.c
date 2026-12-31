@@ -30,6 +30,7 @@
 #define GENERIC_RW      0xC0100000U
 #define THREADS         8
 #define ROUNDS          4000U
+#define MOST_MS         1500U
 #define NAPS            200U
 #define KILLS           12
 #define STEP_US         1000
@@ -166,7 +167,7 @@ static void test_locks(void)
 	uint32_t kind;
 
 	for (kind = 0; kind < LOCKER_KINDS; kind++) {
-		struct locker_job job = { kind, ROUNDS, NAPS };
+		struct locker_job job = { kind, ROUNDS, NAPS, MOST_MS };
 
 		const unsigned long begin = now_ms();
 
@@ -194,7 +195,7 @@ static pid_t start(void (*run)(uint64_t value), uint64_t value)
 static void run_for_ever(uint64_t kind)
 {
 	/* Short ones: a killed program ends when the driver has returned. */
-	struct locker_job job = { (uint32_t)kind, ROUNDS / 20, NAPS / 4 };
+	struct locker_job job = { (uint32_t)kind, ROUNDS / 20, NAPS / 4, MOST_MS / 20 };
 
 	for (;;)
 		work_together(&job);
@@ -218,7 +219,7 @@ static void test_killed_programs(void)
 	int i;
 
 	for (kind = 0; kind < LOCKER_KINDS; kind++) {
-		struct locker_job job = { kind, ROUNDS / 8, 0 };
+		struct locker_job job = { kind, ROUNDS / 8, 0, MOST_MS };
 		const unsigned long begin = now_ms();
 
 		for (i = 0; i < KILLS; i++) {

@@ -513,6 +513,17 @@ impl Drop for SudGuard {
     }
 }
 
+/// Calls functions of Windows from code of Linux.
+pub fn in_windows<T>(call: impl FnOnce() -> T) -> T {
+    if !SUD_ACTIVE_ON_THREAD.with(|c| c.get()) {
+        return call();
+    }
+    let before = sud_swap(SUD_BLOCK);
+    let result = call();
+    sud_set(before);
+    result
+}
+
 /// Active only after win32k registered its kernel dispatch table.
 pub fn kernel_win32k_active() -> bool {
     static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

@@ -52,6 +52,7 @@ IMPORT LONG NTAPI KeReleaseMutex(PKMUTEX mutex, BOOLEAN wait);
 IMPORT void NTAPI KeInitializeEvent(PKEVENT event, ULONG type, BOOLEAN state);
 IMPORT LONG NTAPI KeSetEvent(PKEVENT event, LONG boost, BOOLEAN wait);
 IMPORT NTSTATUS NTAPI KeWaitForSingleObject(void *object, ULONG reason, KPROCESSOR_MODE mode, BOOLEAN alertable, PLARGE_INTEGER timeout);
+IMPORT uint64_t NTAPI KeQueryInterruptTimePrecise(uint64_t *counter);
 IMPORT NTSTATUS NTAPI KeDelayExecutionThread(KPROCESSOR_MODE mode, BOOLEAN alertable, PLARGE_INTEGER time);
 IMPORT PLIST_ENTRY NTAPI ExInterlockedInsertTailList(PLIST_ENTRY head, PLIST_ENTRY entry, KSPIN_LOCK *lock);
 IMPORT PLIST_ENTRY NTAPI ExInterlockedRemoveHeadList(PLIST_ENTRY head, KSPIN_LOCK *lock);
@@ -321,9 +322,11 @@ static void one_rundown_round(uint32_t round)
 
 static void run(const struct locker_job *job)
 {
+	uint64_t counter;
+	const uint64_t end = KeQueryInterruptTimePrecise(&counter) + (uint64_t)job->most_ms * 10000;
 	uint32_t i;
 
-	for (i = 0; i < job->rounds; i++) {
+	for (i = 0; i < job->rounds && KeQueryInterruptTimePrecise(&counter) < end; i++) {
 		if (job->kind == LOCKER_LIST)
 			one_list_round(i);
 		else if (job->kind == LOCKER_RUNDOWN)

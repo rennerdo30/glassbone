@@ -6,10 +6,13 @@
 //!
 //! - `host`: finds the driver of Linux and the graphics card.
 //! - `bridge`: what goes to the driver as it is, which are nearly all functions.
+//! - `surface`: pictures in windows of Windows; `screen`: how they get there.
 //! - here: what is different between the two systems.
 
 mod bridge;
 mod host;
+mod screen;
+mod surface;
 
 use crate::runtime::SudGuard;
 use core::ffi::{CStr, c_char, c_void};
@@ -47,14 +50,17 @@ const CALLS_BACK: [&str; 3] = [
     "VK_EXT_device_memory_report",
 ];
 
-/// Extensions of the instance that are ours, with their versions.
-///
-/// The functions behind them are to come. The Direct3D drivers only want to see the names, and nobody else finds this driver until then
-/// (`VulkanDriverName` in nt_wddm.c).
-const OF_WINDOWS: [(&str, u32); 2] = [("VK_KHR_surface", 25), ("VK_KHR_win32_surface", 6)];
+/// Extensions of the instance that are ours, with their versions
+const OF_WINDOWS: [(&str, u32); 3] = [
+    ("VK_KHR_surface", 25),
+    ("VK_KHR_win32_surface", 6),
+    ("VK_KHR_get_surface_capabilities2", 1),
+];
 
 /// The same for a device
-const OF_WINDOWS_FOR_DEVICES: [(&str, u32); 1] = [("VK_KHR_swapchain", 70)];
+const OF_WINDOWS_FOR_DEVICES: [(&str, u32); 2] =
+    [(SWAPCHAIN, 70), ("VK_KHR_swapchain_mutable_format", 1)];
+const SWAPCHAIN: &str = "VK_KHR_swapchain";
 
 fn is_of_the_driver(extension: &str) -> bool {
     !CALLS_BACK.contains(&extension) && !ABOUT_WINDOWS.iter().any(|word| extension.contains(word))
@@ -129,16 +135,23 @@ unsafe extern "win64" fn get_instance_proc(instance: Handle, name: *const c_char
     if name == c"vkCloseFileGLASSBONE" {
         return close_file as *const () as usize;
     }
+    if let Some(ours) = name.to_str().ok().and_then(surface::function) {
+        return ours;
+    }
     let there = host.function(instance, name);
     find(name, there)
 }
 
 /// Vulkan gives and takes files of Linux for shared memory. A Windows program has no other way to close one.
 unsafe extern "win64" fn close_file(file: i32) {
+    let _linux = SudGuard::enter();
+    close_linux_file(file);
+}
+
+fn close_linux_file(file: i32) {
     unsafe extern "C" {
         fn close(file: i32) -> i32;
     }
-    let _linux = SudGuard::enter();
     unsafe { close(file) };
 }
 
@@ -148,6 +161,11 @@ unsafe extern "win64" fn get_physical_device_proc(instance: Handle, name: *const
         return 0;
     };
     let name = unsafe { CStr::from_ptr(name) };
+    if name.to_bytes().starts_with(b"vkGetPhysicalDevice")
+        && let Some(ours) = name.to_str().ok().and_then(surface::function)
+    {
+        return ours;
+    }
     let there = host.physical_device_function(instance, name);
     if there == 0 { 0 } else { find(name, there) }
 }
@@ -163,7 +181,12 @@ unsafe extern "win64" fn get_device_proc(device: Handle, name: *const c_char) ->
         return 0;
     };
     let there = find_there(device, name);
-    find(unsafe { CStr::from_ptr(name) }, there)
+    let name = unsafe { CStr::from_ptr(name) };
+    if let Some(ours) = name.to_str().ok().and_then(surface::function_of_devices) {
+        // Programs look whether these are there to learn whether they may use them.
+        return if surface::is_known(device) { ours } else { 0 };
+    }
+    find(name, there)
 }
 
 /// Any instance: drivers give functions of devices only for one.
@@ -184,6 +207,7 @@ fn find(name: &CStr, there: usize) -> usize {
         "vkEnumerateDeviceExtensionProperties" => device_extensions as *const () as usize,
         "vkCreateInstance" => create_instance as *const () as usize,
         "vkCreateDevice" => create_device as *const () as usize,
+        "vkDestroyDevice" => destroy_device as *const () as usize,
         "vkEnumeratePhysicalDevices" => cards as *const () as usize,
         "vkEnumeratePhysicalDeviceGroups" | "vkEnumeratePhysicalDeviceGroupsKHR" => {
             card_groups as *const () as usize
@@ -192,8 +216,8 @@ fn find(name: &CStr, there: usize) -> usize {
     }
 }
 
-/// The extensions that `ask` gives and that a Windows program may use as they are
-fn extensions(ask: impl Fn(*mut u32, *mut Extension) -> i32) -> Vec<Extension> {
+/// The extensions that `ask` gives
+fn all_extensions(ask: impl Fn(*mut u32, *mut Extension) -> i32) -> Vec<Extension> {
     let mut count = 0;
     ask(&mut count, ptr::null_mut());
     let nothing = Extension {
@@ -203,8 +227,27 @@ fn extensions(ask: impl Fn(*mut u32, *mut Extension) -> i32) -> Vec<Extension> {
     let mut list = vec![nothing; count as usize];
     ask(&mut count, list.as_mut_ptr());
     list.truncate(count as usize);
+    list
+}
+
+/// Those that a Windows program may use as they are
+fn extensions(ask: impl Fn(*mut u32, *mut Extension) -> i32) -> Vec<Extension> {
+    let mut list = all_extensions(ask);
     list.retain(|extension| core::str::from_utf8(extension.name()).is_ok_and(is_of_the_driver));
     list
+}
+
+/// Asks for an extension that the program did not name, if the driver has it.
+fn add_name(wanted: &mut Vec<*const c_char>, name: &'static CStr, there: &[Extension]) {
+    let is_there = there
+        .iter()
+        .any(|extension| extension.name() == name.to_bytes());
+    let is_wanted = wanted
+        .iter()
+        .any(|&one| unsafe { CStr::from_ptr(one) } == name);
+    if is_there && !is_wanted {
+        wanted.push(name.as_ptr());
+    }
 }
 
 unsafe extern "win64" fn instance_extensions(
@@ -262,7 +305,16 @@ unsafe extern "win64" fn create_instance(
     let mut info = unsafe { info.read() };
     // Behind it are only wishes for the loader and functions for messages.
     info.next = ptr::null();
-    let wanted = unsafe { names(info.extensions, info.extension_count, &OF_WINDOWS) };
+    let mut wanted = unsafe { names(info.extensions, info.extension_count, &OF_WINDOWS) };
+    type Ask = extern "C" fn(*const c_char, *mut u32, *mut Extension) -> i32;
+    let ask = host().and_then(|host| unsafe {
+        host.typed::<Ask>(0, c"vkEnumerateInstanceExtensionProperties")
+    });
+    if let Some(ask) = ask {
+        // The driver's swapchains need it, see `create_device`.
+        let there = all_extensions(|count, out| ask(ptr::null(), count, out));
+        add_name(&mut wanted, c"VK_KHR_surface", &there);
+    }
     info.extensions = wanted.as_ptr();
     info.extension_count = wanted.len() as u32;
     let result = create(&info, ptr::null(), instance);
@@ -292,7 +344,7 @@ struct DeviceInfo {
     next: *const c_void,
     flags: u32,
     queue_count: u32,
-    queues: *const c_void,
+    queues: *const surface::QueuesInfo,
     layer_count: u32,
     layers: *const *const c_char,
     extension_count: u32,
@@ -315,16 +367,52 @@ unsafe extern "win64" fn create_device(
         return VK_ERROR_INITIALIZATION_FAILED;
     };
     let mut info = unsafe { info.read() };
-    let wanted = unsafe {
+    let asked = unsafe { names(info.extensions, info.extension_count, &[]) };
+    let is_swapchain = |name: &&*const c_char| {
+        unsafe { CStr::from_ptr(**name) }.to_bytes() == SWAPCHAIN.as_bytes()
+    };
+    let shows = asked.iter().any(|name| is_swapchain(&name));
+    let mut wanted = unsafe {
         names(
             info.extensions,
             info.extension_count,
             &OF_WINDOWS_FOR_DEVICES,
         )
     };
+    type Ask = extern "C" fn(Handle, *const c_char, *mut u32, *mut Extension) -> i32;
+    let ask = host().and_then(|host| unsafe {
+        host.typed::<Ask>(instance, c"vkEnumerateDeviceExtensionProperties")
+    });
+    if let (Some(ask), true) = (ask, shows) {
+        let there = all_extensions(|count, out| ask(card, ptr::null(), count, out));
+        for name in surface::NEEDED {
+            add_name(&mut wanted, name, &there);
+        }
+        // Not for its functions: with it the driver knows the layout that an image has while it is shown.
+        add_name(&mut wanted, c"VK_KHR_swapchain", &there);
+    }
     info.extensions = wanted.as_ptr();
     info.extension_count = wanted.len() as u32;
-    create(card, &info, ptr::null(), device)
+    let result = create(card, &info, ptr::null(), device);
+    if result == VK_SUCCESS && shows && !info.queues.is_null() {
+        let (queues, count) = (info.queues, info.queue_count as usize);
+        unsafe {
+            surface::add_device(card, *device, core::slice::from_raw_parts(queues, count));
+        }
+    }
+    result
+}
+
+unsafe extern "win64" fn destroy_device(device: Handle, _callbacks: *const c_void) {
+    type Destroy = extern "C" fn(Handle, *const c_void);
+    let _linux = SudGuard::enter();
+    let instance = DEVICE_OWNER.load(Ordering::Acquire);
+    surface::remove_device(device);
+    let destroy =
+        host().and_then(|host| unsafe { host.typed::<Destroy>(instance, c"vkDestroyDevice") });
+    if let Some(destroy) = destroy {
+        destroy(device, ptr::null());
+    }
 }
 
 unsafe extern "win64" fn cards(instance: Handle, count: *mut u32, out: *mut Handle) -> i32 {

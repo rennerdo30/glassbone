@@ -70,7 +70,7 @@ static void ask_in_thread(void)
 
 static void begin_thread(void)
 {
-	static uint8_t tebs[1 + WAYS * 8][4096];
+	static uint8_t tebs[1 + WAYS * 8][2 * 4096];
 	static int next;
 	struct gb_handle_op op = { .op = GB_HANDLE_OP_REGISTER_THREAD, .handle = PTR(tebs[next++]) };
 

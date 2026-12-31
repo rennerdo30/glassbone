@@ -52,6 +52,7 @@
 #include "nt_info_classes.h"
 #include "nt_ke.h"
 #include "win_fpu.h"
+#include "nt_locale.h"
 #include "nt_ob.h"
 #include "nt_se.h"
 #include "nt_lock.h"
@@ -1589,6 +1590,51 @@ static void gb_ps_apply_priority(struct gb_ps_object *thread)
 	rcu_read_unlock();
 }
 
+/*
+ * The fields of a TEB that Windows' kernel fills in and that no part of the loader knows about (measured on Windows 11). A
+ * function for 8-bit texts turns its argument into UTF-16 in the static string: without the buffer it fails.
+ */
+#define GB_TEB_VERSION           0x20U
+#define GB_TEB_CLIENT_ID         0x40U
+#define GB_TEB_CURRENT_LOCALE    0x108U
+#define GB_TEB_TXFS_CONTEXT      0x2E8U
+#define GB_TEB_REAL_CLIENT_ID    0x7D8U
+#define GB_TEB_STATIC_STRING     0x1258U
+#define GB_TEB_STATIC_BUFFER     0x1268U
+#define GB_TEB_IDEAL_PROCESSOR   0x1744U /* PROCESSOR_NUMBER: group, number, 0 */
+#define GB_TEB_STATIC_CHARS      261U
+#define GB_TIB_VERSION           (30U << 8)
+#define GB_TXF_DEFAULT_VIEW      0xFFFEU
+
+static NTSTATUS gb_ps_fill_teb(u64 teb, PETHREAD thread)
+{
+	u8 __user *to = u64_to_user_ptr(teb);
+	const struct { u16 length, size; u32 pad; u64 buffer; } string = {
+		.size = GB_TEB_STATIC_CHARS * sizeof(u16), .buffer = teb + GB_TEB_STATIC_BUFFER,
+	};
+	const u32 ideal = (u32)READ_ONCE(gb_ps_thread_attrs(thread)->ideal_processor) << 16;
+	u64 id[2];
+
+	if (copy_from_user(id, to + GB_TEB_CLIENT_ID, sizeof(id)) || copy_to_user(to + GB_TEB_REAL_CLIENT_ID, id, sizeof(id)) ||
+	    copy_to_user(to + GB_TEB_STATIC_STRING, &string, sizeof(string)) ||
+	    put_user(GB_TIB_VERSION, (u32 __user *)(to + GB_TEB_VERSION)) ||
+	    put_user(gb_locale_user(), (u32 __user *)(to + GB_TEB_CURRENT_LOCALE)) ||
+	    put_user(GB_TXF_DEFAULT_VIEW, (u32 __user *)(to + GB_TEB_TXFS_CONTEXT)) ||
+	    put_user(ideal, (u32 __user *)(to + GB_TEB_IDEAL_PROCESSOR)))
+		return STATUS_ACCESS_VIOLATION;
+	return STATUS_SUCCESS;
+}
+
+/* The TEB shows it to threads of the same process: nobody else can write there from here. */
+void gb_ps_set_ideal_processor(PETHREAD thread, u8 number)
+{
+	const u64 teb = READ_ONCE(*(u64 *)gb_ps_field(thread, L.kthread_teb));
+
+	WRITE_ONCE(gb_ps_thread_attrs(thread)->ideal_processor, number);
+	if (teb && gb_ps_thread_process(thread) == gb_ps_current_process())
+		(void)!put_user((u32)number << 16, (u32 __user *)u64_to_user_ptr(teb + GB_TEB_IDEAL_PROCESSOR));
+}
+
 NTSTATUS gb_ps_register_user_thread(u64 teb)
 {
 	struct gb_ps_object *thread, *proc;
@@ -1625,8 +1671,10 @@ NTSTATUS gb_ps_register_user_thread(u64 teb)
 	}
 out:
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
-	if (is_new)
+	if (is_new) {
 		gb_info_new_thread(gb_ps_current_thread());
+		st = gb_ps_fill_teb(teb, gb_ps_current_thread());
+	}
 	return st;
 }
 
