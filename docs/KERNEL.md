@@ -184,6 +184,11 @@ program, and its memory is there.
 - A window call is special: win32k can call a function of the program in the middle, and the program can end there
   (see "The end of a program with windows").
 - A driver that runs on a program's thread after all is a mistake here, and the kernel log says so once.
+- Some things of Linux only the program itself has, its open files for example. The worker asks the waiting thread to do that
+  (`gb_call_at_home`).
+- When a session ends, some workers of `dxgkrnl` wait for a thread of `csrss.exe` that is gone. On a PC the whole system ends with it.
+  Such a wait ends after a second without an answer. Not at once: the same workers wait for each other for some milliseconds, and one
+  of them frees memory after that.
 
 ### Locks of drivers
 
@@ -402,6 +407,36 @@ of the device's interfaces and its registry key come from it.
   `samples/monitor_names` tests the names inside a session.
 - Not done: programs cannot open such a device by its path yet (error 2).
 
+### The graphics card
+
+Windows' own graphics kernel, `dxgkrnl.sys`, runs as it is. Like every graphics card, this one needs a driver in two halves: one in
+the kernel (`nt_wddm.c`) and DLLs that Windows loads into the programs. Linux' driver does the drawing. So the DLLs give the drawing
+to Linux from inside of the program, and the kernel half keeps what Windows wants to decide: which pictures exist, who may open them,
+and which one is on the screen.
+
+**Vulkan.** `glassbone_vk64.dll` is the driver that `vulkan-1.dll` finds through the registry, and it has no code. The functions are in
+`crates/gbexec/src/vulkan`: they hand the calls to the Vulkan driver of Linux. The structures of Vulkan are the same for 64-bit programs
+of both systems, so nearly every function goes over as it is and only the registers change. Not done: windows (`VK_KHR_win32_surface` and
+the swapchain) and 32-bit programs.
+
+**Two models.** The kernel half speaks WDDM 1.3 with the Direct3D DLLs of Glassbone, which draw with OpenGL. When DLLs are installed that
+need the newer model (`gb_wddm_second`), it speaks WDDM 2.0. Then
+
+- each process has its own addresses on the graphics card, and Windows keeps the page tables (`nt_wddm_mmu.c`). Linux does the real
+  addressing of the card, so nobody reads these tables.
+- a picture that programs share or that is shown is memory of Linux' driver (`nt_wddm_linux.c`). The DLL creates an allocation of
+  Windows and names the memory as a dma-buf. The allocation holds it, and whoever may open the allocation gets a file for the same memory.
+
+- a driver says for a new picture which directions of the screen it can have, and that its one engine needs no others.
+
+The DLLs for the newer model are not part of Glassbone yet. Tried in the lab are those of the Venera project, with a small change: Windows'
+own `d3d11.dll` and `d3d12.dll` call them, they use DXVK and vkd3d-proton, and those call `glassbone_vk64.dll`. The desktop and 3D scenes
+of Direct3D 11 and 12 run on them. `gbctl` takes them from a folder `direct3d` beside it. When it is not there, everything is as before.
+
+**A trap for such drivers.** `D3DKMTPresent` holds the lock of its device while it waits for the desktop to take earlier pictures, for up to
+two seconds. A picture is taken when its drawing is done. So a thread that reports this to Windows
+(`D3DKMTSignalSynchronizationObjectFromCpu`) needs a device of its own, or both wait for each other.
+
 ### The screen and the mouse pointer
 
 The graphics driver (`nt_wddm.c`) has one connector with one monitor, and the monitor is as large as the window in which Linux shows the
@@ -421,6 +456,12 @@ The picture (`nt_boot_screen.c`) is memory of the kernel that `gbctl` maps. It h
 surface that is shown or shows another one, so the picture is copied then and never by the clock. Each new picture has a new number;
 the window takes only those. The mouse pointer is not in it: Windows gives its shape to
 the driver (`nt_pointer.c`), and `gbctl` makes it the pointer of its window (`GLASSBONE_IOC_GET_POINTER`), so it moves without delay.
+With the newer model of the graphics driver nobody copies the picture. Direct3D draws it into memory of Linux' driver, and `gbctl` gets
+that memory as a file (`GLASSBONE_IOC_GET_SCREEN`) and hands it to the compositor (`zwp_linux_dmabuf_v1`). Windows draws in the memory that
+was shown before as soon as the driver reports the new picture as visible, so `gbctl` says when the compositor has taken it
+(`GLASSBONE_IOC_SCREEN_SHOWN`). When no window is open, or it does not answer, 100 ms are the limit. A compositor that cannot take such
+memory, a window with another size and the pictures of tests get a copy that Linux' Vulkan driver makes (`readback.rs`).
+
 Pixels that invert the screen are black with a white edge there. Not done: a program that moves the pointer by itself.
 
 ### The keyboard and the mouse buttons

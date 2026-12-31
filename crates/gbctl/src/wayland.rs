@@ -68,6 +68,26 @@ pub fn poll_for_input(fd: c_int, timeout_ms: c_int) -> io::Result<i16> {
     }
 }
 
+/// Waits until one of two descriptors has something, or for this long. Which one it is does not matter.
+fn wait_for_either(fds: [c_int; 2], timeout_ms: c_int) -> io::Result<()> {
+    let mut both = fds.map(|fd| PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    });
+    if unsafe { poll(both.as_mut_ptr(), 2, timeout_ms) } < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// How long an answer of the compositor may take. One that draws on a busy graphics card needs seconds; one that has
+/// ended closes the connection, which is noticed at once.
+pub const PATIENCE: Duration = Duration::from_secs(60);
+
 pub fn remaining_ms(deadline: Instant) -> Result<c_int, String> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -194,6 +214,12 @@ impl Wire {
             return Err("short Wayland request".into());
         }
         Ok(())
+    }
+
+    /// Waits for something of the compositor or of another descriptor.
+    pub fn wait_with(&self, other: c_int, timeout_ms: c_int) -> Result<(), String> {
+        wait_for_either([self.stream.as_raw_fd(), other], timeout_ms)
+            .map_err(|e| format!("poll: {e}"))
     }
 
     /// Takes what the compositor has sent, or waits for it.

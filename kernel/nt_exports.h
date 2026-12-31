@@ -165,6 +165,18 @@ void gb_nt_boot_fb_present(const void *src, u32 width, u32 height, u32 pitch);
 /* Windows has another screen mode now */
 void gb_screen_resize(u32 width, u32 height);
 
+/* The screen in the memory of Linux' graphics driver, see nt_boot_screen.c */
+struct dma_buf;
+struct poll_table_struct;
+u64 gb_screen_flip(struct dma_buf *buf, const struct gb_screen_picture *what);
+void gb_screen_flip_end(void);
+bool gb_screen_was_seen(u64 number);
+int gb_screen_viewer_open(struct file *filp);
+void gb_screen_viewer_release(struct file *filp);
+long gb_screen_get(struct file *filp, unsigned long arg);
+long gb_screen_shown(struct file *filp, unsigned long arg);
+__poll_t gb_screen_poll(struct file *filp, struct poll_table_struct *wait);
+
 
 /* Shared ZwAllocateVirtualMemory implementation (user VMA when proc_h == -1 && current->mm). */
 NTSTATUS gb_nt_zw_allocate_virtual_memory(HANDLE proc_h, PVOID *base_addr,

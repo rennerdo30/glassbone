@@ -32,6 +32,7 @@
 #include "nt_ps.h"
 #include "driver_host.h"
 #include "nt_wddm_blit.h"
+#include "nt_wddm_linux.h"
 #include "pe_loader.h"
 #include "nt_worker.h"
 
@@ -39,9 +40,10 @@
 #define IOCTL_VIDEO_DDI_INITIALIZE          0x0023003FU
 #define IOCTL_VIDEO_DDI_INITIALIZE_V2       0x00230047U
 
-/* WDDM 1.3 (Windows 8.1+, RenderOnly + CrossAdapterResource + GetNodeMetadata) */
 #define DXGKDDI_INTERFACE_VERSION_WDDM1_3   0x4002U
 #define DXGKDDI_WDDMv1_3                    0x1300U
+#define DXGKDDI_INTERFACE_VERSION_WDDM2_0   0x5023U
+#define DXGKDDI_WDDMv2                      0x2000U
 
 /* DXGK_QUERYADAPTERINFOTYPE (WDK d3dkmddi.h) */
 #define DXGKQAITYPE_UMDRIVERPRIVATE         0U
@@ -73,11 +75,25 @@
 #define GB_WDDM_VIDPN_SOURCE_ID             0U
 #define GB_WDDM_VIDPN_TARGET_ID             0x100U
 #define GB_WDDM_VSYNC_PERIOD_NS             16666667ULL
-#define GB_WDDM_SEG1_BASE_ADDR              0xC0000000ULL
+#define GB_WDDM_HIDDEN_FLIP_MS              100
 
 /* WDK DXGKARG_ESCAPE private protocol for reading non-CPU-visible shared allocations */
 #define GB_WDDM_ESCAPE_MAGIC                0x47424553U /* "GBES" */
 #define GB_WDDM_ESCAPE_OP_READ_ALLOC        1U
+#define GB_WDDM_ESCAPE_OP_LINUX_MEMORY      2U /* out_copied: a file for the memory (dma-buf) */
+
+/* What the Direct3D drivers of the Venera project ask first (AdapterInfo in umd/common/viogpu_abi.h there): who we are, that allocations
+ * can name memory of Linux, that Vulkan is there, and which adapter this is.
+ */
+#define GB_WDDM_DRIVER_INFO_WHO             0x656E6F627373616CULL /* "lassbone" */
+struct gb_wddm_driver_info {
+	u64 who;
+	u32 flags, pad;
+	u64 capsets;
+	u32 luid_low;
+	s32 luid_high;
+	u64 host_visible;
+};
 
 struct gb_wddm_escape_read {
 	u32 magic;
@@ -163,6 +179,8 @@ static const u8 gb_guid_bus_pci[16] = {
 #define DXGKRNL_IFACE_OFF_NOTIFY_DPC       0x88U
 #define DXGKRNL_IFACE_OFF_QUERY_VIDPN      0x90U
 #define DXGKRNL_IFACE_OFF_QUERY_MONITOR    0x98U
+#define DXGKRNL_IFACE_OFF_ACQUIRE_HANDLE   0x120U /* since WDDM 2.0 */
+#define DXGKRNL_IFACE_OFF_RELEASE_HANDLE   0x128U
 
 /* Exact WDK x64 VidPn / Monitor / Child structures (dispmprt.h & d3dkmdt.h). */
 struct gb_dxgk_child_descriptor {
@@ -485,6 +503,8 @@ struct gb_wddm_adapter {
 	PVOID                   pfn_notify_dpc;
 	PVOID                   pfn_synchronize;
 	PVOID                   pfn_get_handle_data;
+	PVOID                   pfn_acquire_handle;
+	PVOID                   pfn_release_handle;
 	PVOID                   pfn_query_vidpn;
 	PVOID                   pfn_query_monitor;
 	spinlock_t              lock;
@@ -503,9 +523,14 @@ struct gb_wddm_adapter {
 	u32                     cur_format;
 	u32                     primary_segment;
 	u64                     primary_addr;
+	u64                     seen_addr; /* the address of the picture that can be seen, for the next interrupt */
+	u64                     flip;      /* gb_screen_was_seen() tells when it is that of primary_addr */
+	ktime_t                 flipped_at;
 	PVOID                   primary_alloc;
 	bool                    vsync_enabled;
 	bool                    started;
+	u32                     luid_low;
+	s32                     luid_high;
 };
 
 static enum hrtimer_restart gb_wddm_vsync_timer_cb(struct hrtimer *timer);
@@ -541,6 +566,7 @@ struct gb_wddm_alloc {
 	u64 id;
 	struct gb_wddm_surface surface;
 	void *mapping; /* what surface.kva points into */
+	struct gb_wddm_linux linux_memory; /* or this is the memory */
 	u32 format;
 	u32 users;
 	size_t aperture_page;
@@ -549,6 +575,13 @@ struct gb_wddm_alloc {
 	bool is_primary;
 	bool blittable;
 };
+
+static void gb_wddm_free_alloc(struct gb_wddm_alloc *al)
+{
+	gb_nt_mdl_vunmap(al->mapping);
+	gb_wddm_linux_put(&al->linux_memory);
+	kfree(al);
+}
 
 static DEFINE_MUTEX(gb_wddm_mutex);
 static bool gb_wddm_registered;
@@ -727,7 +760,28 @@ static NTSTATUS NTAPI gb_wddm_pdo_dispatch_ok(PDEVICE_OBJECT dev, PIRP irp)
 	return STATUS_SUCCESS;
 }
 
-/* ---------------- Registry Seeding (UserModeDriverName -> glassbone_umd64.dll) ---------------- */
+/* ---------------- What Windows reads about the driver in the registry ---------------- */
+
+#define GB_SYSTEM32 "C:\\Windows\\System32\\"
+#define GB_FOUR_TIMES(x) x "|" x "|" x "|" x
+
+/* The Direct3D drivers on Vulkan are on the drive. They need WDDM 2.0. The older ones on OpenGL know only 1.3. */
+static bool gb_wddm_second;
+
+static u32 gb_wddm_nodes(void)
+{
+	return gb_wddm_second ? GB_WDDM_NODES : 1U;
+}
+
+static bool gb_wddm_drivers_there(void)
+{
+	struct file *f = gb_file_open_for_kernel("\\SystemRoot\\System32\\venera_d3d11.dll");
+
+	if (IS_ERR(f))
+		return false;
+	filp_close(f, NULL);
+	return true;
+}
 
 static void gb_wddm_set_reg_sz(HANDLE key, const char *name, const char *val, ULONG reg_type)
 {
@@ -743,18 +797,17 @@ static void gb_wddm_set_reg_sz(HANDLE key, const char *name, const char *val, UL
 	wval = kmalloc_array(wval_cap, sizeof(WCHAR), GFP_KERNEL);
 	if (!wval)
 		return;
-	if (reg_type == 7U /* REG_MULTI_SZ */) {
-		/* Repeat UMD DLL path 4 times (DX9, DX10, DX11, DX12) + double NUL */
-		size_t pos = 0;
-		int i;
+	if (reg_type == 7U /* REG_MULTI_SZ: the parts of @val are separated by | */) {
+		size_t pos, i;
 
-		for (i = 0; i < 4; i++) {
-			vlen = gb_ascii_to_utf16(val, wval + pos, wval_cap - pos - 2);
-			if (vlen <= 0)
-				goto out;
-			pos += (size_t)vlen;
-			wval[pos++] = 0;
-		}
+		vlen = gb_ascii_to_utf16(val, wval, wval_cap - 2);
+		if (vlen <= 0)
+			goto out;
+		pos = (size_t)vlen;
+		for (i = 0; i < pos; i++)
+			if (wval[i] == '|')
+				wval[i] = 0;
+		wval[pos++] = 0;
 		wval[pos++] = 0;
 		st = gb_cm_set_value(key, wname, (size_t)nlen, reg_type,
 				     (const u8 *)wval, (ULONG)(pos * sizeof(WCHAR)));
@@ -1029,12 +1082,17 @@ static void gb_wddm_seed_driver_key(PDEVICE_OBJECT pdo)
 		return;
 	}
 
-	gb_wddm_set_reg_sz(kh, "UserModeDriverName",
-			   "C:\\Windows\\System32\\glassbone_umd64.dll", 7U);
-	gb_wddm_set_reg_sz(kh, "UserModeDriverNameWow",
-			   "C:\\Windows\\SysWOW64\\glassbone_umd32.dll", 7U);
+	/* For Direct3D 9, 10, 11 and 12. <> is no driver: Windows runs Direct3D 9 on the one for Direct3D 12 then. */
+	gb_wddm_set_reg_sz(kh, "UserModeDriverName", gb_wddm_second ?
+			   "<>|" GB_SYSTEM32 "venera_d3d11.dll|" GB_SYSTEM32 "venera_d3d11.dll|" GB_SYSTEM32 "venera_d3d12.dll" :
+			   GB_FOUR_TIMES(GB_SYSTEM32 "glassbone_umd64.dll"), 7U);
+	gb_wddm_set_reg_sz(kh, "UserModeDriverNameWow", GB_FOUR_TIMES("C:\\Windows\\SysWOW64\\glassbone_umd32.dll"), 7U);
+	if (gb_wddm_second) /* for them only: it has no windows for other programs yet */
+		gb_wddm_set_reg_sz(kh, "VulkanDriverName", GB_SYSTEM32 "glassbone_vk64.json", 7U);
 	gb_wddm_set_reg_sz(kh, "UserModeDriverGUID", "{67627764-646D-41AF-1050-000000000001}", 1U);
-	gb_wddm_set_reg_sz(kh, "InstalledDisplayDrivers", "glassbone_umd64", 7U);
+	gb_wddm_set_reg_sz(kh, "InstalledDisplayDrivers", gb_wddm_second ?
+			   "venera_d3d11|venera_d3d11|venera_d3d11|venera_d3d12" :
+			   "glassbone_umd64|glassbone_umd64|glassbone_umd64|glassbone_umd64", 7U);
 	gb_wddm_set_reg_sz(kh, "MatchingDeviceId", "PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01", 1U);
 	gb_wddm_set_reg_sz(kh, "InfPath", "gbwddm.inf", 1U);
 	gb_wddm_set_reg_sz(kh, "InfSection", "GbWddm_Inst", 1U);
@@ -1127,9 +1185,18 @@ static NTSTATUS NTAPI gb_ddi_start_device(PVOID miniport_ctx, PVOID dxgk_start_i
 		adp->pfn_query_vidpn = *(PVOID *)(iface + DXGKRNL_IFACE_OFF_QUERY_VIDPN);
 	if (iface_sz >= DXGKRNL_IFACE_OFF_QUERY_MONITOR + sizeof(PVOID))
 		adp->pfn_query_monitor = *(PVOID *)(iface + DXGKRNL_IFACE_OFF_QUERY_MONITOR);
+	if (gb_wddm_second && iface_sz >= DXGKRNL_IFACE_OFF_RELEASE_HANDLE + sizeof(PVOID)) {
+		adp->pfn_acquire_handle = *(PVOID *)(iface + DXGKRNL_IFACE_OFF_ACQUIRE_HANDLE);
+		adp->pfn_release_handle = *(PVOID *)(iface + DXGKRNL_IFACE_OFF_RELEASE_HANDLE);
+	}
 	if (!adp->dxgk_device_handle || !adp->pfn_notify_interrupt || !adp->pfn_queue_dpc ||
-	    !adp->pfn_notify_dpc || !adp->pfn_synchronize || !adp->pfn_get_handle_data)
+	    !adp->pfn_notify_dpc || !adp->pfn_synchronize || !adp->pfn_get_handle_data ||
+	    (gb_wddm_second && (!adp->pfn_acquire_handle || !adp->pfn_release_handle)))
 		return STATUS_INVALID_PARAMETER;
+	if (sinfo) {
+		adp->luid_low = *(const u32 *)(sinfo + 0x14);
+		adp->luid_high = *(const s32 *)(sinfo + 0x18);
+	}
 	gb_nt_boot_fb_init();
 	WRITE_ONCE(adp->started, true);
 
@@ -1198,8 +1265,7 @@ static void gb_wddm_free_adapter(struct gb_wddm_adapter *adp)
 	list_for_each_entry_safe(al, next, &adp->allocs, link) {
 		list_del(&al->link);
 		wait_event(adp->idle, !READ_ONCE(al->users));
-		gb_nt_mdl_vunmap(al->mapping);
-		kfree(al);
+		gb_wddm_free_alloc(al);
 	}
 	list_for_each_entry_safe(res, rnext, &adp->resources, link) {
 		list_del(&res->link);
@@ -1259,7 +1325,10 @@ static void NTAPI gb_ddi_control_etw_logging(BOOLEAN enable, ULONG flags, UCHAR 
 	(void)level;
 }
 
-/* WDDM 1.3 mandatory DxgkDdiGetNodeMetadata (d3dkmddi.h / d3dkmdt.h, 0x48 bytes). */
+/*
+ * DxgkDdiGetNodeMetadata, DXGK_NODEMETADATA of 0x4C bytes. The flags at its end stay empty: with GpuMmuSupported Windows makes contexts
+ * with addresses of their own for its screen driver, and DxgkDdiCreateContext refuses those.
+ */
 static NTSTATUS NTAPI gb_ddi_get_node_metadata(PVOID miniport_ctx, ULONG node_ordinal,
 					       PVOID out_meta)
 {
@@ -1269,9 +1338,11 @@ static NTSTATUS NTAPI gb_ddi_get_node_metadata(PVOID miniport_ctx, ULONG node_or
 	(void)miniport_ctx;
 	if (!meta)
 		return STATUS_INVALID_PARAMETER;
-	memset(meta, 0, 0x48);
-	*(u32 *)(meta + 0x00) = 1U; /* DXGK_ENGINE_TYPE_3D */
-	snprintf(name_a, sizeof(name_a), "3DNode%02X", node_ordinal & 0xFFFFU);
+	memset(meta, 0, gb_wddm_second ? 0x4C : 0x48);
+	if ((node_ordinal & 0xFFFFU) >= gb_wddm_nodes())
+		return STATUS_INVALID_PARAMETER;
+	*(u32 *)(meta + 0x00) = node_ordinal & 0xFFFFU ? 6U : 1U; /* DXGK_ENGINE_TYPE_COPY, DXGK_ENGINE_TYPE_3D */
+	snprintf(name_a, sizeof(name_a), "%s", node_ordinal & 0xFFFFU ? "Copy" : "3D");
 	gb_ascii_to_utf16(name_a, (WCHAR *)(meta + 0x04), 31);
 	return STATUS_SUCCESS;
 }
@@ -1344,7 +1415,14 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 	out_sz = *(ULONG *)(q + 0x20);
 
 	if (type == DXGKQAITYPE_UMDRIVERPRIVATE) {
-		if (out && out_sz >= 8) {
+		struct gb_wddm_adapter *adp = miniport_ctx;
+
+		if (out && out_sz == sizeof(struct gb_wddm_driver_info)) {
+			*(struct gb_wddm_driver_info *)out = (struct gb_wddm_driver_info) {
+				.who = GB_WDDM_DRIVER_INFO_WHO, .flags = 0x80U, .capsets = 1U << 4,
+				.luid_low = adp->luid_low, .luid_high = adp->luid_high,
+			};
+		} else if (out && out_sz >= 8) {
 			memset(out, 0, out_sz);
 			*(u32 *)(out + 0) = 0x5744444DU; /* "WDDM" */
 			*(u32 *)(out + 4) = 0x00010001U; /* v1.1 */
@@ -1399,11 +1477,13 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 		*(u32 *)(out + 0x038) = 1U;                     /* MaxQueuedFlipOnVSync */
 		*(u32 *)(out + 0x03C) = 0x0000001AU;            /* FlipCaps: FlipOnVSyncMmIo | FlipImmediateMmIo | FlipIndependent (mandatory WDDM 1.3) */
 		*(u32 *)(out + 0x040) = 0x00000015U;            /* SchedulingCaps: MultiEngineAware | PreemptionAware | CancelCommandAware */
-		/* MemoryManagementCaps: OutOfOrderLock(0x1) | SectionBackedPrimary(0x8).
+		/* MemoryManagementCaps: OutOfOrderLock(0x1) | SectionBackedPrimary(0x8) | VirtualAddressingSupported(0x20) |
+		 * GpuMmuSupported(0x40).
 		 * Per WDK d3dkmddi.h, SectionBackedPrimary=1 is required for SHAREDPRIMARYSURFACE in an aperture segment. */
-		*(u32 *)(out + 0x044) = 0x00000009U;
-		*(u32 *)(out + 0x04C) = 1U;                     /* GpuEngineTopology.NbAsymetricProcessingNodes */
-		*(u32 *)(out + 0x150) = DXGKDDI_WDDMv1_3;       /* WDDMVersion */
+		*(u32 *)(out + 0x044) = gb_wddm_second ? 0x00000069U : 0x00000009U;
+		*(u32 *)(out + 0x048) = gb_wddm_nodes() - 1U;   /* PagingNode */
+		*(u32 *)(out + 0x04C) = gb_wddm_nodes();        /* GpuEngineTopology.NbAsymetricProcessingNodes */
+		*(u32 *)(out + 0x150) = gb_wddm_second ? DXGKDDI_WDDMv2 : DXGKDDI_WDDMv1_3; /* WDDMVersion */
 		if (out_sz >= 0x218) {
 			/* D3DKMDT_GRAPHICS/COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY = 100 (d3dkmdt.h) */
 			*(u32 *)(out + 0x210) = 100U;           /* PreemptionCaps.GraphicsPreemptionGranularity */
@@ -1442,12 +1522,15 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 	}
 
 	if (type == DXGKQAITYPE_HISTORYBUFFERPRECISION) {
-		/* DXGKARG_HISTORYBUFFERPRECISION (WDDM 1.3): 64-bit timestamp precision. */
-		if (!out || out_sz < sizeof(u32)) {
+		/* DXGKARG_HISTORYBUFFERPRECISION: the bits of a time stamp, for each node */
+		u32 node;
+
+		if (!out || out_sz < sizeof(u32) * gb_wddm_nodes()) {
 			st = STATUS_BUFFER_TOO_SMALL;
 			goto out_log;
 		}
-		*(u32 *)out = 64U;
+		for (node = 0; node < gb_wddm_nodes(); node++)
+			((u32 *)out)[node] = 64U;
 		st = STATUS_SUCCESS;
 		goto out_log;
 	}
@@ -1456,8 +1539,8 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 		/* Input: UINT32 NodeOrdinal (4B, live dxgkrnl); an 8B form may append
 		 * UINT32 PhysicalAdapterIndex (cf. D3DKMT_NODE_PERFDATA in d3dkmthk.h).
 		 * Output: packed DXGK_NODE_PERFDATA: 36B pre-WDDM 2.5, 44B WDDM 2.5+
-		 * (+0x24 ULONGLONG MaxTransitionLatency). We expose one node (0). */
-		if (!in || in_sz < GB_QAI_NODE_ORDINAL_BYTES || *(const u32 *)in != 0U ||
+		 * (+0x24 ULONGLONG MaxTransitionLatency). */
+		if (!in || in_sz < GB_QAI_NODE_ORDINAL_BYTES || *(const u32 *)in >= gb_wddm_nodes() ||
 		    (in_sz >= GB_QAI_NODE_ORDINAL_BYTES + sizeof(u32) &&
 		     *(const u32 *)(in + GB_QAI_NODE_ORDINAL_BYTES) != 0U)) {
 			st = STATUS_INVALID_PARAMETER;
@@ -1604,7 +1687,7 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 			*(u64 *)(s0 + 0x28) = 0x40000000ULL;
 			*(u32 *)(s0 + 0x30) = 0x00000415U;
 		} else {
-			/* Exact WDK x64 DXGK_SEGMENTDESCRIPTOR3 (0x48 bytes):
+			/* DXGK_SEGMENTDESCRIPTOR3 (0x48 bytes):
 			 * +0x00 DXGK_SEGMENTFLAGS Flags (4B + 4B pad)
 			 * +0x08 PHYSICAL_ADDRESS  BaseAddress
 			 * +0x10 PHYSICAL_ADDRESS  CpuTranslatedAddress
@@ -1629,6 +1712,9 @@ static NTSTATUS NTAPI gb_ddi_query_adapter_info(PVOID miniport_ctx, PVOID p_quer
 		st = STATUS_SUCCESS;
 		goto out_log;
 	}
+
+	if (gb_wddm_second)
+		st = gb_wddm_mmu_query(((struct gb_wddm_adapter *)miniport_ctx)->dxgk_device_handle, type, out, out_sz);
 
 out_log:
 	if (!NT_SUCCESS(st) && gb_wddm_trace_take())
@@ -1701,6 +1787,9 @@ static NTSTATUS NTAPI gb_ddi_create_context(PVOID h_device, PVOID p_create_ptr)
 
 	if (!dev || !arg)
 		return STATUS_INVALID_PARAMETER;
+	/* Addresses of the card are only for the context with which Windows itself moves memory. */
+	if ((*(u32 *)(arg + 0x10) & 5U) == 4U || *(u32 *)(arg + 0x08) >= gb_wddm_nodes())
+		return STATUS_GRAPHICS_DRIVER_MISMATCH;
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
 		return STATUS_INSUFFICIENT_RESOURCES;
@@ -1895,6 +1984,40 @@ static NTSTATUS NTAPI gb_ddi_get_std_alloc_data(PVOID miniport_ctx, PVOID p_arg_
 /* Only look up handles in this adapter's live list. A queued packet carries
  * the generation, so a later allocation at a recycled address cannot match it.
  */
+/* What this driver gave dxgkrnl for one of its handles. Drivers of WDDM 2.0 ask with a reference, which goes back with
+ * gb_wddm_handle_done; to them the older question is not answered.
+ */
+struct gb_wddm_named {
+	PVOID data;
+	PVOID reference;
+};
+
+static struct gb_wddm_named gb_wddm_handle_data(struct gb_wddm_adapter *adp, u32 name, bool of_device)
+{
+	u32 query[3] = { name, 1U /* DXGK_HANDLE_ALLOCATION */, of_device /* DeviceSpecific */ };
+	struct gb_wddm_named named = { };
+	u64 data;
+
+	if (adp->pfn_acquire_handle)
+		data = gb_win64_call4_raw(adp->pfn_acquire_handle, (u64)(uintptr_t)query,
+					  (u64)(uintptr_t)&named.reference, 0, 0);
+	else
+		data = gb_win64_call4_raw(adp->pfn_get_handle_data, (u64)(uintptr_t)query, 0, 0, 0);
+	named.data = (PVOID)(uintptr_t)data;
+	return named;
+}
+
+static void gb_wddm_handle_done(struct gb_wddm_adapter *adp, struct gb_wddm_named named)
+{
+	struct {
+		PVOID reference;
+		u32 type;
+	} release = { named.reference, 1U /* DXGK_HANDLE_ALLOCATION */ };
+
+	if (adp->pfn_acquire_handle && named.data)
+		gb_win64_call4_raw(adp->pfn_release_handle, (u64)(uintptr_t)&release, 0, 0, 0);
+}
+
 static struct gb_wddm_alloc *gb_wddm_find_locked(struct gb_wddm_adapter *adp,
 						 PVOID handle, u64 id)
 {
@@ -1948,10 +2071,18 @@ static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_creat
 		u8 *ai = infos + (size_t)i * 0x58;
 		const u32 *priv = *(const u32 **)ai;
 		u32 len = *(u32 *)(ai + 8);
+		struct gb_wddm_linux linux_memory = { };
 		struct gb_wddm_surface surface;
 		u32 format, aflags = 0;
 		bool existing_sysmem = false, is_primary = false, blittable = true;
 
+		if (gb_wddm_linux_is(priv, len)) {
+			status = gb_wddm_linux_take(priv, &linux_memory, &surface, &format);
+			if (!NT_SUCCESS(status))
+				goto rollback;
+			blittable = format == 21U || format == 22U;
+			goto known;
+		}
 		if (!priv || len < 16U || priv[0] != GB_WDDM_ALLOC_MAGIC) {
 			pr_warn_ratelimited("glassbone: gbwddm: CreateAllocation bad priv=%px len=%u magic=0x%x\n",
 					    priv, len, (priv && len >= 4U) ? priv[0] : 0U);
@@ -2003,11 +2134,14 @@ static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_creat
 			}
 		}
 
+known:
 		pending[i] = kzalloc(sizeof(*pending[i]), GFP_KERNEL);
 		if (!pending[i]) {
+			gb_wddm_linux_put(&linux_memory);
 			status = STATUS_INSUFFICIENT_RESOURCES;
 			goto rollback;
 		}
+		pending[i]->linux_memory = linux_memory;
 		pending[i]->surface = surface;
 		pending[i]->format = format;
 		pending[i]->existing_sysmem = existing_sysmem;
@@ -2040,6 +2174,12 @@ static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_creat
 		*(PVOID *)(ai + 0x38) = al;
 		/* Flippable primary allocations MUST NOT set Flags.Cached (0x4) in WDDM! */
 		ai_flags = al->is_primary ? 0x01U : (al->existing_sysmem ? 0x15U : 0x05U);
+		if (al->linux_memory.buf) { /* Windows has nothing to keep for it but its place. */
+			*(u64 *)(ai + 0x10) = PAGE_SIZE;
+			ai_flags = 0x01U;
+		}
+		if (gb_wddm_second)
+			ai_flags |= 0x8000U; /* AccessedPhysically: DxgkDdiPresent and DxgkDdiRender name it in lists. */
 		*(u32 *)(ai + 0x40) = ai_flags;
 		*(PVOID *)(ai + 0x48) = NULL;      /* pAllocationUsageHint */
 		*(u32 *)(ai + 0x50) = 0x78000000U; /* D3DDDI_ALLOCATIONPRIORITY_NORMAL */
@@ -2056,7 +2196,7 @@ static NTSTATUS NTAPI gb_ddi_create_allocation(PVOID miniport_ctx, PVOID p_creat
 
 rollback:
 	while (i)
-		kfree(pending[--i]);
+		gb_wddm_free_alloc(pending[--i]);
 	kfree(new_res);
 	return status;
 }
@@ -2103,8 +2243,7 @@ static NTSTATUS NTAPI gb_ddi_destroy_allocation(PVOID miniport_ctx, PVOID p_dest
 	list_for_each_entry_safe(al, next, &retired, link) {
 		list_del(&al->link);
 		wait_event(adp->idle, !READ_ONCE(al->users));
-		gb_nt_mdl_vunmap(al->mapping);
-		kfree(al);
+		gb_wddm_free_alloc(al);
 	}
 	kfree(retired_res);
 	mutex_unlock(&adp->paging);
@@ -2164,18 +2303,15 @@ static NTSTATUS NTAPI gb_ddi_open_allocation(PVOID h_device, PVOID p_open_ptr)
 		return STATUS_INVALID_PARAMETER;
 	for (i = 0; i < num; i++) {
 		u8 *oi = infos + (size_t)i * 0x20;
-		/* DXGK_HANDLE_ALLOCATION (1 in WDK d3dkmddi.h), DeviceSpecific = 0 */
-		u32 query[3] = { *(u32 *)oi, 1U, 0 };
+		struct gb_wddm_named named = gb_wddm_handle_data(adp, *(u32 *)oi, false);
 		struct gb_wddm_alloc *al;
-		PVOID handle;
 		u64 id;
 
-		handle = (PVOID)(uintptr_t)gb_win64_call4_raw(adp->pfn_get_handle_data,
-							    (u64)(uintptr_t)query, 0, 0, 0);
 		spin_lock_irqsave(&adp->lock, flags);
-		al = gb_wddm_find_locked(adp, handle, 0);
+		al = gb_wddm_find_locked(adp, named.data, 0);
 		id = al ? al->id : 0;
 		spin_unlock_irqrestore(&adp->lock, flags);
+		gb_wddm_handle_done(adp, named);
 		if (!id)
 			goto rollback;
 		pending[i] = kmalloc(sizeof(*pending[i]), GFP_KERNEL);
@@ -2484,7 +2620,7 @@ static NTSTATUS NTAPI gb_ddi_build_paging_buffer(PVOID miniport_ctx, PVOID p_arg
 		mutex_lock(&adp->paging);
 		spin_lock_irqsave(&adp->lock, flags);
 		al = gb_wddm_find_locked(adp, handle, 0);
-		if (al && al->surface.kva && al->surface.kva_len > 0) {
+		if (al && !al->linux_memory.buf && al->surface.kva && al->surface.kva_len > 0) {
 			size_t fill_sz = min_t(size_t, *(size_t *)(arg + 0x30), al->surface.kva_len);
 			u32 pat = *(u32 *)(arg + 0x38);
 			u8 *dst = al->surface.kva;
@@ -2513,6 +2649,8 @@ static NTSTATUS NTAPI gb_ddi_build_paging_buffer(PVOID miniport_ctx, PVOID p_arg
 		mutex_unlock(&adp->paging);
 		return STATUS_SUCCESS;
 	}
+	if (op == 11 || op == 12)
+		return gb_wddm_mmu_paging(op, arg + 0x28);
 	if (op != 5 && op != 6) {
 		pr_warn_ratelimited("glassbone: gbwddm: BuildPagingBuffer unsupported op=%u\n", op);
 		return STATUS_NOT_SUPPORTED;
@@ -2543,6 +2681,16 @@ static NTSTATUS NTAPI gb_ddi_build_paging_buffer(PVOID miniport_ctx, PVOID p_arg
 	spin_unlock_irqrestore(&adp->lock, flags);
 	if (!al) {
 		status = STATUS_INVALID_HANDLE;
+		goto done;
+	}
+	if (al->linux_memory.buf) {
+		if (op == 6)
+			goto done;
+		spin_lock_irqsave(&adp->lock, flags);
+		al->aperture_page = page;
+		if (al == adp->primary_alloc)
+			WRITE_ONCE(adp->primary_addr, GB_WDDM_SEG1_BASE_ADDR + ((u64)page * PAGE_SIZE));
+		spin_unlock_irqrestore(&adp->lock, flags);
 		goto done;
 	}
 	if (op == 5) {
@@ -2618,9 +2766,24 @@ done:
 	return status;
 }
 
+/* DRM_FORMAT_* for a D3DDDIFORMAT. What a screen shows has no holes, so alpha means nothing. */
+static u32 gb_wddm_linux_format(u32 format)
+{
+	switch (format) {
+	case 31U:
+		return 0x30334258U; /* XB30 */
+	case 32U:
+		return 0x34324258U; /* XB24 */
+	case 113U:
+		return 0x48344258U; /* XB4H */
+	default:
+		return 0x34325258U; /* XR24 */
+	}
+}
+
 /*
- * Copies the shown surface to the screen. Whoever changes the surface, or shows another one, calls this: Windows does not
- * write to the surface it shows without telling the driver.
+ * Shows a surface. Whoever changes the shown surface, or shows another one, calls this: Windows does not write to the surface it shows
+ * without telling the driver. What Direct3D has drawn goes to the screen as it is, everything else is copied.
  */
 static void gb_wddm_scanout_present(struct gb_wddm_adapter *adp, PVOID expected_alloc)
 {
@@ -2633,6 +2796,17 @@ static void gb_wddm_scanout_present(struct gb_wddm_adapter *adp, PVOID expected_
 		return;
 	spin_lock_irqsave(&adp->lock, flags);
 	al = gb_wddm_find_locked(adp, adp->primary_alloc, 0);
+	if (al && al->linux_memory.buf && (!expected_alloc || al == expected_alloc)) {
+		const struct gb_screen_picture picture = {
+			.memory = al->id, .format = gb_wddm_linux_format(al->format),
+			.width = al->surface.width, .height = al->surface.height, .pitch = al->surface.pitch,
+		};
+
+		adp->flip = gb_screen_flip(al->linux_memory.buf, &picture);
+		adp->flipped_at = ktime_get();
+		spin_unlock_irqrestore(&adp->lock, flags);
+		return;
+	}
 	if (!al || (expected_alloc && al != expected_alloc) ||
 	    !al->surface.kva || !al->surface.kva_len || !al->surface.pitch) {
 		spin_unlock_irqrestore(&adp->lock, flags);
@@ -2694,127 +2868,110 @@ static NTSTATUS gb_wddm_exec_present(struct gb_wddm_adapter *adp,
 	return status;
 }
 
-static NTSTATUS NTAPI gb_ddi_escape(PVOID miniport_ctx, PVOID p_escape_ptr)
+/* The allocation that a handle of the calling program names, in use until gb_wddm_release. The handle may be of an allocation that the
+ * program made, or of one that it opened.
+ */
+static struct gb_wddm_alloc *gb_wddm_use_handle(struct gb_wddm_adapter *adp, u32 name)
 {
-	struct gb_wddm_adapter *adp = miniport_ctx;
-	u8 *arg = p_escape_ptr, *p_priv;
-	struct gb_wddm_escape_read hdr;
+	struct gb_wddm_named named = gb_wddm_handle_data(adp, name, false);
+	struct gb_wddm_device *dev;
 	struct gb_wddm_alloc *al;
-	u32 priv_sz, avail, req, query[3];
-	size_t copy_len;
-	PVOID handle;
-	const u8 *kva;
 	unsigned long flags;
-	bool is_user;
 
-	BUILD_BUG_ON(sizeof(struct gb_wddm_escape_read) != 24);
-	if (!adp || !arg)
-		return STATUS_INVALID_PARAMETER;
-	p_priv = *(u8 **)(arg + 0x10);
-	priv_sz = *(u32 *)(arg + 0x18);
-	if (!p_priv || priv_sz < sizeof(hdr))
-		return STATUS_SUCCESS;
-	is_user = ((uintptr_t)p_priv < TASK_SIZE_MAX);
-	if (is_user) {
-		if (copy_from_user(&hdr, (const void __user *)p_priv, sizeof(hdr)))
-			return STATUS_ACCESS_VIOLATION;
-	} else {
-		memcpy(&hdr, p_priv, sizeof(hdr));
-	}
-	if (hdr.magic != GB_WDDM_ESCAPE_MAGIC)
-		return STATUS_SUCCESS;
-	if (hdr.op != GB_WDDM_ESCAPE_OP_READ_ALLOC || !adp->pfn_get_handle_data)
-		return STATUS_NOT_SUPPORTED;
-
-	query[0] = hdr.h_alloc;
-	query[1] = 1U; /* DXGK_HANDLE_ALLOCATION */
-	query[2] = 0U;
-	handle = (PVOID)(uintptr_t)gb_win64_call4_raw(adp->pfn_get_handle_data,
-						    (u64)(uintptr_t)query, 0, 0, 0);
 	spin_lock_irqsave(&adp->lock, flags);
-	al = gb_wddm_find_locked(adp, handle, 0);
-	if (!al) {
-		spin_unlock_irqrestore(&adp->lock, flags);
-		query[2] = 1U; /* DeviceSpecific */
-		{
-			PVOID open_handle = (PVOID)(uintptr_t)gb_win64_call4_raw(
-				adp->pfn_get_handle_data, (u64)(uintptr_t)query, 0, 0, 0);
-			struct gb_wddm_device *dev_it;
-			struct gb_wddm_open *op_it;
-			u64 found_id = 0;
-
-			spin_lock_irqsave(&adp->lock, flags);
-			if (open_handle) {
-				list_for_each_entry(dev_it, &adp->devices, link) {
-					list_for_each_entry(op_it, &dev_it->opens, link) {
-						if (op_it == open_handle) {
-							found_id = op_it->allocation;
-							break;
-						}
-					}
-					if (found_id)
-						break;
-				}
-			}
-			if (found_id)
-				al = gb_wddm_find_locked(adp, NULL, found_id);
-		}
-	}
-	if (!al || !al->surface.kva || !al->surface.kva_len ||
-	    hdr.byte_offset >= al->surface.kva_len) {
-		pr_info_ratelimited("glassbone[wddm]: escape miss h_alloc=0x%x h0=%px al=%px kva=%px klen=%zu off=%u esys=%d\n",
-				    hdr.h_alloc, handle, al, al ? al->surface.kva : NULL,
-				    al ? al->surface.kva_len : 0,
-				    hdr.byte_offset, al ? al->existing_sysmem : -1);
-		spin_unlock_irqrestore(&adp->lock, flags);
-		hdr.out_copied = 0U;
-		if (is_user) {
-			if (copy_to_user((void __user *)(p_priv + offsetof(struct gb_wddm_escape_read, out_copied)),
-					 &hdr.out_copied, sizeof(hdr.out_copied)))
-				return STATUS_ACCESS_VIOLATION;
-		} else {
-			((struct gb_wddm_escape_read *)p_priv)->out_copied = 0U;
-		}
-		return STATUS_SUCCESS;
-	}
-	avail = priv_sz - (u32)sizeof(hdr);
-	req = min(hdr.byte_len, avail);
-	copy_len = min_t(size_t, req, al->surface.kva_len - hdr.byte_offset);
-	kva = al->surface.kva;
-	al->users++;
+	al = named.data ? gb_wddm_find_locked(adp, named.data, 0) : NULL;
+	if (al)
+		al->users++;
 	spin_unlock_irqrestore(&adp->lock, flags);
+	gb_wddm_handle_done(adp, named);
+	if (al)
+		return al;
 
-	if (copy_len > 0) {
-		if (is_user) {
-			if (copy_to_user((void __user *)(p_priv + sizeof(hdr)),
-					 kva + hdr.byte_offset, copy_len)) {
-				spin_lock_irqsave(&adp->lock, flags);
-				al->users--;
-				spin_unlock_irqrestore(&adp->lock, flags);
-				wake_up_all(&adp->idle);
-				return STATUS_ACCESS_VIOLATION;
-			}
-		} else {
-			memcpy(p_priv + sizeof(hdr), kva + hdr.byte_offset, copy_len);
+	named = gb_wddm_handle_data(adp, name, true); /* what DxgkDdiOpenAllocation returned */
+	if (!named.data)
+		return NULL;
+	spin_lock_irqsave(&adp->lock, flags);
+	list_for_each_entry(dev, &adp->devices, link) {
+		al = gb_wddm_resolve_locked(dev, named.data);
+		if (al) {
+			al->users++;
+			break;
 		}
 	}
+	spin_unlock_irqrestore(&adp->lock, flags);
+	gb_wddm_handle_done(adp, named);
+	return al;
+}
+
+static void gb_wddm_release(struct gb_wddm_adapter *adp, struct gb_wddm_alloc *al)
+{
+	unsigned long flags;
 
 	spin_lock_irqsave(&adp->lock, flags);
 	al->users--;
 	spin_unlock_irqrestore(&adp->lock, flags);
 	wake_up_all(&adp->idle);
+}
 
-	hdr.out_copied = (u32)copy_len;
-	pr_info_ratelimited("glassbone[wddm]: escape read ok h_alloc=0x%x off=%u copied=%u\n",
-			    hdr.h_alloc, hdr.byte_offset, hdr.out_copied);
-	if (is_user) {
-		if (copy_to_user((void __user *)(p_priv + offsetof(struct gb_wddm_escape_read, out_copied)),
-				 &hdr.out_copied, sizeof(hdr.out_copied)))
-			return STATUS_ACCESS_VIOLATION;
-	} else {
-		((struct gb_wddm_escape_read *)p_priv)->out_copied = hdr.out_copied;
+/* The data of a request is a copy of dxgkrnl's, or still the program's own. */
+static bool gb_wddm_escape_copy(u8 *data, void *own, size_t len, bool out)
+{
+	if ((uintptr_t)data >= TASK_SIZE_MAX) {
+		memcpy(out ? (void *)data : own, out ? own : (void *)data, len);
+		return true;
 	}
-	return STATUS_SUCCESS;
+	return out ? !copy_to_user((void __user *)data, own, len) : !copy_from_user(own, (void __user *)data, len);
+}
+
+/* Requests of our user-mode driver */
+static NTSTATUS NTAPI gb_ddi_escape(PVOID miniport_ctx, PVOID p_escape_ptr)
+{
+	struct gb_wddm_adapter *adp = miniport_ctx;
+	u8 *arg = p_escape_ptr, *data;
+	struct gb_wddm_escape_read ask;
+	struct gb_wddm_alloc *al;
+	NTSTATUS status = STATUS_SUCCESS;
+	size_t len;
+	u32 size;
+
+	BUILD_BUG_ON(sizeof(ask) != 24);
+	if (!adp || !arg)
+		return STATUS_INVALID_PARAMETER;
+	data = *(u8 **)(arg + 0x10);
+	size = *(u32 *)(arg + 0x18);
+	if (!data || size < sizeof(ask))
+		return STATUS_SUCCESS;
+	if (!gb_wddm_escape_copy(data, &ask, sizeof(ask), false))
+		return STATUS_ACCESS_VIOLATION;
+	if (ask.magic != GB_WDDM_ESCAPE_MAGIC)
+		return STATUS_SUCCESS;
+	ask.out_copied = 0;
+	al = gb_wddm_use_handle(adp, ask.h_alloc);
+	switch (ask.op) {
+	case GB_WDDM_ESCAPE_OP_READ_ALLOC:
+		if (!al || !al->surface.kva || ask.byte_offset >= al->surface.kva_len)
+			break;
+		len = min_t(size_t, min_t(u32, ask.byte_len, size - sizeof(ask)), al->surface.kva_len - ask.byte_offset);
+		if (gb_wddm_escape_copy(data + sizeof(ask), al->surface.kva + ask.byte_offset, len, true))
+			ask.out_copied = len;
+		else
+			status = STATUS_ACCESS_VIOLATION;
+		break;
+	case GB_WDDM_ESCAPE_OP_LINUX_MEMORY: {
+		int file = al && al->linux_memory.buf ? gb_wddm_linux_file(al->linux_memory.buf) : -EBADF;
+
+		if (file < 0)
+			status = STATUS_INVALID_HANDLE;
+		else
+			ask.out_copied = file;
+		break;
+	}
+	default:
+		status = STATUS_NOT_SUPPORTED;
+	}
+	if (al)
+		gb_wddm_release(adp, al);
+	return gb_wddm_escape_copy(data, &ask, sizeof(ask), true) ? status : STATUS_ACCESS_VIOLATION;
 }
 
 struct gb_wddm_interrupt {
@@ -2970,6 +3127,29 @@ static enum hrtimer_restart gb_wddm_vsync_timer_cb(struct hrtimer *timer)
 	return HRTIMER_RESTART;
 }
 
+/*
+ * The address of the picture that can be seen. Windows takes it as the end of a flip and draws in the picture before. So it has to be
+ * the address before until the compositor shows the new picture. When Windows gives all pictures the same address, there is no
+ * interrupt for so long. A compositor says nothing about a window that is hidden; then Windows goes on slowly.
+ */
+static bool gb_wddm_seen_address(struct gb_wddm_adapter *adp, u64 *address)
+{
+	bool is_seen, known;
+	unsigned long flags;
+
+	spin_lock_irqsave(&adp->lock, flags);
+	is_seen = !adp->flip || gb_screen_was_seen(adp->flip) ||
+		  ktime_ms_delta(ktime_get(), adp->flipped_at) >= GB_WDDM_HIDDEN_FLIP_MS;
+	known = is_seen || adp->seen_addr != adp->primary_addr;
+	if (is_seen) {
+		adp->seen_addr = adp->primary_addr;
+		adp->flip = 0;
+	}
+	*address = adp->seen_addr;
+	spin_unlock_irqrestore(&adp->lock, flags);
+	return known;
+}
+
 static void gb_wddm_vsync_work_fn(struct work_struct *work)
 {
 	struct gb_wddm_adapter *adp = container_of(work, struct gb_wddm_adapter, vsync_work);
@@ -2983,7 +3163,8 @@ static void gb_wddm_vsync_work_fn(struct work_struct *work)
 	if (!adp->pfn_synchronize || !adp->dxgk_device_handle)
 		return;
 
-	phys = READ_ONCE(adp->primary_addr);
+	if (!gb_wddm_seen_address(adp, &phys))
+		return;
 	if (!phys)
 		phys = GB_WDDM_SEG1_BASE_ADDR;
 
@@ -3192,6 +3373,16 @@ static NTSTATUS gb_wddm_add_target_mode(PVOID h_set,
 	return STATUS_SUCCESS;
 }
 
+/*
+ * What a path can turn: nothing. Drivers of WDDM 2.0 say so in two parts (D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT):
+ * the picture is not turned (Identity) and the path adds no turn of its own (Offset0). Without the second part
+ * Windows finds no mode that works.
+ */
+static u32 gb_wddm_rotations(void)
+{
+	return gb_wddm_second ? 0x11U : 0x1U;
+}
+
 static NTSTATUS gb_wddm_add_default_path(PVOID h_topo,
 					 const struct gb_dxgk_vidpn_topo_iface *topo_iface)
 {
@@ -3210,7 +3401,7 @@ static NTSTATUS gb_wddm_add_default_path(PVOID h_topo,
 	path->scaling = GB_D3DKMDT_VPPS_IDENTITY;
 	path->scaling_support = 0x0FU; /* Identity | Centered | Stretched | AspectRatioCenteredMax */
 	path->rotation = GB_D3DKMDT_VPPR_IDENTITY;
-	path->rotation_support = 0x1U; /* Identity */
+	path->rotation_support = gb_wddm_rotations();
 	path->target_color_basis = GB_D3DKMDT_CB_SRGB;
 	path->c1 = 8U;
 	path->c2 = 8U;
@@ -3622,7 +3813,7 @@ static NTSTATUS NTAPI gb_ddi_enum_vidpn_cofunc_modality(PVOID miniport_ctx, PVOI
 		if (!(pivot_type == GB_D3DKMDT_EPT_ROTATION &&
 		      pivot_src == src_id && pivot_tgt == tgt_id) &&
 		    (path->rotation == GB_D3DKMDT_VPPR_UNPINNED || path->rotation == 255U)) {
-			local_path.rotation_support = 0x1U; /* Identity */
+			local_path.rotation_support = gb_wddm_rotations();
 			path_mod = true;
 		}
 		if (local_path.copy_prot_support == 0U) {
@@ -4083,15 +4274,18 @@ static int gb_wddm_start_gpu(void)
 	gb_wddm_bus_drv = kzalloc(sizeof(*gb_wddm_bus_drv), GFP_KERNEL);
 	gb_wddm_pdo = kzalloc(sizeof(*gb_wddm_pdo), GFP_KERNEL);
 	gb_wddm_pdo_ext = kzalloc(sizeof(*gb_wddm_pdo_ext), GFP_KERNEL);
-	/* sizeof(DRIVER_INITIALIZATION_DATA) for DXGKDDI_INTERFACE_VERSION_WDDM1_3 (0x4002)
-	 * is 0x2C8 bytes on x64 (WDK km/dispmprt.h: WIN8 0x298 + 6 WDDM 1.3 DDI slots). */
-	init_data = kzalloc(0x2C8, GFP_KERNEL);
+	init_data = kzalloc(GB_WDDM_INIT_DATA_BYTES, GFP_KERNEL);
 	if (!gb_wddm_drv || !gb_wddm_drv_ext || !gb_wddm_drv_sec || !gb_wddm_sys_img ||
 	    !gb_wddm_bus_drv || !gb_wddm_pdo || !gb_wddm_pdo_ext || !init_data) {
 		kfree(init_data);
 		goto err_free;
 	}
 
+	gb_wddm_second = gb_wddm_drivers_there();
+	if (gb_wddm_second && !NT_SUCCESS(gb_wddm_mmu_start())) {
+		kfree(init_data);
+		goto err_free;
+	}
 	rc = gb_wddm_read_own_image(gb_wddm_sys_img, 0x4000);
 	if (rc) {
 		pr_err("glassbone: gbwddm: no %s (%d), gbctl boot puts it there\n", gb_wddm_image, rc);
@@ -4179,8 +4373,10 @@ static int gb_wddm_start_gpu(void)
 	/* Seed driver registry key BEFORE AddDevice/StartDevice so dxgkrnl reads UMD name */
 	gb_wddm_seed_driver_key(gb_wddm_pdo);
 
-	/* Populate WDDM 1.3 (0x4002) DRIVER_INITIALIZATION_DATA */
-	*(u32 *)(init_data + 0x00) = DXGKDDI_INTERFACE_VERSION_WDDM1_3;
+	/* DRIVER_INITIALIZATION_DATA */
+	*(u32 *)(init_data + 0x00) = gb_wddm_second ? DXGKDDI_INTERFACE_VERSION_WDDM2_0 : DXGKDDI_INTERFACE_VERSION_WDDM1_3;
+	if (gb_wddm_second)
+		gb_wddm_mmu_functions(init_data);
 	*(PVOID *)(init_data + 0x08) = gb_ddi_add_device;
 	*(PVOID *)(init_data + 0x10) = gb_ddi_start_device;
 	*(PVOID *)(init_data + 0x18) = gb_ddi_stop_device;
@@ -4328,6 +4524,7 @@ err_free:
 	gb_wddm_drv_ext = NULL;
 	kfree(gb_wddm_drv);
 	gb_wddm_drv = NULL;
+	gb_wddm_mmu_stop();
 	mutex_unlock(&gb_wddm_mutex);
 	return -EIO;
 }
@@ -4419,5 +4616,6 @@ void gb_wddm_exit(void)
 	gb_wddm_drv_ext = NULL;
 	kfree(gb_wddm_drv);
 	gb_wddm_drv = NULL;
+	gb_wddm_mmu_stop();
 	mutex_unlock(&gb_wddm_mutex);
 }

@@ -102,7 +102,7 @@ static void request_is_over(struct gb_stream *s, PVOID file)
 }
 
 /* @done: how much the driver has moved */
-static NTSTATUS move_pages(struct gb_stream *s, bool write, loff_t at, struct page *const *pages, u32 count, u64 *done)
+static NTSTATUS gb_stream_move_pages(struct gb_stream *s, bool write, loff_t at, struct page *const *pages, u32 count, u64 *done)
 {
 	struct gb_fs_request r = {
 		.sl.MajorFunction = write ? IRP_MJ_WRITE : IRP_MJ_READ,
@@ -128,7 +128,7 @@ static NTSTATUS move_pages(struct gb_stream *s, bool write, loff_t at, struct pa
 static NTSTATUS fill_pages(struct gb_stream *s, loff_t at, struct page *const *pages, u32 count)
 {
 	u64 done;
-	NTSTATUS st = move_pages(s, false, at, pages, count, &done);
+	NTSTATUS st = gb_stream_move_pages(s, false, at, pages, count, &done);
 	u32 i;
 
 	if (st == STATUS_END_OF_FILE) {
@@ -216,7 +216,7 @@ static void write_batch(struct write_job *job)
 
 	if (!job->count)
 		return;
-	st = move_pages(job->s, true, job->at, job->pages, job->count, &done);
+	st = gb_stream_move_pages(job->s, true, job->at, job->pages, job->count, &done);
 	if (!NT_SUCCESS(st)) {
 		job->s->error = st;
 		pr_warn_ratelimited("glassbone: %u pages of a file at %llx could not be written: 0x%08x\n", job->count, job->at,

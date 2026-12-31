@@ -2,6 +2,7 @@
 
 mod answers;
 mod attributes;
+mod buffers;
 mod clipboard;
 mod disks;
 mod display;
@@ -15,6 +16,7 @@ mod module;
 mod network;
 mod pointer;
 mod presenter;
+mod readback;
 mod registry;
 mod seamless;
 mod seat;

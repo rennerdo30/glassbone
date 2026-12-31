@@ -509,6 +509,27 @@ struct gb_screen_size {
 };
 
 /*
+ * The picture on the screen as memory of Linux' graphics driver. Direct3D draws there, and a compositor can show it without a
+ * copy. While Windows draws with the processor, the picture is only in the memory that struct gb_fb_info describes, and `file` is -1.
+ *
+ * GLASSBONE_IOC_SCREEN_SHOWN says that the picture `flip` can be seen. Windows draws in the memory that was shown before only then,
+ * or after a moment when nobody says anything. poll() reports POLLIN for a picture that this open file has not asked for yet.
+ */
+struct gb_screen_picture {
+	__u64 flip;     /* out: another number for every picture that Windows shows in this way */
+	__u64 memory;   /* out: the same number for the same memory */
+	__u64 modifier; /* out: DRM_FORMAT_MOD_* */
+	__s32 file;     /* out: a dma-buf that belongs to the caller */
+	__u32 format;   /* out: DRM_FORMAT_* */
+	__u32 width;
+	__u32 height;
+	__u32 pitch;
+	__u32 offset;
+	__u32 picture;  /* out: as in struct gb_fb_info */
+	__u32 reserved;
+};
+
+/*
  * A disk of the computer, as Linux knows it. gbctl tells about each of them before it starts Windows; number 0 begins a new list.
  * Windows only hears about them and reads files through the Linux file system: nothing here gives access to what is on a disk.
  */
@@ -723,5 +744,7 @@ struct gb_image_layout {
 #define GLASSBONE_IOC_READ_SOUND          _IOWR(GLASSBONE_IOC_MAGIC, 27, struct gb_sound)
 #define GLASSBONE_IOC_SET_DISK            _IOW(GLASSBONE_IOC_MAGIC,  28, struct gb_disk_info)
 #define GLASSBONE_IOC_GIVE_SOUND          _IOWR(GLASSBONE_IOC_MAGIC, 29, struct gb_sound_in)
+#define GLASSBONE_IOC_GET_SCREEN          _IOR(GLASSBONE_IOC_MAGIC,  30, struct gb_screen_picture)
+#define GLASSBONE_IOC_SCREEN_SHOWN        _IOW(GLASSBONE_IOC_MAGIC,  31, __u64)
 
 #endif /* _GLASSBONE_UAPI_H */

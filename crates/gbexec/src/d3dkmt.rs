@@ -339,7 +339,11 @@ pub unsafe fn umd_adapter_cb_32(
 }
 
 /// The display drivers for programs. `gbctl boot` puts their files into Windows' folder.
-const GENERATED: [DisplayFile; 2] = [DisplayFile::Program64, DisplayFile::Program32];
+const GENERATED: [DisplayFile; 3] = [
+    DisplayFile::Program64,
+    DisplayFile::Program32,
+    DisplayFile::Vulkan64,
+];
 
 /// Whether an image is one of the display drivers that Glassbone generates. Each program needs its own copy of the image,
 /// because bind_generated_driver() writes this program's addresses into it.
@@ -368,7 +372,7 @@ fn laid_out_like(raw: &[u8], mapped: &[u8]) -> Option<Vec<u8>> {
     Some(image)
 }
 
-/// Writes the addresses that the two generated display drivers call into the view of one of them. No other image gets
+/// Writes the addresses that the generated display drivers call into the view of one of them. No other image gets
 /// any, whatever its name is.
 pub fn bind_generated_driver(name: &str, mapped: &mut [u8]) -> Result<(), i32> {
     const INVALID_IMAGE: i32 = 0xc000007b_u32 as i32;
@@ -382,12 +386,18 @@ pub fn bind_generated_driver(name: &str, mapped: &mut [u8]) -> Result<(), i32> {
         let slot = mapped.get_mut(0x1000..0x1010).ok_or(INVALID_IMAGE)?;
         return crate::wow64_bridge::bind_adapter(slot).ok_or(INVALID_IMAGE);
     }
-    let entries = [
-        crate::wddm_d3d11::umd_open_adapter_10 as *const () as usize,
-        crate::wddm_d3d11::umd_open_adapter_10_2 as *const () as usize,
-    ];
-    let slots = mapped.get_mut(0x1020..0x1060).ok_or(INVALID_IMAGE)?;
-    for (slot, entry) in slots.as_chunks_mut::<32>().0.iter_mut().zip(entries) {
+    let entries = if driver == DisplayFile::Vulkan64 {
+        crate::vulkan::exports()
+    } else {
+        [
+            0, // Direct3D 9 for 64-bit programs
+            crate::wddm_d3d11::umd_open_adapter_10 as *const () as usize,
+            crate::wddm_d3d11::umd_open_adapter_10_2 as *const () as usize,
+        ]
+    };
+    let slots = mapped.get_mut(0x1000..0x1060).ok_or(INVALID_IMAGE)?;
+    let slots = slots.as_chunks_mut::<32>().0.iter_mut();
+    for (slot, entry) in slots.zip(entries).filter(|(_, entry)| *entry != 0) {
         slot[..2].copy_from_slice(&[0x48, 0xb8]);
         slot[2..10].copy_from_slice(&entry.to_le_bytes());
         slot[10..12].copy_from_slice(&[0xff, 0xe0]);

@@ -5,7 +5,7 @@
 //! Glassbone's display driver, which Windows wants to load like any other.
 
 use crate::attributes;
-use glassbone_display::{DisplayFile, image};
+use glassbone_display::{DisplayFile, VULKAN_MANIFEST, image};
 use std::ffi::{CString, c_char, c_int, c_ulong, c_void};
 use std::fs;
 use std::io;
@@ -172,19 +172,59 @@ fn mount_overlay(at: &Path, options: &str) -> Result<(), String> {
 }
 
 fn write_own_files(image_root: &Path, windows: &Path) -> Result<(), String> {
+    // Without those of an earlier start: a driver that is gone would still be found.
+    match fs::remove_dir_all(OWN_FILES) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(say("empty", Path::new(OWN_FILES))(e));
+        }
+        _ => {}
+    }
+    let write = |folder: &str, name: &str, bytes: &[u8]| {
+        let there = spelled_path(windows, folder);
+        let below = there
+            .strip_prefix(image_root)
+            .map_err(|e| format!("{}: {e}", there.display()))?;
+        let own = Path::new(OWN_FILES).join(below);
+        fs::create_dir_all(&own).map_err(say("make", &own))?;
+        let path = own.join(name);
+        fs::write(&path, bytes).map_err(say("write", &path))
+    };
     for file in DisplayFile::ALL {
         for folder in file.folders() {
-            let there = spelled_path(windows, folder);
-            let below = there
-                .strip_prefix(image_root)
-                .map_err(|e| format!("{}: {e}", there.display()))?;
-            let own = Path::new(OWN_FILES).join(below);
-            fs::create_dir_all(&own).map_err(say("make", &own))?;
-            let path = own.join(file.name());
-            fs::write(&path, image(file)).map_err(say("write", &path))?;
+            write(folder, file.name(), &image(file))?;
         }
     }
+    let (name, text) = VULKAN_MANIFEST;
+    write("System32", name, text.as_bytes())?;
+    for (name, path) in direct3d_drivers() {
+        write(
+            "System32",
+            &name,
+            &fs::read(&path).map_err(say("read", &path))?,
+        )?;
+    }
     Ok(())
+}
+
+/// The drivers for Direct3D 11 and 12 on Vulkan, in a folder beside this program or where a package puts them
+fn direct3d_drivers() -> Vec<(String, PathBuf)> {
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join("direct3d")));
+    let folders = beside
+        .into_iter()
+        .chain([PathBuf::from("/usr/lib/glassbone/direct3d")]);
+    let Some(entries) = folders
+        .filter_map(|folder| fs::read_dir(folder).ok())
+        .next()
+    else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
+        .filter(|(name, _)| name.ends_with(".dll"))
+        .collect()
 }
 
 pub fn unmount() -> Result<(), String> {

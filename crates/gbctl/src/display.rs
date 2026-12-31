@@ -1,21 +1,24 @@
 //! Zero-dependency Wayland (`wl_shm` + `xdg_shell`) display presenter and
 //! framebuffer inspector for Glassbone's kernel GOP framebuffer (`/dev/glassbone`).
 
+use crate::buffers::{self, Buffers};
 use crate::clipboard::{self, Clipboard};
 use crate::module::{self, Windows};
 use crate::pointer::{Pointer, Shape};
 use crate::presenter::{Events, Frames, View};
+use crate::readback::Reader;
 use crate::seat::{self, Keyboard, Mouse};
 use crate::wayland::{self, Wire, poll_for_input, push_str, read_str, read_u32, remaining_ms};
 use glassbone_uapi::{
     GB_INPUT_KIND_MOUSE, GB_MOUSE_MOVE_ABSOLUTE, GB_MOUSE_VIRTUAL_DESKTOP, GLASSBONE_DEVICE_PATH,
-    GLASSBONE_IOC_GET_FB_INFO, GLASSBONE_IOC_INJECT_INPUT, GLASSBONE_IOC_SET_SCREEN_SIZE, GbFbInfo,
-    GbInputEvent, GbScreenSize,
+    GLASSBONE_IOC_GET_FB_INFO, GLASSBONE_IOC_GET_SCREEN, GLASSBONE_IOC_INJECT_INPUT,
+    GLASSBONE_IOC_SCREEN_SHOWN, GLASSBONE_IOC_SET_SCREEN_SIZE, GbFbInfo, GbInputEvent,
+    GbScreenPicture, GbScreenSize,
 };
 use std::ffi::{c_char, c_int, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::time::{Duration, Instant};
 
@@ -58,11 +61,21 @@ fn map_failed() -> *mut c_void {
     usize::MAX as *mut c_void
 }
 
+/// What Windows shows now: in memory of the graphics driver with a file for it, or in the memory for the processor
+pub(crate) struct Picture {
+    about: GbScreenPicture,
+    file: Option<OwnedFd>,
+}
+
 pub(crate) struct MappedFb {
     file: File,
     pub(crate) info: GbFbInfo,
     ptr: *const u8,
     len: usize,
+    /// Reads what is in memory of the graphics driver
+    reader: Option<Reader>,
+    /// The pixels of such a picture, as long as `ptr` is not what is shown
+    pixels: Vec<u8>,
 }
 
 fn framebuffer_len(info: &GbFbInfo) -> Result<usize, String> {
@@ -140,7 +153,76 @@ impl MappedFb {
             info,
             ptr: ptr as *const u8,
             len,
+            reader: None,
+            pixels: Vec::new(),
         })
+    }
+
+    /// Asks for the picture on the screen. After that, `poll` waits for the next one.
+    pub(crate) fn picture(&self) -> Result<Picture, String> {
+        let mut about = GbScreenPicture::default();
+        let rc = unsafe { ioctl(self.file.as_raw_fd(), GLASSBONE_IOC_GET_SCREEN, &mut about) };
+        if rc < 0 {
+            return Err(format!(
+                "GLASSBONE_IOC_GET_SCREEN failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let file = (about.file >= 0).then(|| unsafe { OwnedFd::from_raw_fd(about.file) });
+        Ok(Picture { about, file })
+    }
+
+    /// Windows may draw in the memory that was shown before this flip.
+    fn tell_shown(&self, mut flip: u64) -> Result<(), String> {
+        let rc = unsafe { ioctl(self.file.as_raw_fd(), GLASSBONE_IOC_SCREEN_SHOWN, &mut flip) };
+        if rc < 0 {
+            return Err(format!(
+                "GLASSBONE_IOC_SCREEN_SHOWN failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Makes `bytes` the pixels of this picture.
+    pub(crate) fn read(&mut self, picture: Picture) -> Result<(), String> {
+        let Picture { about, file } = picture;
+        let Some(file) = file else {
+            self.pixels.clear();
+            return Ok(());
+        };
+        let reader = match &mut self.reader {
+            Some(reader) => reader,
+            none => none.insert(Reader::for_picture(&about, &file)?),
+        };
+        let from = reader.read(&about, file)?;
+        let line = self.info.stride as usize;
+        let from_line = about.width as usize * 4;
+        self.pixels.resize(self.len, 0);
+        // While Windows changes the size of its screen, the two can differ for a moment.
+        for (to, from) in self
+            .pixels
+            .chunks_exact_mut(line)
+            .zip(from.chunks_exact(from_line))
+        {
+            let both = line.min(from_line);
+            to[..both].copy_from_slice(&from[..both]);
+        }
+        Ok(())
+    }
+
+    /// Reads the picture that is on the screen now.
+    pub(crate) fn read_now(&mut self) -> Result<(), String> {
+        let picture = self.picture()?;
+        self.read(picture)
+    }
+
+    /// The same for a program that shows one picture after the other, so that Windows goes on.
+    pub(crate) fn read_next(&mut self) -> Result<(), String> {
+        let picture = self.picture()?;
+        let flip = picture.about.flip;
+        self.read(picture)?;
+        self.tell_shown(flip)
     }
 
     /// Whether both show a screen of the same size
@@ -198,7 +280,11 @@ impl MappedFb {
         frames.input(events, self.inject(ev)?)
     }
 
+    /// The pixels on the screen. What is in memory of the graphics driver has to be `read` first.
     pub(crate) fn bytes(&self) -> &[u8] {
+        if !self.pixels.is_empty() {
+            return &self.pixels;
+        }
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
@@ -383,6 +469,7 @@ struct WlClient {
     seat_ver: u32,
     data_mgr_id: u32,
     clipboard: Clipboard,
+    buffers: Buffers,
     viewporter_id: u32,
     scale_mgr_id: u32,
     scale_id: u32,
@@ -438,6 +525,7 @@ impl WlClient {
             seat_ver: 0,
             data_mgr_id: 0,
             clipboard: Clipboard::default(),
+            buffers: Buffers::default(),
             viewporter_id: 0,
             scale_mgr_id: 0,
             scale_id: 0,
@@ -543,6 +631,11 @@ impl WlClient {
                         self.seat_id = id;
                         self.seat_ver = bind_ver;
                     }
+                    buffers::INTERFACE if !self.buffers.is_known() && ver >= buffers::VERSION => {
+                        let id = self.wire.new_id();
+                        self.bind_global(name, &iface, buffers::VERSION, id)?;
+                        self.buffers.attach(id);
+                    }
                     clipboard::INTERFACE if self.data_mgr_id == 0 => {
                         let id = self.wire.new_id();
                         self.bind_global(name, &iface, ver.min(clipboard::VERSION), id)?;
@@ -558,6 +651,10 @@ impl WlClient {
             .clipboard
             .event(&mut self.wire, sender, opcode, payload)?
         {
+            return Ok(());
+        }
+
+        if self.buffers.event(sender, opcode, payload) {
             return Ok(());
         }
 
@@ -711,7 +808,7 @@ impl WlClient {
         self.sync_cb_id = cb;
         self.sync_done = false;
         self.wire.send(wayland::DISPLAY, 0, &[cb], None)?;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + wayland::PATIENCE;
         while !self.sync_done {
             self.poll_and_dispatch(remaining_ms(deadline)?)?;
         }
@@ -781,7 +878,7 @@ impl WlClient {
 
         // Initial empty commit to receive xdg_surface::configure
         self.wire.send(self.surface_id, 6, &[], None)?;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + wayland::PATIENCE;
         while !self.configured {
             if self.closed {
                 return Err("Wayland window closed during configuration".into());
@@ -918,6 +1015,25 @@ impl WlClient {
         // wl_surface::commit
         self.wire.send(self.surface_id, 6, &[], None)?;
         Ok(())
+    }
+
+    /// The buffer of the compositor for a picture in memory of the graphics driver. `None`: it does not take it.
+    fn buffer_for(&mut self, picture: &Picture) -> Result<Option<u32>, String> {
+        let Some(file) = &picture.file else {
+            return Ok(None);
+        };
+        if !self.buffers.takes(&picture.about) {
+            return Ok(None);
+        }
+        if let Some(known) = self.buffers.find(&picture.about) {
+            return Ok(Some(known));
+        }
+        self.buffers.ask(&mut self.wire, &picture.about, file)?;
+        let deadline = Instant::now() + wayland::PATIENCE;
+        while !self.buffers.is_answered() {
+            self.poll_and_dispatch(remaining_ms(deadline)?)?;
+        }
+        self.buffers.answer(&self.wire, &picture.about)
     }
 
     fn pointer_abs(&self) -> (i32, i32) {
@@ -1076,13 +1192,16 @@ pub fn cmd_display(args: &[String]) -> Result<(), String> {
     }
     let mut events = Events::new(log_events.then_some(&mut out), mode);
     events.stop_on_eof = stop_on_eof;
-    let fb = match MappedFb::open() {
+    let mut fb = match MappedFb::open() {
         Ok(fb) => fb,
         Err(err) => {
             events.record("disconnected", format_args!(r#""ok":false"#))?;
             return Err(err);
         }
     };
+    if info_only || dump_ppm.is_some() {
+        fb.read_now()?;
+    }
     if info_only {
         let nonzero = fb.count_nonzero_pixels();
         println!(
@@ -1111,7 +1230,7 @@ pub fn cmd_display(args: &[String]) -> Result<(), String> {
     let result =
         if !desktop_mode && let Some(wm) = crate::seamless::WmShm::open_live(require_windows) {
             events.mode = "windows";
-            crate::seamless::run_seamless(&fb, wm, fps, once, &mut events)
+            crate::seamless::run_seamless(&mut fb, wm, fps, once, &mut events)
         } else if require_windows {
             Err("no live Glassbone window publisher (missing or stale window state)".into())
         } else {
@@ -1130,7 +1249,7 @@ const TIME_TO_RESTART: Duration = Duration::from_secs(120);
 pub fn show(desktop_mode: bool, stop_on_eof: bool, fps: u32, title: &str) -> Result<(), String> {
     crate::sound::start();
     loop {
-        let fb = MappedFb::open()?;
+        let mut fb = MappedFb::open()?;
         // As long as this is open the kernel module stays, and says how Windows has ended.
         let device = fb
             .file
@@ -1143,7 +1262,7 @@ pub fn show(desktop_mode: bool, stop_on_eof: bool, fps: u32, title: &str) -> Res
             .flatten();
         let result = match windows {
             Some(wm) => {
-                let result = crate::seamless::run_seamless(&fb, wm, fps, false, &mut events);
+                let result = crate::seamless::run_seamless(&mut fb, wm, fps, false, &mut events);
                 // With another size of the screen it begins anew.
                 if result.is_err() && MappedFb::open().is_ok_and(|now| !now.is_as_large_as(&fb)) {
                     continue;
@@ -1216,6 +1335,8 @@ fn run_desktop(
 ) -> Result<(), String> {
     /// While somebody drags the edge of the window, Windows does not switch for every step.
     const SETTLED: Duration = Duration::from_millis(250);
+    /// A compositor that says nothing about a picture for so long does not show the window.
+    const HIDDEN: Duration = Duration::from_millis(100);
     let mut wl = WlClient::connect()?;
     // In units of the compositor. A window that is opened again has the size it had.
     let scale_before = Scale::of_dpi(fb.info.dpi);
@@ -1233,6 +1354,8 @@ fn run_desktop(
         (dots != (fb.info.width, fb.info.height) || wl.scale != scale_before).then(Instant::now);
     let mut pointer = Pointer::default();
     let mut shown = None; // the number of the picture in the window
+    let mut shown_at = Instant::now();
+    let mut untold = None; // a flip in the window that Windows does not know of yet, and its buffer
 
     let frame_ms = (1000 / fps).max(1) as c_int;
     let mut frames = Frames::default();
@@ -1305,12 +1428,30 @@ fn run_desktop(
                 }
             }
         }
+        let picture = fb.picture()?;
+        let (number, flip) = (picture.about.picture, picture.about.flip);
         // Who reads the events counts frames, also of a picture that stays the same.
-        if !wl.frame_pending
-            && (shown != Some(now.picture) || events.enabled())
+        let is_new = shown != Some(number) || events.enabled();
+        let fits = dots == (picture.about.width, picture.about.height) && !events.enabled();
+        let buffer = if fits && is_new && !wl.frame_pending {
+            wl.buffer_for(&picture)?
+        } else {
+            None
+        };
+        if let Some(buffer) = buffer {
+            (shown, shown_at) = (Some(number), Instant::now());
+            untold = Some((flip, buffer));
+            wl.buffers.is_shown(buffer);
+            wl.present(buffer, dots.0, dots.1)?;
+        } else if wl.frame_pending && is_new && shown_at.elapsed() >= HIDDEN {
+            fb.tell_shown(flip)?;
+        } else if !wl.frame_pending
+            && is_new
             && let Some(slot) = slots.iter_mut().find(|s| !s.busy)
         {
-            shown = Some(now.picture);
+            (shown, shown_at) = (Some(number), Instant::now());
+            fb.read(picture)?;
+            fb.tell_shown(flip)?;
             let buf_id = slot.buffer_id;
             slot.busy = true;
             let pixels = slot.as_mut_slice();
@@ -1326,7 +1467,14 @@ fn run_desktop(
             wl.present(buf_id, dots.0, dots.1)?;
             frames.submit(events, pixels, dots.0 as usize * 4);
         }
-        wl.poll_and_dispatch(frame_ms)?;
+        wl.wire.wait_with(fb.file.as_raw_fd(), frame_ms)?;
+        wl.poll_and_dispatch(0)?;
+        if let Some((flip, buffer)) = untold
+            && wl.buffers.is_alone(buffer)
+        {
+            fb.tell_shown(flip)?;
+            untold = None;
+        }
         wl.clipboard.turn(&mut wl.wire)?;
     }
     if once && wl.closed {
@@ -1335,6 +1483,7 @@ fn run_desktop(
     for slot in &slots {
         wl.destroy_shm_buffer(slot)?;
     }
+    wl.buffers.end(&wl.wire)?;
     wl.roundtrip()
 }
 

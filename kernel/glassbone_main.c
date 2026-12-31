@@ -295,13 +295,13 @@ out:
 static int gb_dev_open(struct inode *inode, struct file *filp)
 {
 	(void)inode;
-	(void)filp;
-	return 0;
+	return gb_screen_viewer_open(filp);
 }
 
 static int gb_dev_release(struct inode *inode, struct file *filp)
 {
 	(void)inode;
+	gb_screen_viewer_release(filp);
 	gb_sound_release(filp);
 	gb_input_release(filp);
 	gb_nt_unregister_process(filp, 0);
@@ -737,6 +737,10 @@ static long gb_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return gb_mic_give(filp, arg);
 	case GLASSBONE_IOC_SET_DISK:
 		return gb_ioctl_set_disk(arg);
+	case GLASSBONE_IOC_GET_SCREEN:
+		return gb_screen_get(filp, arg);
+	case GLASSBONE_IOC_SCREEN_SHOWN:
+		return gb_screen_shown(filp, arg);
 	case GLASSBONE_IOC_SET_SCREEN_SIZE:
 		return gb_ioctl_set_screen_size(arg);
 	case GLASSBONE_IOC_INJECT_INPUT:
@@ -756,6 +760,7 @@ static const struct file_operations gb_fops = {
 	.release        = gb_dev_release,
 	.unlocked_ioctl = gb_dev_ioctl,
 	.mmap           = gb_dev_mmap,
+	.poll           = gb_screen_poll,
 };
 
 static struct miscdevice gb_misc_dev = {

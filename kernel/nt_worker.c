@@ -387,6 +387,58 @@ bool gb_call_must_end(void)
 	return (current->flags & PF_KTHREAD) && (kthread_should_stop() || gb_call_is_aborted());
 }
 
+/* ---- What a worker wants from the thread behind its call ---- */
+
+enum { AT_HOME_NOTHING, AT_HOME_ASKED, AT_HOME_RUNS, AT_HOME_DONE };
+
+bool gb_call_at_home(void (*fn)(void *arg), void *arg)
+{
+	struct gb_call *call = gb_call_current();
+	int state;
+
+	if (!(current->flags & PF_KTHREAD)) {
+		fn(arg);
+		return true;
+	}
+	if (!call || !call->caller || (gb_call_thread_is_gone() && !call->caller_stays))
+		return false;
+	call->at_home = fn;
+	call->at_home_arg = arg;
+	atomic_set_release(&call->at_home_state, AT_HOME_ASKED);
+	complete(call->caller);
+	for (;;) {
+		set_current_state(TASK_IDLE);
+		state = atomic_read_acquire(&call->at_home_state);
+		if (state == AT_HOME_DONE)
+			break;
+		/* A thread that has left does not come back. */
+		if (state == AT_HOME_ASKED && gb_call_thread_is_gone() && !call->caller_stays) {
+			state = atomic_cmpxchg(&call->at_home_state, AT_HOME_ASKED, AT_HOME_NOTHING);
+			if (state == AT_HOME_ASKED)
+				break;
+			continue;
+		}
+		schedule();
+	}
+	__set_current_state(TASK_RUNNING);
+	atomic_set(&call->at_home_state, AT_HOME_NOTHING);
+	return state == AT_HOME_DONE;
+}
+
+bool gb_call_did_errand(struct gb_call *call)
+{
+	struct task_struct *worker;
+
+	if (atomic_cmpxchg(&call->at_home_state, AT_HOME_ASKED, AT_HOME_RUNS) != AT_HOME_ASKED)
+		return false;
+	worker = get_task_struct(call->worker);
+	call->at_home(call->at_home_arg);
+	atomic_set_release(&call->at_home_state, AT_HOME_DONE);
+	wake_up_process(worker);
+	put_task_struct(worker);
+	return true;
+}
+
 /* ---- A function that the caller waits for ---- */
 
 struct errand {
@@ -411,18 +463,29 @@ static void errand_over(struct gb_call *call)
 static void send_for(void (*fn)(void *arg), void *arg, PETHREAD thread, struct mm_struct *mm)
 {
 	struct errand e = {
-		.call = { .run = run_errand, .over = errand_over, .thread = thread, .mm = mm },
+		.call = { .run = run_errand, .over = errand_over, .thread = thread, .mm = mm, .caller_stays = true },
 		.fn = fn,
 		.arg = arg,
 	};
 
 	init_completion(&e.done);
+	e.call.caller = &e.done;
 	gb_call_start(&e.call);
-	if (!wait_for_completion_state(&e.done, WAITS_FOR_CALL))
-		return;
+	do {
+		if (wait_for_completion_state(&e.done, WAITS_FOR_CALL))
+			goto killed;
+	} while (gb_call_did_errand(&e.call));
+	return;
+
+killed:
 	/* The thread is being killed. As on Windows it ends when the driver has returned. */
 	gb_call_thread_ended(&e.call);
-	while (!wait_for_completion_timeout(&e.done, msecs_to_jiffies(LONG_CALL_MS))) {
+	for (;;) {
+		if (wait_for_completion_timeout(&e.done, msecs_to_jiffies(LONG_CALL_MS))) {
+			if (gb_call_did_errand(&e.call))
+				continue;
+			return;
+		}
 		if (READ_ONCE(e.call.worker->exit_state)) { /* the driver crashed */
 			forget_call(&e.call);
 			return;

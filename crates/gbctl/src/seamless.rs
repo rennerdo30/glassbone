@@ -534,7 +534,7 @@ impl RootlessWl {
         self.sync_cb_id = cb;
         self.sync_done = false;
         self.wire.send(wayland::DISPLAY, 0, &[cb], None)?;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + wayland::PATIENCE;
         while !self.sync_done {
             self.poll_and_dispatch(remaining_ms(deadline)?)?;
         }
@@ -1252,7 +1252,7 @@ impl WinInfo {
 }
 
 pub fn run_seamless(
-    fb: &MappedFb,
+    fb: &mut MappedFb,
     mut wm: WmShm,
     fps: u32,
     once: bool,
@@ -1414,6 +1414,7 @@ pub fn run_seamless(
             )
         });
 
+        fb.read_next()?;
         let fb_stride = fb.info.stride as usize;
         let fb_bytes = fb.bytes();
 

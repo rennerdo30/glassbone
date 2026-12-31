@@ -254,6 +254,9 @@ static PVOID NTAPI nt_MmMapIoSpace(PHYSICAL_ADDRESS phys_addr,
 				(unsigned long long)pa, (size_t)num_bytes, (u8 *)fb + off);
 		return (u8 *)fb + off;
 	}
+	/* Memory of the computer, as a driver uses it for tables that a device reads: it is there already. */
+	if (pfn_valid(PHYS_PFN(pa)) && !PageReserved(pfn_to_page(PHYS_PFN(pa))))
+		return phys_to_virt(pa);
 	return (PVOID)ioremap((resource_size_t)phys_addr.QuadPart, num_bytes);
 }
 
@@ -266,7 +269,8 @@ static void NTAPI nt_MmUnmapIoSpace(PVOID base_addr, SIZE_T num_bytes)
 	    (uintptr_t)base_addr >= (uintptr_t)gb_boot_fb &&
 	    (uintptr_t)base_addr < (uintptr_t)gb_boot_fb + GB_BOOT_FB_SIZE)
 		return;
-	iounmap((void __iomem *)base_addr);
+	if (!virt_addr_valid(base_addr))
+		iounmap((void __iomem *)base_addr);
 }
 
 ULONG gb_vm_flags_to_nt_protect(vm_flags_t vm_flags)

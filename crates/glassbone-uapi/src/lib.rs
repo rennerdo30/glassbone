@@ -343,6 +343,23 @@ pub struct GbFbInfo {
     pub locks: u32,
 }
 
+/// The picture on the screen as memory of Linux' graphics driver, see `struct gb_screen_picture`
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GbScreenPicture {
+    pub flip: u64,
+    pub memory: u64,
+    pub modifier: u64,
+    pub file: i32,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub offset: u32,
+    pub picture: u32,
+    pub reserved: u32,
+}
+
 pub const GB_DISKS_MOST: u32 = 16;
 pub const GB_DISK_PARTITIONS_MOST: u32 = 128;
 pub const GB_DISK_ROTATES: u32 = 0x1;
@@ -562,6 +579,10 @@ pub const GLASSBONE_IOC_INJECT_INPUT: u64 = ioc(
     15,
     core::mem::size_of::<GbInputEvent>(),
 );
+
+pub const GLASSBONE_IOC_GET_SCREEN: u64 =
+    ioc(IOC_READ, b'G', 30, core::mem::size_of::<GbScreenPicture>());
+pub const GLASSBONE_IOC_SCREEN_SHOWN: u64 = ioc(IOC_WRITE, b'G', 31, core::mem::size_of::<u64>());
 
 pub const GLASSBONE_IOC_REGISTER_WDDM_GPU: u64 = ioc(0, b'G', 16, 0);
 pub const GLASSBONE_IOC_REGISTER_IMAGE: u64 =
@@ -1113,6 +1134,9 @@ mod tests {
         assert_eq!(GLASSBONE_IOC_USER_APC, 0xc0304716);
         assert_eq!(core::mem::size_of::<GbBoot>(), 1040);
         assert_eq!(core::mem::size_of::<GbFbInfo>(), 48);
+        assert_eq!(core::mem::size_of::<GbScreenPicture>(), 56);
+        assert_eq!(GLASSBONE_IOC_GET_SCREEN, 0x8038471e);
+        assert_eq!(GLASSBONE_IOC_SCREEN_SHOWN, 0x4008471f);
         assert_eq!(core::mem::size_of::<GbDiskPartition>(), 128);
         assert_eq!(core::mem::size_of::<GbDiskInfo>(), 280);
         assert_eq!(core::mem::size_of::<GbWmHeader>(), 256);

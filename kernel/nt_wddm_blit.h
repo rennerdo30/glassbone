@@ -20,7 +20,9 @@
 #define GB_WDDM_SUBMIT_KNOWN_MASK         0xFFU
 #define GB_WDDM_MAX_CLIPS         12U
 #define GB_WDDM_MAX_DIMENSION     16384U
+#ifndef GB_WDDM_SEGMENT_BYTES
 #define GB_WDDM_SEGMENT_BYTES     0x40000000U
+#endif
 #define GB_STATUS_INSUFFICIENT_DMA_BUFFER ((NTSTATUS)0xc01e0001)
 
 struct gb_wddm_surface {

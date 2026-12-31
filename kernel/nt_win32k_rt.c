@@ -918,6 +918,7 @@ static struct gb_w32_frame *gb_w32_new_frame(PETHREAD thread, struct mm_struct *
 	INIT_LIST_HEAD(&frame->susp_node);
 	refcount_set(&frame->refs, 2);
 	init_completion(&frame->caller_wait);
+	frame->call.caller = &frame->caller_wait;
 	init_completion(&frame->worker_resume);
 	init_completion(&frame->worker_done);
 	atomic_inc(&gb_w32_live_frames);
@@ -2251,9 +2252,10 @@ void gb_w32_teardown_current_process(void)
  */
 static int gb_w32_await_request(struct gb_w32_frame *frame)
 {
-	long ready = wait_for_completion_killable_timeout(&frame->caller_wait,
-							  msecs_to_jiffies(2000));
+	long ready;
 
+again:
+	ready = wait_for_completion_killable_timeout(&frame->caller_wait, msecs_to_jiffies(2000));
 	if (!ready) {
 		if (unlikely(gb_trace_session))
 			pr_info_ratelimited("glassbone: GUI waiting pid=%d tid=%u worker=%d ssn=%#x callbacks=%u last_api=%u\n",
@@ -2262,8 +2264,11 @@ static int gb_w32_await_request(struct gb_w32_frame *frame)
 						READ_ONCE(frame->cb_count), READ_ONCE(frame->cb_api_num));
 		ready = wait_for_completion_state(&frame->caller_wait, TASK_KILLABLE | TASK_NOLOAD);
 	}
-	if (ready >= 0)
+	if (ready >= 0) {
+		if (gb_call_did_errand(&frame->call))
+			goto again;
 		return 0;
+	}
 
 	gb_w32_leave_frame(frame);
 	return -EINTR;

@@ -14,12 +14,14 @@
 #ifndef _GLASSBONE_NT_WORKER_H
 #define _GLASSBONE_NT_WORKER_H
 
+#include <linux/atomic.h>
 #include <linux/list.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/wait.h>
 #include "nt_abi.h"
 
+struct completion;
 struct cpumask;
 struct mm_struct;
 struct task_struct;
@@ -33,10 +35,15 @@ struct gb_call {
 	PETHREAD thread;                     /* the one the worker stands for, or NULL */
 	struct mm_struct *mm;                /* its memory, or NULL */
 	struct task_struct *worker;
+	struct completion *caller;           /* what the thread waits for, when it can do something for the worker meanwhile */
+	void (*at_home)(void *arg);          /* that */
+	void *at_home_arg;
+	atomic_t at_home_state;
 	u32 ended_waits;                     /* user mode waits that ended because the thread is gone */
 	bool mm_used;                        /* the worker has the memory now */
 	bool cleanup;                        /* cleans up after a thread that is gone */
 	bool gone;                           /* the thread has ended meanwhile: its user mode waits are over */
+	bool caller_stays;                   /* the thread waits for the end of the call even when it is killed */
 	bool aborted;                        /* nobody wants the result any more: the driver's stack is thrown away */
 };
 
@@ -59,6 +66,14 @@ bool gb_call_thread_is_gone(void);
 bool gb_call_user_wait_is_over(void);
 /* Nobody wants this kernel thread to go on: its call is aborted, or it is to stop. */
 bool gb_call_must_end(void);
+
+/*
+ * For a worker: runs @fn on the thread that it stands for, which waits meanwhile, and waits for it. Files of Linux are an example of
+ * what only the program itself has. False when the thread is gone.
+ */
+bool gb_call_at_home(void (*fn)(void *arg), void *arg);
+/* For that thread, each time its wait ends: true when it did something for the worker and has to wait again. */
+bool gb_call_did_errand(struct gb_call *call);
 
 /* Runs @fn on a worker and waits for it. A worker and a driver's own thread run it themselves. */
 void gb_on_worker(void (*fn)(void *arg), void *arg);

@@ -4,7 +4,12 @@
  *
  * The memory of the boot screen stays for good, because drivers have it mapped. When Windows changes the size of the screen, the
  * picture gets memory of its own. Whoever shows it asks for the size, maps it, and does both again when the size is another one.
+ *
+ * What Direct3D draws stays in the memory of Linux' graphics driver. Whoever shows it gets that memory and says when it can be seen.
  */
+#include <linux/dma-buf.h>
+#include <linux/file.h>
+#include <linux/poll.h>
 #include <linux/refcount.h>
 #include <linux/workqueue.h>
 
@@ -25,6 +30,19 @@ static struct screen *screen; /* what is shown now */
 static struct workqueue_struct *screen_queue;
 static atomic_t pictures = ATOMIC_INIT(0);
 static bool driver_shows; /* before that drivers write to the boot screen, and nobody knows when */
+static DECLARE_WAIT_QUEUE_HEAD(new_picture);
+
+/* The picture in the memory of Linux' graphics driver, under screen_lock */
+static struct dma_buf *flipped;
+static struct gb_screen_picture flip;
+static u64 flips, seen_flip;
+static atomic_t tellers = ATOMIC_INIT(0);
+
+/* What an open file of the device knows about the screen */
+struct viewer {
+	u32 picture;
+	bool tells; /* it says when a picture can be seen */
+};
 
 void *gb_boot_fb;
 
@@ -83,6 +101,129 @@ static struct screen *screen_new(u32 width, u32 height, void *pixels)
 		return s;
 	kfree(s);
 	return NULL;
+}
+
+/* A new number comes after its picture. */
+static void picture_is_new(void)
+{
+	smp_mb__before_atomic();
+	atomic_inc(&pictures);
+	WRITE_ONCE(driver_shows, true);
+	wake_up_all(&new_picture);
+}
+
+/*
+ * Shows what is in the memory of Linux' graphics driver. From any context. The number is for gb_screen_was_seen(). Showing the same
+ * memory again is a new picture too, because Direct3D may have drawn in it.
+ */
+u64 gb_screen_flip(struct dma_buf *buf, const struct gb_screen_picture *what)
+{
+	struct dma_buf *before;
+	unsigned long flags;
+	u64 number;
+
+	get_dma_buf(buf);
+	spin_lock_irqsave(&screen_lock, flags);
+	before = flipped;
+	flipped = buf;
+	flip = *what;
+	number = flip.flip = ++flips;
+	spin_unlock_irqrestore(&screen_lock, flags);
+	if (before)
+		dma_buf_put(before);
+	picture_is_new();
+	return number;
+}
+
+/* The picture is in the memory for the processor from now on. */
+void gb_screen_flip_end(void)
+{
+	struct dma_buf *before;
+	unsigned long flags;
+
+	spin_lock_irqsave(&screen_lock, flags);
+	before = flipped;
+	flipped = NULL;
+	spin_unlock_irqrestore(&screen_lock, flags);
+	if (before)
+		dma_buf_put(before);
+}
+
+/* Whether the picture of a flip, or a later one, can be seen. If nobody tells, nobody shows it. */
+bool gb_screen_was_seen(u64 number)
+{
+	return !atomic_read(&tellers) || READ_ONCE(seen_flip) >= number;
+}
+
+int gb_screen_viewer_open(struct file *filp)
+{
+	filp->private_data = kzalloc(sizeof(struct viewer), GFP_KERNEL);
+	return filp->private_data ? 0 : -ENOMEM;
+}
+
+void gb_screen_viewer_release(struct file *filp)
+{
+	struct viewer *viewer = filp->private_data;
+
+	if (viewer->tells)
+		atomic_dec(&tellers);
+	kfree(viewer);
+}
+
+long gb_screen_get(struct file *filp, unsigned long arg)
+{
+	struct viewer *viewer = filp->private_data;
+	struct gb_screen_picture out = { };
+	struct dma_buf *buf;
+	unsigned long flags;
+
+	out.picture = (u32)atomic_read(&pictures);
+	WRITE_ONCE(viewer->picture, out.picture);
+	spin_lock_irqsave(&screen_lock, flags);
+	buf = flipped;
+	if (buf) {
+		const u32 picture = out.picture;
+
+		get_dma_buf(buf);
+		out = flip;
+		out.picture = picture;
+	}
+	spin_unlock_irqrestore(&screen_lock, flags);
+	out.file = -1;
+	if (buf) {
+		out.file = dma_buf_fd(buf, O_CLOEXEC); /* takes the reference */
+		if (out.file < 0) {
+			dma_buf_put(buf);
+			return out.file;
+		}
+	}
+	/* A program with a bad address keeps the file until it ends. */
+	return copy_to_user((void __user *)arg, &out, sizeof(out)) ? -EFAULT : 0;
+}
+
+long gb_screen_shown(struct file *filp, unsigned long arg)
+{
+	struct viewer *viewer = filp->private_data;
+	unsigned long flags;
+	u64 number;
+
+	if (copy_from_user(&number, (void __user *)arg, sizeof(number)))
+		return -EFAULT;
+	spin_lock_irqsave(&screen_lock, flags);
+	seen_flip = max(seen_flip, min(number, flips));
+	if (!viewer->tells)
+		atomic_inc(&tellers);
+	viewer->tells = true;
+	spin_unlock_irqrestore(&screen_lock, flags);
+	return 0;
+}
+
+__poll_t gb_screen_poll(struct file *filp, struct poll_table_struct *wait)
+{
+	struct viewer *viewer = filp->private_data;
+
+	poll_wait(filp, &new_picture, wait);
+	return (u32)atomic_read(&pictures) != READ_ONCE(viewer->picture) ? EPOLLIN | EPOLLRDNORM : 0;
 }
 
 void *gb_boot_fb_ensure(void)
@@ -166,9 +307,8 @@ void gb_nt_boot_fb_present(const void *src, u32 width, u32 height, u32 pitch)
 	else
 		for (y = 0; y < copy_h; y++)
 			memcpy((u8 *)s->pixels + (size_t)y * stride, (const u8 *)src + (size_t)y * pitch, row_bytes);
-	smp_mb__before_atomic(); /* a new number comes after its picture */
-	atomic_inc(&pictures);
-	WRITE_ONCE(driver_shows, true);
+	gb_screen_flip_end();
+	picture_is_new();
 out:
 	screen_put(s);
 }
@@ -205,6 +345,7 @@ int gb_nt_boot_fb_mmap(struct vm_area_struct *vma)
 
 void gb_boot_fb_exit(void)
 {
+	gb_screen_flip_end();
 	screen_replace(NULL);
 	if (screen_queue)
 		destroy_workqueue(screen_queue);

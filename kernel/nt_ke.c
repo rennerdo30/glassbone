@@ -329,7 +329,13 @@ void gb_ke_begin_unload(void)
  * A driver's worker that is attached to a program of a session that is gone. dxgkrnl waits like this until a thread of
  * csrss.exe has switched the display. On a PC csrss.exe ends with the system. A thread that a driver made in the program
  * itself is something else: it waits for work, and would ask again at once.
+ *
+ * The same workers also wait for each other while they clean up after a program, for some milliseconds. Those waits must not
+ * end early: dxgmms2 frees the memory then that the other one still uses. So a wait ends only when no answer came for
+ * GB_KE_NO_ANSWER.
  */
+#define GB_KE_NO_ANSWER	HZ
+
 static bool ke_nobody_answers(PETHREAD thread)
 {
 	PEPROCESS process = thread && (current->flags & PF_KTHREAD) ? gb_ps_thread_apc_process(thread) : NULL;
@@ -689,10 +695,9 @@ static unsigned int ke_wait_state(KPROCESSOR_MODE mode, bool alertable)
 
 /*
  * Whether a wait ends before what it waits for. The state of the task is set already, so that a wake-up after this is not lost.
- * @forever: the wait has no limit of time.
+ * @unanswered: it has no limit of time, and nobody has answered for long enough.
  */
-static bool ke_cut_short_locked(PETHREAD thread, struct gb_ke_thread *kt, KPROCESSOR_MODE mode, bool alertable, bool forever,
-				NTSTATUS *status)
+static bool ke_cut_short_locked(struct gb_ke_thread *kt, KPROCESSOR_MODE mode, bool alertable, bool unanswered, NTSTATUS *status)
 {
 	const bool kernel_thread = current->flags & PF_KTHREAD;
 
@@ -710,7 +715,7 @@ static bool ke_cut_short_locked(PETHREAD thread, struct gb_ke_thread *kt, KPROCE
 		return true;
 	}
 	if ((mode == KernelMode || kernel_thread) &&
-	    (atomic_read(&gb_ke_unloading) || gb_call_must_end() || (forever && ke_nobody_answers(thread)))) {
+	    (atomic_read(&gb_ke_unloading) || gb_call_must_end() || unanswered)) {
 		*status = STATUS_ALERTED;
 		return true;
 	}
@@ -726,9 +731,9 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 	PETHREAD cur_thread;
 	struct gb_ke_thread *kt;
 	ktime_t deadline = 0;
-	bool has_timeout = false;
+	bool has_timeout = false, alone = false;
+	unsigned long flags, alone_since = 0;
 	NTSTATUS status = STATUS_TIMEOUT;
-	unsigned long flags;
 	u32 i, j;
 
 	if (!count || count > GB_KE_MAXIMUM_WAIT_OBJECTS || !objects)
@@ -864,7 +869,11 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 			break;
 		}
 		set_current_state(ke_wait_state(mode, alertable));
-		if (ke_cut_short_locked(cur_thread, kt, mode, alertable, !has_timeout, &status))
+		if (!alone && !has_timeout && ke_nobody_answers(cur_thread)) {
+			alone = true;
+			alone_since = jiffies;
+		}
+		if (ke_cut_short_locked(kt, mode, alertable, alone && time_after_eq(jiffies, alone_since + GB_KE_NO_ANSWER), &status))
 			break;
 		if (kt && gb_ke_kernel_apc_ready_locked(kt, cur_thread) && gb_irql() < APC_LEVEL) {
 			__set_current_state(TASK_RUNNING);
@@ -884,6 +893,8 @@ NTSTATUS gb_ke_wait(u32 count, void *const *objects, u32 wait_type, KPROCESSOR_M
 			ktime_t exp = deadline;
 
 			schedule_hrtimeout_range(&exp, 0, HRTIMER_MODE_ABS);
+		} else if (alone) {
+			schedule_timeout(GB_KE_NO_ANSWER);
 		} else {
 			schedule();
 		}
@@ -938,7 +949,7 @@ NTSTATUS gb_ke_delay(KPROCESSOR_MODE mode, bool alertable, s64 interval)
 
 	for (;;) {
 		set_current_state(ke_wait_state(mode, alertable));
-		if (ke_cut_short_locked(cur_thread, kt, mode, alertable, false, &status))
+		if (ke_cut_short_locked(kt, mode, alertable, false, &status))
 			break;
 		if (kt && gb_ke_kernel_apc_ready_locked(kt, cur_thread) && gb_irql() < APC_LEVEL) {
 			__set_current_state(TASK_RUNNING);

@@ -27,6 +27,7 @@ mod stacks;
 mod startup;
 mod terminal;
 mod user_apc;
+mod vulkan;
 mod wddm_d3d11;
 mod wddm_d3d9;
 mod wow64_bridge;

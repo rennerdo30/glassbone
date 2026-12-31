@@ -26,6 +26,25 @@ NTSTATUS NTAPI gb_ddi_set_pointer_shape(PVOID adapter, PVOID argument);
 NTSTATUS NTAPI gb_ddi_set_pointer_position(PVOID adapter, PVOID argument);
 long gb_ioctl_get_pointer(unsigned long arg);
 
+/* Two parts of the card do work: one draws, one moves memory. */
+#define GB_WDDM_NODES			2U
+#define GB_WDDM_PAGING_NODE		1U
+/* Segments of graphics memory: for pictures, and for page tables */
+#define GB_WDDM_PICTURE_SEGMENT		1U
+#define GB_WDDM_TABLE_SEGMENT		2U
+#define GB_WDDM_SEG1_BASE_ADDR		0xC0000000ULL
+#define GB_WDDM_SEG1_CPU_ADDR		0xFFFFFFFE00000000ULL
+#define GB_WDDM_SEGMENT_BYTES		0x40000000U
+#define GB_WDDM_PAGING_PRIVATE_BYTES	0x130U
+
+/* nt_wddm_mmu.c: the graphics memory of WDDM 2.0 */
+#define GB_WDDM_INIT_DATA_BYTES		0x340U /* DRIVER_INITIALIZATION_DATA of WDDM 2.0 */
+NTSTATUS gb_wddm_mmu_start(void);
+void gb_wddm_mmu_stop(void);
+NTSTATUS gb_wddm_mmu_query(PVOID dxgk_device, u32 type, void *out, u32 room);
+NTSTATUS gb_wddm_mmu_paging(u32 operation, const void *argument);
+void gb_wddm_mmu_functions(u8 *init_data);
+
 /* Quiesce the WDDM adapter's vsync timer/work before dxgkrnl.sys unloads. */
 void gb_wddm_quiesce(void);
 
