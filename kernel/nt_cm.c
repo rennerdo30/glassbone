@@ -2702,6 +2702,12 @@ static NTSTATUS gb_cm_do_delete_key(struct gb_cm_key *k, void *p)
 	return st;
 }
 
+struct gb_cm_subkey { /* KEY_BASIC_INFORMATION */
+	s64 written;
+	u32 title, name_bytes;
+	WCHAR name[256];
+};
+
 NTSTATUS gb_cm_delete_key(HANDLE h)
 {
 	static const u32 changes = GB_REG_NOTIFY_CHANGE_NAME;
@@ -2715,6 +2721,48 @@ NTSTATUS gb_cm_delete_key(HANDLE h)
 	}
 	st = gb_cm_change_key(h, GB_KEY_DELETE, &changes, gb_cm_do_delete_key, tx);
 	return st == STATUS_KEY_DELETED ? STATUS_SUCCESS : st; /* measured on Windows 11 */
+}
+
+static NTSTATUS gb_cm_delete_below(HANDLE key, struct gb_cm_subkey *below, unsigned int depth)
+{
+	NTSTATUS st = STATUS_SUCCESS;
+	HANDLE child;
+	u32 used;
+
+	/* Always the first one: the next has its place when it is gone. */
+	while (NT_SUCCESS(st) && NT_SUCCESS(gb_cm_enumerate_key(key, 0, 0, (u8 *)below, sizeof(*below), &used))) {
+		st = gb_cm_open_key(key, below->name, below->name_bytes / sizeof(WCHAR), GB_OBJ_KERNEL_HANDLE | GB_OBJ_CASE_INSENSITIVE, &child);
+		if (!NT_SUCCESS(st))
+			break;
+		st = depth ? gb_cm_delete_below(child, below, depth - 1) : STATUS_NAME_TOO_LONG;
+		if (NT_SUCCESS(st))
+			st = gb_cm_delete_key(child);
+		gb_ob_close_handle(child);
+	}
+	return st;
+}
+
+NTSTATUS gb_cm_delete_path(const char *path)
+{
+	struct gb_cm_subkey *below = kmalloc(sizeof(*below), GFP_KERNEL);
+	WCHAR *wide = kmalloc_array(GLASSBONE_MAX_WIN_PATH, sizeof(WCHAR), GFP_KERNEL);
+	NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
+	HANDLE key;
+	int chars;
+
+	if (below && wide) {
+		chars = gb_ascii_to_utf16(path, wide, GLASSBONE_MAX_WIN_PATH);
+		st = gb_cm_open_key(NULL, wide, chars, GB_OBJ_KERNEL_HANDLE | GB_OBJ_CASE_INSENSITIVE, &key);
+		if (NT_SUCCESS(st)) {
+			st = gb_cm_delete_below(key, below, 16);
+			if (NT_SUCCESS(st))
+				st = gb_cm_delete_key(key);
+			gb_ob_close_handle(key);
+		}
+	}
+	kfree(wide);
+	kfree(below);
+	return st;
 }
 
 /* ---- Renaming ---- */

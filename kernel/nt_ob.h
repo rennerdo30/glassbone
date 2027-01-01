@@ -50,6 +50,14 @@ struct gb_object_type_initializer {
 #define GB_OBTYPE_SECURITY_REQUIRED  BIT(3)
 #define GB_OBTYPE_MAINTAIN_HANDLES   BIT(4)
 
+/* OB_OPEN_REASON: why a type's OpenProcedure is asked */
+enum gb_ob_reason {
+	GB_OB_CREATE_HANDLE,
+	GB_OB_OPEN_HANDLE,
+	GB_OB_DUPLICATE_HANDLE,
+	GB_OB_INHERIT_HANDLE,
+};
+
 /* Procedures of kernel-implemented types are C functions, not Windows code. */
 struct gb_ob_native_procs {
 	void (*delete_proc)(PVOID object);
@@ -93,6 +101,12 @@ NTSTATUS gb_ob_insert(PVOID object, ACCESS_MASK access, ULONG pointer_bias,
 /* Handles of the calling process (kernel handles: GB_OBJ_KERNEL_HANDLE / System). */
 NTSTATUS gb_ob_create_handle(PVOID object, ACCESS_MASK access, ULONG attributes,
 			     PHANDLE handle);
+/* One more handle for an object that was there before */
+NTSTATUS gb_ob_open_handle(PVOID object, ACCESS_MASK access, ULONG attributes, KPROCESSOR_MODE mode, PHANDLE handle);
+/* Of the program that created the object; kept for types with a DeleteProcedure */
+u32 gb_ob_session_of(PVOID object);
+
+#define GB_OB_MAX_QUERIED 1024 /* characters. Registry keys and files have longer names than the namespace. */
 NTSTATUS gb_ob_reference_by_handle(HANDLE handle, POBJECT_TYPE type, PVOID *object,
 				   ACCESS_MASK *granted);
 NTSTATUS gb_ob_reference_granted(HANDLE handle, POBJECT_TYPE type, ACCESS_MASK required,

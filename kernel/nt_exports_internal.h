@@ -132,6 +132,7 @@ struct gb_win_proc {
 	struct file        *owner; /* identity only, removed before final file release */
 	u64                 cookie;
 	PEPROCESS           process; /* referenced for the exact exit notification */
+	atomic_t           *of_session; /* from gb_w32_exit_begins() */
 	pid_t               ppid;
 	struct work_struct  exit_work;
 	struct mmu_notifier mm_exit;
@@ -327,6 +328,7 @@ NTSTATUS gb_mdl_lock(PMDL mdl, PEPROCESS process, KPROCESSOR_MODE mode, ULONG op
 
 /* nt_ps_driver.c */
 bool gb_in_system_thread(void);
+bool gb_serves_ended_session(void);
 struct task_struct *gb_process_task_get(PEPROCESS process);
 PVOID NTAPI nt_PsGetProcessWow64Process(PEPROCESS process);
 /* A driver may read a status, but nobody comes back from here. */
@@ -370,6 +372,10 @@ int gb_ke_init_driver_data(void);
 
 /* nt_io_pnp.c */
 PDEVICE_OBJECT gb_dev_iface_lookup_device(const char *link_name);
+/* The links of the interfaces that can be used. The caller frees the array with kvfree. */
+char (*gb_dev_iface_links(const GUID *class, size_t *count))[GLASSBONE_MAX_NAME];
+/* Nobody can find the device by an interface any more. Its driver can enable them again. */
+void gb_dev_iface_disable_all(PDEVICE_OBJECT pdo);
 void gb_pnp_forget(struct gb_loaded_driver *drv);
 void gb_pnp_exit(void);
 
@@ -448,6 +454,8 @@ extern const struct gb_export_table gb_ex_resource_export_table;
 extern const struct gb_export_table gb_cache_export_table;
 void gb_locks_forget_range(const void *base, size_t size);
 extern const struct gb_export_table gb_ke_time_export_table;
+extern const struct gb_export_table gb_power_irp_export_table;
+extern const struct gb_export_table gb_pnp_notify_export_table;
 extern const struct gb_export_table gb_ke_dpc_export_table;
 extern const struct gb_export_table gb_ke_apc_export_table;
 extern const struct gb_export_table gb_ke_timer_export_table;

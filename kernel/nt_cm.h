@@ -37,6 +37,8 @@ NTSTATUS gb_cm_set_value(HANDLE h, const WCHAR *name, size_t chars, u32 type, co
 			 u32 len);
 NTSTATUS gb_cm_delete_value(HANDLE h, const WCHAR *name, size_t chars);
 NTSTATUS gb_cm_delete_key(HANDLE h);
+/* With everything below it */
+NTSTATUS gb_cm_delete_path(const char *path);
 NTSTATUS gb_cm_flush_key(HANDLE h);
 void gb_cm_flush_all(void);
 /* Loads the hive in the file @file (an NT path) as \Registry\Machine\@name, unless it is there already or there is no such file */

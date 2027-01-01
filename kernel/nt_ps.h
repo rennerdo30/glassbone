@@ -539,6 +539,9 @@ void gb_ps_set_priority(PETHREAD thread, s32 base, s32 priority);
 /* Drops the table references of objects whose tasks are gone. */
 void gb_ps_reap(void);
 void gb_ps_await_cleanups(void);
+/* The unload waits for everything between these two. Any context */
+void gb_ps_cleanup_begins(void);
+void gb_ps_cleanup_is_over(void);
 void gb_ps_flush_cleanups(void);
 
 /* Kernel Job object operations (nt_ps.c / nt_ps_svc.c). */

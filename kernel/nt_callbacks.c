@@ -396,23 +396,6 @@ static ULONG NTAPI nt_IoWMIDeviceObjectToProviderId(PDEVICE_OBJECT dev_obj)
 	return (ULONG)(uintptr_t)dev_obj;
 }
 
-static NTSTATUS NTAPI nt_PoCallDriver(PDEVICE_OBJECT dev_obj, PIRP irp)
-{
-	return nt_IofCallDriver(dev_obj, irp);
-}
-
-static void NTAPI nt_PoStartNextPowerIrp(PIRP irp)
-{
-	(void)irp;
-}
-
-static ULONG NTAPI nt_PoSetPowerState(PDEVICE_OBJECT dev_obj, ULONG type, ULONG state)
-{
-	(void)dev_obj;
-	(void)type;
-	return state;
-}
-
 static NTSTATUS NTAPI nt_PoDisableSleepStates(ULONG states, ULONG flags, PVOID *out_handle)
 {
 	u32 *tok;
@@ -845,9 +828,6 @@ static const struct nt_export_entry exports[] = {
 	{ "IoWMIRegistrationControl", (void *)nt_IoWMIRegistrationControl },
 	{ "IoWMIWriteEvent", (void *)nt_IoWMIWriteEvent },
 	{ "IoWMIDeviceObjectToProviderId", (void *)nt_IoWMIDeviceObjectToProviderId },
-	{ "PoCallDriver", (void *)nt_PoCallDriver },
-	{ "PoStartNextPowerIrp", (void *)nt_PoStartNextPowerIrp },
-	{ "PoSetPowerState", (void *)nt_PoSetPowerState },
 	{ "PoDisableSleepStates", (void *)nt_PoDisableSleepStates },
 	{ "PoReenableSleepStates", (void *)nt_PoReenableSleepStates },
 	{ "KeRegisterBugCheckCallback", (void *)nt_KeRegisterBugCheckCallback },

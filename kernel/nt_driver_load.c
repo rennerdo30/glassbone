@@ -239,6 +239,19 @@ static NTSTATUS load(struct image_set *set)
 	return rc ? STATUS_NOT_AN_IMAGE : root->nt_status;
 }
 
+bool gb_driver_image(const UNICODE_STRING *service, char *name, size_t size)
+{
+	char *service_a = kmalloc(MOST_PATH, GFP_KERNEL), *path = kmalloc(MOST_PATH, GFP_KERNEL);
+	const bool good = service_a && path && gb_utf16_to_ascii(service, service_a, MOST_PATH) > 0 &&
+			  NT_SUCCESS(driver_file(service, last_part(service_a), path, MOST_PATH));
+
+	if (good)
+		strscpy(name, last_part(path), size);
+	kfree(service_a);
+	kfree(path);
+	return good;
+}
+
 NTSTATUS gb_load_driver(const UNICODE_STRING *service)
 {
 	struct image_set *set;

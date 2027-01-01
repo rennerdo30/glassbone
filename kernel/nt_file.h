@@ -15,6 +15,8 @@ struct gb_file;
 struct gb_service_call;
 
 extern POBJECT_TYPE gb_io_file_object_type;
+/* The device of a driver that this file is for, with a reference, or NULL */
+PDEVICE_OBJECT gb_file_reference_device(PVOID file);
 /* A name for the kernel's own use; the caller frees it. */
 NTSTATUS gb_file_name_alloc(const WCHAR *wide, size_t chars, char **out);
 

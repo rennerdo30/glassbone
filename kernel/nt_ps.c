@@ -2051,6 +2051,29 @@ static bool gb_ps_still_works(const struct gb_ps_object *process)
  * of those objects alone cannot authorize access to the host process. Hold
  * exec_update_lock while checking the image and while using the target.
  */
+static NTSTATUS gb_ps_check_target(struct gb_ps_vm_target *target)
+{
+	struct task_struct *task = target->task;
+	struct gb_ps_object *obj = target->owner;
+
+	if (!READ_ONCE(obj->pid_hashed) || !gb_ps_still_works(obj) ||
+	    (READ_ONCE(task->flags) & PF_EXITING) || READ_ONCE(task->mm) != target->mm ||
+	    task_tgid(task) != obj->pid)
+		return STATUS_PROCESS_IS_TERMINATING;
+	return gb_ps_runs_same_program(obj, task) ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+}
+
+/* A driver may end every program of Windows, and nothing else that runs in Linux. */
+static NTSTATUS gb_ps_validate_for_driver(struct gb_ps_vm_target *target)
+{
+	char image[GLASSBONE_MAX_WIN_PATH];
+	NTSTATUS st = gb_ps_check_target(target);
+
+	if (NT_SUCCESS(st) && !gb_nt_registered_image(target->task, image, sizeof(image)))
+		st = STATUS_ACCESS_DENIED;
+	return st;
+}
+
 static NTSTATUS gb_ps_validate_user_target(struct gb_ps_vm_target *target, bool allow_self)
 {
 	struct task_struct *task = target->task, *parent;
@@ -2058,13 +2081,10 @@ static NTSTATUS gb_ps_validate_user_target(struct gb_ps_vm_target *target, bool 
 	char image[GLASSBONE_MAX_WIN_PATH];
 	const struct cred *cred;
 	bool compatible, direct, everybody;
+	NTSTATUS st = gb_ps_check_target(target);
 
-	if (!READ_ONCE(obj->pid_hashed) || !gb_ps_still_works(obj) ||
-	    (READ_ONCE(task->flags) & PF_EXITING) || READ_ONCE(task->mm) != target->mm ||
-	    task_tgid(task) != obj->pid)
-		return STATUS_PROCESS_IS_TERMINATING;
-	if (!gb_ps_runs_same_program(obj, task))
-		return STATUS_ACCESS_DENIED;
+	if (!NT_SUCCESS(st))
+		return st;
 	if (same_thread_group(task, current) || target->mm == current->mm)
 		return allow_self && target->mm == current->mm && same_thread_group(task, current) &&
 		       (PEPROCESS)obj->body == gb_ps_thread_process(gb_ps_current_thread()) ?
@@ -2095,14 +2115,14 @@ void gb_ps_put_vm_target(struct gb_ps_vm_target *target)
 		put_task_struct(target->task);
 }
 
-static NTSTATUS gb_ps_lock_user_target(PEPROCESS process, struct gb_ps_vm_target *target,
-				      bool allow_self)
+/* @to_end: for the end of the process, which drivers can ask for as well. They run on threads of the kernel. */
+static NTSTATUS gb_ps_lock_user_target(PEPROCESS process, struct gb_ps_vm_target *target, bool to_end)
 {
+	const bool is_kernel = current->flags & PF_KTHREAD;
 	struct task_struct *task;
 	NTSTATUS st;
 
-	if (!process || process == gb_ps_system_process() || !current->mm ||
-	    (current->flags & PF_KTHREAD))
+	if (!process || process == gb_ps_system_process() || (is_kernel ? !to_end : !current->mm))
 		return STATUS_ACCESS_DENIED;
 	rcu_read_lock();
 	target->owner = gb_ps_from_body(process);
@@ -2118,8 +2138,10 @@ static NTSTATUS gb_ps_lock_user_target(PEPROCESS process, struct gb_ps_vm_target
 	}
 	target->task = task;
 	target->mm = get_task_mm(task);
-	st = target->mm ? gb_ps_validate_user_target(target, allow_self) :
-		STATUS_PROCESS_IS_TERMINATING;
+	if (!target->mm)
+		st = STATUS_PROCESS_IS_TERMINATING;
+	else
+		st = is_kernel ? gb_ps_validate_for_driver(target) : gb_ps_validate_user_target(target, !to_end);
 	if (!NT_SUCCESS(st)) {
 		up_read(&task->signal->exec_update_lock);
 		gb_ps_put_vm_target(target);
@@ -2129,7 +2151,7 @@ static NTSTATUS gb_ps_lock_user_target(PEPROCESS process, struct gb_ps_vm_target
 
 NTSTATUS gb_ps_get_vm_target(PEPROCESS process, struct gb_ps_vm_target *target)
 {
-	NTSTATUS st = gb_ps_lock_user_target(process, target, true);
+	NTSTATUS st = gb_ps_lock_user_target(process, target, false);
 
 	if (NT_SUCCESS(st))
 		up_read(&target->task->signal->exec_update_lock);
@@ -2198,7 +2220,7 @@ NTSTATUS gb_ps_terminate_process(PEPROCESS process, NTSTATUS exit_status)
 	NTSTATUS st;
 	int rc;
 
-	st = gb_ps_lock_user_target(process, &target, false);
+	st = gb_ps_lock_user_target(process, &target, true);
 	if (!NT_SUCCESS(st))
 		return st;
 	obj = target.owner;
@@ -2215,8 +2237,8 @@ NTSTATUS gb_ps_terminate_process(PEPROCESS process, NTSTATUS exit_status)
 	WRITE_ONCE(obj->termination, GB_PS_SENDING_TERMINATION);
 	spin_unlock_irqrestore(&gb_ps_lock, flags);
 
-	/* Retained struct pid, ordinary Linux signal permissions. */
-	rc = kill_pid(obj->pid, SIGKILL, 0);
+	/* Retained struct pid, ordinary Linux signal permissions for programs. */
+	rc = kill_pid(obj->pid, SIGKILL, (current->flags & PF_KTHREAD) ? 1 : 0);
 	spin_lock_irqsave(&gb_ps_lock, flags);
 	if (rc) {
 		WRITE_ONCE(obj->termination, before);
@@ -2862,11 +2884,21 @@ u16 gb_ps_copy_thread_name(PETHREAD thread, WCHAR *buf, u16 cap_bytes)
 static atomic_t gb_ps_cleanups = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(gb_ps_cleanups_done);
 
+void gb_ps_cleanup_begins(void)
+{
+	atomic_inc(&gb_ps_cleanups);
+}
+
+void gb_ps_cleanup_is_over(void)
+{
+	if (atomic_dec_and_test(&gb_ps_cleanups))
+		wake_up_all(&gb_ps_cleanups_done);
+}
+
 static void gb_ps_cleanup_over(struct gb_ps_object *obj)
 {
 	gb_ps_put(obj);
-	if (atomic_dec_and_test(&gb_ps_cleanups))
-		wake_up_all(&gb_ps_cleanups_done);
+	gb_ps_cleanup_is_over();
 }
 
 static void gb_ps_teardown_handles(struct work_struct *work)
@@ -3030,7 +3062,7 @@ static struct workqueue_struct *gb_ps_wq;
 static void gb_ps_clean_up_locked(struct gb_ps_object *obj, work_func_t how)
 {
 	refcount_inc(&obj->refs);
-	atomic_inc(&gb_ps_cleanups);
+	gb_ps_cleanup_begins();
 	INIT_WORK(&obj->teardown, how);
 	queue_work(gb_ps_wq ? gb_ps_wq : system_wq, &obj->teardown);
 }

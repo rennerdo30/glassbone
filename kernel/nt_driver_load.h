@@ -7,6 +7,8 @@
 
 /* @service: the registry key of the driver, in kernel memory */
 NTSTATUS gb_load_driver(const UNICODE_STRING *service);
+/* The name of its file, without the folder */
+bool gb_driver_image(const UNICODE_STRING *service, char *name, size_t size);
 NTSTATUS gb_svc_NtLoadDriver(const u64 *a);
 NTSTATUS gb_svc_NtUnloadDriver(const u64 *a);
 

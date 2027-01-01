@@ -58,6 +58,12 @@ void gb_win_proc_put(struct gb_win_proc *wp)
 
 static void gb_win_proc_exit(struct gb_win_proc *wp);
 
+static void gb_win_proc_exit_begins(struct gb_win_proc *wp)
+{
+	gb_ps_cleanup_begins();
+	wp->of_session = gb_w32_exit_begins(wp->process);
+}
+
 static void gb_win_proc_exit_work(struct work_struct *work)
 {
 	struct gb_win_proc *wp = container_of(work, struct gb_win_proc, exit_work);
@@ -77,6 +83,7 @@ static void gb_win_proc_mm_exit(struct mmu_notifier *mn, struct mm_struct *mm)
 	spin_lock_irqsave(&gb_win_proc_lock, flags);
 	if (wp->registered_mm == mm && gb_win_proc_find_locked(wp->tgid) == wp) {
 		list_del_init(&wp->list);
+		gb_win_proc_exit_begins(wp);
 		queue_work(gb_work_wq, &wp->exit_work);
 	}
 	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
@@ -388,7 +395,9 @@ static void gb_win_proc_exit(struct gb_win_proc *wp)
 	}
 	up_read(&gb_notify_exec_rwsem);
 	gb_ke_detach_common(&attached);
+	gb_w32_exit_is_over(wp->of_session);
 	gb_win_proc_put(wp);
+	gb_ps_cleanup_is_over();
 }
 
 /* A rollback names a single attempt. Final file release retires only this
@@ -408,6 +417,7 @@ void gb_nt_unregister_process(struct file *owner, u64 cookie)
 	spin_unlock_irqrestore(&gb_win_proc_lock, flags);
 	list_for_each_entry_safe(wp, tmp, &dead, list) {
 		list_del_init(&wp->list);
+		gb_win_proc_exit_begins(wp);
 		/* An exiting task can reach final fput after its NT thread has
 		 * already been retired. Driver callbacks require a current thread.
 		 * Run these on a live system worker, using the saved process and

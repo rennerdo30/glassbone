@@ -14,7 +14,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include "nt_cm.h"
-#include "nt_cmnotify.h"
+#include "nt_devquery.h"
 #include "nt_devnode.h"
 #include "nt_exports_internal.h"
 #include "nt_input.h"
@@ -37,6 +37,7 @@
 #define DN_ROOT_ENUMERATED 0x00000001U
 #define DN_DRIVER_LOADED   0x00000002U
 #define DN_STARTED         0x00000008U
+#define DN_HAS_PROBLEM     0x00000400U
 #define DN_DISABLEABLE     0x00002000U
 #define DN_REMOVABLE       0x00004000U
 #define DN_NT_ENUMERATOR   0x00800000U
@@ -141,22 +142,27 @@ u32 gb_devnode_status(const char *instance, u32 capabilities, unsigned int trait
 	return status;
 }
 
-/* The device has its name and works */
-void gb_devnode_started(PDEVICE_OBJECT device, u32 capabilities, unsigned int traits)
+/* The device has its name, and works or does not */
+void gb_devnode_started(PDEVICE_OBJECT device, u32 capabilities, unsigned int traits, u32 problem)
 {
 	const u8 yes = BOOLEAN_TRUE, no = BOOLEAN_FALSE;
-	const u32 no_problem = 0;
 	char name[GB_DEVNODE_NAME];
 	u32 status;
 
 	if (!gb_devnode_instance(device, name, sizeof(name)))
 		return;
 	status = gb_devnode_status(name, capabilities, traits);
+	if (problem)
+		status &= ~(DN_STARTED | DN_DRIVER_LOADED);
+	if (problem == GB_PROBLEM_REMOVED)
+		problem = 0;
+	if (problem)
+		status |= DN_HAS_PROBLEM;
 	gb_pnp_set_dev_prop(device, (PVOID)&key_status, TYPE_NUMBER, sizeof(status), &status);
-	gb_pnp_set_dev_prop(device, (PVOID)&key_problem_code, TYPE_NUMBER, sizeof(no_problem), (PVOID)&no_problem);
+	gb_pnp_set_dev_prop(device, (PVOID)&key_problem_code, TYPE_NUMBER, sizeof(problem), &problem);
 	gb_pnp_set_dev_prop(device, (PVOID)&key_capabilities, TYPE_NUMBER, sizeof(capabilities), &capabilities);
 	gb_pnp_set_dev_prop(device, (PVOID)&key_present, TYPE_BOOLEAN, sizeof(yes), (PVOID)&yes);
-	gb_pnp_set_dev_prop(device, (PVOID)&key_problem, TYPE_BOOLEAN, sizeof(no), (PVOID)&no);
+	gb_pnp_set_dev_prop(device, (PVOID)&key_problem, TYPE_BOOLEAN, sizeof(no), (PVOID)(problem ? &yes : &no));
 }
 
 /* ---- Devices of the kernel itself ---- */
@@ -299,7 +305,7 @@ NTSTATUS gb_devnode_make_own(PDEVICE_OBJECT device, const struct gb_devnode_own 
 	}
 	set_text(device, &key_instance, path);
 	set_text(device, &key_parent, GB_DEVNODE_ROOT);
-	gb_devnode_started(device, 0, own->traits);
+	gb_devnode_started(device, 0, own->traits, 0);
 	/* Nothing is being installed, and no restart is needed. */
 	set_value(device, (struct property_key){ FORMAT_PRESENT, 13 }, TYPE_BOOLEAN, &no, sizeof(no));
 	set_value(device, (struct property_key){ FORMAT_PRESENT, 16 }, TYPE_BOOLEAN, &no, sizeof(no));
@@ -328,6 +334,7 @@ void gb_devnode_name_child(PDEVICE_OBJECT child, PDEVICE_OBJECT parent, const ch
 			   unsigned int traits)
 {
 	char bus[GB_DEVNODE_NAME] = "", path[GB_DEVNODE_NAME];
+	const u32 installed = 0; /* InstallStateInstalled */
 	int len;
 
 	gb_devnode_instance(parent, bus, sizeof(bus));
@@ -340,7 +347,35 @@ void gb_devnode_name_child(PDEVICE_OBJECT child, PDEVICE_OBJECT parent, const ch
 		return;
 	set_text(child, &key_instance, path);
 	set_text(child, &key_parent, bus);
-	gb_devnode_started(child, capabilities, traits);
+	*strchr(path, '\\') = '\0'; /* the enumerator */
+	set_text(child, &(struct property_key){ FORMAT_DEVICE, 24 }, path);
+	if (gb_host_lookup_object_name(child, path, sizeof(path)))
+		set_text(child, &(struct property_key){ FORMAT_DEVICE, 16 }, path);
+	set_value(child, (struct property_key){ FORMAT_DEVICE, 36 }, TYPE_NUMBER, &installed, sizeof(installed));
+	gb_devnode_started(child, capabilities, traits, 0);
+}
+
+void gb_devnode_reported_as(PDEVICE_OBJECT device, const WCHAR *text, u32 bytes)
+{
+	set_value(device, (struct property_key){ FORMAT_PRESENT, 4 }, TYPE_STRING, text, bytes);
+}
+
+void gb_devnode_on_bus(PDEVICE_OBJECT device, const GUID *type, u32 legacy_type, u32 number)
+{
+	set_value(device, (struct property_key){ FORMAT_DEVICE, 21 }, TYPE_GUID, type, sizeof(*type));
+	set_value(device, (struct property_key){ FORMAT_DEVICE, 22 }, TYPE_NUMBER, &legacy_type, sizeof(legacy_type));
+	set_value(device, (struct property_key){ FORMAT_DEVICE, 23 }, TYPE_NUMBER, &number, sizeof(number));
+}
+
+void gb_devnode_container(PDEVICE_OBJECT device, GUID *container)
+{
+	const struct property_key key = { FORMAT_CONTAINER, 2 };
+	char name[GB_DEVNODE_NAME];
+	u32 used, type;
+
+	if (!gb_devnode_instance(device, name, sizeof(name)) ||
+	    !NT_SUCCESS(gb_pnp_get_object_prop(false, name, &key, container, sizeof(*container), &used, &type)))
+		*container = this_computer;
 }
 
 bool gb_devnode_exists(const char *instance)
@@ -348,11 +383,12 @@ bool gb_devnode_exists(const char *instance)
 	return gb_pnp_validate_dev_instance(instance) || gb_swdevice_exists(instance);
 }
 
-NTSTATUS gb_devnode_status_of(const char *instance, u32 *status)
+NTSTATUS gb_devnode_status_of(const char *instance, u32 *status, u32 *problem)
 {
 	u32 used, type;
 	NTSTATUS st;
 
+	*problem = 0;
 	if (!strcasecmp(instance, GB_DEVNODE_ROOT)) {
 		*status = gb_devnode_status(instance, 0, 0);
 		return STATUS_SUCCESS;
@@ -361,6 +397,8 @@ NTSTATUS gb_devnode_status_of(const char *instance, u32 *status)
 		st = gb_swdevice_query_prop(false, instance, &key_status, status, sizeof(*status), &used, &type);
 	else
 		st = gb_pnp_get_object_prop(false, instance, &key_status, status, sizeof(*status), &used, &type);
+	if (NT_SUCCESS(st) && *status & DN_HAS_PROBLEM)
+		gb_pnp_get_object_prop(false, instance, &key_problem_code, problem, sizeof(*problem), &used, &type);
 	return st == STATUS_OBJECT_NAME_NOT_FOUND ? STATUS_NO_SUCH_DEVICE : st;
 }
 
@@ -379,6 +417,12 @@ NTSTATUS gb_devnode_root_property(const void *key, void *out, u32 room, u32 *byt
 	};
 	size_t i;
 
+	if (!key) { /* which ones there are */
+		*bytes = ARRAY_SIZE(all) * sizeof(*all[0].key);
+		for (i = 0; room >= *bytes && i < ARRAY_SIZE(all); i++)
+			memcpy((struct property_key *)out + i, all[i].key, sizeof(*all[i].key));
+		return room < *bytes ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+	}
 	gb_ascii_to_utf16(GB_DEVNODE_ROOT, name, ARRAY_SIZE(name));
 	for (i = 0; i < ARRAY_SIZE(all); i++) {
 		if (memcmp(all[i].key, key, sizeof(*all[i].key)))

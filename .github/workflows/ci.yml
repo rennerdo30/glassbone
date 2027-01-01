@@ -23,7 +23,7 @@ jobs:
         run: |
           cc -O1 -Wall -Wextra -Werror tests/test_wddm_dma.c -o "$RUNNER_TEMP/test_wddm_dma"
           "$RUNNER_TEMP/test_wddm_dma"
-          for name in test_address_text test_host_names test_format test_text_and_errors test_fact_rules test_feature_rules; do
+          for name in test_address_text test_host_names test_format test_text_and_errors test_fact_rules test_feature_rules test_pad_rules; do
             cc -O1 -fsanitize=address,undefined -Wall -Wextra -Werror "tests/$name.c" -o "$RUNNER_TEMP/$name"
             "$RUNNER_TEMP/$name" "tests/$name.expected"
           done

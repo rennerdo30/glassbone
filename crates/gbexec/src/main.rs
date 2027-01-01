@@ -132,17 +132,39 @@ pub(crate) fn is_created_child() -> bool {
     CHILD_SESSION.get().is_some()
 }
 
+/// The session of a program that Linux starts
+static OWN_SESSION: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// The session that somebody has chosen for this program: its creator, or `GLASSBONE_SESSION_ID`
+pub(crate) fn chosen_session() -> Option<u32> {
+    CHILD_SESSION
+        .get()
+        .or_else(|| OWN_SESSION.get())
+        .copied()
+        .or_else(|| {
+            let text = std::env::var("GLASSBONE_SESSION_ID").ok()?;
+            text.trim().parse().ok()
+        })
+}
+
+pub(crate) fn choose_session(session: u32) {
+    let _ = OWN_SESSION.set(session);
+}
+
+/// The session on the screen. Each sign-in begins a new one, and between two of them there is none for a moment.
+pub(crate) fn console_session() -> Option<u32> {
+    const ACTIVE_CONSOLE_ID: usize = 0x2D8;
+    setup_kuser_shared_data().ok()?;
+    let session = shared_u32(ACTIVE_CONSOLE_ID);
+    (1..=glassbone_uapi::GB_PROC_SESSION_MASK)
+        .contains(&session)
+        .then_some(session)
+}
+
 pub(crate) fn process_session_id() -> u32 {
-    if let Some(sid) = CHILD_SESSION.get() {
-        return *sid;
-    }
-    static SID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *SID.get_or_init(|| {
-        std::env::var("GLASSBONE_SESSION_ID")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(1)
-    })
+    const FIRST: u32 = 1;
+    chosen_session()
+        .unwrap_or_else(|| *OWN_SESSION.get_or_init(|| console_session().unwrap_or(FIRST)))
 }
 
 static MAIN_TEB_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -3001,6 +3023,11 @@ fn init_module_tls(image_base: *mut u8, meta: &PeMeta) -> Vec<u64> {
 }
 
 fn setup_kuser_shared_data() -> Result<(), String> {
+    static MAPPED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    MAPPED.get_or_init(map_kuser_shared_data).clone()
+}
+
+fn map_kuser_shared_data() -> Result<(), String> {
     // The executive owns both the clock and the hardware/installation data.
     // The device requires one shared, read-only page at the NT address.
     const MAP_SHARED: i32 = 1;
@@ -3027,7 +3054,7 @@ fn setup_kuser_shared_data() -> Result<(), String> {
     Ok(())
 }
 
-/// The mapping is established before either PEB is initialized.
+/// The page is mapped before anybody asks.
 fn shared_u32(offset: usize) -> u32 {
     assert!(offset <= 4092 && offset.is_multiple_of(4));
     unsafe { ptr::read_volatile((KUSER_SHARED_DATA_ADDR + offset) as *const u32) }

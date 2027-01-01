@@ -133,9 +133,6 @@ PDEVICE_OBJECT gb_host_find_device(const char *name, char *full, size_t cap, con
 PDEVICE_OBJECT gb_host_reference_stack(PDEVICE_OBJECT device, bool base);
 bool gb_host_claim_request(PDEVICE_OBJECT device, struct hlist_node *request);
 void gb_host_release_request(struct hlist_node *request);
-/* Around the life of every file of a device: a device that was pulled out stays until the last one is closed. */
-void gb_host_device_opened(PDEVICE_OBJECT device);
-void gb_host_device_closed(PDEVICE_OBJECT device);
 /* A caller and the I/O completion routine each own a reference. The release
  * method disposes the request-specific payload and its device/file pins. */
 struct gb_driver_request {
@@ -191,9 +188,6 @@ int  gb_host_register_builtin_fs_driver(const char *name);
 void gb_host_unregister_builtin_driver(const char *name);
 bool gb_host_is_builtin_driver(const char *name);
 
-/* Wait for queued PnP bus-relations enumeration to settle (false on timeout). */
-bool gb_host_pnp_wait_idle(unsigned int timeout_ms);
-
 /* Current driver context during DriverEntry / dispatch / system threads */
 struct gb_loaded_driver *gb_current_driver(void);
 struct gb_loaded_driver *gb_driver_of_routine(const void *routine);
@@ -217,9 +211,9 @@ PVOID gb_host_find_image_base_for_ptr(PVOID ptr);
 NTSTATUS gb_host_init_driver_by_name(const char *svc_name, PUNICODE_STRING reg_path);
 /* Addresses inside driver images on the stack from sp up, innermost first */
 void gb_host_print_win_stack(const char *why, uintptr_t sp, unsigned int limit);
-bool gb_host_pdo_service_name(PDEVICE_OBJECT pdo, char *out, size_t out_sz);
-bool gb_host_child_pdo_hwids(PDEVICE_OBJECT pdo, char *out, size_t out_sz);
-void gb_pnp_invalidate_device_relations(PDEVICE_OBJECT pdo, ULONG type);
+void gb_host_print_sleeper(const char *why, struct task_struct *task, unsigned int limit);
+/* The running driver of this image, as the owner of what is called until gb_driver_scope_leave. NULL: there is none */
+struct gb_loaded_driver *gb_host_hold_driver(const char *image, struct gb_driver_scope *scope);
 
 /* 16-byte stack-aligned Windows x64 (ms_abi) Ring-0 call trampolines (win64_call.S) */
 u64 gb_win64_call4_raw(void *fn, u64 a1, u64 a2, u64 a3, u64 a4);

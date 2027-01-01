@@ -60,6 +60,7 @@ void gb_wddm_mmu_functions(u8 *init_data);
 
 /* Quiesce the WDDM adapter's vsync timer/work before dxgkrnl.sys unloads. */
 void gb_wddm_quiesce(void);
+NTSTATUS NTAPI gb_wddm_live_dump(const WCHAR *component, u32 problem, u64 p1, u64 p2, u64 p3, u64 p4); /* DbgkWerCaptureLiveKernelDump */
 
 /* Tear down the WDDM GPU adapter cleanly after dxgkrnl.sys unloads on rmmod. */
 void gb_wddm_exit(void);

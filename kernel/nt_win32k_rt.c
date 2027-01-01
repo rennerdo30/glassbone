@@ -46,6 +46,7 @@
 #include "nt_win32k_exports.h"
 #include "nt_exports.h"
 #include "nt_ob.h"
+#include "nt_pnp.h"
 #include "nt_ke.h"
 #include "nt_iocp.h"
 #include "nt_ps.h"
@@ -71,12 +72,6 @@
 #define STATUS_INVALID_SYSTEM_SERVICE ((NTSTATUS)0xC000001CL)
 #endif
 
-POBJECT_TYPE gb_ex_window_station_type;
-POBJECT_TYPE gb_ex_desktop_type;
-POBJECT_TYPE gb_ex_composition_type;
-POBJECT_TYPE gb_ex_core_messaging_type;
-POBJECT_TYPE gb_ex_activation_type;
-POBJECT_TYPE gb_ex_raw_input_manager_type;
 
 struct gb_w32_service_table gb_w32_ssdt[4];
 
@@ -280,7 +275,22 @@ bool gb_w32_session_is_silent(u32 session)
 {
 	return session < BITS_PER_LONG && test_bit(session, &gb_w32_silent_sessions);
 }
+
+bool gb_w32_session_has_ended(u32 session)
+{
+	return session < BITS_PER_LONG && test_bit(session, &gb_w32_ended_sessions);
+}
+
 static PEPROCESS gb_w32_user_init_owner[BITS_PER_LONG];
+
+/* csrss.exe of the session, referenced */
+PEPROCESS gb_w32_session_server(u32 session)
+{
+	PEPROCESS process = session < BITS_PER_LONG ? READ_ONCE(gb_w32_user_init_owner[session]) : NULL;
+
+	return process && gb_ps_reference(process) ? process : NULL;
+}
+
 static atomic_t gb_w32_user_init_in_progress = ATOMIC_INIT(0);
 static PEPROCESS gb_w32_user_init_proc;
 
@@ -1120,6 +1130,7 @@ void gb_w32_report_current_call(void)
 static int gb_w32_die_notify(struct notifier_block *nb, unsigned long val, void *data)
 {
 	const struct die_args *args = data;
+	PEPROCESS process = gb_ps_current_process();
 	unsigned long rva = 0;
 	char image[64];
 
@@ -1128,7 +1139,8 @@ static int gb_w32_die_notify(struct notifier_block *nb, unsigned long val, void 
 		gb_w32_report_current_call();
 		if (args && args->regs) {
 			if (gb_host_describe_ptr((PVOID)args->regs->ip, image, sizeof(image), &rva))
-				pr_err("glassbone: the crash is at %s+0x%lx\n", image, rva);
+				pr_err("glassbone: the crash is at %s+0x%lx, in the process of %s\n", image, rva,
+				       process ? (const char *)gb_ps_field(process, gb_ps_layout.eprocess_image_file_name) : "nobody");
 			gb_host_print_win_stack("fault", args->regs->sp, GB_FAULT_STACK_ENTRIES);
 		}
 	}
@@ -1367,6 +1379,7 @@ struct gb_w32_exit {
 	bool gave_up;           /* the last window thread of the process brings it back */
 	bool session_ends;      /* a thread of a csrss that ends as a whole */
 	bool windows_left;      /* nobody has heard about the thread's end yet: gb_w32_exit_tell() */
+	atomic_t *of_session;   /* NULL for csrss itself */
 };
 
 #define GB_W32_EXIT_STEP_MS     50U
@@ -1382,6 +1395,7 @@ struct gb_w32_exit {
 static LIST_HEAD(gb_w32_exits);
 static DEFINE_SPINLOCK(gb_w32_exit_lock);
 static struct workqueue_struct *gb_w32_exit_queue;
+static atomic_t gb_w32_session_exits[BITS_PER_LONG];
 
 static PVOID *gb_w32_process_slot(PEPROCESS process)
 {
@@ -1486,9 +1500,7 @@ static bool gb_w32_thread_circles(PETHREAD thread)
 
 static bool gb_w32_session_is_gone(PETHREAD thread)
 {
-	const u32 sid = gb_ps_process_session_id(gb_ps_thread_process(thread));
-
-	return sid < BITS_PER_LONG && test_bit(sid, &gb_w32_ended_sessions);
+	return gb_w32_session_has_ended(gb_ps_process_session_id(gb_ps_thread_process(thread)));
 }
 
 /* Step 1: until every call of the thread has returned or is parked. @never_returns: nobody has to wait to find that out */
@@ -1546,6 +1558,7 @@ static void gb_w32_release_parked(PETHREAD thread)
  */
 static void gb_w32_await_cleanup(struct gb_w32_frame *frame, PETHREAD thread)
 {
+	enum { DEPTH = 24 };
 	u32 waited = 0;
 
 	while (!wait_for_completion_timeout(&frame->worker_done, msecs_to_jiffies(GB_W32_GONE_SESSION_MS))) {
@@ -1553,10 +1566,12 @@ static void gb_w32_await_cleanup(struct gb_w32_frame *frame, PETHREAD thread)
 		if (gb_w32_session_is_gone(thread)) {
 			pr_warn_ratelimited("glassbone: win32k's cleanup (%u) of thread %u waits for a program that is gone\n",
 					    frame->ssn, (u32)(uintptr_t)gb_ps_thread_id(thread));
+			gb_call_print_stack(&frame->call, "cleanup", DEPTH);
 			gb_w32_wake_aborted_frame(frame);
 		} else if (!(waited % GB_W32_EXIT_LIMIT_MS)) {
 			pr_warn_ratelimited("glassbone: win32k's cleanup (%u) of thread %u is still running\n",
 					    frame->ssn, (u32)(uintptr_t)gb_ps_thread_id(thread));
+			gb_call_print_stack(&frame->call, "cleanup", DEPTH);
 		}
 	}
 }
@@ -1592,6 +1607,24 @@ static void gb_w32_exit_tell(struct gb_w32_exit *x)
 	gb_ps_thread_windows_gone(x->thread);
 }
 
+/* Of the programs that csrss has to outlive. Returns what gb_w32_exit_is_over() wants. */
+atomic_t *gb_w32_exit_begins(PEPROCESS process)
+{
+	const struct gb_ps_proc_attrs *attrs = gb_ps_process_attrs(process);
+	const u32 session = gb_ps_process_session_id(process);
+	atomic_t *exits = session < BITS_PER_LONG && attrs && !READ_ONCE(attrs->window_server) ? &gb_w32_session_exits[session] : NULL;
+
+	if (exits)
+		atomic_inc(exits);
+	return exits;
+}
+
+void gb_w32_exit_is_over(atomic_t *exits)
+{
+	if (exits && atomic_dec_and_test(exits))
+		wake_up_all(&gb_call_ended);
+}
+
 static void gb_w32_exit_free(struct gb_w32_exit *x)
 {
 	gb_w32_exit_tell(x);
@@ -1600,6 +1633,7 @@ static void gb_w32_exit_free(struct gb_w32_exit *x)
 	if (x->thread)
 		gb_ps_dereference(x->thread);
 	gb_ps_dereference(x->process);
+	gb_w32_exit_is_over(x->of_session);
 	kfree(x);
 }
 
@@ -1791,17 +1825,11 @@ static bool gb_w32_has_process(PEPROCESS process)
 static bool gb_w32_session_has_others(PEPROCESS server)
 {
 	const u32 session = gb_ps_process_session_id(server);
-	struct gb_w32_exit *y;
-	unsigned long flags;
 	PEPROCESS p, next;
 	bool found = false;
 
-	/* Linux may have removed a program already while its clean-up waits here. */
-	spin_lock_irqsave(&gb_w32_exit_lock, flags);
-	list_for_each_entry(y, &gb_w32_exits, node)
-		found |= y->process != server && gb_ps_process_session_id(y->process) == session;
-	spin_unlock_irqrestore(&gb_w32_exit_lock, flags);
-	if (found)
+	/* Linux may have removed a program already while it is cleaned up here or the drivers are told about its end. */
+	if (session < BITS_PER_LONG && atomic_read(&gb_w32_session_exits[session]))
 		return true;
 	for (p = gb_ps_next_process(NULL); p; p = next) {
 		found = p != server && gb_ps_process_session_id(p) == session && gb_w32_has_process(p);
@@ -1973,6 +2001,7 @@ bool gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm
 		mmget(mm);
 		x->mm = mm;
 	}
+	x->of_session = gb_w32_exit_begins(process);
 	INIT_WORK(&x->work, gb_w32_exit_fn);
 	spin_lock_irqsave(&gb_w32_exit_lock, flags);
 	list_add_tail(&x->node, &gb_w32_exits);
@@ -4434,25 +4463,7 @@ static NTSTATUS NTAPI rt_LdrResFindResourceDirectory(PVOID dll_handle, u64 type,
 	return STATUS_SUCCESS;
 }
 
-/* ---- Module init / exit for real Win32k Object Manager types ---- */
-
-static int gb_create_w32_type_ex(const WCHAR *name, u32 gr, u32 gw, u32 ge, u32 ga,
-				 u32 valid_access, POBJECT_TYPE *out)
-{
-	struct gb_object_type_initializer init;
-	NTSTATUS st;
-
-	memset(&init, 0, sizeof(init));
-	init.Length = sizeof(init);
-	init.ObjectTypeFlags = GB_OBTYPE_SECURITY_REQUIRED | GB_OBTYPE_MAINTAIN_HANDLES;
-	init.GenericMapping[0] = gr;
-	init.GenericMapping[1] = gw;
-	init.GenericMapping[2] = ge;
-	init.GenericMapping[3] = ga;
-	init.ValidAccessMask = valid_access;
-	st = gb_ob_create_type(name, &init, NULL, out);
-	return NT_SUCCESS(st) ? 0 : -ENOMEM;
-}
+/* ---- Module init / exit ---- */
 
 #ifdef GB_TEST_GUARD_UNWIND
 #include "guard_unwind_test.h"
@@ -4460,13 +4471,6 @@ static int gb_create_w32_type_ex(const WCHAR *name, u32 gr, u32 gw, u32 ge, u32 
 
 int gb_win32k_exports_init(void)
 {
-	static const WCHAR n_winsta[] = { 'W','i','n','d','o','w','S','t','a','t','i','o','n',0 };
-	static const WCHAR n_desk[]   = { 'D','e','s','k','t','o','p',0 };
-	static const WCHAR n_comp[]   = { 'C','o','m','p','o','s','i','t','i','o','n',0 };
-	static const WCHAR n_core[]   = { 'C','o','r','e','M','e','s','s','a','g','i','n','g',0 };
-	static const WCHAR n_act[]    = { 'A','c','t','i','v','a','t','i','o','n','O','b','j','e','c','t',0 };
-	static const WCHAR n_raw[]    = { 'R','a','w','I','n','p','u','t','M','a','n','a','g','e','r',0 };
-
 	memset(gb_w32_ssdt, 0, sizeof(gb_w32_ssdt));
 	memset(gb_silo_slot_used, 0, sizeof(gb_silo_slot_used));
 	memset(gb_host_silo_slots, 0, sizeof(gb_host_silo_slots));
@@ -4478,19 +4482,7 @@ int gb_win32k_exports_init(void)
 	atomic_set(&gb_w32_user_init_in_progress, 0);
 	gb_w32_user_init_proc = NULL;
 
-	if (gb_create_w32_type_ex(n_winsta, 0x00020303U, 0x0002001CU, 0x00020060U, 0x000F037FU,
-				  0x000F037FU, &gb_ex_window_station_type) ||
-	    gb_create_w32_type_ex(n_desk, 0x00020041U, 0x000200BEU, 0x00020100U, 0x000F01FFU,
-				  0x000F01FFU, &gb_ex_desktop_type) ||
-	    /* Windows 11 ObjectTypesInformation: GenericMapping & ValidAccessMask */
-	    gb_create_w32_type_ex(n_comp, 0x00020001U, 0x00020002U, 0x00020000U, 0x000F0003U,
-				  0x000F0003U, &gb_ex_composition_type) ||
-	    gb_create_w32_type_ex(n_core, 0x00020000U, 0x00020000U, 0x00020000U, 0x000F0000U,
-				  0x000F0000U, &gb_ex_core_messaging_type) ||
-	    gb_create_w32_type_ex(n_act, 0x00020001U, 0x00020002U, 0x00020000U, 0x000F0003U,
-				  0x000F0003U, &gb_ex_activation_type) ||
-	    gb_create_w32_type_ex(n_raw, 0x00020001U, 0x00020002U, 0x00020000U, 0x000F0003U,
-				  0x000F0003U, &gb_ex_raw_input_manager_type))
+	if (gb_w32_object_types_init())
 		return -ENOMEM;
 	if (gb_w32_exits_init())
 		return -ENOMEM;
@@ -4565,12 +4557,7 @@ void gb_win32k_exports_exit(void)
 	memset(gb_w32_user_init_owner, 0, sizeof(gb_w32_user_init_owner));
 	atomic_set(&gb_w32_user_init_in_progress, 0);
 	gb_w32_user_init_proc = NULL;
-	gb_ex_window_station_type = NULL;
-	gb_ex_desktop_type = NULL;
-	gb_ex_composition_type = NULL;
-	gb_ex_core_messaging_type = NULL;
-	gb_ex_activation_type = NULL;
-	gb_ex_raw_input_manager_type = NULL;
+	gb_w32_object_types_exit();
 }
 
 static const struct nt_export_entry gb_win32k_rt_exports[] = {

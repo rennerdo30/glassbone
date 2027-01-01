@@ -15,6 +15,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 mod console;
 pub mod creation;
@@ -415,11 +416,28 @@ pub fn is_windows_path(name: &str) -> bool {
     }
 }
 
-/// Whether `csrss.exe` of this program's session is there. No program for Windows starts without it.
+/// Whether `csrss.exe` of this program's session is there. No program for Windows starts without it. While one user signs out and the
+/// next one can sign in, only that of the services is there, and this waits for the other one.
 pub fn windows_runs() -> bool {
+    const PATIENCE: Duration = Duration::from_secs(30);
+    const PAUSE: Duration = Duration::from_millis(50);
+    if let Some(session) = crate::chosen_session() {
+        return has_server(session);
+    }
+    let start = Instant::now();
+    while has_server(0) && start.elapsed() < PATIENCE {
+        if crate::console_session().is_some_and(has_server) {
+            return true;
+        }
+        std::thread::sleep(PAUSE);
+    }
+    false
+}
+
+fn has_server(session: u32) -> bool {
     const SECTION_QUERY: u64 = 1;
     const CASE_INSENSITIVE: u32 = 0x40;
-    let name = match crate::process_session_id() {
+    let name = match session {
         0 => r"\Windows\SharedSection".to_string(),
         session => format!(r"\Sessions\{session}\Windows\SharedSection"),
     };

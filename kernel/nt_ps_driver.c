@@ -61,6 +61,17 @@ bool gb_in_system_thread(void)
 	return current_sys_thread();
 }
 
+/*
+ * A thread of win32k for a session that is over. What it waits for was thrown away with the session, so it sleeps until the module goes.
+ * It must not be ended in such a wait: dxgkrnl keeps timers and links of its lists on the stacks of these threads.
+ */
+bool gb_serves_ended_session(void)
+{
+	const struct gb_sys_thread *st = current_sys_thread();
+
+	return st && gb_w32_session_is_silent(gb_ps_process_session_id(gb_ps_thread_process(st->ethread)));
+}
+
 struct gb_loaded_driver *gb_nt_thread_driver(void)
 {
 	const struct gb_sys_thread *st = current_sys_thread();

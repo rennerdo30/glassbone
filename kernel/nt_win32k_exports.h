@@ -42,6 +42,10 @@ int  gb_w32_syscall_ioctl(struct gb_w32_syscall *req);
 int  gb_w32_callback_return_ioctl(struct gb_w32_callback_return *req);
 /* The session has ended as a whole. */
 bool gb_w32_session_is_silent(u32 session);
+bool gb_w32_session_has_ended(u32 session);
+PEPROCESS gb_w32_session_server(u32 session);
+int gb_w32_object_types_init(void);
+void gb_w32_object_types_exit(void);
 void gb_w32_report_current_call(void);
 /* Logs every in-flight W32 frame (gb_trace_session diagnostics) */
 void gb_w32_trace_active_frames(const char *why, u32 session_id);
@@ -50,6 +54,9 @@ void gb_w32_teardown_current_process(void);
 bool gb_w32_thread_exit(PETHREAD thread, PEPROCESS process, struct mm_struct *mm,
 			bool process_dead);
 void gb_w32_wait_process_exit(PEPROCESS process);
+/* csrss ends after everything between these two, in every other program of its session. Any context */
+atomic_t *gb_w32_exit_begins(PEPROCESS process);
+void gb_w32_exit_is_over(atomic_t *exits);
 void gb_w32_window_threads_gone(PEPROCESS process);
 /* The thread ends: its waits for the user are over. */
 void gb_w32_end_waits(PETHREAD thread);

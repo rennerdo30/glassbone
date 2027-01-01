@@ -24,6 +24,7 @@
 #include "nt_ps.h"
 #include "nt_se.h"
 #include "nt_ex_lock.h"
+#include "nt_wddm.h"
 
 #define STATUS_NAME_TAKEN      ((NTSTATUS)0xC0000035L) /* STATUS_OBJECT_NAME_COLLISION */
 #define STATUS_NOTHING_THERE   ((NTSTATUS)0xC0000225L) /* STATUS_NOT_FOUND */
@@ -591,6 +592,7 @@ static const struct nt_export_entry net_exports[] = {
 	{ "IoGetAffinityInterrupt",               (void *)net_IoGetAffinityInterrupt },
 	{ "KseRegisterShim",                      (void *)net_KseRegisterShim },
 	{ "KseQueryDeviceFlags",                  (void *)net_KseQueryDeviceFlags },
+	{ "DbgkWerCaptureLiveKernelDump",         (void *)gb_wddm_live_dump },
 	{ "DbgkWerCaptureLiveKernelDump2",        (void *)net_DbgkWerCaptureLiveKernelDump2 },
 	{ "DbgSetDebugFilterState",               (void *)net_DbgSetDebugFilterState },
 	{ "KeDeregisterBugCheckCallback",         (void *)net_KeDeregisterBugCheckCallback },

@@ -113,7 +113,6 @@ void     gb_nt_release_cancel_lock(KIRQL irql); /* for cancel routines, with the
 void     gb_nt_complete_request(PIRP irp, CCHAR priority_boost);
 
 /* PnP notification & property store helpers */
-NTSTATUS gb_pnp_unregister_notification(PVOID entry);
 NTSTATUS gb_pnp_get_dev_prop(PDEVICE_OBJECT pdo, PVOID prop_key, ULONG size,
 			     PVOID data, PULONG req_sz, PULONG type);
 NTSTATUS gb_pnp_set_dev_prop(PDEVICE_OBJECT pdo, PVOID prop_key, ULONG type,
@@ -147,6 +146,7 @@ NTSTATUS gb_pnp_get_iface_alias(const char *sym_link, const GUID *alias_guid,
 NTSTATUS gb_pnp_get_dev_reg_prop(const char *instance_id, u32 cm_drp,
 				 void *out_data, u32 cap_bytes,
 				 u32 *req_bytes, u32 *reg_type);
+NTSTATUS gb_pnp_set_dev_reg_prop(const char *instance_id, u32 cm_drp, u32 reg_type, const void *data, u32 bytes);
 NTSTATUS gb_pnp_open_user_dev_key(const char *instance_id, u32 cm_flags,
 				  bool create, PHANDLE out_h);
 NTSTATUS gb_pnp_open_user_iface_key(const char *sym_link, bool create, PHANDLE out_h);

@@ -62,7 +62,6 @@ out:
 	return err;
 }
 
-/* Real PnP Notification registry (IoRegisterPlugPlayNotification / IoUnregisterPlugPlayNotification) */
 #define GB_PNP_EVENT_CAT_HW_PROFILE    1U
 
 #ifndef STATUS_NO_MORE_FILES
@@ -105,6 +104,8 @@ static const struct gb_export_table *const gb_ntoskrnl_tables[] = {
 	&gb_ex_lock_export_table,
 	&gb_ex_resource_export_table,
 	&gb_ke_time_export_table,
+	&gb_power_irp_export_table,
+	&gb_pnp_notify_export_table,
 	&gb_ke_dpc_export_table,
 	&gb_ke_apc_export_table,
 	&gb_ke_timer_export_table,

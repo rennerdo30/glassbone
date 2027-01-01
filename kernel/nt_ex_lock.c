@@ -149,7 +149,7 @@ void gb_lock_leave(void)
 
 void gb_lock_sleep(const void *lock)
 {
-	if (!schedule_timeout(LONG_WAIT_S * HZ))
+	if (!schedule_timeout(LONG_WAIT_S * HZ) && !gb_serves_ended_session())
 		pr_warn_ratelimited("glassbone: %s (%d) waits since %u s for the lock %px\n", current->comm, task_pid_nr(current),
 				    LONG_WAIT_S, lock);
 }

@@ -106,9 +106,7 @@ pub fn stop() -> Result<(), String> {
         .stdin(Stdio::null());
     let is_root = unsafe { geteuid() } == 0;
     if is_root {
-        command
-            .env("GLASSBONE_TOKEN", "system")
-            .env("GLASSBONE_SESSION_ID", "1");
+        command.env("GLASSBONE_TOKEN", "system");
     }
     let status = command
         .status()

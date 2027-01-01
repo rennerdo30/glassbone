@@ -34,4 +34,15 @@ NTSTATUS gb_driverdb_property_keys(u32 kind, const char *name, u8 *out, u32 room
 NTSTATUS gb_driverdb_set_property(u32 kind, const char *name, const void *wanted, u32 type, const void *data, u32 bytes);
 NTSTATUS gb_driverdb_delete(u32 kind, const char *name);
 
+#define GB_DRIVERDB_NAME 128U /* of a package */
+
+struct gb_driver_match {
+	const char *database;  /* its key */
+	bool is_compatible;    /* the INF file has the id among its compatible ones */
+	u8   score;            /* of its features, 0xFF is the usual one */
+	u32  place;            /* among the compatible ids */
+};
+void gb_driverdb_each_match(const char *id, void (*found)(void *context, const char *inf, const struct gb_driver_match *match),
+			    void *context);
+
 #endif

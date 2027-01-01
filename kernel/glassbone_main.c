@@ -50,6 +50,7 @@
 #include "nt_volume.h"
 #include "nt_audio.h"
 #include "nt_battery.h"
+#include "nt_gamepad.h"
 #include "nt_condrv.h"
 #include "nt_iocp.h"
 #include "nt_shutdown.h"
@@ -535,6 +536,7 @@ static long gb_ioctl_boot(unsigned long arg)
 		gb_wmi_start();
 		gb_netcards_start();
 		gb_disks_start();
+		gb_gamepads_start();
 		gb_windows_started();
 	}
 	kfree(req);
@@ -841,6 +843,8 @@ static int __init glassbone_init(void)
 static int __exit gb_end_everything(void *done)
 {
 	misc_deregister(&gb_misc_dev);
+	gb_ps_await_cleanups(); /* with every device still there */
+	gb_gamepads_stop();
 	gb_netcards_stop();
 	gb_disks_exit();
 	gb_audio_exit();

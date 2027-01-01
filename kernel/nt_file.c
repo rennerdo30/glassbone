@@ -59,6 +59,7 @@
 #include "nt_audio.h"
 #include "nt_cmapi.h"
 #include "nt_cmnotify.h"
+#include "nt_devquery.h"
 #include "nt_dirindex.h"
 #include "nt_disk.h"
 #include "nt_rename.h"
@@ -74,6 +75,7 @@ extern NTSTATUS gb_devquery_ioctl(struct gb_file *f, u32 ioctl, u64 in_ptr, u32 
 				  u64 out_ptr, u32 out_len, HANDLE ev_h, u64 apc_ctx,
 				  u64 iosb_ptr);
 #include "nt_ob.h"
+#include "nt_pnp.h"
 #include "nt_mountmgr.h"
 #include "nt_volume.h"
 #include "nt_se.h"
@@ -1009,6 +1011,15 @@ static void gb_file_close(PEPROCESS proc, PVOID obj, ULONG handle_count)
 	    f->dev_kind == GB_FILE_DEV_NPFS_DIR && f->nt_name)
 		gb_npfs_dir_remove_nt(f->nt_name);
 	gb_parked_requests_sweep();
+}
+
+PDEVICE_OBJECT gb_file_reference_device(PVOID file)
+{
+	PDEVICE_OBJECT device = ((struct gb_file *)file)->held_device;
+
+	if (device)
+		gb_ob_reference(device);
+	return device;
 }
 
 static void gb_file_forget_related(struct gb_file *f)
@@ -5508,7 +5519,7 @@ static NTSTATUS gb_file_device_ioctl(struct gb_file *f, ACCESS_MASK grant, const
 		gb_ke_reset_event(event);
 	if (!f->sync_io && !(a[1] & 1))
 		port = gb_file_port(f, &key);
-	st = gb_cmnotify_ioctl(f->cmnotify, grant, a, &info, &published);
+	st = gb_cmnotify_ioctl(f->cmnotify, a, &info, &published);
 	if (!published && !gb_file_write_iosb_user(a[4], st, info))
 		st = STATUS_ACCESS_VIOLATION;
 	if (event) {
@@ -7622,6 +7633,8 @@ void gb_file_exit(void)
 	gb_npfs_dir_cleanup_all();
 	gb_condrv_stop();
 	gb_cmnotify_exit();
+	gb_devquery_exit();
+	gb_swdevice_exit();
 	gb_afd_exit();
 	for (i = 0; i < ARRAY_SIZE(gb_own_drivers); i++)
 		gb_host_unregister_builtin_driver(gb_own_drivers[i]);

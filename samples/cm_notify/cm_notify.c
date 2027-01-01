@@ -97,6 +97,7 @@ static void check_event(uint64_t event, int expected)
 }
 
 #define LIST_HEAD_BYTES 20U
+#define MOST_WAITING 512 /* notices that the kernel keeps for a program that does not fetch them */
 
 static void check_interfaces(uint64_t h, int expected)
 {
@@ -537,18 +538,18 @@ static uint32_t check_queue(uint64_t event)
 	}
 
 	/* Overflow while subscribed: WNF wakes on overflow, CM_GET reports
-	 * BUFFER_OVERFLOW once, short buffer preserves head, and all 16 oldest
+	 * BUFFER_OVERFLOW once, short buffer preserves head, and all the oldest
 	 * records drain in strict FIFO order. */
 	CHECK(!set_interface(1));
 	d = receive(event, 1);
 	CHECK(d.state == state && d.id == id && d.hint == CM_WNF_EVENT_HINT_STRIDE);
-	for (int i = 1; i < 18; ++i)
+	for (int i = 1; i < MOST_WAITING + 2; ++i)
 		CHECK(!set_interface(!(i & 1)));
 	d = receive_pending(event, 2);
 	CHECK(d.state == state && d.id == id);
 	CHECK(notify_ioctl(h, 0x470804, &got, sizeof(got)) == BUFFER_OVERFLOW);
 	CHECK(notify_ioctl(h, 0x470804, &got, 1) == BUFFER_TOO_SMALL);
-	for (int i = 0; i < 16; ++i)
+	for (int i = 0; i < MOST_WAITING; ++i)
 		CHECK(get_change_sized(h, &got, bytes, i & 1) == bytes);
 	check_empty_get(h);
 	CHECK(!CALL("NtGetCompleteWnfStateSubscription", PTR(&state), PTR(&id), 1, 0, 0, 0));
@@ -556,10 +557,10 @@ static uint32_t check_queue(uint64_t event)
 
 	/* Bounded backlog preserves its oldest entries without a subscriber too. */
 	CHECK(!CALL("NtUnsubscribeWnfStateChange", PTR(&state)));
-	for (int i = 0; i < 18; ++i)
+	for (int i = 0; i < MOST_WAITING + 2; ++i)
 		CHECK(!set_interface(!(i & 1)));
 	CHECK(notify_ioctl(h, 0x470804, &got, sizeof(got)) == BUFFER_OVERFLOW);
-	for (int i = 0; i < 16; ++i)
+	for (int i = 0; i < MOST_WAITING; ++i)
 		CHECK(get_change_sized(h, &got, bytes, i & 1) == bytes);
 	check_empty_get(h);
 	release(h);

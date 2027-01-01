@@ -2,8 +2,13 @@
 /*
  * Plug and Play: interfaces, notifications, properties and registry keys of devices.
  */
+#include "nt_cmnotify.h"
 #include "nt_devnode.h"
+#include "nt_devprops.h"
+#include "nt_devquery.h"
 #include "nt_exports_internal.h"
+#include "nt_pnp.h"
+#include "nt_pnp_notify.h"
 
 /* Real Device Interface registry (IoRegisterDeviceInterface / IoSetDeviceInterfaceState / IoGetDeviceInterfaces) */
 struct gb_dev_iface_entry {
@@ -15,91 +20,17 @@ struct gb_dev_iface_entry {
 	char                     link[GLASSBONE_MAX_NAME];
 };
 
+static void tell_programs(const struct gb_dev_iface_entry *ent, bool is_there)
+{
+	gb_cmnotify_interface(&ent->guid, ent->link, is_there);
+	gb_devquery_interface(&ent->guid, ent->link, is_there);
+}
+
 static DEFINE_SPINLOCK(gb_dev_iface_lock);
 
 static LIST_HEAD(gb_dev_ifaces);
 
 static atomic_t gb_dev_iface_seq = ATOMIC_INIT(1);
-
-#define GB_PNP_EVENT_CAT_DEV_IFACE     2U
-
-#define GB_PNP_EVENT_CAT_TARGET_DEVICE 3U
-
-#define GB_PNPNOTIFY_INCLUDE_EXISTING  0x00000001U
-
-struct gb_dev_iface_change_notif {
-	USHORT          Version;
-	USHORT          Size;
-	GUID            Event;
-	GUID            InterfaceClassGuid;
-	u32             _pad;
-	PUNICODE_STRING SymbolicLinkName;
-};
-
-static const GUID gb_guid_dev_iface_arrival = {
-	0xcb3a4004U, 0x46f0U, 0x11d0U,
-	{ 0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f }
-};
-
-static const GUID gb_guid_dev_iface_removal = {
-	0xcb3a4005U, 0x46f0U, 0x11d0U,
-	{ 0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f }
-};
-
-struct gb_pnp_notif_entry {
-	struct list_head         list;
-	struct gb_loaded_driver *owner;
-	ULONG                    cat;
-	GUID                     guid;
-	PVOID                    target;
-	PVOID                    cb_fn;
-	PVOID                    ctx;
-};
-
-static DEFINE_SPINLOCK(gb_pnp_notif_lock);
-
-static LIST_HEAD(gb_pnp_notifs);
-
-static void gb_pnp_deliver_dev_iface_notif(PVOID cb_fn, PVOID ctx,
-					   const GUID *iface_guid,
-					   const char *link_a, bool arrival)
-{
-	struct gb_dev_iface_change_notif notif;
-	UNICODE_STRING link_us;
-	WCHAR *link_w;
-	int nchars;
-	NTSTATUS cst;
-
-	if (!cb_fn || !iface_guid || !link_a || !link_a[0])
-		return;
-	link_w = kmalloc(GLASSBONE_MAX_NAME * sizeof(WCHAR), GFP_KERNEL);
-	if (!link_w)
-		return;
-	nchars = gb_ascii_to_utf16(link_a, link_w, GLASSBONE_MAX_NAME);
-	if (nchars < 0)
-		nchars = 0;
-	link_us.Buffer = link_w;
-	link_us.Length = (USHORT)((size_t)nchars * sizeof(WCHAR));
-	link_us.MaximumLength = (USHORT)(((size_t)nchars + 1) * sizeof(WCHAR));
-
-	memset(&notif, 0, sizeof(notif));
-	notif.Version = 1;
-	notif.Size = sizeof(notif);
-	notif.Event = arrival ? gb_guid_dev_iface_arrival : gb_guid_dev_iface_removal;
-	notif.InterfaceClassGuid = *iface_guid;
-	notif.SymbolicLinkName = &link_us;
-
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: PnP DevIface %s -> cb=%px guid=%08x-%04x-%04x link='%s'\n",
-			arrival ? "ARRIVAL" : "REMOVAL", cb_fn,
-			iface_guid->Data1, iface_guid->Data2, iface_guid->Data3, link_a);
-
-	cst = (NTSTATUS)gb_win64_call2_catch(cb_fn, (u64)(uintptr_t)&notif, (u64)(uintptr_t)ctx);
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: PnP DevIface cb=%px -> 0x%08x\n", cb_fn, (u32)cst);
-
-	kfree(link_w);
-}
 
 static const char *gb_pnp_strip_dos_prefix(const char *link)
 {
@@ -139,6 +70,38 @@ PDEVICE_OBJECT gb_dev_iface_lookup_device(const char *link_name)
 	return pdo;
 }
 
+char (*gb_dev_iface_links(const GUID *class, size_t *count))[GLASSBONE_MAX_NAME]
+{
+	char (*links)[GLASSBONE_MAX_NAME] = NULL;
+	struct gb_dev_iface_entry *ent;
+	size_t room = 0, found;
+	unsigned long flags;
+
+	for (;;) {
+		found = 0;
+		spin_lock_irqsave(&gb_dev_iface_lock, flags);
+		list_for_each_entry(ent, &gb_dev_ifaces, list) {
+			if (!ent->enabled || memcmp(&ent->guid, class, sizeof(*class)))
+				continue;
+			if (found < room)
+				strscpy(links[found], ent->link, GLASSBONE_MAX_NAME);
+			found++;
+		}
+		spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+		if (found <= room)
+			break;
+		kvfree(links);
+		room = found;
+		links = kvmalloc_array(room, sizeof(*links), GFP_KERNEL);
+		if (!links) {
+			found = 0;
+			break;
+		}
+	}
+	*count = found;
+	return links;
+}
+
 NTSTATUS gb_dev_iface_register_builtin(PDEVICE_OBJECT pdo, const GUID *guid,
 				       const char *link_name)
 {
@@ -158,8 +121,9 @@ NTSTATUS gb_dev_iface_register_builtin(PDEVICE_OBJECT pdo, const GUID *guid,
 
 	spin_lock_irqsave(&gb_dev_iface_lock, flags);
 	list_add_tail(&ent->list, &gb_dev_ifaces);
-	gb_cmnotify_interface(&ent->guid, ent->link, true);
+	tell_programs(ent, true);
 	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+	gb_pnp_tell_interface(guid, link_name, true);
 	return STATUS_SUCCESS;
 }
 
@@ -170,7 +134,7 @@ static void gb_dev_iface_remove_locked(struct gb_dev_iface_entry *ent)
 {
 	list_del(&ent->list);
 	if (ent->enabled)
-		gb_cmnotify_interface(&ent->guid, ent->link, false);
+		tell_programs(ent, false);
 	kfree(ent);
 }
 
@@ -183,6 +147,7 @@ void gb_dev_iface_unregister_pdo(PDEVICE_OBJECT pdo)
 
 	if (!pdo)
 		return;
+	gb_dev_iface_disable_all(pdo);
 	spin_lock_irqsave(&gb_dev_iface_lock, flags);
 	list_for_each_entry_safe(ent, tmp, &gb_dev_ifaces, list) {
 		if (ent->pdo == pdo)
@@ -263,67 +228,69 @@ static NTSTATUS NTAPI nt_IoRegisterDeviceInterface(PDEVICE_OBJECT pdo,
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI nt_IoSetDeviceInterfaceState(PUNICODE_STRING symbolic_link_name,
-						   BOOLEAN enable)
+/* False when the interface was like that before, or there is none with this name */
+static bool gb_dev_iface_set_state(const char *link, bool enable, bool *known)
+{
+	struct gb_dev_iface_entry *ent;
+	unsigned long flags;
+	bool changed = false;
+	GUID class;
+
+	*known = false;
+	spin_lock_irqsave(&gb_dev_iface_lock, flags);
+	list_for_each_entry(ent, &gb_dev_ifaces, list) {
+		if (strcasecmp(ent->link, link))
+			continue;
+		*known = true;
+		changed = ent->enabled != enable;
+		ent->enabled = enable;
+		class = ent->guid;
+		if (changed)
+			tell_programs(ent, enable);
+		break;
+	}
+	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+	if (changed)
+		gb_pnp_tell_interface(&class, link, enable);
+	return changed;
+}
+
+static NTSTATUS NTAPI nt_IoSetDeviceInterfaceState(PUNICODE_STRING symbolic_link_name, BOOLEAN enable)
 {
 	char link_a[GLASSBONE_MAX_NAME];
-	struct gb_dev_iface_entry *ent;
-	struct gb_pnp_notif_entry *ne;
-	GUID iface_guid;
-	bool found = false, changed = false;
-	PVOID cbs[16];
-	PVOID ctxs[16];
-	size_t n_cbs = 0, i;
-	unsigned long flags;
+	bool known;
 
 	if (!symbolic_link_name || !symbolic_link_name->Buffer || !symbolic_link_name->Length ||
 	    (symbolic_link_name->Length & 1) || symbolic_link_name->Length > symbolic_link_name->MaximumLength ||
 	    symbolic_link_name->Length / sizeof(WCHAR) >= sizeof(link_a))
 		return STATUS_INVALID_PARAMETER;
 	gb_utf16_to_ascii(symbolic_link_name, link_a, sizeof(link_a));
+	if (gb_dev_iface_set_state(link_a, enable != 0, &known))
+		return STATUS_SUCCESS;
+	return known && enable ? STATUS_OBJECT_NAME_EXISTS : STATUS_OBJECT_NAME_NOT_FOUND;
+}
 
-	spin_lock_irqsave(&gb_dev_iface_lock, flags);
-	list_for_each_entry(ent, &gb_dev_ifaces, list) {
-		if (strcasecmp(ent->link, link_a) == 0) {
-			bool new_en = (enable != 0);
+void gb_dev_iface_disable_all(PDEVICE_OBJECT pdo)
+{
+	char link[GLASSBONE_MAX_NAME];
+	struct gb_dev_iface_entry *ent;
+	unsigned long flags;
+	bool found, known;
 
+	do {
+		found = false;
+		spin_lock_irqsave(&gb_dev_iface_lock, flags);
+		list_for_each_entry(ent, &gb_dev_ifaces, list) {
+			if (ent->pdo != pdo || !ent->enabled)
+				continue;
+			strscpy(link, ent->link, sizeof(link));
 			found = true;
-			changed = (ent->enabled != new_en);
-			ent->enabled = new_en;
-			iface_guid = ent->guid;
-			strscpy(link_a, ent->link, sizeof(link_a));
-			if (changed)
-				gb_cmnotify_interface(&ent->guid, ent->link, new_en);
 			break;
 		}
-	}
-	spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
-
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: IoSetDeviceInterfaceState enable=%u found=%u changed=%u\n",
-			(unsigned int)enable, found, changed);
-
-	if (found && changed) {
-		spin_lock_irqsave(&gb_pnp_notif_lock, flags);
-		list_for_each_entry(ne, &gb_pnp_notifs, list) {
-			if (ne->cat == GB_PNP_EVENT_CAT_DEV_IFACE &&
-			    ne->cb_fn &&
-			    memcmp(&ne->guid, &iface_guid, sizeof(GUID)) == 0) {
-				if (n_cbs < ARRAY_SIZE(cbs)) {
-					cbs[n_cbs] = ne->cb_fn;
-					ctxs[n_cbs] = ne->ctx;
-					n_cbs++;
-				}
-			}
-		}
-		spin_unlock_irqrestore(&gb_pnp_notif_lock, flags);
-
-		for (i = 0; i < n_cbs; i++)
-			gb_pnp_deliver_dev_iface_notif(cbs[i], ctxs[i],
-						       &iface_guid, link_a, enable != 0);
-		return STATUS_SUCCESS;
-	}
-	return found && enable ? STATUS_OBJECT_NAME_EXISTS : STATUS_OBJECT_NAME_NOT_FOUND;
+		spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
+		if (found)
+			gb_dev_iface_set_state(link, false, &known);
+	} while (found);
 }
 
 static NTSTATUS NTAPI nt_IoGetDeviceInterfaces(PVOID iface_guid, PDEVICE_OBJECT pdo,
@@ -584,6 +551,12 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 	if (unlikely(gb_trace_nt))
 		pr_info("glassbone[trace]: IoGetDeviceProperty(dev=%px prop=%u len=%u)\n",
 			dev, prop, buf_len);
+	if (gb_pnp_is_child(dev)) {
+		const NTSTATUS st = gb_devprops_old(dev, prop, buf, buf ? buf_len : 0, &need);
+
+		*res_len = need;
+		return st == STATUS_NOT_FOUND ? STATUS_OBJECT_NAME_NOT_FOUND : st;
+	}
 
 	switch (prop) {
 	case 0: /* DevicePropertyDeviceDescription */
@@ -599,8 +572,6 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 			str = "HID-compliant mouse";
 		else if (gb_input_device_kind(dev) == 2)
 			str = "Standard PS/2 Keyboard";
-		else if (gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii)))
-			str = "Generic PnP Monitor";
 		else if (gb_devnode_description(dev, ascii, sizeof(ascii)))
 			str = ascii;
 		else
@@ -622,14 +593,6 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 			strscpy(ascii, "ROOT\\GLASSBONE_KBD", sizeof(ascii));
 		} else if (gb_host_pdo_service_name(dev, svc, sizeof(svc))) {
 			snprintf(ascii, sizeof(ascii), "ROOT\\%s", svc);
-		} else if (gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii))) {
-			/* The device id, then the hardware ids: "DISPLAY\\X MONITOR\\X" */
-			char *words = ascii;
-			const char *id = strsep(&words, " ");
-
-			if (words && words[0])
-				id = strsep(&words, " ");
-			memmove(ascii, id, strlen(id) + 1);
 		} else {
 			strscpy(ascii, "ROOT\\UNKNOWN", sizeof(ascii));
 		}
@@ -648,7 +611,7 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 			 gb_pnp_is_service_pdo(dev, "BasicRender"))
 			str = "System";
 		else
-			str = gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii)) ? "Monitor" : "Display";
+			str = "Display";
 		break;
 	case 6: /* DevicePropertyClassGuid */
 		if (gb_audio_is_device(dev))
@@ -661,9 +624,7 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 			 gb_pnp_is_service_pdo(dev, "BasicRender"))
 			str = "{4d36e97d-e325-11ce-bfc1-08002be10318}";
 		else
-			str = gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii))
-				? "{4d36e96e-e325-11ce-bfc1-08002be10318}"
-				: "{4d36e968-e325-11ce-bfc1-08002be10318}";
+			str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
 		break;
 	case 7: /* DevicePropertyDriverKeyName */
 		if (gb_audio_is_device(dev)) {
@@ -684,8 +645,6 @@ static NTSTATUS NTAPI nt_IoGetDeviceProperty(PDEVICE_OBJECT dev, ULONG prop, ULO
 				"{4d36e97d-e325-11ce-bfc1-08002be10318}\\9001",
 				ascii, sizeof(ascii));
 			str = ascii;
-		} else if (gb_host_child_pdo_hwids(dev, ascii, sizeof(ascii))) {
-			str = "{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000";
 		} else {
 			snprintf(ascii, sizeof(ascii),
 				 "{4d36e968-e325-11ce-bfc1-08002be10318}\\%04u",
@@ -1121,15 +1080,8 @@ static void gb_pnp_build_dev_reg_path(PDEVICE_OBJECT dev, const char *instance_i
 				 gb_display_pdo_index(dev));
 		else
 			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\" GB_WDDM_HARDWARE_ID "\\0000\\Device Parameters", cap);
-	} else if (dev && gb_host_child_pdo_hwids(dev, hwids, sizeof(hwids))) {
-		if (key_type & 2)
-			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000", cap);
-		else if (gb_devnode_instance(dev, hwids, sizeof(hwids)))
-			snprintf(out, cap,
-				 "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\%s\\Device Parameters",
-				 hwids);
-		else
-			strscpy(out, "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\DISPLAY\\Default_Monitor\\0000\\Device Parameters", cap);
+	} else if (!(key_type & 2) && gb_pnp_is_child(dev) && gb_devnode_instance(dev, hwids, sizeof(hwids))) {
+		snprintf(out, cap, "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\%s\\Device Parameters", hwids);
 	} else if (instance_id && instance_id[0] && !(key_type & 2)) {
 		snprintf(out, cap,
 			 "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\%s\\Device Parameters",
@@ -1189,6 +1141,12 @@ static const u8 gb_devpkey_instance_id[20] = {
 static const GUID gb_fmtid_dev_prop = {
 	0xa45c254eU, 0xdf1cU, 0x4efdU,
 	{ 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 }
+};
+
+/* DEVPKEY_Device_Driver*: {a8b865dd-2e3d-4094-ad97-e593a70c75d6} */
+static const GUID gb_fmtid_driver_prop = {
+	0xa8b865ddU, 0x2e3dU, 0x4094U,
+	{ 0xad, 0x97, 0xe5, 0x93, 0xa7, 0x0c, 0x75, 0xd6 }
 };
 
 /* DEVPKEY_Device_DevNodeStatus / ProblemCode fmtid: {4340a6c5-93fa-4706-972c-7b648008a5a7} */
@@ -1337,6 +1295,19 @@ bool gb_pnp_validate_dev_instance(const char *instance_id)
 
 static void gb_pnp_pdo_class_guid(PDEVICE_OBJECT dev, GUID *out);
 
+/* A device that its bus has reported has the kind of the bus among its properties. */
+static bool gb_pnp_reported_locked(PDEVICE_OBJECT pdo)
+{
+	const ULONG bus_type = 21;
+	struct gb_pnp_prop_entry *e;
+
+	list_for_each_entry(e, &gb_pnp_props, list)
+		if (!e->is_iface && e->pdo == pdo && !memcmp(e->prop_key, &gb_fmtid_dev_prop, sizeof(GUID)) &&
+		    !memcmp(e->prop_key + sizeof(GUID), &bus_type, sizeof(bus_type)))
+			return true;
+	return false;
+}
+
 static bool gb_pnp_pdo_matches_id_filter_locked(PDEVICE_OBJECT pdo, const WCHAR *inst_w,
 						size_t inst_bytes, const char *filter,
 						size_t flen, u32 flags_in)
@@ -1385,6 +1356,8 @@ static bool gb_pnp_pdo_matches_id_filter_locked(PDEVICE_OBJECT pdo, const WCHAR 
 				break;
 			}
 		}
+		if (!have && gb_pnp_reported_locked(pdo))
+			return false;
 		if (!have)
 			gb_pnp_pdo_class_guid(pdo, &cls);
 		snprintf(gstr, sizeof(gstr),
@@ -1596,6 +1569,8 @@ NTSTATUS gb_pnp_get_object_prop_keys(bool is_iface, const char *object_name,
 		if (!gb_pnp_iface_lookup_meta(object_name, NULL, NULL, NULL))
 			return STATUS_OBJECT_NAME_NOT_FOUND;
 	} else {
+		if (!strcasecmp(object_name, GB_DEVNODE_ROOT))
+			return gb_devnode_root_property(NULL, out_keys, cap_bytes, req_bytes, NULL);
 		pdo = gb_pnp_find_pdo_by_instance_id(object_name);
 		if (!pdo)
 			return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -1717,15 +1692,10 @@ static void gb_pnp_pdo_class_guid(PDEVICE_OBJECT dev, GUID *out)
 		0x4d36e96bU, 0xe325U, 0x11ceU,
 		{ 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 }
 	};
-	static const GUID cls_monitor = {
-		0x4d36e96eU, 0xe325U, 0x11ceU,
-		{ 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 }
-	};
 	static const GUID cls_display = {
 		0x4d36e968U, 0xe325U, 0x11ceU,
 		{ 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 }
 	};
-	char hwids[64];
 
 	if (gb_audio_is_device(dev))
 		*out = cls_media;
@@ -1733,8 +1703,6 @@ static void gb_pnp_pdo_class_guid(PDEVICE_OBJECT dev, GUID *out)
 		*out = cls_mouse;
 	else if (gb_input_device_kind(dev) == 2)
 		*out = cls_kbd;
-	else if (gb_host_child_pdo_hwids(dev, hwids, sizeof(hwids)))
-		*out = cls_monitor;
 	else
 		*out = cls_display;
 }
@@ -1859,6 +1827,9 @@ NTSTATUS gb_pnp_get_object_prop(bool is_iface, const char *object_name,
 		}
 	}
 
+	if (pdo && gb_pnp_is_child(pdo) &&
+	    (!memcmp(prop_key, &gb_fmtid_dev_prop, sizeof(GUID)) || !memcmp(prop_key, &gb_fmtid_driver_prop, sizeof(GUID))))
+		return STATUS_NOT_FOUND; /* all that it has was there */
 	if (pdo) {
 		if (memcmp(prop_key, &gb_fmtid_dev_prop, sizeof(GUID)) == 0) {
 			ULONG io_prop = 0xFFFFFFFFU;
@@ -2000,8 +1971,11 @@ NTSTATUS gb_pnp_get_object_prop(bool is_iface, const char *object_name,
 				return STATUS_SUCCESS;
 			}
 			if (pid == 4U) { /* DEVPKEY_Device_InLocalMachineContainer */
-				s8 val = -1; /* DEVPROP_TRUE */
+				GUID container;
+				s8 val;
 
+				gb_devnode_container(pdo, &container);
+				val = memcmp(&container, &gb_base_container_guid, sizeof(container)) ? 0 : -1;
 				*req_bytes = sizeof(val);
 				*prop_type = 0x11U; /* DEVPROP_TYPE_BOOLEAN */
 				if (!out_data || cap_bytes < sizeof(val))
@@ -2018,13 +1992,7 @@ NTSTATUS gb_pnp_get_object_prop(bool is_iface, const char *object_name,
 			*prop_type = 0x12U; /* DEVPROP_TYPE_STRING */
 			return (st == STATUS_OBJECT_NAME_NOT_FOUND) ? STATUS_NOT_FOUND : st;
 		} else {
-			/* DEVPKEY_Device_Driver* {a8b865dd-2e3d-4094-ad97-e593a70c75d6} */
-			static const GUID fmt_drv = {
-				0xa8b865ddU, 0x2e3dU, 0x4094U,
-				{ 0xad, 0x97, 0xe5, 0x93, 0xa7, 0x0c, 0x75, 0xd6 }
-			};
-
-			if (memcmp(prop_key, &fmt_drv, sizeof(GUID)) == 0) {
+			if (memcmp(prop_key, &gb_fmtid_driver_prop, sizeof(GUID)) == 0) {
 				const char *dstr = NULL;
 
 				if (pid == 2U) { /* DriverDate */
@@ -2105,6 +2073,8 @@ NTSTATUS gb_pnp_set_object_prop(bool is_iface, const char *object_name,
 		pdo = gb_pnp_find_pdo_by_instance_id(object_name);
 		if (!pdo)
 			return STATUS_OBJECT_NAME_NOT_FOUND;
+		if (gb_pnp_is_child(pdo))
+			return gb_devprops_note(pdo, object_name, prop_key, prop_type, data, prop_type ? data_size : 0);
 	}
 	return gb_pnp_prop_set_common(is_iface, pdo, object_name, prop_key, prop_type,
 				      (prop_type == 0U) ? 0U : data_size, data);
@@ -2188,6 +2158,15 @@ NTSTATUS gb_pnp_get_dev_reg_prop(const char *instance_id, u32 cm_drp,
 
 	switch (cm_drp) {
 	case 1U:  pid = 2U;  *reg_type = 1U; break; /* CM_DRP_DEVICEDESC -> REG_SZ */
+	case 14U: pid = 15U; *reg_type = 1U; break; /* CM_DRP_LOCATION_INFORMATION -> REG_SZ */
+	case 16U: pid = 17U; *reg_type = 4U; break; /* CM_DRP_CAPABILITIES -> REG_DWORD */
+	case 17U: pid = 18U; *reg_type = 4U; break; /* CM_DRP_UI_NUMBER -> REG_DWORD */
+	case 18U: pid = 19U; *reg_type = 7U; break; /* CM_DRP_UPPERFILTERS -> REG_MULTI_SZ */
+	case 19U: pid = 20U; *reg_type = 7U; break; /* CM_DRP_LOWERFILTERS -> REG_MULTI_SZ */
+	case 21U: pid = 22U; *reg_type = 4U; break; /* CM_DRP_LEGACYBUSTYPE -> REG_DWORD */
+	case 22U: pid = 23U; *reg_type = 4U; break; /* CM_DRP_BUSNUMBER -> REG_DWORD */
+	case 29U: pid = 30U; *reg_type = 4U; break; /* CM_DRP_ADDRESS -> REG_DWORD */
+	case 35U: pid = 36U; *reg_type = 4U; break; /* CM_DRP_INSTALL_STATE -> REG_DWORD */
 	case 2U:  pid = 3U;  *reg_type = 7U; break; /* CM_DRP_HARDWAREID -> REG_MULTI_SZ */
 	case 3U:  pid = 4U;  *reg_type = 7U; break; /* CM_DRP_COMPATIBLEIDS -> REG_MULTI_SZ */
 	case 5U:  pid = 6U;  *reg_type = 1U; break; /* CM_DRP_SERVICE -> REG_SZ */
@@ -2238,6 +2217,19 @@ NTSTATUS gb_pnp_get_dev_reg_prop(const char *instance_id, u32 cm_drp,
 	if (!NT_SUCCESS(st) && st != STATUS_BUFFER_TOO_SMALL)
 		*reg_type = 0;
 	return st;
+}
+
+NTSTATUS gb_pnp_set_dev_reg_prop(const char *instance_id, u32 cm_drp, u32 reg_type, const void *data, u32 bytes)
+{
+	PDEVICE_OBJECT pdo = gb_pnp_find_pdo_by_instance_id(instance_id);
+
+	if (pdo && gb_pnp_is_child(pdo))
+		return gb_devprops_note_old(pdo, instance_id, cm_drp, reg_type, data, bytes);
+	if (cm_drp != 11U && gb_swdevice_exists(instance_id))
+		return gb_devprops_note_of_program(instance_id, cm_drp, reg_type, data, bytes);
+	if (cm_drp != 11U /* CM_DRP_CONFIGFLAGS */ || reg_type != GB_REG_DWORD || bytes != sizeof(u32))
+		return STATUS_NOT_SUPPORTED;
+	return gb_devnode_set_config_flags(instance_id, *(const u32 *)data);
 }
 
 NTSTATUS gb_pnp_open_user_dev_key(const char *instance_id, u32 cm_flags,
@@ -2344,96 +2336,6 @@ NTSTATUS gb_pnp_open_user_class_key(bool is_iface_class, const char *guid_str,
 	return st;
 }
 
-static NTSTATUS NTAPI nt_IoRegisterPlugPlayNotification(ULONG ev_cat, ULONG ev_flags,
-							PVOID ev_data, PDRIVER_OBJECT drv,
-							PVOID cb_fn, PVOID ctx, PVOID *entry)
-{
-	struct gb_pnp_notif_entry *ne;
-	unsigned long flags;
-
-	(void)drv;
-	if (!cb_fn || !entry)
-		return STATUS_INVALID_PARAMETER;
-
-	ne = kzalloc(sizeof(*ne), GFP_KERNEL);
-	if (!ne)
-		return STATUS_INSUFFICIENT_RESOURCES;
-
-	ne->owner = gb_driver_of_routine(cb_fn);
-	ne->cat = ev_cat;
-	ne->cb_fn = cb_fn;
-	ne->ctx = ctx;
-	if (ev_cat == GB_PNP_EVENT_CAT_DEV_IFACE && ev_data) {
-		ne->guid = *(const GUID *)ev_data;
-	} else if (ev_cat == GB_PNP_EVENT_CAT_TARGET_DEVICE) {
-		ne->target = ev_data;
-	}
-
-	spin_lock_irqsave(&gb_pnp_notif_lock, flags);
-	list_add_tail(&ne->list, &gb_pnp_notifs);
-	spin_unlock_irqrestore(&gb_pnp_notif_lock, flags);
-
-	*entry = ne;
-
-
-	if (ev_cat == GB_PNP_EVENT_CAT_DEV_IFACE && ev_data &&
-	    (ev_flags & GB_PNPNOTIFY_INCLUDE_EXISTING)) {
-		struct gb_dev_iface_entry *di;
-		char (*links)[GLASSBONE_MAX_NAME];
-		size_t n_links = 0, i;
-		GUID want = *(const GUID *)ev_data;
-
-		links = kmalloc_array(16, GLASSBONE_MAX_NAME, GFP_KERNEL);
-		if (links) {
-			spin_lock_irqsave(&gb_dev_iface_lock, flags);
-			list_for_each_entry(di, &gb_dev_ifaces, list) {
-				if (di->enabled &&
-				    memcmp(&di->guid, &want, sizeof(GUID)) == 0 &&
-				    n_links < 16) {
-					strscpy(links[n_links], di->link, GLASSBONE_MAX_NAME);
-					n_links++;
-				}
-			}
-			spin_unlock_irqrestore(&gb_dev_iface_lock, flags);
-
-			for (i = 0; i < n_links; i++)
-				gb_pnp_deliver_dev_iface_notif(cb_fn, ctx, &want,
-							       links[i], true);
-			kfree(links);
-		}
-	}
-
-	return STATUS_SUCCESS;
-}
-
-NTSTATUS gb_pnp_unregister_notification(PVOID entry)
-{
-	struct gb_pnp_notif_entry *ne, *tmp;
-	struct gb_pnp_notif_entry *victim = NULL;
-	unsigned long flags;
-
-	if (!entry)
-		return STATUS_INVALID_PARAMETER;
-
-	spin_lock_irqsave(&gb_pnp_notif_lock, flags);
-	list_for_each_entry_safe(ne, tmp, &gb_pnp_notifs, list) {
-		if (ne == (struct gb_pnp_notif_entry *)entry) {
-			list_del(&ne->list);
-			victim = ne;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&gb_pnp_notif_lock, flags);
-
-	kfree(victim);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI nt_IoUnregisterPlugPlayNotification(PVOID entry)
-{
-	return gb_pnp_unregister_notification(entry);
-}
-
 static void NTAPI nt_IoRequestDeviceEject(PDEVICE_OBJECT pdo)
 {
 	(void)pdo;
@@ -2451,18 +2353,9 @@ static PVOID NTAPI nt_IoGetDmaAdapter(PDEVICE_OBJECT pdo, PVOID dev_desc, PULONG
 void gb_pnp_forget(struct gb_loaded_driver *drv)
 {
 	struct gb_dev_iface_entry *di, *di_next;
-	struct gb_pnp_notif_entry *n, *next;
 	unsigned long flags;
 
-	spin_lock_irqsave(&gb_pnp_notif_lock, flags);
-	list_for_each_entry_safe(n, next, &gb_pnp_notifs, list) {
-		if (drv && n->owner != drv)
-			continue;
-		list_del(&n->list);
-		kfree(n);
-	}
-	spin_unlock_irqrestore(&gb_pnp_notif_lock, flags);
-
+	gb_pnp_forget_listeners(drv);
 	spin_lock_irqsave(&gb_dev_iface_lock, flags);
 	list_for_each_entry_safe(di, di_next, &gb_dev_ifaces, list)
 		if (!drv || di->owner == drv)
@@ -2496,8 +2389,6 @@ static const struct nt_export_entry exports[] = {
 	{ "IoGetDeviceProperty", (void *)nt_IoGetDeviceProperty },
 	{ "IoGetDevicePropertyData", (void *)nt_IoGetDevicePropertyData },
 	{ "IoOpenDeviceRegistryKey", (void *)nt_IoOpenDeviceRegistryKey },
-	{ "IoRegisterPlugPlayNotification", (void *)nt_IoRegisterPlugPlayNotification },
-	{ "IoUnregisterPlugPlayNotification", (void *)nt_IoUnregisterPlugPlayNotification },
 	{ "IoRequestDeviceEject", (void *)nt_IoRequestDeviceEject },
 	{ "IoGetDmaAdapter", (void *)nt_IoGetDmaAdapter },
 };

@@ -43,6 +43,7 @@
 #include "nt_cm.h"
 #include "nt_nls.h"
 #include "nt_ob.h"
+#include "nt_pnp.h"
 #include "nt_input.h"
 #include "nt_ke.h"
 #include "nt_ps.h"
@@ -85,7 +86,6 @@ static LIST_HEAD(gb_starting_drivers); /* DriverEntry still runs */
 static LIST_HEAD(gb_devices);
 static LIST_HEAD(gb_shutdowns);
 static LIST_HEAD(gb_file_objs);
-static DRIVER_OBJECT gb_pnp_root_drv;
 static u32 gb_next_driver_id = 1;
 static u32 gb_next_file_id = 1;
 static void gb_driver_scope_push(struct gb_driver_scope *scope,
@@ -1209,13 +1209,10 @@ bool gb_host_describe_ptr(PVOID ptr, char *name_out, size_t cap, unsigned long *
 	return drv != NULL;
 }
 
-void gb_host_print_win_stack(const char *why, uintptr_t sp, unsigned int limit)
+static void print_win_stack(const char *why, uintptr_t sp, uintptr_t high, unsigned int limit)
 {
-	uintptr_t low, high;
 	unsigned int found = 0;
 
-	gb_driver_stack_limits(sp, &low, &high);
-	sp = ALIGN(max(sp, low), sizeof(long));
 	for (; sp < high && found < limit; sp += sizeof(long)) {
 		unsigned long val, rva = 0;
 		char img[64];
@@ -1228,6 +1225,23 @@ void gb_host_print_win_stack(const char *why, uintptr_t sp, unsigned int limit)
 			found++;
 		}
 	}
+}
+
+void gb_host_print_win_stack(const char *why, uintptr_t sp, unsigned int limit)
+{
+	uintptr_t low, high;
+
+	gb_driver_stack_limits(sp, &low, &high);
+	print_win_stack(why, ALIGN(max(sp, low), sizeof(long)), high, limit);
+}
+
+/* Of a thread that sleeps. Below its stack is a page that cannot be read: there it ends. */
+void gb_host_print_sleeper(const char *why, struct task_struct *task, unsigned int limit)
+{
+	enum { FAR_ENOUGH = 0x8000 };
+	const uintptr_t sp = ALIGN(READ_ONCE(task->thread.sp), sizeof(long));
+
+	print_win_stack(why, sp, sp + FAR_ENOUGH, limit);
 }
 
 /* On Windows a driver starts and ends on a thread of the system. */
@@ -1617,7 +1631,7 @@ NTSTATUS gb_host_register_device(PDRIVER_OBJECT drv_obj,
 		return STATUS_INVALID_PARAMETER;
 	*out_dev = NULL;
 	drv = (struct gb_loaded_driver *)drv_obj->gb_private;
-	if (!drv && drv_obj != &gb_pnp_root_drv)
+	if (!drv && !gb_pnp_is_root_driver(drv_obj))
 		drv = gb_current_driver();
 	if (dev_name && copy_from_kernel_nofault(&name, dev_name, sizeof(name)))
 		return STATUS_ACCESS_VIOLATION;
@@ -1743,7 +1757,7 @@ void gb_host_unregister_device(PDEVICE_OBJECT dev_obj)
 	dev_obj->AttachedDevice = NULL;
 	if (dev_obj->DeviceObjectExtension)
 		dev_obj->DeviceObjectExtension->AttachedTo = NULL;
-	if (dev_obj->DriverObject == &gb_pnp_root_drv)
+	if (gb_pnp_is_root_driver(dev_obj->DriverObject))
 		dev_obj->DeviceExtension = NULL;
 	WRITE_ONCE(dev_obj->DriverObject, NULL);
 	spin_unlock_irqrestore(&gb_registry_lock, flags);
@@ -2497,8 +2511,6 @@ static void gb_file_obj_put(struct gb_nt_file_object *file)
 		kfree(file);
 	}
 }
-
-static void gb_pnp_forget_children_of(const DRIVER_OBJECT *driver);
 
 static void free_driver_locked(struct gb_loaded_driver *drv)
 {
@@ -3322,776 +3334,23 @@ static bool gb_set_note_missing(const char *module, const char *sym, void *ctx)
 	return true;
 }
 
-/* ---------------- Root PnP Manager for PnP Drivers ---------------- */
+/* ---- What the Plug and Play manager (nt_pnp.c) needs of a driver ---- */
 
-static bool gb_pnp_root_drv_ready;
-
-static NTSTATUS NTAPI gb_pnp_root_dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp)
-{
-	PIO_STACK_LOCATION sl = irp->Tail.CurrentStackLocation;
-	NTSTATUS st = irp->IoStatus.Status;
-
-	(void)dev;
-	if (!sl) {
-		irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
-		gb_nt_complete_request(irp, IO_NO_INCREMENT);
-		return STATUS_INVALID_DEVICE_REQUEST;
-	}
-
-	switch (sl->MinorFunction) {
-	case IRP_MN_START_DEVICE:
-	case IRP_MN_STOP_DEVICE:
-	case IRP_MN_QUERY_REMOVE_DEVICE:
-	case IRP_MN_REMOVE_DEVICE:
-	case IRP_MN_SURPRISE_REMOVAL:
-	case IRP_MN_QUERY_RESOURCES:
-	case IRP_MN_QUERY_RESOURCE_REQUIREMENTS:
-	case IRP_MN_FILTER_RESOURCE_REQUIREMENTS:
-		st = STATUS_SUCCESS;
-		break;
-	case IRP_MN_QUERY_CAPABILITIES:
-	{
-		u8 *caps = (u8 *)sl->Parameters.Others.Arg1;
-
-		if (caps)
-			*(u32 *)(caps + 4) |= (1U << 6); /* SilentInstall */
-		st = STATUS_SUCCESS;
-		break;
-	}
-	case IRP_MN_QUERY_PNP_DEVICE_STATE:
-		irp->IoStatus.Information = 0;
-		st = STATUS_SUCCESS;
-		break;
-	case IRP_MN_QUERY_BUS_INFORMATION:
-	{
-		u8 *bi = gb_nt_pool_alloc(24, 0x49426E50U, true);
-
-		if (bi) {
-			static const u8 root_guid[16] = {
-				0xc8, 0xeb, 0xdf, 0xc8, 0x05, 0x62, 0xd0, 0x11,
-				0x9b, 0x05, 0x00, 0xa0, 0xc9, 0x11, 0xe8, 0xc3
-			};
-			memcpy(bi, root_guid, 16);
-			*(u32 *)(bi + 16) = 0;
-			*(u32 *)(bi + 20) = 0;
-			irp->IoStatus.Information = (ULONG_PTR)bi;
-			st = STATUS_SUCCESS;
-		} else {
-			st = STATUS_INSUFFICIENT_RESOURCES;
-		}
-		break;
-	}
-	case IRP_MN_QUERY_INTERFACE:
-		st = STATUS_NOT_SUPPORTED;
-		break;
-	default:
-		break;
-	}
-
-	irp->IoStatus.Status = st;
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: RootPDO PnP minor=0x%02x -> 0x%08x\n",
-			sl->MinorFunction, (u32)st);
-	gb_nt_complete_request(irp, IO_NO_INCREMENT);
-	return st;
-}
-
-static NTSTATUS NTAPI gb_pnp_root_dispatch_power(PDEVICE_OBJECT dev, PIRP irp)
-{
-	(void)dev;
-	irp->IoStatus.Status = STATUS_SUCCESS;
-	gb_nt_complete_request(irp, IO_NO_INCREMENT);
-	return STATUS_SUCCESS;
-}
-
-static NTSTATUS NTAPI gb_pnp_root_dispatch_default(PDEVICE_OBJECT dev, PIRP irp)
-{
-	(void)dev;
-	irp->IoStatus.Status = STATUS_SUCCESS;
-	gb_nt_complete_request(irp, IO_NO_INCREMENT);
-	return STATUS_SUCCESS;
-}
-
-static void gb_pnp_init_root_driver(void)
-{
-	int i;
-
-	if (gb_pnp_root_drv_ready)
-		return;
-	memset(&gb_pnp_root_drv, 0, sizeof(gb_pnp_root_drv));
-	gb_pnp_root_drv.Type = 4; /* IO_TYPE_DRIVER */
-	gb_pnp_root_drv.Size = sizeof(gb_pnp_root_drv);
-	for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
-		gb_pnp_root_drv.MajorFunction[i] = gb_pnp_root_dispatch_default;
-	gb_pnp_root_drv.MajorFunction[IRP_MJ_PNP] = gb_pnp_root_dispatch_pnp;
-	gb_pnp_root_drv.MajorFunction[IRP_MJ_POWER] = gb_pnp_root_dispatch_power;
-	gb_pnp_root_drv_ready = true;
-}
-
-static NTSTATUS gb_pnp_send_sync_irp(PDEVICE_OBJECT top, UCHAR minor, PVOID arg1, PIO_STATUS_BLOCK iosb_out);
-
-static void gb_pnp_start_root_device(struct gb_loaded_driver *drv)
-{
-	PDRIVER_ADD_DEVICE add_dev;
-	DEVICE_OBJECT *pdo, *top;
-	NTSTATUS st;
-
-	if (!drv || !drv->drv_obj || !drv->drv_obj->DriverExtension)
-		return;
-	add_dev = drv->drv_obj->DriverExtension->AddDevice;
-	if (!add_dev || drv->pnp_pdo)
-		return;
-
-	gb_pnp_init_root_driver();
-
-	st = gb_host_register_device(&gb_pnp_root_drv, 0, NULL, 0x22, 0, 0, &pdo);
-	if (!NT_SUCCESS(st))
-		return;
-	pdo->Flags = DO_BUS_ENUMERATED_DEVICE | DO_POWER_PAGABLE;
-	pdo->DeviceExtension = drv;
-	drv->pnp_pdo = pdo;
-
-	pr_info("glassbone: PnP AddDevice('%s', pdo=%px)\n", drv->name, pdo);
-	st = (NTSTATUS)gb_win64_call2_catch((void *)add_dev,
-					    (u64)(uintptr_t)drv->drv_obj,
-					    (u64)(uintptr_t)pdo);
-	pr_info("glassbone: PnP AddDevice('%s') -> 0x%08x (attached=%px)\n",
-		drv->name, (u32)st, pdo->AttachedDevice);
-	if (!NT_SUCCESS(st) || !pdo->AttachedDevice)
-		return;
-
-	top = pdo;
-	while (top->AttachedDevice)
-		top = top->AttachedDevice;
-
-	pr_info("glassbone: PnP START_DEVICE('%s', fdo=%px)\n", drv->name, top);
-	st = gb_pnp_send_sync_irp(top, IRP_MN_START_DEVICE, NULL, NULL);
-	pr_info("glassbone: PnP START_DEVICE('%s') -> 0x%08x\n", drv->name, (u32)st);
-}
-
-struct gb_pnp_child_rec {
-	struct list_head list;
-	PDEVICE_OBJECT   pdo; /* with the reference that its bus has given for the devnode */
-	PDEVICE_OBJECT   bus;
-	bool             attached;
-	char             ids[256];
-};
-
-struct gb_pnp_rel_work {
-	struct work_struct work;
-	PDEVICE_OBJECT     pdo;
-	ULONG              type;
-};
-
-struct gb_device_relations {
-	ULONG Count;
-	GB_ONE_OR_MORE(PDEVICE_OBJECT, Objects);
-};
-
-static struct workqueue_struct *gb_pnp_wq;
-static DEFINE_MUTEX(gb_pnp_child_lock);
-static LIST_HEAD(gb_pnp_started_children);
-static LIST_HEAD(gb_pnp_gone_children); /* their buses no longer report them; each before the device it was connected to */
-static atomic_t gb_pnp_unloading = ATOMIC_INIT(0);
-/*
- * Bus-relations enumeration queued but not finished. A work item may queue
- * more (child FDOs invalidating their own relations) before it drops its own
- * count, so 0 means the device tree has settled.
- */
-static atomic_t gb_pnp_pending = ATOMIC_INIT(0);
-static DECLARE_WAIT_QUEUE_HEAD(gb_pnp_idle_wq);
-static struct task_struct *gb_pnp_worker;
-
-static void gb_pnp_work_done(void)
-{
-	if (atomic_dec_and_test(&gb_pnp_pending))
-		wake_up_all(&gb_pnp_idle_wq);
-}
-
-/*
- * NT enumerates the devices present at boot in IoInitSystem, before smss
- * starts any session. Session csrss.exe NtUserInitialize lets win32k and
- * dxgkrnl walk every display adapter and its children, so it must not run
- * while one of them is still mid-enumeration. Returns false on timeout.
- */
-bool gb_host_pnp_wait_idle(unsigned int timeout_ms)
-{
-	if (READ_ONCE(gb_pnp_worker) == current)
-		return false; /* waiting on ourselves would only burn the timeout */
-	return wait_event_killable_timeout(gb_pnp_idle_wq,
-		atomic_read(&gb_pnp_pending) == 0 || atomic_read(&gb_pnp_unloading),
-		msecs_to_jiffies(timeout_ms)) > 0;
-}
-
-/* Nobody limits how long a driver takes to start a device. */
-static NTSTATUS gb_pnp_send_sync_irp(PDEVICE_OBJECT top, UCHAR minor, PVOID arg1,
-				     PIO_STATUS_BLOCK iosb_out)
-{
-	PIO_STACK_LOCATION next_sl;
-	NTSTATUS st;
-	PIRP irp;
-
-	if (!top)
-		return STATUS_INVALID_PARAMETER;
-	irp = gb_nt_alloc_irp((CCHAR)(top->StackSize + 1));
-	if (!irp)
-		return STATUS_INSUFFICIENT_RESOURCES;
-	irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
-	next_sl = irp->Tail.CurrentStackLocation - 1;
-	next_sl->MajorFunction = IRP_MJ_PNP;
-	next_sl->MinorFunction = minor;
-	next_sl->Parameters.Others.Arg1 = arg1;
-	st = gb_nt_call_driver_and_wait(top, irp);
-	if (iosb_out)
-		*iosb_out = irp->IoStatus;
-	gb_nt_free_irp(irp);
-	return st;
-}
-
-static void gb_pnp_driver_svc_name(const struct gb_loaded_driver *drv,
-				   char *out, size_t out_sz)
-{
-	const char *dot;
-	size_t n;
-
-	if (!drv || !out || out_sz == 0)
-		return;
-	dot = strrchr(drv->name, '.');
-	n = dot ? (size_t)(dot - drv->name) : strlen(drv->name);
-	if (n >= out_sz)
-		n = out_sz - 1;
-	memcpy(out, drv->name, n);
-	out[n] = '\0';
-}
-
-/*
- * Query HKLM\SYSTEM\CurrentControlSet\Services\<svc>\Start.
- * Returns SERVICE_BOOT_START (0) / SERVICE_SYSTEM_START (1) / SERVICE_DEMAND_START (3),
- * or 1 if the key/value is absent (e.g. test drivers without a registry service entry).
- */
-static u32 gb_pnp_service_start_type(const struct gb_loaded_driver *drv)
-{
-	static const WCHAR start_w[] = { 'S', 't', 'a', 'r', 't' };
-	char svc[64], path_a[192];
-	WCHAR path_w[192];
-	HANDLE kh = NULL;
-	u8 buf[32];
-	u32 needed = 0, start_val = 1;
-	int n;
-
-	gb_pnp_driver_svc_name(drv, svc, sizeof(svc));
-	if (!svc[0])
-		return 1;
-	snprintf(path_a, sizeof(path_a),
-		 "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\%s", svc);
-	n = gb_ascii_to_utf16(path_a, path_w, ARRAY_SIZE(path_w) - 1);
-	if (n <= 0)
-		return 1;
-	if (!NT_SUCCESS(gb_cm_open_key(NULL, path_w, (size_t)n, 0x00000240U, &kh)))
-		return 1;
-	if (NT_SUCCESS(gb_cm_query_value(kh, start_w, 5, 2 /* KeyValuePartialInformation */,
-					 buf, sizeof(buf), &needed)) &&
-	    needed >= 16) {
-		u32 dlen = *(u32 *)(buf + 8);
-
-		if (dlen == 4)
-			start_val = *(u32 *)(buf + 12);
-	}
-	gb_ob_close_handle(kh);
-	return start_val;
-}
-
-static bool gb_ascii_contains_ci(const char *hay, const char *needle)
-{
-	size_t nlen;
-	const char *p;
-
-	if (!hay || !needle || !needle[0])
-		return false;
-	nlen = strlen(needle);
-	for (p = hay; *p; p++) {
-		if (strncasecmp(p, needle, nlen) == 0)
-			return true;
-	}
-	return false;
-}
-
-/* BUS_QUERY_ID_TYPE */
-#define GB_ID_DEVICE    0U
-#define GB_ID_HARDWARE  1U /* a list */
-#define GB_ID_INSTANCE  3U
-
-/* One of a child's ids; a list becomes words. Returns its length, 0 when the bus driver has none. */
-static size_t gb_pnp_query_child_id(PDEVICE_OBJECT child, ULONG id_type, char *out, size_t out_sz)
-{
-	const bool multi = id_type == GB_ID_HARDWARE;
-	IO_STATUS_BLOCK iosb = {};
-	const WCHAR *w;
-	size_t pos = 0;
-	NTSTATUS st;
-
-	out[0] = '\0';
-	st = gb_pnp_send_sync_irp(child, IRP_MN_QUERY_ID, (PVOID)(uintptr_t)id_type, &iosb);
-	if (!NT_SUCCESS(st) || !iosb.Information)
-		return 0;
-	w = (const WCHAR *)(uintptr_t)iosb.Information;
-	while (pos + 1 < out_sz) {
-		WCHAR c = *w++;
-
-		if (c == 0) {
-			if (!multi || *w == 0)
-				break;
-			out[pos++] = ' ';
-			continue;
-		}
-		out[pos++] = (c < 0x80) ? (char)c : '?';
-	}
-	out[pos] = '\0';
-	gb_nt_pool_free((void *)(uintptr_t)iosb.Information);
-	return pos;
-}
-
-static void gb_pnp_query_child_ids(PDEVICE_OBJECT child, char *out, size_t out_sz)
-{
-	size_t pos = gb_pnp_query_child_id(child, GB_ID_DEVICE, out, out_sz);
-
-	if (pos > 0 && pos + 2 < out_sz) {
-		out[pos++] = ' ';
-		out[pos] = '\0';
-	}
-	gb_pnp_query_child_id(child, GB_ID_HARDWARE, out + pos, out_sz - pos);
-}
-
-/* DEVICE_CAPABILITIES */
-#define GB_CAPS_SIZE         0x40U
-#define GB_CAPS_VERSION      1U
-/* The flags LockSupported to HardwareDisabled are those of CM_DEVCAP, two bits further */
-#define GB_CAPS_TO_DEVCAP(flags) (((flags) >> 2) & 0xFFU)
-#define GB_CAPS_NO_DISPLAY_IN_UI BIT(17)
-
-/* The name that the whole system knows the child by */
-static void gb_pnp_name_child(PDEVICE_OBJECT parent, PDEVICE_OBJECT child)
-{
-	struct {
-		u16 size;
-		u16 version;
-		u32 flags;
-		u32 address;
-		u32 ui_number;
-		u8  rest[GB_CAPS_SIZE - 16];
-	} caps = { .size = GB_CAPS_SIZE, .version = GB_CAPS_VERSION, .address = ~0U, .ui_number = ~0U };
-	char id[96], number[64];
-	NTSTATUS st;
-
-	BUILD_BUG_ON(sizeof(caps) != GB_CAPS_SIZE);
-	if (!gb_pnp_query_child_id(child, GB_ID_DEVICE, id, sizeof(id)) ||
-	    !gb_pnp_query_child_id(child, GB_ID_INSTANCE, number, sizeof(number)))
-		return;
-	st = gb_pnp_send_sync_irp(child, IRP_MN_QUERY_CAPABILITIES, &caps, NULL);
-	if (!NT_SUCCESS(st))
-		caps.flags = 0;
-	gb_devnode_name_child(child, parent, id, number, GB_CAPS_TO_DEVCAP(caps.flags),
-			      caps.flags & GB_CAPS_NO_DISPLAY_IN_UI ? GB_DEVNODE_HIDDEN : 0);
-}
-
-bool gb_host_child_pdo_hwids(PDEVICE_OBJECT pdo, char *out, size_t out_sz)
-{
-	struct gb_pnp_child_rec *rec;
-	bool found = false;
-
-	if (!pdo || !out || out_sz == 0)
-		return false;
-	out[0] = '\0';
-	mutex_lock(&gb_pnp_child_lock);
-	list_for_each_entry(rec, &gb_pnp_started_children, list) {
-		if (rec->pdo == pdo && rec->ids[0]) {
-			strscpy(out, rec->ids, out_sz);
-			found = true;
-			break;
-		}
-	}
-	mutex_unlock(&gb_pnp_child_lock);
-	return found;
-}
-
-static struct gb_loaded_driver *gb_pnp_find_child_driver(const char *ids,
-							 struct gb_driver_scope *scope)
+/* The running driver of this image. It stays until the scope is left. NULL: it is not there, or its DriverEntry failed */
+struct gb_loaded_driver *gb_host_hold_driver(const char *image, struct gb_driver_scope *scope)
 {
 	struct gb_loaded_driver *drv, *found = NULL;
 
-	if (!ids || !ids[0])
-		return NULL;
 	mutex_lock(&gb_host_lock);
 	list_for_each_entry(drv, &gb_drivers, list) {
-		char svc[64];
-
-		if (drv->pnp_pdo || !drv->drv_obj || !drv->drv_obj->DriverExtension ||
-		    !drv->drv_obj->DriverExtension->AddDevice)
+		if (strcasecmp(drv->name, image))
 			continue;
-		gb_pnp_driver_svc_name(drv, svc, sizeof(svc));
-		if (svc[0] && gb_ascii_contains_ci(ids, svc) && gb_driver_owner_enter(scope, drv)) {
+		if (drv->drv_obj && (drv->init_flags & GB_DRIVER_ENTRY_SUCCEEDED) && gb_driver_owner_enter(scope, drv))
 			found = drv;
-			break;
-		}
+		break;
 	}
 	mutex_unlock(&gb_host_lock);
 	return found;
-}
-
-static bool gb_pnp_attach_and_start_child(PDEVICE_OBJECT child, struct gb_loaded_driver *drv,
-					  const char *ids)
-{
-	PDRIVER_ADD_DEVICE add_dev;
-	PDEVICE_OBJECT ctop;
-	IO_STATUS_BLOCK ciosb;
-	NTSTATUS st;
-
-	if (!child || !drv || !drv->drv_obj || !drv->drv_obj->DriverExtension)
-		return false;
-	add_dev = drv->drv_obj->DriverExtension->AddDevice;
-	if (!add_dev)
-		return false;
-
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone: PnP child AddDevice('%s', pdo=%px, ids='%s')\n",
-			drv->name, child, ids ? ids : "");
-	st = (NTSTATUS)gb_win64_call2_catch((void *)add_dev,
-					    (u64)(uintptr_t)drv->drv_obj,
-					    (u64)(uintptr_t)child);
-	pr_info("glassbone: PnP child AddDevice('%s', pdo=%px) -> 0x%08x (attached=%px)\n",
-		drv->name, child, (u32)st, child->AttachedDevice);
-	if (!NT_SUCCESS(st) || !child->AttachedDevice)
-		return false;
-
-	ctop = child;
-	while (ctop->AttachedDevice)
-		ctop = ctop->AttachedDevice;
-	memset(&ciosb, 0, sizeof(ciosb));
-	st = gb_pnp_send_sync_irp(ctop, IRP_MN_START_DEVICE, NULL, &ciosb);
-	pr_info("glassbone: PnP child START_DEVICE('%s', pdo=%px top=%px) -> 0x%08x\n",
-		drv->name, child, ctop, (u32)st);
-	return true;
-}
-
-static void gb_pnp_attach_existing_children(struct gb_loaded_driver *drv)
-{
-	struct gb_pnp_child_rec *rec;
-	PDEVICE_OBJECT matches[4];
-	char match_ids[4][96];
-	size_t n = 0, i;
-	char svc[64];
-
-	gb_pnp_driver_svc_name(drv, svc, sizeof(svc));
-	if (!svc[0])
-		return;
-
-	mutex_lock(&gb_pnp_child_lock);
-	list_for_each_entry(rec, &gb_pnp_started_children, list) {
-		if (!rec->attached && gb_ascii_contains_ci(rec->ids, svc) &&
-		    n < ARRAY_SIZE(matches)) {
-			rec->attached = true;
-			matches[n] = rec->pdo;
-			strscpy(match_ids[n], rec->ids, sizeof(match_ids[n]));
-			n++;
-		}
-	}
-	mutex_unlock(&gb_pnp_child_lock);
-
-	for (i = 0; i < n; i++)
-		gb_pnp_attach_and_start_child(matches[i], drv, match_ids[i]);
-}
-
-static PDEVICE_OBJECT gb_pnp_top_of(PDEVICE_OBJECT device)
-{
-	while (device->AttachedDevice)
-		device = device->AttachedDevice;
-	return device;
-}
-
-/* NULL when the child is known. A new one keeps the reference that comes with it. */
-static struct gb_pnp_child_rec *gb_pnp_register_child(PDEVICE_OBJECT bus, PDEVICE_OBJECT child)
-{
-	struct gb_pnp_child_rec *rec;
-
-	mutex_lock(&gb_pnp_child_lock);
-	list_for_each_entry(rec, &gb_pnp_started_children, list) {
-		if (rec->pdo == child) {
-			mutex_unlock(&gb_pnp_child_lock);
-			return NULL;
-		}
-	}
-	rec = kzalloc(sizeof(*rec), GFP_KERNEL);
-	if (rec) {
-		rec->pdo = child;
-		rec->bus = bus;
-		list_add_tail(&rec->list, &gb_pnp_started_children);
-	}
-	mutex_unlock(&gb_pnp_child_lock);
-	return rec;
-}
-
-/* NULL: of all drivers */
-static void gb_pnp_forget_children_of(const DRIVER_OBJECT *driver)
-{
-	struct list_head *const lists[] = { &gb_pnp_started_children, &gb_pnp_gone_children };
-	struct gb_pnp_child_rec *rec, *next;
-	LIST_HEAD(old);
-	size_t i;
-
-	mutex_lock(&gb_pnp_child_lock);
-	for (i = 0; i < ARRAY_SIZE(lists); i++)
-		list_for_each_entry_safe(rec, next, lists[i], list)
-			if (!driver || rec->pdo->DriverObject == driver)
-				list_move(&rec->list, &old);
-	mutex_unlock(&gb_pnp_child_lock);
-	list_for_each_entry_safe(rec, next, &old, list) {
-		gb_ob_dereference(rec->pdo);
-		kfree(rec);
-	}
-}
-
-static void gb_pnp_start_new_child(PDEVICE_OBJECT bus, struct gb_pnp_child_rec *rec)
-{
-	PDEVICE_OBJECT child = rec->pdo;
-	struct gb_loaded_driver *fdrv;
-	struct gb_driver_scope scope;
-	bool attached = false;
-	char ids[256];
-	NTSTATUS st;
-
-	gb_pnp_query_child_ids(child, ids, sizeof(ids));
-	gb_pnp_name_child(bus, child);
-
-	/* The bus driver hears that the child has its place in the tree, before the driver of the child attaches and starts it. */
-	st = gb_pnp_send_sync_irp(child, IRP_MN_DEVICE_ENUMERATED, NULL, NULL);
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone: PnP DEVICE_ENUMERATED(pdo=%px ids='%s') -> 0x%08x\n", child, ids, (u32)st);
-
-	fdrv = gb_pnp_find_child_driver(ids, &scope);
-	mutex_lock(&gb_pnp_child_lock);
-	strscpy(rec->ids, ids, sizeof(rec->ids));
-	if (rec->attached) {
-		mutex_unlock(&gb_pnp_child_lock);
-		if (fdrv)
-			gb_driver_scope_leave(&scope);
-		return;
-	}
-	if (fdrv)
-		rec->attached = true;
-	mutex_unlock(&gb_pnp_child_lock);
-
-	if (fdrv) {
-		attached = gb_pnp_attach_and_start_child(child, fdrv, ids);
-		gb_driver_scope_leave(&scope);
-		if (!attached) {
-			mutex_lock(&gb_pnp_child_lock);
-			rec->attached = false;
-			mutex_unlock(&gb_pnp_child_lock);
-		}
-	}
-	if (attached)
-		return;
-	st = gb_pnp_send_sync_irp(gb_pnp_top_of(child), IRP_MN_START_DEVICE, NULL, NULL);
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone: PnP child START_DEVICE(pdo=%px ids='%s') -> 0x%08x\n", child, ids, (u32)st);
-}
-
-/* ---- Devices that are pulled out ---- */
-
-static bool gb_pnp_reports(const struct gb_device_relations *rel, PDEVICE_OBJECT child)
-{
-	ULONG i;
-
-	for (i = 0; i < rel->Count; i++)
-		if (rel->Objects[i] == child)
-			return true;
-	return false;
-}
-
-/* Has a program or a driver opened a device of this stack? */
-static bool gb_pnp_is_open(PDEVICE_OBJECT device)
-{
-	for (; device; device = device->AttachedDevice)
-		if (atomic_read((atomic_t *)&device->ReferenceCount) > 0)
-			return true;
-	return false;
-}
-
-static struct gb_pnp_child_rec *gb_pnp_next_to_remove(void)
-{
-	struct gb_pnp_child_rec *rec, *other;
-
-	list_for_each_entry(rec, &gb_pnp_gone_children, list) {
-		bool waits = gb_pnp_is_open(rec->pdo);
-
-		list_for_each_entry(other, &gb_pnp_gone_children, list)
-			waits |= other->bus == rec->pdo;
-		if (!waits)
-			return rec;
-	}
-	return NULL;
-}
-
-/* A device goes when it is closed. Its bus driver deletes it with this request. */
-static void gb_pnp_remove_gone(struct work_struct *unused)
-{
-	struct gb_pnp_child_rec *rec;
-
-	for (;;) {
-		mutex_lock(&gb_pnp_child_lock);
-		smp_mb(); /* the device is in the list, and only then is it asked who has it open; see gb_host_device_closed */
-		rec = gb_pnp_next_to_remove();
-		if (rec)
-			list_del(&rec->list);
-		mutex_unlock(&gb_pnp_child_lock);
-		if (!rec)
-			return;
-		gb_pnp_send_sync_irp(gb_pnp_top_of(rec->pdo), IRP_MN_REMOVE_DEVICE, NULL, NULL);
-		gb_ob_dereference(rec->pdo);
-		kfree(rec);
-	}
-}
-
-static DECLARE_WORK(gb_pnp_gone_work, gb_pnp_remove_gone);
-
-void gb_host_device_opened(PDEVICE_OBJECT device)
-{
-	atomic_inc((atomic_t *)&device->ReferenceCount);
-}
-
-void gb_host_device_closed(PDEVICE_OBJECT device)
-{
-	if (atomic_dec_and_test((atomic_t *)&device->ReferenceCount) && !list_empty_careful(&gb_pnp_gone_children) &&
-	    !atomic_read(&gb_pnp_unloading))
-		queue_work(gb_pnp_wq, &gb_pnp_gone_work);
-}
-
-/*
- * What the bus no longer reports has been pulled out, and with it everything that was connected to it. Programs do not find such a
- * device any more from now on, also when somebody still has it open. The same device can come back at once under the same name.
- */
-static void gb_pnp_pull_out_missing(PDEVICE_OBJECT bus, const struct gb_device_relations *rel)
-{
-	struct gb_pnp_child_rec *rec, *next, *parent;
-	LIST_HEAD(gone);
-
-	mutex_lock(&gb_pnp_child_lock);
-	list_for_each_entry_safe(rec, next, &gb_pnp_started_children, list)
-		if (rec->bus == bus && !gb_pnp_reports(rel, rec->pdo))
-			list_move(&rec->list, &gone);
-	list_for_each_entry_reverse(parent, &gone, list)
-		list_for_each_entry_safe(rec, next, &gb_pnp_started_children, list)
-			if (rec->bus == parent->pdo)
-				list_move(&rec->list, &gone);
-	mutex_unlock(&gb_pnp_child_lock);
-	if (list_empty(&gone))
-		return;
-
-	list_for_each_entry(rec, &gone, list) {
-		gb_pnp_send_sync_irp(gb_pnp_top_of(rec->pdo), IRP_MN_SURPRISE_REMOVAL, NULL, NULL);
-		gb_dev_iface_unregister_pdo(rec->pdo);
-	}
-	mutex_lock(&gb_pnp_child_lock);
-	list_splice_tail(&gone, &gb_pnp_gone_children);
-	mutex_unlock(&gb_pnp_child_lock);
-	gb_pnp_remove_gone(NULL);
-}
-
-static void gb_pnp_enumerate_bus_relations(PDEVICE_OBJECT pdo)
-{
-	struct gb_device_relations *rel;
-	IO_STATUS_BLOCK iosb = { };
-	NTSTATUS st;
-	ULONG i;
-
-	st = gb_pnp_send_sync_irp(gb_pnp_top_of(pdo), IRP_MN_QUERY_DEVICE_RELATIONS, NULL, &iosb);
-	if (unlikely(gb_trace_nt))
-		pr_info("glassbone: PnP QUERY_DEVICE_RELATIONS(pdo=%px) -> 0x%08x info=%px\n", pdo, (u32)st,
-			(void *)(uintptr_t)iosb.Information);
-	if (!NT_SUCCESS(st) || !iosb.Information)
-		return;
-	rel = (struct gb_device_relations *)(uintptr_t)iosb.Information;
-	gb_pnp_pull_out_missing(pdo, rel);
-	for (i = 0; i < rel->Count; i++) {
-		struct gb_pnp_child_rec *rec;
-
-		if (!rel->Objects[i])
-			continue;
-		rec = gb_pnp_register_child(pdo, rel->Objects[i]);
-		if (rec)
-			gb_pnp_start_new_child(pdo, rec);
-		else
-			gb_ob_dereference(rel->Objects[i]);
-	}
-	gb_nt_pool_free(rel);
-}
-
-static void gb_pnp_bus_relations_work(struct work_struct *w)
-{
-	struct gb_pnp_rel_work *rw = container_of(w, struct gb_pnp_rel_work, work);
-	PDEVICE_OBJECT pdo = rw->pdo;
-	ULONG type = rw->type;
-
-	kfree(rw);
-	if (!atomic_read(&gb_pnp_unloading) && pdo && type == 0 /* BusRelations */) {
-		WRITE_ONCE(gb_pnp_worker, current);
-		gb_pnp_enumerate_bus_relations(pdo);
-		WRITE_ONCE(gb_pnp_worker, NULL);
-	}
-	gb_pnp_work_done();
-}
-
-void gb_pnp_invalidate_device_relations(PDEVICE_OBJECT pdo, ULONG type)
-{
-	struct gb_pnp_rel_work *rw;
-
-	if (atomic_read(&gb_pnp_unloading) || !gb_pnp_wq || !pdo)
-		return;
-	if (type != 0 /* BusRelations */)
-		return;
-	rw = kzalloc(sizeof(*rw), GFP_ATOMIC);
-	if (!rw)
-		return;
-	INIT_WORK(&rw->work, gb_pnp_bus_relations_work);
-	rw->pdo = pdo;
-	rw->type = type;
-	atomic_inc(&gb_pnp_pending); /* dropped by the work item itself */
-	queue_work(gb_pnp_wq, &rw->work);
-}
-
-bool gb_host_pdo_service_name(PDEVICE_OBJECT pdo, char *out, size_t out_sz)
-{
-	struct gb_loaded_driver *drv;
-	const char *dot;
-	size_t len, i;
-
-	if (!pdo || !out || out_sz < 2)
-		return false;
-	if (pdo->DriverObject != &gb_pnp_root_drv || !pdo->DeviceExtension)
-		return false;
-	drv = (struct gb_loaded_driver *)pdo->DeviceExtension;
-	dot = strrchr(drv->name, '.');
-	len = dot ? (size_t)(dot - drv->name) : strlen(drv->name);
-	if (len >= out_sz)
-		len = out_sz - 1;
-	for (i = 0; i < len; i++)
-		out[i] = drv->name[i];
-	out[len] = '\0';
-	return len > 0;
-}
-
-/* A driver that adds devices gets its own one, or those that wait for it. */
-static void gb_pnp_start_driver(struct gb_loaded_driver *drv)
-{
-	if (!drv->drv_obj || !drv->drv_obj->DriverExtension || !drv->drv_obj->DriverExtension->AddDevice)
-		return;
-	if (gb_pnp_service_start_type(drv) <= 1U)
-		gb_pnp_start_root_device(drv);
-	else
-		gb_pnp_attach_existing_children(drv);
-	/* The next driver or a session of win32k may use these devices at once. */
-	if (gb_pnp_wq)
-		flush_workqueue(gb_pnp_wq);
 }
 
 static void gb_pnp_start_loaded(void *arg)
@@ -4302,8 +3561,7 @@ int gb_host_load_image_set(struct gb_load_image_set *req,
 		}
 	}
 	mutex_unlock(&gb_host_lock);
-	if (gb_pnp_wq)
-		flush_workqueue(gb_pnp_wq);
+	gb_pnp_settle();
 	gb_nt_flush_boot_work();
 	gb_on_system_worker(gb_finish_starting, NULL);
 	kfree(sc.drvs);
@@ -4985,15 +4243,13 @@ int gb_driver_host_init(void)
 	rc = gb_synth_ntoskrnl && gb_synth_hal ? gb_kuser_shared_init() : -ENOMEM;
 	if (rc)
 		goto free_images;
-	atomic_set(&gb_pnp_unloading, 0);
-	gb_pnp_wq = alloc_workqueue("glassbone_pnp", WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
-	rc = gb_pnp_wq ? gb_nt_exports_init() : -ENOMEM;
+	rc = gb_pnp_init();
+	if (!rc)
+		rc = gb_nt_exports_init();
 	if (!rc)
 		return 0;
 	/* The shared page has a timer, which must not outlive the module. */
-	if (gb_pnp_wq)
-		destroy_workqueue(gb_pnp_wq);
-	gb_pnp_wq = NULL;
+	gb_pnp_end_work();
 	gb_kuser_shared_exit();
 free_images:
 	gb_free_synth_images();
@@ -5006,7 +4262,6 @@ void gb_driver_host_exit(void)
 	LIST_HEAD(unloading);
 	unsigned long flags;
 
-	gb_ps_await_cleanups();
 	/*
 	 * Wake any driver system threads or DPC work items blocked in
 	 * KeWaitFor* / KeDelayExecutionThread before flushing workqueues and
@@ -5016,13 +4271,9 @@ void gb_driver_host_exit(void)
 	gb_stream_end_all();
 	gb_wfp_stop();
 	gb_wmi_stop();
-	atomic_set(&gb_pnp_unloading, 1);
-	wake_up_all(&gb_pnp_idle_wq);
+	gb_pnp_begin_unload();
 	gb_ke_begin_unload();
-	if (gb_pnp_wq) {
-		destroy_workqueue(gb_pnp_wq);
-		gb_pnp_wq = NULL;
-	}
+	gb_pnp_end_work();
 	gb_pnp_forget_children_of(NULL);
 	gb_nt_exports_quiesce_all();
 	gb_ps_flush_cleanups();

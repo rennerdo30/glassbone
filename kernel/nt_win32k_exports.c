@@ -28,6 +28,7 @@
 #include "nt_pcw.h"
 #include "nt_win32k_exports.h"
 #include "nt_ob.h"
+#include "nt_pnp.h"
 #include "nt_alpc.h"
 #include "nt_ke.h"
 #include "driver_host.h"
@@ -1779,11 +1780,6 @@ static NTSTATUS NTAPI w32_IoReportRootDevice(PVOID drv_obj)
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI w32_IoUnregisterPlugPlayNotificationEx(PVOID notif_entry)
-{
-	return gb_pnp_unregister_notification(notif_entry);
-}
-
 static NTSTATUS NTAPI w32_IoWMIHandleToInstanceName(PVOID data_block, HANDLE file_h,
 						    PUNICODE_STRING inst_name)
 {
@@ -2191,6 +2187,25 @@ static NTSTATUS NTAPI w32_RtlCheckTokenMembership(HANDLE token_h, PVOID sid, BOO
 	if (unlikely(gb_trace_session && !NT_SUCCESS(st)))
 		pr_info_ratelimited("glassbone[se]: RtlCheckTokenMembership(h=%px sid=%px) -> 0x%08x\n",
 				    token_h, sid, (u32)st);
+	return st;
+}
+
+/* @flags: 1 also finds the identity and the capabilities of an app container. */
+static NTSTATUS NTAPI w32_RtlCheckTokenMembershipEx(HANDLE token_h, PVOID sid, ULONG flags, BOOLEAN *is_member)
+{
+	NTSTATUS st;
+	PVOID token;
+
+	if (flags & ~3U)
+		return STATUS_INVALID_PARAMETER;
+	st = w32_RtlCheckTokenMembership(token_h, sid, is_member);
+	if (!NT_SUCCESS(st) || *is_member || !(flags & 1U) || token_h)
+		return st;
+	token = gb_se_reference_effective_token();
+	if (token) {
+		*is_member = gb_se_has_capability(token, sid);
+		gb_ob_dereference(token);
+	}
 	return st;
 }
 
@@ -2815,7 +2830,6 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "IoQueueThreadIrp",                    (void *)w32_IoQueueThreadIrp },
 	{ "IoRaiseInformationalHardError",       (void *)w32_IoRaiseInformationalHardError },
 	{ "IoReportRootDevice",                  (void *)w32_IoReportRootDevice },
-	{ "IoUnregisterPlugPlayNotificationEx",  (void *)w32_IoUnregisterPlugPlayNotificationEx },
 	{ "IoWMIHandleToInstanceName",           (void *)w32_IoWMIHandleToInstanceName },
 
 	/* PoFx / Po / Inbv / Ttm / Pcw / Etw / Dbg / Dif / Ex / Sk / Vsl */
@@ -2877,6 +2891,7 @@ static const struct nt_export_entry gb_win32k_exports[] = {
 	{ "RtlAreAnyAccessesGranted",            (void *)w32_RtlAreAnyAccessesGranted },
 	{ "RtlCaptureContext",                   (void *)w32_RtlCaptureContext },
 	{ "RtlCheckTokenMembership",             (void *)w32_RtlCheckTokenMembership },
+	{ "RtlCheckTokenMembershipEx",           (void *)w32_RtlCheckTokenMembershipEx },
 	{ "RtlConvertHostPerfCounterToPerfCounter",(void *)w32_RtlConvertHostPerfCounterToPerfCounter },
 	{ "RtlConvertSidToUnicodeString",        (void *)w32_RtlConvertSidToUnicodeString },
 	{ "RtlCopyLuid",                         (void *)w32_RtlCopyLuid },

@@ -61,11 +61,15 @@ DECLSPEC_IMPORT NTSTATUS NTAPI ObReferenceObjectByHandle(HANDLE handle, ULONG ac
 DECLSPEC_IMPORT POBJECT_TYPE NTAPI ObGetObjectType(PVOID object);
 DECLSPEC_IMPORT LONG_PTR NTAPI ObfDereferenceObject(PVOID object);
 DECLSPEC_IMPORT NTSTATUS NTAPI ZwClose(HANDLE handle);
+DECLSPEC_IMPORT PEPROCESS PsInitialSystemProcess;
 
 #define OBJ_CASE_INSENSITIVE 0x40
 #define OBJ_OPENIF           0x80
 #define OBJ_KERNEL_HANDLE    0x200
 #define STATUS_OBJECT_NAME_EXISTS ((NTSTATUS)0x40000000L)
+#define STATUS_HANDLE_NOT_CLOSABLE ((NTSTATUS)0xC0000235L)
+#define OPEN_FOR_CREATE 0 /* OB_OPEN_REASON */
+#define OPEN_FOR_OPEN   1
 #define STATUS_OBJECT_NAME_COLLISION ((NTSTATUS)0xC0000035L)
 #define TEST_BODY_SIZE 64
 #define TEST_MARK 0x4f424a43 /* 'OBJC' */
@@ -74,6 +78,10 @@ static int g_failures;
 static int g_deleted;
 static int g_opened;
 static int g_closed;
+static int g_keep_open;
+static ULONG g_open_reason, g_open_handles;
+static ULONG_PTR g_closed_process, g_closed_system;
+static PEPROCESS g_opened_by, g_closed_by;
 
 static void check(int ok, const char *what)
 {
@@ -91,7 +99,10 @@ static void NTAPI TestDelete(PVOID object)
 static NTSTATUS NTAPI TestOpen(ULONG reason, KPROCESSOR_MODE mode, PEPROCESS process,
 			       PVOID object, ACCESS_MASK *granted, ULONG handle_count)
 {
-	(void)reason; (void)mode; (void)process; (void)object; (void)granted; (void)handle_count;
+	(void)mode; (void)object; (void)granted;
+	g_open_reason = reason;
+	g_open_handles = handle_count;
+	g_opened_by = process;
 	g_opened++;
 	return STATUS_SUCCESS;
 }
@@ -99,8 +110,17 @@ static NTSTATUS NTAPI TestOpen(ULONG reason, KPROCESSOR_MODE mode, PEPROCESS pro
 static void NTAPI TestClose(PEPROCESS process, PVOID object, ULONG_PTR process_handles,
 			    ULONG_PTR system_handles)
 {
-	(void)process; (void)object; (void)process_handles; (void)system_handles;
+	(void)object;
+	g_closed_by = process;
+	g_closed_process = process_handles;
+	g_closed_system = system_handles;
 	g_closed++;
+}
+
+static BOOLEAN NTAPI TestOkayToClose(PEPROCESS process, PVOID object, HANDLE handle, KPROCESSOR_MODE mode)
+{
+	(void)process; (void)object; (void)handle; (void)mode;
+	return !g_keep_open;
 }
 
 static void init_name(PUNICODE_STRING s, const WCHAR *w)
@@ -132,6 +152,8 @@ static void check_objects(ULONG handle_attributes, const WCHAR *path, const char
 		init.DeleteProcedure = TestDelete;
 		init.OpenProcedure = TestOpen;
 		init.CloseProcedure = TestClose;
+		init.OkayToCloseProcedure = TestOkayToClose;
+		init.ObjectTypeFlags = 0x10; /* MaintainHandleCount */
 		check(ObCreateObjectType(&type_name, &init, NULL, &type) == STATUS_SUCCESS && type,
 		      "ObCreateObjectType");
 	}
@@ -148,9 +170,11 @@ static void check_objects(ULONG handle_attributes, const WCHAR *path, const char
 	*(ULONG *)object = TEST_MARK;
 	st = ObInsertObject(object, NULL, 0, 0, NULL, &handle);
 	check(st == STATUS_SUCCESS && handle, "ObInsertObject gives a handle");
-	check(((handle_attributes & OBJ_KERNEL_HANDLE) != 0) == ((intptr_t)handle < 0),
-	      "kernel handles carry the kernel bit, process handles do not");
+	check((intptr_t)handle < 0 || !(handle_attributes & OBJ_KERNEL_HANDLE), "kernel handles carry the kernel bit");
 	check(g_opened == 1, "the type's OpenProcedure ran");
+	check(g_open_reason == OPEN_FOR_CREATE && g_open_handles == 1, "it heard of the first handle of a new object");
+	check(((handle_attributes & OBJ_KERNEL_HANDLE) != 0) <= (g_opened_by == PsInitialSystemProcess),
+	      "a kernel handle belongs to the System process");
 
 	st = ObReferenceObjectByHandle(handle, 0, type, KernelMode, &by_handle, NULL);
 	check(st == STATUS_SUCCESS && by_handle == object, "ObReferenceObjectByHandle");
@@ -169,13 +193,21 @@ static void check_objects(ULONG handle_attributes, const WCHAR *path, const char
 		      "OBJ_OPENIF opens the existing named object");
 		if (again)
 			ObfDereferenceObject(again);
+		check(g_open_reason == OPEN_FOR_OPEN && g_open_handles == 2, "the OpenProcedure heard of a second handle");
 	}
 	check(g_deleted == 1, "the discarded duplicate was deleted");
 	if (handle2)
 		ZwClose(handle2);
+	check(g_closed == 1 && g_closed_process == 2 && g_closed_system == 2, "the CloseProcedure heard of two handles before");
+	check(g_closed_by == g_opened_by, "and of the same process");
+
+	g_keep_open = 1;
+	check(ZwClose(handle) == STATUS_HANDLE_NOT_CLOSABLE && g_closed == 1, "the OkayToCloseProcedure can refuse");
+	g_keep_open = 0;
 
 	check(ZwClose(handle) == STATUS_SUCCESS, "ZwClose");
 	check(g_closed == 2, "the type's CloseProcedure ran for each handle");
+	check(g_closed_process == 1 && g_closed_system == 1, "and heard that the last one is closed");
 	check(g_deleted == 1, "a referenced object survives its last handle");
 	ObfDereferenceObject(by_handle);
 	check(g_deleted == 2, "the last reference runs the DeleteProcedure");

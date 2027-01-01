@@ -65,6 +65,7 @@ struct basic_info { /* KEY_BASIC_INFORMATION */
 	WCHAR name[NAME_CHARS];
 };
 
+#define DATABASE_PATH "\\Registry\\Machine\\%s\\DriverDatabase"
 static const char *const databases[] = { "SYSTEM", "DRIVERS" };
 
 /* Where the objects of a kind are in a database */
@@ -105,7 +106,7 @@ static bool open_part(unsigned int number, const char *part, HANDLE *key)
 
 	if (number)
 		(void)gb_cm_load_own_hive(databases[number], "\\SystemRoot\\System32\\config\\DRIVERS");
-	snprintf(path, sizeof(path), "\\Registry\\Machine\\%s\\DriverDatabase%s%s", databases[number], part[0] ? "\\" : "", part);
+	snprintf(path, sizeof(path), DATABASE_PATH "%s%s", databases[number], part[0] ? "\\" : "", part);
 	return NT_SUCCESS(open_path(NULL, path, key));
 }
 
@@ -563,6 +564,39 @@ static NTSTATUS give_matches(const struct object *o, bool with_data, u8 *out, u3
 	kvfree(list.text);
 	kfree(info);
 	return st;
+}
+
+/* Every INF file that knows this id of a device. Extensions, which only add something to another driver, are left out. */
+void gb_driverdb_each_match(const char *id, void (*found)(void *context, const char *inf, const struct gb_driver_match *match),
+			    void *context)
+{
+	struct value_info *info = kmalloc(sizeof(*info), GFP_KERNEL);
+	char path[64], inf[64];
+	HANDLE ids, one;
+	u32 i, k, used;
+
+	for (i = 0; info && i < ARRAY_SIZE(databases); i++) {
+		if (!is_name(GB_KIND_DEVICE_ID, id) || !open_part(i, part_of(GB_KIND_DEVICE_ID), &ids))
+			continue;
+		(void)open_path(ids, id, &one);
+		gb_ob_close_handle(ids);
+		if (!one)
+			continue;
+		snprintf(path, sizeof(path), DATABASE_PATH, databases[i]);
+		for (k = 0; NT_SUCCESS(gb_cm_enumerate_value(one, k, VALUE_FULL, (u8 *)info, sizeof(*info), &used)); k++) {
+			UNICODE_STRING name = { (USHORT)info->name_bytes, (USHORT)info->name_bytes, info->name };
+			struct match match;
+
+			if (info->bytes < sizeof(match) || gb_utf16_to_ascii(&name, inf, sizeof(inf)) <= 0)
+				continue;
+			memcpy(&match, (u8 *)info + info->data_at, sizeof(match));
+			if (match.kind != MATCH_ID && match.kind != MATCH_COMPATIBLE)
+				continue;
+			found(context, inf, &(struct gb_driver_match){ path, match.kind == MATCH_COMPATIBLE, match.score, match.place });
+		}
+		gb_ob_close_handle(one);
+	}
+	kfree(info);
 }
 
 static NTSTATUS give_property(const struct object *o, const struct property *p, u8 *out, u32 room, u32 *needed)

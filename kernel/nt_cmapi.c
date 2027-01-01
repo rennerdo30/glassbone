@@ -11,11 +11,14 @@
 
 #include "nt_cm.h"
 #include "nt_cmapi.h"
-#include "nt_cmnotify.h"
+#include "nt_devquery.h"
 #include "nt_devnode.h"
 #include "nt_driverdb.h"
 #include "nt_exports.h"
 #include "nt_ob.h"
+#include "nt_pnp.h"
+#include "nt_se.h"
+#include "nt_wow64.h"
 
 #define GB_STATUS_NO_MORE_ENTRIES ((NTSTATUS)0x8000001AL)
 #define GB_STATUS_INVALID_DEV_REQ ((NTSTATUS)0xC0000010L)
@@ -30,8 +33,11 @@
 #define GB_IOCTL_DEVAPI_SET_REG_PROP          0x0047081FU
 #define GB_IOCTL_DEVAPI_GET_RELATED_DEV       0x00470823U
 #define GB_IOCTL_DEVAPI_GET_DEV_STATUS        0x00470827U
+#define GB_IOCTL_DEVAPI_STOP_DEVICE           0x00470833U
 #define GB_IOCTL_DEVAPI_GET_IFACE_ALIAS       0x0047083FU
 #define GB_IOCTL_DEVAPI_VALIDATE_DEV_INST     0x00470843U
+#define GB_IOCTL_DEVAPI_UNINSTALL_DEVICE      0x0047084BU
+#define GB_IOCTL_DEVAPI_CONTROL_DEVICE        0x0047084FU
 #define GB_IOCTL_DEVAPI_OPEN_IFACE_KEY        0x00470853U
 #define GB_IOCTL_DEVAPI_OPEN_DEV_KEY          0x0047085BU
 #define GB_IOCTL_DEVAPI_OPEN_CLASS_KEY        0x00470863U
@@ -135,22 +141,23 @@ static NTSTATUS gb_cmapi_reply_handle(u64 out_ptr, u32 out_len, NTSTATUS inner_s
 		u32 cb_size;
 		u32 status;
 		u64 handle;
-	} rep;
+	} rep = { };
+	const u32 bytes = gb_wow64_caller() ? offsetof(typeof(rep), handle) + sizeof(u32) : sizeof(rep);
 
-	if (!out_ptr || out_len < sizeof(rep)) {
+	if (!out_ptr || out_len < bytes) {
 		if (NT_SUCCESS(inner_st) && h)
 			gb_ob_close_handle(h);
 		return STATUS_INVALID_PARAMETER;
 	}
-	rep.cb_size = sizeof(rep);
+	rep.cb_size = bytes;
 	rep.status = (u32)inner_st;
 	rep.handle = NT_SUCCESS(inner_st) ? (u64)(uintptr_t)h : 0ULL;
-	if (copy_to_user(u64_to_user_ptr(out_ptr), &rep, sizeof(rep))) {
+	if (copy_to_user(u64_to_user_ptr(out_ptr), &rep, bytes)) {
 		if (NT_SUCCESS(inner_st) && h)
 			gb_ob_close_handle(h);
 		return STATUS_ACCESS_VIOLATION;
 	}
-	*out_info = sizeof(rep);
+	*out_info = bytes;
 	return STATUS_SUCCESS;
 }
 
@@ -551,7 +558,7 @@ static NTSTATUS class_property_keys(u32 kind, const char *name, u8 *out, u32 roo
  * CM_Enumerate_Enumerators and CM_Enumerate_Classes: the names below a key of the registry, one by one. As measured on Windows 11: an
  * error says how much room there was, except for too little of it, which says how much it takes.
  */
-static NTSTATUS gb_cmapi_enumerate(u64 in_ptr, u32 in_len, u64 out_ptr, u32 out_len, u64 *out_info)
+static NTSTATUS gb_cmapi_enumerate(const void *in, u32 in_len, u64 out_ptr, u32 out_len, u64 *out_info)
 {
 	static const struct {
 		const WCHAR *key;
@@ -572,10 +579,9 @@ static NTSTATUS gb_cmapi_enumerate(u64 in_ptr, u32 in_len, u64 out_ptr, u32 out_
 	u32 needed = 0, bytes;
 	HANDLE h = NULL;
 
-	if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
+	if (in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
 		return STATUS_INVALID_PARAMETER;
-	if (copy_from_user(&req, u64_to_user_ptr(in_ptr), sizeof(req)))
-		return STATUS_ACCESS_VIOLATION;
+	memcpy(&req, in, sizeof(req));
 	if (!room || !req.kind || req.kind >= ARRAY_SIZE(kinds))
 		return gb_cmapi_reply_data(out_ptr, out_len, 0x14U, STATUS_INVALID_PARAMETER, room, 0, NULL, false, out_info);
 	key = kzalloc(cap + sizeof(WCHAR), GFP_KERNEL);
@@ -598,7 +604,118 @@ static NTSTATUS gb_cmapi_enumerate(u64 in_ptr, u32 in_len, u64 out_ptr, u32 out_
 	return st;
 }
 
-NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32 out_len, u64 *out_info)
+/* ---- Orders: start, stop, look for new devices, uninstall ---- */
+
+#define PRIVILEGE_LOAD_DRIVER 10
+
+struct order_request {
+	u32 size, option, kind, pad;
+	u64 name;
+	u32 name_bytes, what, answer_size, pad2;
+};
+static_assert(sizeof(struct order_request) == 40);
+
+static NTSTATUS order_named(const void *in, u32 in_len, struct order_request *req, char **name)
+{
+	NTSTATUS st;
+
+	*name = NULL;
+	if (in_len < sizeof(*req))
+		return STATUS_INVALID_PARAMETER;
+	memcpy(req, in, sizeof(*req));
+	if (req->kind != 1)
+		return STATUS_INVALID_PARAMETER;
+	*name = kmalloc(GB_CMAPI_MAX_OBJ_NAME, GFP_KERNEL);
+	if (!*name)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	st = gb_cmapi_read_user_str(req->name, req->name_bytes, *name, GB_CMAPI_MAX_OBJ_NAME, false);
+	if (!NT_SUCCESS(st)) {
+		kfree(*name);
+		*name = NULL;
+	}
+	return st;
+}
+
+static bool may_give_orders(void)
+{
+	return gb_se_single_privilege_check(PRIVILEGE_LOAD_DRIVER, gb_caller_mode());
+}
+
+/* CM_Setup_DevNode and CM_Reenumerate_DevNode */
+static NTSTATUS control_device(const char *name, const struct order_request *req)
+{
+	enum { SETUP = 1, REENUMERATE = 2 };
+	enum { READY = 1, RESET, CONFIGURE, CONFIGURE_CLASS, CONFIGURE_EXTENSIONS, RESET_CONFIGURATION };
+	struct gb_pnp_veto veto;
+
+	if (req->what == REENUMERATE)
+		return gb_pnp_order(name, GB_PNP_ENUMERATE, req->option == 2 ? NULL : &veto); /* 2: nobody waits */
+	if (req->what != SETUP)
+		return STATUS_INVALID_PARAMETER;
+	switch (req->option) {
+	case READY:
+		return gb_pnp_order(name, GB_PNP_START, &veto);
+	case CONFIGURE:
+		return gb_pnp_order(name, GB_PNP_CONFIGURE, &veto);
+	case RESET: /* What the registry says counts at the next start, so there is nothing to throw away or to prepare. */
+	case RESET_CONFIGURATION:
+	case CONFIGURE_CLASS:
+	case CONFIGURE_EXTENSIONS:
+		return gb_devnode_exists(name) ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE;
+	}
+	return STATUS_INVALID_PARAMETER;
+}
+
+/* CM_Query_And_Remove_SubTree, CM_Request_Device_Eject and CM_Disable_DevNode. Who had something against it goes back, too. */
+static NTSTATUS stop_device(const char *name, const struct order_request *req, u64 out_ptr, u32 out_len, u64 *out_info)
+{
+	static const enum gb_pnp_order orders[] = { [1] = GB_PNP_REMOVE, [2] = GB_PNP_EJECT, [3] = GB_PNP_DISABLE };
+	struct { u32 size, status, name_bytes, objection, name; } head = { .size = sizeof(head) }; /* the name begins in it */
+	const u32 before = offsetof(typeof(head), name);
+	struct gb_pnp_veto veto = { };
+	WCHAR wide[GB_DEVNODE_NAME] = { };
+	NTSTATUS st;
+
+	if (out_len < sizeof(head) || !req->what || req->what >= ARRAY_SIZE(orders))
+		return STATUS_INVALID_PARAMETER;
+	st = may_give_orders() ? gb_pnp_order(name, orders[req->what], &veto) : STATUS_PRIVILEGE_NOT_HELD;
+	head.status = (u32)st;
+	if (st == STATUS_PLUGPLAY_QUERY_VETOED) {
+		head.objection = veto.by;
+		head.name_bytes = (max(gb_ascii_to_utf16(veto.name, wide, ARRAY_SIZE(wide) - 1), 0) + 1) * sizeof(WCHAR);
+		if (head.name_bytes > out_len - before)
+			head.name_bytes = 0;
+	}
+	if (copy_to_user(u64_to_user_ptr(out_ptr), &head, sizeof(head)) ||
+	    copy_to_user(u64_to_user_ptr(out_ptr + before), wide, head.name_bytes))
+		return STATUS_ACCESS_VIOLATION;
+	*out_info = sizeof(head) + head.name_bytes;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS give_order(u32 code, const void *in, u32 in_len, u64 out_ptr, u32 out_len, u64 *out_info)
+{
+	struct order_request req;
+	struct gb_pnp_veto veto;
+	char *name;
+	NTSTATUS st = order_named(in, in_len, &req, &name);
+
+	if (!NT_SUCCESS(st))
+		return st;
+	if (code == GB_IOCTL_DEVAPI_STOP_DEVICE) {
+		st = stop_device(name, &req, out_ptr, out_len, out_info);
+	} else {
+		if (code == GB_IOCTL_DEVAPI_UNINSTALL_DEVICE) /* cfgmgr32.dll turns no privilege on for it */
+			st = gb_se_caller_is_admin() ? gb_pnp_order(name, GB_PNP_UNINSTALL, &veto) : STATUS_ACCESS_DENIED;
+		else
+			st = may_give_orders() ? control_device(name, &req) : STATUS_PRIVILEGE_NOT_HELD;
+		st = gb_cmapi_reply_status(out_ptr, out_len, st, out_info);
+	}
+	kfree(name);
+	return st;
+}
+
+static NTSTATUS answer(u32 ioctl_code, const void *in, u32 in_len, u64 out_ptr, u32 out_len, u64 *out_info)
 {
 	NTSTATUS st;
 
@@ -611,10 +728,9 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		u32 flags_in, flen, out_hdr_sz;
 		u64 fptr;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
+		if (in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
 			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
-			return STATUS_ACCESS_VIOLATION;
+		memcpy(req, in, sizeof(req));
 		flags_in = *(const u32 *)(req + 0x04);
 		fptr = *(const u64 *)(req + 0x08);
 		flen = *(const u32 *)(req + 0x10);
@@ -655,10 +771,9 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		WCHAR *list_w = NULL;
 		size_t list_bytes = 0;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
+		if (in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
 			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
-			return STATUS_ACCESS_VIOLATION;
+		memcpy(req, in, sizeof(req));
 		req_flags = *(const u32 *)(req + 0x04);
 		memcpy(&guid, req + 0x08, sizeof(guid));
 		inst_ptr = *(const u64 *)(req + 0x18);
@@ -701,7 +816,7 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		return st;
 	}
 	case GB_IOCTL_DEVAPI_ENUM_NAMES:
-		return gb_cmapi_enumerate(in_ptr, in_len, out_ptr, out_len, out_info);
+		return gb_cmapi_enumerate(in, in_len, out_ptr, out_len, out_info);
 	case GB_IOCTL_DEVAPI_GET_OBJ_PROP_KEYS: {
 		u8 req[0x28];
 		u32 obj_type, name_len, out_hdr_sz, cap, req_bytes = 0;
@@ -710,10 +825,9 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		u8 *kbuf;
 		NTSTATUS inner;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
+		if (in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
 			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
-			return STATUS_ACCESS_VIOLATION;
+		memcpy(req, in, sizeof(req));
 		obj_type = *(const u32 *)(req + 0x08);
 		name_ptr = *(const u64 *)(req + 0x10);
 		name_len = *(const u32 *)(req + 0x18);
@@ -765,10 +879,9 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		u8 *kbuf;
 		NTSTATUS inner;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
+		if (in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
 			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
-			return STATUS_ACCESS_VIOLATION;
+		memcpy(req, in, sizeof(req));
 		obj_type = *(const u32 *)(req + 0x08);
 		name_ptr = *(const u64 *)(req + 0x10);
 		name_len = *(const u32 *)(req + 0x18);
@@ -833,10 +946,9 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		void *kdata = NULL;
 		NTSTATUS inner;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 8U)
+		if (in_len < sizeof(req) || !out_ptr || out_len < 8U)
 			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
-			return STATUS_ACCESS_VIOLATION;
+		memcpy(req, in, sizeof(req));
 		obj_type = *(const u32 *)(req + 0x08);
 		name_ptr = *(const u64 *)(req + 0x10);
 		name_len = *(const u32 *)(req + 0x18);
@@ -930,10 +1042,9 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		u8 *kbuf;
 		NTSTATUS inner;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
+		if (in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
 			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
-			return STATUS_ACCESS_VIOLATION;
+		memcpy(req, in, sizeof(req));
 		obj_type = *(const u32 *)(req + 0x08);
 		name_ptr = *(const u64 *)(req + 0x10);
 		name_len = *(const u32 *)(req + 0x18);
@@ -981,26 +1092,29 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 			u32 bytes, answer_size;
 		} req;
 		char *name_a;
-		u32 value;
+		void *value;
 
 		BUILD_BUG_ON(sizeof(req) != 56);
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr)
+		if (in_len < sizeof(req) || !out_ptr)
 			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(&req, u64_to_user_ptr(in_ptr), sizeof(req)))
-			return STATUS_ACCESS_VIOLATION;
-		/* What setup notes about a device. The others belong to its driver's installation, which nothing here needs. */
-		if (req.kind != 1U || req.property != 11U /* CM_DRP_CONFIGFLAGS */ || req.type != GB_REG_DWORD || req.bytes != sizeof(value)) {
-			pr_info_ratelimited("glassbone: %s sets property %u of a device, which is not built\n", current->comm, req.property);
-			return gb_cmapi_reply_status(out_ptr, out_len, STATUS_NOT_SUPPORTED, out_info);
-		}
-		if (copy_from_user(&value, u64_to_user_ptr(req.data), sizeof(value)))
-			return STATUS_ACCESS_VIOLATION;
+		memcpy(&req, in, sizeof(req));
+		if (req.kind != 1U || req.bytes > 65536U)
+			return gb_cmapi_reply_status(out_ptr, out_len, STATUS_INVALID_PARAMETER, out_info);
 		name_a = kmalloc(GB_CMAPI_MAX_OBJ_NAME, GFP_KERNEL);
-		if (!name_a)
-			return STATUS_INSUFFICIENT_RESOURCES;
-		st = gb_cmapi_read_user_str(req.name, req.name_bytes, name_a, GB_CMAPI_MAX_OBJ_NAME, false);
-		if (NT_SUCCESS(st))
-			st = gb_cmapi_reply_status(out_ptr, out_len, gb_devnode_set_config_flags(name_a, value), out_info);
+		value = kvzalloc(req.bytes + sizeof(WCHAR), GFP_KERNEL);
+		st = name_a && value ? gb_cmapi_read_user_str(req.name, req.name_bytes, name_a, GB_CMAPI_MAX_OBJ_NAME, false) :
+				       STATUS_INSUFFICIENT_RESOURCES;
+		if (NT_SUCCESS(st) && copy_from_user(value, u64_to_user_ptr(req.data), req.bytes))
+			st = STATUS_ACCESS_VIOLATION;
+		if (NT_SUCCESS(st)) {
+			const NTSTATUS inner = gb_pnp_set_dev_reg_prop(name_a, req.property, req.type, value, req.bytes);
+
+			if (!NT_SUCCESS(inner))
+				pr_info_ratelimited("glassbone: %s sets property %u of %s (type %u, %u bytes): 0x%08x\n", current->comm,
+						    req.property, name_a, req.type, req.bytes, (u32)inner);
+			st = gb_cmapi_reply_status(out_ptr, out_len, inner, out_info);
+		}
+		kvfree(value);
 		kfree(name_a);
 		return st;
 	}
@@ -1012,10 +1126,9 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		WCHAR *kbuf;
 		NTSTATUS inner;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
+		if (in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
 			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
-			return STATUS_ACCESS_VIOLATION;
+		memcpy(req, in, sizeof(req));
 		obj_type = *(const u32 *)(req + 0x08);
 		name_ptr = *(const u64 *)(req + 0x10);
 		name_len = *(const u32 *)(req + 0x18);
@@ -1059,10 +1172,9 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		WCHAR *kbuf;
 		NTSTATUS inner;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
+		if (in_len < sizeof(req) || !out_ptr || out_len < 0x14U)
 			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
-			return STATUS_ACCESS_VIOLATION;
+		memcpy(req, in, sizeof(req));
 		memcpy(&alias_guid, req + 0x08, sizeof(alias_guid));
 		link_ptr = *(const u64 *)(req + 0x18);
 		link_len = *(const u32 *)(req + 0x20);
@@ -1104,10 +1216,9 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		u64 name_ptr;
 		char *name_a;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < sizeof(rep))
+		if (in_len < sizeof(req) || !out_ptr || out_len < sizeof(rep))
 			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
-			return STATUS_ACCESS_VIOLATION;
+		memcpy(req, in, sizeof(req));
 		obj_type = *(const u32 *)(req + 0x08);
 		name_ptr = *(const u64 *)(req + 0x10);
 		name_len = *(const u32 *)(req + 0x18);
@@ -1129,8 +1240,7 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 				kfree(name_a);
 				return st;
 			}
-			/* The problem and its status stay 0 */
-			rep[1] = name_a[0] ? (u32)gb_devnode_status_of(name_a, &rep[2]) : (u32)STATUS_INVALID_PARAMETER;
+			rep[1] = name_a[0] ? (u32)gb_devnode_status_of(name_a, &rep[2], &rep[3]) : (u32)STATUS_INVALID_PARAMETER;
 			kfree(name_a);
 		}
 		if (copy_to_user(u64_to_user_ptr(out_ptr), rep, sizeof(rep)))
@@ -1138,6 +1248,10 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		*out_info = sizeof(rep);
 		return STATUS_SUCCESS;
 	}
+	case GB_IOCTL_DEVAPI_STOP_DEVICE:
+	case GB_IOCTL_DEVAPI_UNINSTALL_DEVICE:
+	case GB_IOCTL_DEVAPI_CONTROL_DEVICE:
+		return give_order(ioctl_code, in, in_len, out_ptr, out_len, out_info);
 	case GB_IOCTL_DEVAPI_VALIDATE_DEV_INST: {
 		u8 req[0x28];
 		u32 obj_type, name_len;
@@ -1145,10 +1259,9 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		char *name_a;
 		bool exists;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 8U)
+		if (in_len < sizeof(req) || !out_ptr || out_len < 8U)
 			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
-			return STATUS_ACCESS_VIOLATION;
+		memcpy(req, in, sizeof(req));
 		obj_type = *(const u32 *)(req + 0x08);
 		name_ptr = *(const u64 *)(req + 0x10);
 		name_len = *(const u32 *)(req + 0x18);
@@ -1183,10 +1296,9 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		HANDLE reg_h = NULL;
 		NTSTATUS inner;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 0x10U)
+		if (in_len < sizeof(req) || !out_ptr)
 			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
-			return STATUS_ACCESS_VIOLATION;
+		memcpy(req, in, sizeof(req));
 		cm_flags = *(const u32 *)(req + 0x04);
 		obj_type = *(const u32 *)(req + 0x08);
 		name_ptr = *(const u64 *)(req + 0x10);
@@ -1239,10 +1351,9 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		} req;
 		char *name;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr || out_len < 8U)
+		if (in_len < sizeof(req) || !out_ptr || out_len < 8U)
 			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(&req, u64_to_user_ptr(in_ptr), sizeof(req)))
-			return STATUS_ACCESS_VIOLATION;
+		memcpy(&req, in, sizeof(req));
 		name = kmalloc(GB_CMAPI_MAX_OBJ_NAME, GFP_KERNEL);
 		if (!name)
 			return STATUS_INSUFFICIENT_RESOURCES;
@@ -1258,10 +1369,9 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		u32 req[10], bytes = 0;
 		WCHAR *names = NULL;
 
-		if (!in_ptr || in_len < sizeof(req) || !out_ptr)
+		if (in_len < sizeof(req) || !out_ptr)
 			return STATUS_INVALID_PARAMETER;
-		if (copy_from_user(req, u64_to_user_ptr(in_ptr), sizeof(req)))
-			return STATUS_ACCESS_VIOLATION;
+		memcpy(req, in, sizeof(req));
 		st = gb_driverdb_has_kind(req[2]) ? gb_driverdb_names(req[2], &names, &bytes) : STATUS_NOT_SUPPORTED;
 		if (!gb_driverdb_has_kind(req[2]))
 			pr_info_ratelimited("glassbone: %s lists objects %#x of the driver database, which is not built\n", current->comm, req[2]);
@@ -1273,4 +1383,69 @@ NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32
 		pr_info_ratelimited("glassbone: the device API does not know request %#x of %s\n", ioctl_code, current->comm);
 		return GB_STATUS_INVALID_DEV_REQ;
 	}
+}
+
+/* ---- Requests of 64- and 32-bit programs ---- */
+
+#define REQUEST_MAX 0x48U
+
+/* The fields of a request one after the other: n is a number of 32 bits, p a pointer */
+static const struct request {
+	u32 code;
+	const char *fields;
+} requests[] = {
+	{ GB_IOCTL_DEVAPI_GET_DEV_ID_LIST, "nnpnn" },
+	{ GB_IOCTL_DEVAPI_GET_IFACE_LIST, "nnnnnnpnn" },
+	{ GB_IOCTL_DEVAPI_ENUM_NAMES, "nnnnn" },
+	{ GB_IOCTL_DEVAPI_GET_OBJ_PROP_KEYS, "nnnpnnn" },
+	{ GB_IOCTL_DEVAPI_GET_OBJ_PROP, "nnnpnnnnnnnpnn" },
+	{ GB_IOCTL_DEVAPI_SET_OBJ_PROP, "nnnpnnnnnnnpnn" },
+	{ GB_IOCTL_DEVAPI_GET_REG_PROP, "nnnpnnnpnn" },
+	{ GB_IOCTL_DEVAPI_SET_REG_PROP, "nnnpnnnpnn" },
+	{ GB_IOCTL_DEVAPI_GET_RELATED_DEV, "nnnpnnn" },
+	{ GB_IOCTL_DEVAPI_GET_DEV_STATUS, "nnnpnnn" },
+	{ GB_IOCTL_DEVAPI_STOP_DEVICE, "nnnpnnn" },
+	{ GB_IOCTL_DEVAPI_GET_IFACE_ALIAS, "nnnnnnpnn" },
+	{ GB_IOCTL_DEVAPI_VALIDATE_DEV_INST, "nnnpnnn" },
+	{ GB_IOCTL_DEVAPI_UNINSTALL_DEVICE, "nnnpnnn" },
+	{ GB_IOCTL_DEVAPI_CONTROL_DEVICE, "nnnpnnn" },
+	{ GB_IOCTL_DEVAPI_OPEN_IFACE_KEY, "nnnpnnnnn" },
+	{ GB_IOCTL_DEVAPI_OPEN_DEV_KEY, "nnnpnnnnn" },
+	{ GB_IOCTL_DEVAPI_OPEN_CLASS_KEY, "nnnpnnnnn" },
+	{ GB_IOCTL_DEVAPI_OPEN_OBJ_KEY, "nnnpnnnnn" },
+	{ GB_IOCTL_DEVAPI_DELETE_OBJ, "nnnpnnn" },
+	{ GB_IOCTL_DEVAPI_LIST_DRIVER_DATABASE, "nnnpnnn" },
+};
+
+/* Gives a request of a 32-bit program the pointers and gaps of a 64-bit one. 0: it is too short or not known */
+static u32 widen(const char *fields, const u32 *from, u32 bytes, u8 *to)
+{
+	const bool has_pointers = strchr(fields, 'p');
+	u32 at = 0;
+
+	if (bytes < strlen(fields) * sizeof(u32))
+		return 0;
+	for (; *fields; fields++, from++) {
+		if (*fields == 'p')
+			at = ALIGN(at, sizeof(u64));
+		memcpy(to + at, from, sizeof(u32));
+		at += *fields == 'p' ? sizeof(u64) : sizeof(u32);
+	}
+	return has_pointers ? ALIGN(at, sizeof(u64)) : at;
+}
+
+NTSTATUS gb_cmapi_ioctl(u32 ioctl_code, u64 in_ptr, u32 in_len, u64 out_ptr, u32 out_len, u64 *out_info)
+{
+	u8 given[REQUEST_MAX] __aligned(8) = { }, wide[REQUEST_MAX] __aligned(8) = { };
+	const u32 bytes = min(in_len, REQUEST_MAX);
+	unsigned int i;
+
+	if (!in_ptr)
+		return STATUS_INVALID_PARAMETER;
+	if (copy_from_user(given, u64_to_user_ptr(in_ptr), bytes))
+		return STATUS_ACCESS_VIOLATION;
+	for (i = 0; gb_wow64_caller() && i < ARRAY_SIZE(requests); i++)
+		if (requests[i].code == ioctl_code)
+			return answer(ioctl_code, wide, widen(requests[i].fields, (const u32 *)given, bytes, wide), out_ptr, out_len, out_info);
+	return answer(ioctl_code, given, bytes, out_ptr, out_len, out_info);
 }

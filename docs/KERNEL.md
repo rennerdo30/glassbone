@@ -66,6 +66,17 @@ A driver that inserts an object without asking for a handle keeps its reference 
 a name or its type requires security, as in ntoskrnl; for any other object the reference is gone
 afterwards. win32k's table of activation objects depends on it.
 
+### Objects that belong to win32k
+
+Window stations, desktops, and the objects of the compositor, of CoreMessaging, of app activation and of the raw input manager are in
+the object manager, but only win32k knows what they are (`nt_win32k_objects.c`). It hears when a handle is opened, before and after one is
+closed, and when an object ends. All of this goes to the one function that win32k registers, with a number for each event. The numbers and
+the blocks are in the public symbols of `NetAdapterCx.sys`. win32k has lists of these objects: when one ended without a word, the next
+one was linked to freed memory.
+
+win32k looks at the data of the session that the current process is in. When somebody of another session closes the last handle,
+`csrss.exe` of the right session is the current process for this call.
+
 ## Migration stages
 
 All of them are done. Each one moved one area into the kernel.
@@ -132,7 +143,25 @@ csrss, there are two of them in session 0, and which one it takes is chance: wit
 already. Windows does not take a session apart like a program either, it throws the memory of the session away. Here this memory is
 free when the drivers are unloaded.
 
-The module leaves only when every ended program is cleaned up, because closing the handles of a program calls the drivers.
+Every sign-in begins a new session. Signing out ends the old one in this order:
+
+- win32k ends its font helper, `fontdrvhost.exe`, before it forgets it. A driver may end every program of Windows
+  (`gb_ps_validate_for_driver`), but nothing else that runs in Linux.
+- win32k hears about the end of window stations and desktops until `csrss.exe` is cleaned up, and waits for them on a thread of its own.
+  After that nobody is asked any more. A thread of win32k that still waits in the name of this session sleeps until the module leaves
+  (`gb_serves_ended_session`). It must not be ended there: `dxgkrnl.sys` has timers and links of its lists on the stacks of such threads.
+- `csrss.exe` comes last. It waits until win32k has cleaned up every other program of the session and the drivers have heard of their
+  ends (`gb_w32_exit_begins`). Before that `dxgkrnl.sys` took graphics memory away that another program was still giving back.
+- `smss.exe` ends `csrss.exe` of the first session one to two minutes later. That is a timer of Windows; nobody has to wait for it.
+
+A program that is started from Linux belongs to the session on the screen (`ActiveConsoleId` in the shared page). While one session goes
+and the next one comes there is none, and the loader waits. `gbctl stop` works on the sign-in screen, too.
+
+The module leaves only when every ended program is cleaned up, because closing the handles of a program calls the drivers. Until then
+every device stays.
+
+Open: once in six times the first program of the new session waited for 70 s in its first window call, and everybody else for it. The
+sign-in screen comes late then, and `gbctl stop` gives up. What it waits for is not known yet.
 
 ### The end of a program with windows
 
@@ -400,10 +429,17 @@ and Edge need them. Not done: the kernel's sets for event tracing, synchronizati
 
 ### Devices that a driver reports
 
-dxgkrnl reports each monitor as a child of the graphics card. `driver_host.c` asks for the children,
-reads their ids, names them (`nt_devnode.c`) and starts the driver that fits, for a monitor the
-original `monitor.sys`. The name is the instance path, `DISPLAY\GBN1050\1&a4c23889&0&UID256`. The paths
-of the device's interfaces and its registry key come from it.
+A bus driver reports the devices that are connected to it. dxgkrnl does it for the monitors, and the original drivers of gamepads for
+their parts. `nt_pnp.c` asks for these children, reads their ids, names them (`nt_devnode.c`) and starts the drivers that fit, for a
+monitor the original `monitor.sys`. The name is the instance path, `DISPLAY\GBN1050\1&a4c23889&0&UID256`. The paths of the device's
+interfaces and its registry key come from it. All of this happens on one thread, one device after the other, so no device goes while
+it starts.
+
+**The driver.** Every driver package that Windows brings along is prepared in its database of drivers, `HKLM\DRIVERS`. `nt_driver_pick.c`
+looks there for the ids of the device, takes the package that fits best, by the ranks that Microsoft documents, and writes what it says
+to the registry. Then the lower filters, the driver and the upper filters attach. This needs no program. Packages that are not
+prepared are left to setup, as on Windows: the device gets problem 1 (not configured), the service DeviceInstall hears about it, installs the package
+and asks for a new start of the device. On a new Windows a gamepad is ready about one second after it was connected for the first time.
 
 A device that its bus no longer reports has been pulled out, and what was connected to it as well. Each of them gets
 `IRP_MN_SURPRISE_REMOVAL`, the lower ones first, and leaves the tree and the list of interfaces; programs no longer find it, and the
@@ -417,7 +453,58 @@ device to the next (games do, to find gamepads) never came to its end.
   answers of the drivers above it are lost.
 - The shell places app windows by the path of their monitor. Without one the Start menu stays hidden.
   `samples/monitor_names` tests the names inside a session.
-- Not done: programs cannot open such a device by its path yet (error 2).
+
+**Stop, start and remove.** The Device Manager and `pnputil` can switch such a device off and on, restart it, remove it and look for it
+again. The order is that of Windows 11, measured in a virtual machine:
+
+1. What is connected to the device comes first, the device itself last. For each of them the programs that have it open and asked to hear
+   about it may close it, or refuse. An answer may take 30 seconds.
+2. Then the drivers are asked, those that have it open and its own (`IRP_MN_QUERY_REMOVE_DEVICE`).
+3. Whoever still has one of them open now has 5 seconds to close it. After that everything is taken back (`IRP_MN_CANCEL_REMOVE_DEVICE`)
+   and the caller hears which device is in use.
+4. The interfaces go, the device gets `IRP_MN_REMOVE_DEVICE`, and the programs hear that it is gone. Its name and its settings stay, except
+   after an uninstall.
+
+Two rules follow from that on Windows, too: the USB device of a gamepad cannot be switched off while the desktop reads it, and who
+removes a device and looks for it again has it back.
+
+**Who hears about it.** Drivers register with `IoRegisterPlugPlayNotification` (`nt_pnp_notify.c`), programs with
+`CM_Register_Notification` or `RegisterDeviceNotification` (`nt_cmnotify.c`). `cfgmgr32.dll` opens `\Device\DeviceApi\CMNotify` for each
+registration, gets the name of a WNF state and fetches the notices when it changes. What is in them, and in which order they come, is as
+measured:
+
+| | Notices |
+| --- | --- |
+| A device comes | device found, its interfaces, device started; for its children the same |
+| It is pulled out | who has it open: removal complete; then the interfaces and "device removed", the children first |
+| It is stopped in order | who has it open: may it go? (answer), removal pending (answer); then the interfaces go |
+| A program refuses | nobody hears more; the caller gets the name of the program |
+
+After each change the state `WNF_PNPA_DEVNODES_CHANGED` gets a new stamp. From it all windows get `WM_DEVICECHANGE`.
+
+- Setup, `SetupDi*` and `CM_*` are requests to `\Device\DeviceApi\CMApi` (`nt_cmapi.c`). 32-bit programs send them with addresses and handles
+  of four bytes, and `requests[]` there says for each request which fields these are.
+- `samples/driver_devices`, `samples/cm_notify` and `samples/device_requests` are the tests.
+- Not done: devices that programs make with `SwDeviceCreate` cannot be switched off or removed yet; they are kept apart, in `nt_devquery.c`.
+  A device that is uninstalled while it runs stops at once; Windows lets it run until the next start. The devices of
+  `Enum\ROOT`, and `CM_Create_DevNode`.
+
+### Gamepads
+
+Every gamepad that Linux knows is an Xbox 360 controller for Windows, because games expect one. `nt_gamepad.c` is a listener of Linux'
+input devices and a USB bus with such controllers on it. All above is of Microsoft: `xusb22.sys` makes a device for XInput and one for
+DirectInput, raw input and WinMM from each. So a pad works in every kind of program, in 64 and 32 bit, and can be pulled out and
+connected again while a game runs.
+
+- `nt_pad_rules.h` says which button and which axis of Linux is which of the controller (`tests/test_pad_rules.c`). Pads by Sony and
+  Nintendo have their buttons in the same place as on the Xbox controller, not with the same letter.
+- The motors work if the pad has some for Linux (`FF_RUMBLE`).
+- Linux keeps its pad: programs of Linux see it at the same time.
+- Windows uses a pad only for the window that is in front.
+- When a pad is connected, the Game Bar of Windows wants to open. It is an app from the Store and cannot start here, and so Windows shows
+  a message about it. No setting of Windows prevents that.
+- Not done: wheels, joysticks and pads with more than Xbox 360 controllers have (gyroscopes, touch pads, paddles), and their lights. Tried
+  with virtual pads of Linux (`uinput`) only.
 
 ### The graphics card
 
@@ -447,6 +534,7 @@ The windows are ours (`surface.rs`), because the driver knows only those of Linu
 one, the card copies it into memory that the processor can read, and a thread of the swapchain gives that to the desktop as every
 Windows driver does: with `D3DKMTPresent` for the window (`screen.rs`). The kernel half copies it from there. It also turns the colours
 around if the program has red first. Mapped memory of the card that the processor may not cache makes this copy a thousand times slower.
+A copy of more than 300 ms is a line in the kernel log: after two seconds Windows believes that the card hangs and starts it again.
 In a virtual machine the firmware can forbid it for the whole card (`/proc/mtrr`: an "uncachable" range over the window of the card).
 
 **OpenGL.** `opengl32.dll` asks `dxgkrnl.sys` for the DLL of the driver, and that reads the registry key of the graphics driver
@@ -1415,7 +1503,7 @@ engine in the kernel. It is in `NETIO.SYS`, and that is what runs here, with `ND
   - The properties of a class of devices are values of its key in the registry, `Control\Class`, or lie below its key `Properties`.
   - `samples/file_services` walks through the tree and compares the answers with those of Windows 11.
   - Not done: changing the properties of classes; the built-in devices have no drivers of Windows.
-- `\Device\DeviceApi\Dev\Query` (`nt_cmnotify.c`) answers `DevGetObjects`, `DevGetObjectProperties`
+- `\Device\DeviceApi\Dev\Query` (`nt_devquery.c`) answers `DevGetObjects`, `DevGetObjectProperties`
   and `DevCreateObjectQuery*` of `cfgmgr32.dll`. A request is about all objects of a type, one object
   or a list of objects. An object that exists is reported with every requested property, an empty one
   if it does not have it; one that does not exist is left out, and `cfgmgr32` makes "not found" of

@@ -3358,7 +3358,7 @@ int gb_audio_init(void)
 			    (PVOID)&gb_audio_container_id);
 	gb_pnp_set_dev_prop(gb_audio_dev, &k_local, 0x11U, sizeof(is_present), &is_present);
 	gb_audio_set_dev_str(gb_audio_dev, &fmt_inst, 256U, 0x12U, "ROOT\\GBAUDIO\\0001", false);
-	gb_devnode_started(gb_audio_dev, 0, 0);
+	gb_devnode_started(gb_audio_dev, 0, 0, 0);
 	gb_audio_set_dev_str(gb_audio_dev, &fmt_status, 8U, 0x12U, "HTREE\\ROOT\\0", false);
 	gb_pnp_set_dev_prop(gb_audio_dev, &k_post_inst, 0x11U, sizeof(prop_false), &prop_false);
 	gb_pnp_set_dev_prop(gb_audio_dev, &k_reboot, 0x11U, sizeof(prop_false), &prop_false);

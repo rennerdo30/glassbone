@@ -142,12 +142,13 @@ Tried with Windows 11 (build 26300) in virtual machines with a real graphics car
 | Installation | `install.sh --iso` unpacks Windows, and the first start sets it up without questions. Restart and shutdown work. |
 | Desktop | Explorer, taskbar, Start menu, notifications, calendar, quick settings, Settings, Task Manager, Disk Management and most administrative tools. The window can have any size and is sharp at scales such as 150 %. |
 | Keyboard, mouse, clipboard | The keys go through as on a real keyboard. Games can turn their view with the mouse. Text, web pages, pictures and files are copied in Linux and pasted in Windows, and the other way round. |
+| Game controllers | Every gamepad that Linux knows is an Xbox 360 controller in Windows, with its motors, for 64- and 32-bit games. It can be connected at any time. Tried with virtual gamepads only. When one is connected, Windows shows a message that the Game Bar cannot be opened; close it. |
 | Programs | Tried: Firefox, Edge, LibreOffice, VLC, 7-Zip, Notepad++, Git for Windows, Python. Steam starts up to its sign-in window. |
 | 32-bit programs | Run with Windows' own WoW64 libraries. |
 | Graphics | The desktop and simple Direct3D 9 to 11 programs run on the graphics card, through OpenGL of Mesa. Games and other large 3D scenes fail so far. Vulkan programs use the Vulkan driver of Linux. |
 | Sound | Loudspeakers and microphone, through PipeWire or PulseAudio, with the volume controls of Windows. Linux records only while a program in Windows listens. |
 | Network | Programs use the network of Linux. Shared folders of other computers (SMB) open in Explorer and in programs; tried with Samba only. |
-| Drivers | Many of Windows' own kernel drivers run inside `glassbone.ko`, for example `win32k` and `dxgkrnl`, and simple ones of others. Drivers for USB and HID devices are not connected to Linux yet. |
+| Drivers | Many of Windows' own kernel drivers run inside `glassbone.ko`, for example `win32k` and `dxgkrnl`, and simple ones of others. The Device Manager can switch their devices off and on and restart them. Real USB devices are not connected to Windows yet. |
 
 **Next:** drivers for Direct3D 9 to 12 and OpenGL 4.6 that draw with Vulkan. In the lab they run large scenes in 64- and 32-bit programs at the speed of
 the card. They are not part of Glassbone yet.
@@ -157,7 +158,8 @@ What does not work:
 - **Apps from the Microsoft Store, activation, printing**, and what depends on them: the search of the taskbar and the new context menu of the
   desktop. Their checks go through an encrypted interface of Windows' kernel, which Glassbone does not imitate.
 - **Games with an anti-cheat driver**, and whatever else wants to look into the kernel.
-- **Game controllers and other USB devices.** Windows sees the keyboard, the mouse, the drives, the sound and the network of Linux.
+- **Other USB devices**, and what an Xbox 360 controller does not have: steering wheels, flight sticks, gyroscopes. Windows sees the keyboard, the
+  mouse, the gamepads, the drives, the sound and the network of Linux.
 - **Sharing folders** of this Windows with other computers.
 
 ## When something goes wrong

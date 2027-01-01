@@ -73,7 +73,6 @@
 #define GB_OB_MAX_TYPES     256
 #define GB_OB_HASH_BITS     10
 #define GB_OB_MAX_NAME      260
-#define GB_OB_MAX_QUERIED   1024 /* registry keys have longer names than the namespace */
 #define GB_OB_MAX_REPARSE   32
 #define GB_OB_HANDLE_STEP   4
 #define GB_OB_TABLE_INITIAL 64
@@ -90,11 +89,6 @@
 /* Kernel handles: bit 31 set and sign-extended, like Windows' KERNEL_HANDLE_MASK */
 #define GB_OB_KERNEL_HANDLE_BIT 0x80000000ULL
 #define GB_OB_KERNEL_HANDLE_EXT 0xFFFFFFFF00000000ULL
-
-/* OB_OPEN_REASON */
-#define GB_OB_CREATE_HANDLE    0
-#define GB_OB_INHERIT_HANDLE   1
-#define GB_OB_DUPLICATE_HANDLE 2
 
 /* ACCESS_MASK generic rights, mapped by the type's GenericMapping (Read, Write, Execute, All) */
 #define GB_GENERIC_READ     0x80000000U
@@ -126,6 +120,7 @@ struct gb_ob_object {
 	u8                    *sd_buf;
 	u32                    sd_len;
 	u32                    creator_level; /* tokens and jobs */
+	u32                    session;
 	ULONG                  attributes;
 	bool                   inserted;
 	void                 (*last_release)(PVOID);
@@ -629,12 +624,62 @@ u32 gb_ob_creator_level(PVOID object)
 	return gb_ob_is_ps(object) || !gb_ob_is_object(object) ? 0 : gb_ob_of(object)->creator_level;
 }
 
+u32 gb_ob_session_of(PVOID object)
+{
+	return gb_ob_of(object)->session;
+}
+
 /* A function that the driver of a type has for its objects */
 static u64 gb_ob_ask_owner(PVOID fn, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
 {
 	const u64 args[] = { a1, a2, a3, a4, a5, a6 };
 
 	return gb_win64_call_on_worker(fn, args, ARRAY_SIZE(args));
+}
+
+/* How many of the entries are handles of the object */
+static u32 gb_ob_count_handles(const struct gb_ob_handle_entry *entries, size_t count, PVOID object)
+{
+	u32 handles = 0;
+	size_t i;
+
+	for (i = 0; i < count; i++)
+		handles += entries[i].object == object;
+	return handles;
+}
+
+/* The driver of the type wants to know when a program gets its first and loses its last handle. */
+static u32 gb_ob_table_handles(struct gb_ob_handle_table *t, PVOID object)
+{
+	unsigned long flags;
+	u32 handles;
+
+	spin_lock_irqsave(&t->lock, flags);
+	handles = gb_ob_count_handles(t->entries, t->count, object);
+	spin_unlock_irqrestore(&t->lock, flags);
+	return handles;
+}
+
+static bool gb_ob_has_close_procedure(struct gb_ob_type_rec *rec)
+{
+	return rec->body && gb_ob_init_of(rec)->CloseProcedure;
+}
+
+/* @handles: those that the process will have. The driver may refuse, or take rights away. */
+static NTSTATUS gb_ob_ask_to_open(struct gb_ob_type_rec *rec, enum gb_ob_reason reason, KPROCESSOR_MODE mode,
+				  PEPROCESS process, PVOID object, ACCESS_MASK *access, u32 handles)
+{
+	PVOID open = rec->body ? gb_ob_init_of(rec)->OpenProcedure : NULL;
+	u64 granted = *access;
+	NTSTATUS st;
+
+	if (!open)
+		return STATUS_SUCCESS;
+	st = (NTSTATUS)gb_ob_ask_owner(open, reason, (u64)mode, (u64)(uintptr_t)process, (u64)(uintptr_t)object,
+				       (u64)(uintptr_t)&granted, handles);
+	if (NT_SUCCESS(st))
+		*access &= (ACCESS_MASK)granted;
+	return st;
 }
 
 static void gb_ob_delete_now(struct gb_ob_object *o)
@@ -1221,6 +1266,8 @@ NTSTATUS gb_ob_create_object(POBJECT_TYPE type, const UNICODE_STRING *name, ULON
 	o->attributes = attributes;
 	if (type == gb_se_token_type || type == gb_ps_job_type)
 		o->creator_level = gb_se_current_level();
+	if (gb_ob_init_of(&gb_ob_types[index])->DeleteProcedure)
+		o->session = gb_ps_process_session_id(gb_ps_current_process());
 	if (name && name->Length) {
 		/* Captured until ObInsertObject puts it into the namespace */
 		size_t chars = name->Length / sizeof(WCHAR);
@@ -1392,28 +1439,24 @@ static NTSTATUS gb_ob_table_add(struct gb_ob_handle_table *t, PVOID object, ACCE
 	return gb_ob_table_add_flags(t, object, access, attributes, false, index_out, serial);
 }
 
-NTSTATUS gb_ob_create_handle(PVOID object, ACCESS_MASK access, ULONG attributes, PHANDLE handle)
+static NTSTATUS gb_ob_new_handle(PVOID object, ACCESS_MASK access, ULONG attributes, enum gb_ob_reason reason,
+				 KPROCESSOR_MODE mode, PHANDLE handle)
 {
 	bool kernel = attributes & GB_OBJ_KERNEL_HANDLE;
 	struct gb_ob_handle_table *t = gb_ob_current_table(kernel);
 	struct gb_ob_type_rec *rec = gb_ob_rec_any(object);
-	PVOID open = rec->body ? gb_ob_init_of(rec)->OpenProcedure : NULL;
 	size_t index;
-	s64 handles;
 	NTSTATUS st;
 
 	if (!t)
 		return STATUS_INSUFFICIENT_RESOURCES;
 	access = gb_ob_map_grant(rec, access);
-	handles = atomic64_inc_return(gb_ob_handles_any(object));
-	if (open) {
-		u64 granted = access;
-
-		st = (NTSTATUS)gb_ob_ask_owner(open, GB_OB_CREATE_HANDLE, KernelMode,
-					      (u64)(uintptr_t)gb_ps_current_process(),
-					      (u64)(uintptr_t)object, (u64)(uintptr_t)&granted,
-					      (u64)handles);
-		if (st < 0) {
+	atomic64_inc(gb_ob_handles_any(object));
+	if (rec->body && gb_ob_init_of(rec)->OpenProcedure) {
+		st = gb_ob_ask_to_open(rec, reason, mode,
+				       t == gb_ob_kernel_table ? gb_ps_system_process() : gb_ps_current_process(),
+				       object, &access, gb_ob_table_handles(t, object) + 1);
+		if (!NT_SUCCESS(st)) {
 			atomic64_dec(gb_ob_handles_any(object));
 			return st;
 		}
@@ -1428,6 +1471,16 @@ NTSTATUS gb_ob_create_handle(PVOID object, ACCESS_MASK access, ULONG attributes,
 	gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, 1);
 	*handle = gb_ob_handle_value(index, t == gb_ob_kernel_table);
 	return STATUS_SUCCESS;
+}
+
+NTSTATUS gb_ob_create_handle(PVOID object, ACCESS_MASK access, ULONG attributes, PHANDLE handle)
+{
+	return gb_ob_new_handle(object, access, attributes, GB_OB_CREATE_HANDLE, KernelMode, handle);
+}
+
+NTSTATUS gb_ob_open_handle(PVOID object, ACCESS_MASK access, ULONG attributes, KPROCESSOR_MODE mode, PHANDLE handle)
+{
+	return gb_ob_new_handle(object, access, attributes, GB_OB_OPEN_HANDLE, mode, handle);
 }
 
 static struct gb_ob_handle_table *gb_ob_table_for(HANDLE handle)
@@ -1525,8 +1578,9 @@ NTSTATUS gb_ob_reference_granted(HANDLE handle, POBJECT_TYPE type, ACCESS_MASK r
 
 /* An abandoned snapshot has no matching driver OpenProcedure. If its
  * reservation was the last handle, still finish native last-close work.
+ * @process_left: handles of the object that the process still has
  */
-static void gb_ob_drop_handle(PEPROCESS process, PVOID object, bool opened)
+static void gb_ob_drop_handle(PEPROCESS process, PVOID object, bool opened, u32 process_left)
 {
 	struct gb_ob_type_rec *rec = gb_ob_rec_any(object);
 	PVOID close = rec->body ? gb_ob_init_of(rec)->CloseProcedure : NULL;
@@ -1535,7 +1589,7 @@ static void gb_ob_drop_handle(PEPROCESS process, PVOID object, bool opened)
 	if (rec->native.close_proc && (opened || !left))
 		rec->native.close_proc(process, object, (ULONG)(left + 1));
 	else if (opened && close)
-		gb_ob_ask_owner(close, (u64)(uintptr_t)process, (u64)(uintptr_t)object, (u64)(left + 1), 0, 0, 0);
+		gb_ob_ask_owner(close, (u64)(uintptr_t)process, (u64)(uintptr_t)object, process_left + 1, (u64)(left + 1), 0, 0);
 	if (opened)
 		gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, -1);
 	if (!left && !gb_ob_is_ps(object)) {
@@ -1547,9 +1601,13 @@ static void gb_ob_drop_handle(PEPROCESS process, PVOID object, bool opened)
 	gb_ob_dereference(object);
 }
 
-static void gb_ob_handle_closed(PEPROCESS process, PVOID object)
+/* The handle has left the table `t`. */
+static void gb_ob_handle_closed(struct gb_ob_handle_table *t, PEPROCESS process, PVOID object)
 {
-	gb_ob_drop_handle(process, object, true);
+	const bool counts = gb_ob_has_close_procedure(gb_ob_rec_any(object));
+
+	gb_ob_drop_handle(t == gb_ob_kernel_table && counts ? gb_ps_system_process() : process, object, true,
+			  counts ? gb_ob_table_handles(t, object) : 0);
 }
 
 /*
@@ -1578,7 +1636,7 @@ void gb_ob_unpin_object_handle(PVOID object)
 		return;
 	rec = gb_ob_rec_any(object);
 	gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, -1);
-	gb_ob_drop_handle(gb_ps_system_process(), object, false);
+	gb_ob_drop_handle(gb_ps_system_process(), object, false, 0);
 }
 
 /* Closes a handle of the table `t`, which belongs to `process`. */
@@ -1624,7 +1682,7 @@ static NTSTATUS gb_ob_table_close_checked(struct gb_ob_handle_table *t, PEPROCES
 	gb_ob_dereference(obj);
 	if (st)
 		return st;
-	gb_ob_handle_closed(process, obj);
+	gb_ob_handle_closed(t, process, obj);
 	return STATUS_SUCCESS;
 }
 
@@ -1661,9 +1719,13 @@ void gb_ob_destroy_handle_table(PEPROCESS process, void *table)
 	t->next = 0;
 	t->free = 0;
 	spin_unlock_irqrestore(&t->lock, flags);
-	for (i = 0; i < count; i++)
-		if (entries[i].object)
-			gb_ob_handle_closed(process, entries[i].object);
+	for (i = 0; i < count; i++) {
+		PVOID object = entries[i].object;
+
+		if (object)
+			gb_ob_drop_handle(process, object, true, gb_ob_has_close_procedure(gb_ob_rec_any(object)) ?
+					  gb_ob_count_handles(entries + i + 1, count - i - 1, object) : 0);
+	}
 	kvfree(entries);
 }
 
@@ -1787,7 +1849,7 @@ static void gb_ob_undo_duplicate(struct gb_ob_handle_table *table, PEPROCESS pro
 	}
 	spin_unlock_irqrestore(&table->lock, flags);
 	if (object)
-		gb_ob_handle_closed(process, object);
+		gb_ob_handle_closed(table, process, object);
 }
 
 static NTSTATUS gb_ob_publish_duplicate(struct gb_ob_handle_table *table, PEPROCESS target,
@@ -1797,35 +1859,29 @@ static NTSTATUS gb_ob_publish_duplicate(struct gb_ob_handle_table *table, PEPROC
 {
 	PVOID object = entry->object;
 	struct gb_ob_type_rec *rec = gb_ob_rec_any(object);
-	PVOID open = rec->body ? gb_ob_init_of(rec)->OpenProcedure : NULL;
 	ACCESS_MASK granted = entry->access;
 	bool no_upgrade = entry->no_rights_upgrade ||
 			  !!(options & GB_OB_DUP_NO_RIGHTS_UPGRADE);
-	s64 handles;
 	NTSTATUS st;
 
 	st = gb_ob_duplicate_grant_obj(rec, object, entry->no_rights_upgrade,
 				       UserMode, options, desired, &granted);
 	if (st)
 		return st;
-	handles = atomic64_inc_return(gb_ob_handles_any(object));
-	if (open) {
-		u64 access = granted;
-
-		st = (NTSTATUS)gb_ob_ask_owner(open, GB_OB_DUPLICATE_HANDLE, UserMode,
-					      (u64)(uintptr_t)target, (u64)(uintptr_t)object,
-					      (u64)(uintptr_t)&access, (u64)handles);
+	atomic64_inc(gb_ob_handles_any(object));
+	if (rec->body && gb_ob_init_of(rec)->OpenProcedure) {
+		st = gb_ob_ask_to_open(rec, GB_OB_DUPLICATE_HANDLE, UserMode, target, object, &granted,
+				       gb_ob_table_handles(table, object) + 1);
 		if (!NT_SUCCESS(st)) {
 			atomic64_dec(gb_ob_handles_any(object));
 			return st;
 		}
-		granted &= (ACCESS_MASK)access;
 	}
 	gb_ob_reference(object);
 	gb_ob_type_count_add(rec, GB_OBT_HANDLES, GB_OBT_HW_HANDLES, 1);
 	st = gb_ob_table_add_flags(table, object, granted, attrs, no_upgrade, index, serial);
 	if (st)
-		gb_ob_handle_closed(target, object);
+		gb_ob_handle_closed(table, target, object);
 	return st;
 }
 
@@ -1947,11 +2003,10 @@ NTSTATUS gb_ob_duplicate_object(PEPROCESS src_proc, HANDLE src_h,
 	struct gb_ob_handle_entry src_entry = { 0 };
 	struct gb_ob_type_rec *rec;
 	ACCESS_MASK granted = 0;
-	PVOID object = NULL, open;
+	PVOID object = NULL;
 	bool pseudo = src_h == (HANDLE)(uintptr_t)-1 || src_h == (HANDLE)(uintptr_t)-2;
 	bool src_nru = false;
 	size_t index;
-	s64 handles;
 	NTSTATUS st;
 
 	if (dst_h)
@@ -2012,18 +2067,12 @@ NTSTATUS gb_ob_duplicate_object(PEPROCESS src_proc, HANDLE src_h,
 		gb_ob_dereference(object);
 		return st;
 	}
-	handles = atomic64_inc_return(gb_ob_handles_any(object));
-	open = rec->body ? gb_ob_init_of(rec)->OpenProcedure : NULL;
-	if (open) {
-		u64 acc = granted;
-
-		st = (NTSTATUS)gb_ob_ask_owner(open, GB_OB_DUPLICATE_HANDLE,
-					      (u64)prev_mode,
-					      (u64)(uintptr_t)dst_proc,
-					      (u64)(uintptr_t)object,
-					      (u64)(uintptr_t)&acc,
-					      (u64)handles);
-		if (st < 0) {
+	atomic64_inc(gb_ob_handles_any(object));
+	if (rec->body && gb_ob_init_of(rec)->OpenProcedure) {
+		st = gb_ob_ask_to_open(rec, GB_OB_DUPLICATE_HANDLE, prev_mode,
+				       t == gb_ob_kernel_table ? gb_ps_system_process() : dst_proc, object, &granted,
+				       gb_ob_table_handles(t, object) + 1);
+		if (!NT_SUCCESS(st)) {
 			atomic64_dec(gb_ob_handles_any(object));
 			gb_ob_dereference(object);
 			return st;
@@ -2062,9 +2111,13 @@ static void gb_ob_drop_inheritance(struct gb_ob_inheritance *table, PEPROCESS ta
 	if (!table)
 		return;
 	if (table->entries) {
-		for (i = 0; i < table->next; i++)
-			if (table->entries[i].object)
-				gb_ob_drop_handle(target, table->entries[i].object, i < prepared);
+		for (i = 0; i < table->next; i++) {
+			PVOID object = table->entries[i].object;
+
+			if (object)
+				gb_ob_drop_handle(target, object, i < prepared, i < prepared ?
+						  gb_ob_count_handles(table->entries + i + 1, prepared - i - 1, object) : 0);
+		}
 		kvfree(table->entries);
 	}
 	kfree(table);
@@ -2220,17 +2273,13 @@ NTSTATUS gb_ob_apply_inheritance(PEPROCESS target, struct gb_ob_inheritance *tab
 	for (i = 0; i < next; i++) {
 		PVOID obj = entries[i].object;
 		struct gb_ob_type_rec *rec;
-		PVOID open;
 
 		if (!obj)
 			continue;
 		rec = gb_ob_rec_any(obj);
-		open = rec->body ? gb_ob_init_of(rec)->OpenProcedure : NULL;
-		if (open) {
-			u64 access = entries[i].access;
-			st = (NTSTATUS)gb_ob_ask_owner(open, GB_OB_INHERIT_HANDLE, UserMode,
-						(u64)(uintptr_t)target, (u64)(uintptr_t)obj,
-						(u64)(uintptr_t)&access, atomic64_read(gb_ob_handles_any(obj)));
+		if (rec->body && gb_ob_init_of(rec)->OpenProcedure) {
+			st = gb_ob_ask_to_open(rec, GB_OB_INHERIT_HANDLE, UserMode, target, obj, &entries[i].access,
+					       gb_ob_count_handles(entries, i, obj) + 1);
 			if (!NT_SUCCESS(st))
 				goto out;
 		}
@@ -2350,7 +2399,8 @@ NTSTATUS gb_ob_insert(PVOID object, ACCESS_MASK access, ULONG pointer_bias,
 		if (st == STATUS_SUCCESS && gb_ob_rec(o)->body == gb_ob_directory_type &&
 		    (access & 0x0000000FU))
 			grant |= 0x000F0000U;
-		hs = gb_ob_create_handle(object, grant, handle_attrs, handle);
+		hs = st == STATUS_SUCCESS ? gb_ob_create_handle(object, grant, handle_attrs, handle) :
+					    gb_ob_open_handle(object, grant, handle_attrs, KernelMode, handle);
 
 		if (hs) {
 			gb_ob_dereference(object);
@@ -2633,8 +2683,18 @@ NTSTATUS gb_ob_query_name(PVOID object, UNICODE_STRING *name_out, WCHAR *buf, si
 		pos += n;
 	}
 	spin_unlock_irqrestore(&gb_ob_lock, flags);
-	if (!depth && object == gb_ob_root->body && buf_chars > 1)
+	if (!depth && object == gb_ob_root->body && buf_chars > 1) {
 		buf[pos++] = '\\';
+	} else if (!depth && o->name_info.Name.Length) {
+		/* In no directory: a desktop, of which only its window station knows, or an object without handles */
+		n = o->name_info.Name.Length / sizeof(WCHAR);
+		if (n + 2 > buf_chars)
+			return STATUS_BUFFER_TOO_SMALL;
+		if (o->name_info.Name.Buffer[0] != '\\')
+			buf[pos++] = '\\';
+		memcpy(buf + pos, o->name_info.Name.Buffer, n * sizeof(WCHAR));
+		pos += n;
+	}
 done:
 	buf[pos] = 0;
 	name_out->Buffer = buf;
@@ -3520,7 +3580,7 @@ NTSTATUS gb_ob_svc_open(u64 out_handle, ACCESS_MASK access, u64 oa_ptr,
 	st = gb_ob_reference_by_name(&name, attributes | extra_attributes, type, &object);
 	if (st)
 		goto out;
-	st = gb_ob_create_handle(object, access, attributes, &h);
+	st = gb_ob_open_handle(object, access, attributes, UserMode, &h);
 	gb_ob_dereference(object);
 	if (!st)
 		st = gb_ob_put_user_handle(out_handle, h);

@@ -1,0 +1,23 @@
+xbox: 00 14 buttons 0000 triggers 0 0 left 0 0 right 0 0
+xbox key 130: 00 14 buttons 1000 triggers 0 0 left 0 0 right 0 0
+xbox key 131: 00 14 buttons 2000 triggers 0 0 left 0 0 right 0 0
+xbox key 133: 00 14 buttons 4000 triggers 0 0 left 0 0 right 0 0
+xbox key 134: 00 14 buttons 8000 triggers 0 0 left 0 0 right 0 0
+xbox key 136: 00 14 buttons 0100 triggers 0 0 left 0 0 right 0 0
+xbox key 137: 00 14 buttons 0200 triggers 0 0 left 0 0 right 0 0
+xbox key 13a: 00 14 buttons 0020 triggers 0 0 left 0 0 right 0 0
+xbox key 13b: 00 14 buttons 0010 triggers 0 0 left 0 0 right 0 0
+xbox key 13c: 00 14 buttons 0400 triggers 0 0 left 0 0 right 0 0
+xbox key 13d: 00 14 buttons 0040 triggers 0 0 left 0 0 right 0 0
+xbox key 13e: 00 14 buttons 0080 triggers 0 0 left 0 0 right 0 0
+xbox hat left down: 00 14 buttons 0006 triggers 0 0 left 0 0 right 0 0
+xbox hat right: 00 14 buttons 0008 triggers 0 0 left 0 0 right 0 0
+xbox far: 00 14 buttons 0000 triggers 255 128 left -32768 32767 right 32767 -32768
+xbox near: 00 14 buttons 0000 triggers 255 128 left 1234 -1 right -1 1233
+sony: 00 14 buttons 0000 triggers 0 0 left 128 -129 right 128 -129
+sony triangle: 00 14 buttons 8000 triggers 40 0 left 128 -129 right 128 -129
+sony far: 00 14 buttons 8000 triggers 40 0 left 32767 32767 right 128 -129
+nintendo: 00 14 buttons 4001 triggers 0 255 left 0 0 right 0 32767
+android: 00 14 buttons 0000 triggers 128 255 left 0 0 right 32767 32767
+valve: 00 14 buttons 0000 triggers 255 0 left 0 0 right 0 0
+no axes: 00 14 buttons 0000 triggers 0 0 left 0 0 right 0 0

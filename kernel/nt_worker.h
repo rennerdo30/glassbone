@@ -62,6 +62,8 @@ void gb_call_follow(struct gb_call *call);
 /* The thread has ended. Its driver goes on, but nobody waits for the user any more. */
 void gb_call_thread_ended(struct gb_call *call);
 
+/* Where the driver is that a call waits for */
+void gb_call_print_stack(struct gb_call *call, const char *why, unsigned int limit);
 /* The call that this thread of Linux runs, or NULL when it is no worker */
 struct gb_call *gb_call_current(void);
 bool gb_call_is_aborted(void);

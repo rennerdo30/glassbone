@@ -30,7 +30,23 @@ bool gb_devnode_driver(PDEVICE_OBJECT device, char *out, size_t size);
 void gb_devnode_name_child(PDEVICE_OBJECT child, PDEVICE_OBJECT parent, const char *id, const char *number, u32 capabilities,
 			   unsigned int traits);
 u32 gb_devnode_status(const char *instance, u32 capabilities, unsigned int traits);
-void gb_devnode_started(PDEVICE_OBJECT device, u32 capabilities, unsigned int traits);
+/* What is wrong with a device (CM_PROB_*) */
+#define GB_PROBLEM_NOT_CONFIGURED      1U
+#define GB_PROBLEM_NOT_STARTED         10U
+#define GB_PROBLEM_REMOVED             21U /* until somebody looks for new devices. Programs only see that it does not run. */
+#define GB_PROBLEM_DISABLED            22U
+#define GB_PROBLEM_NOT_ADDED           31U
+#define GB_PROBLEM_DRIVER_NOT_LOADED   39U
+#define GB_PROBLEM_DRIVER_SAYS_FAILED  43U
+#define GB_PROBLEM_EJECTED             47U
+
+/* @problem: 0 when it works */
+void gb_devnode_started(PDEVICE_OBJECT device, u32 capabilities, unsigned int traits, u32 problem);
+/* What its bus says: the words of the device itself, and the kind and number of the bus */
+void gb_devnode_reported_as(PDEVICE_OBJECT device, const WCHAR *text, u32 bytes);
+void gb_devnode_on_bus(PDEVICE_OBJECT device, const GUID *type, u32 legacy_type, u32 number);
+/* The thing that the device belongs to, for people */
+void gb_devnode_container(PDEVICE_OBJECT device, GUID *container);
 
 /* An interface that programs find a device by */
 struct gb_devnode_interface {
@@ -58,8 +74,9 @@ void gb_devnode_end_own(PDEVICE_OBJECT device, const struct gb_devnode_own *own)
 /* The same for a device that goes on without a place in the tree */
 void gb_devnode_forget_own(PDEVICE_OBJECT device, const struct gb_devnode_own *own);
 
+/* @key NULL: @out gets the keys of all properties it has */
 NTSTATUS gb_devnode_root_property(const void *key, void *out, u32 room, u32 *bytes, u32 *type);
-NTSTATUS gb_devnode_status_of(const char *instance, u32 *status);
+NTSTATUS gb_devnode_status_of(const char *instance, u32 *status, u32 *problem);
 bool gb_devnode_exists(const char *instance);
 /* CONFIGFLAG_*: what setup has noted about the device, in its key below "Enum" */
 u32 gb_devnode_config_flags(const char *instance);

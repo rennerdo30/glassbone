@@ -2639,6 +2639,9 @@ static NTSTATUS NTAPI gb_ddi_preempt_command(PVOID miniport_ctx, PVOID p_preempt
 	return gb_wddm_notify(&irq, arg[0]);
 }
 
+/* Windows starts the card again after 2000 */
+#define SLOW_COPY_MS 300
+
 static NTSTATUS NTAPI gb_ddi_submit_command(PVOID miniport_ctx, PVOID p_submit_ptr)
 {
 	struct gb_wddm_adapter *adp = miniport_ctx;
@@ -2649,6 +2652,8 @@ static NTSTATUS NTAPI gb_ddi_submit_command(PVOID miniport_ctx, PVOID p_submit_p
 	u32 fence, node, engine;
 	unsigned long flags;
 	NTSTATUS status;
+	ktime_t began;
+	s64 took;
 	u64 count;
 
 	if (!adp || !arg || !READ_ONCE(adp->started))
@@ -2666,9 +2671,13 @@ static NTSTATUS NTAPI gb_ddi_submit_command(PVOID miniport_ctx, PVOID p_submit_p
 	engine = *(u32 *)(arg + 0x4c);
 	node = *(u32 *)(arg + 0x58);
 
+	began = ktime_get();
 	status = gb_wddm_decode(&sub, &cmd);
 	if (NT_SUCCESS(status) && cmd)
 		status = gb_wddm_exec_present(adp, cmd);
+	took = ktime_ms_delta(ktime_get(), began);
+	if (took > SLOW_COPY_MS)
+		pr_warn_ratelimited("glassbone: a copy on the graphics card took %lld ms\n", took);
 
 	/* DxgkDdiSubmitCommand errors trigger a scheduler bugcheck. A bad
 	 * packet or a retired view is a DMA fault, never a completed fence.
@@ -2695,12 +2704,28 @@ static NTSTATUS NTAPI gb_ddi_submit_command(PVOID miniport_ctx, PVOID p_submit_p
 	return gb_wddm_notify(&irq, fence);
 }
 
-/* A copy took more than two seconds, so the computer has too much to do. It has ended by now: this is called without anybody else in
+/*
+ * dxgkrnl wants a picture of the kernel's memory for an error report. There is none, but this is where it says what it waited for. The
+ * first parameter is its record of the restart. The layout is known from the many reports of this error that people publish.
+ */
+NTSTATUS NTAPI gb_wddm_live_dump(const WCHAR *component, u32 problem, u64 p1, u64 p2, u64 p3, u64 p4)
+{
+	enum { REASON = 0x10 };
+	u32 reason = 0;
+
+	(void)component;
+	if ((problem == 0x117 || problem == 0x141) && copy_from_kernel_nofault(&reason, (void *)(uintptr_t)(p1 + REASON), sizeof(reason)))
+		reason = 0;
+	pr_warn_ratelimited("glassbone: a driver reports problem 0x%x (%llx, %llx, %llx, %llx), reason %u\n", problem, p1, p2, p3, p4, reason);
+	return STATUS_NOT_SUPPORTED;
+}
+
+/* Something took more than two seconds, so the computer has too much to do. It has ended by now: this is called without anybody else in
  * the driver. Windows takes all devices away from the programs, and they make new ones.
  */
 static NTSTATUS NTAPI gb_ddi_reset_from_timeout(PVOID miniport_ctx)
 {
-	pr_warn("glassbone: Windows starts the graphics card again, a copy took too long\n");
+	pr_warn("glassbone: Windows starts the graphics card again, something took too long\n");
 	return STATUS_SUCCESS;
 }
 

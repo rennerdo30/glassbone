@@ -181,13 +181,20 @@ pub(crate) fn await_sign_in() -> Result<(), &'static str> {
     let start = Instant::now();
     let mut told = false;
     loop {
+        let session = crate::chosen_session().or_else(crate::console_session);
         let mut op = GbHandleOp {
             op: glassbone_uapi::GB_HANDLE_OP_JOIN_USER,
-            kind: crate::process_session_id(),
+            kind: session.unwrap_or(u32::MAX),
             ..Default::default()
         };
         match handle_op(&mut op) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                crate::choose_session(op.kind);
+                return Ok(());
+            }
+            Err(STATUS_NO_SUCH_LOGON_SESSION) if !super::has_server(0) => {
+                return Err("Windows was shut down");
+            }
             Err(STATUS_NO_SUCH_LOGON_SESSION) if start.elapsed() < PATIENCE => {}
             Err(STATUS_NO_SUCH_LOGON_SESSION) => return Err("nobody is signed in to Windows"),
             Err(_) => {

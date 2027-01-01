@@ -403,6 +403,23 @@ bool gb_call_must_end(void)
 	return (current->flags & PF_KTHREAD) && (kthread_should_stop() || gb_call_is_aborted());
 }
 
+void gb_call_print_stack(struct gb_call *call, const char *why, unsigned int limit)
+{
+	struct task_struct *worker = NULL;
+	const struct gb_call *c;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gb_calls_lock, flags);
+	list_for_each_entry(c, &gb_calls, node)
+		if (c == call && c->worker)
+			worker = get_task_struct(c->worker);
+	spin_unlock_irqrestore(&gb_calls_lock, flags);
+	if (!worker)
+		return;
+	gb_host_print_sleeper(why, worker, limit);
+	put_task_struct(worker);
+}
+
 /* ---- What a worker wants from the thread behind its call ---- */
 
 enum { AT_HOME_NOTHING, AT_HOME_ASKED, AT_HOME_RUNS, AT_HOME_DONE };

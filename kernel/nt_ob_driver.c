@@ -76,14 +76,13 @@ static NTSTATUS NTAPI nt_ObOpenObjectByPointer(PVOID object, ULONG handle_attrs,
 	ACCESS_MASK eff;
 	NTSTATUS st;
 
-	(void)access_mode;
 	if (!object || !out_handle)
 		return STATUS_INVALID_PARAMETER;
 	*out_handle = NULL;
 	if (!type || (obj_type && type != obj_type))
 		return STATUS_OBJECT_TYPE_MISMATCH;
 	eff = gb_ob_effective_access(passed_access_state, desired_access);
-	st = gb_ob_create_handle(object, eff, handle_attrs, out_handle);
+	st = gb_ob_open_handle(object, eff, handle_attrs, access_mode, out_handle);
 	if (NT_SUCCESS(st) && passed_access_state)
 		gb_ob_record_access_state(passed_access_state, object, eff);
 	if (unlikely(gb_trace_nt))
@@ -254,8 +253,8 @@ static NTSTATUS NTAPI nt_ObOpenObjectByName(POBJECT_ATTRIBUTES obj_attr,
 				return STATUS_OBJECT_NAME_NOT_FOUND;
 			{
 				ACCESS_MASK eff = gb_ob_effective_access(access_state, desired_access);
-				NTSTATUS hst = gb_ob_create_handle(obj, eff ? eff : 0x001F01FFU,
-								   obj_attr->Attributes, out_handle);
+				NTSTATUS hst = gb_ob_open_handle(obj, eff ? eff : 0x001F01FFU,
+								 obj_attr->Attributes, access_mode, out_handle);
 
 				/* Keep the parse procedure's answer. win32k tells by it whether the
 				 * desktop is new; for STATUS_OBJECT_NAME_EXISTS it must not build
@@ -347,66 +346,47 @@ static NTSTATUS NTAPI nt_ObOpenObjectByName(POBJECT_ATTRIBUTES obj_attr,
 	return st;
 }
 
-static NTSTATUS NTAPI nt_ObQueryNameString(PVOID object,
-					   PVOID name_info,
-					   ULONG len,
-					   PULONG ret_len)
+static NTSTATUS NTAPI nt_ObQueryNameString(PVOID object, PVOID name_info, ULONG len, PULONG ret_len)
 {
-	PUNICODE_STRING ustr = (PUNICODE_STRING)name_info;
-	WCHAR *wbuf;
-	char resolved[GLASSBONE_MAX_WIN_PATH];
-	size_t nchars;
+	char path[GLASSBONE_MAX_WIN_PATH];
+	PUNICODE_STRING answer = name_info;
+	UNICODE_STRING name = { };
+	WCHAR *wide;
 	ULONG needed;
+	NTSTATUS st = STATUS_SUCCESS;
 
-	resolved[0] = '\0';
-	if (object && gb_file_query_object_name(object, resolved, sizeof(resolved))) {
-		/* Real K7b File object NT path */
+	wide = kmalloc_array(GB_OB_MAX_QUERIED, sizeof(WCHAR), GFP_KERNEL);
+	if (!wide)
+		return STATUS_INSUFFICIENT_RESOURCES;
+	if (object && (gb_file_query_object_name(object, path, sizeof(path)) ||
+		       (!gb_ob_is_object(object) && gb_host_lookup_object_name(object, path, sizeof(path))))) {
+		name.Buffer = wide;
+		name.Length = (USHORT)(gb_name_to_wide(path, strlen(path), wide, GB_OB_MAX_QUERIED - 1) * sizeof(WCHAR));
 	} else if (object && gb_ob_is_object(object)) {
-		WCHAR *ob_w = kmalloc_array(256, sizeof(WCHAR), GFP_KERNEL);
-
-		if (ob_w) {
-			UNICODE_STRING ob_us;
-
-			memset(&ob_us, 0, sizeof(ob_us));
-			if (NT_SUCCESS(gb_ob_query_name(object, &ob_us, ob_w, 256)) &&
-			    ob_us.Length > 0)
-				gb_utf16_to_ascii(&ob_us, resolved, sizeof(resolved));
-			kfree(ob_w);
-		}
-		if (!resolved[0]) {
-			if (unlikely(gb_trace_nt))
-				pr_info("glassbone[trace]: ObQueryNameString(obj=%px) -> '' (unnamed)\n",
-					object);
-			if (ret_len)
-				*ret_len = sizeof(UNICODE_STRING);
-			if (!name_info || len < sizeof(UNICODE_STRING))
-				return STATUS_INFO_LENGTH_MISMATCH;
-			ustr->Length = 0;
-			ustr->MaximumLength = 0;
-			ustr->Buffer = NULL;
-			return STATUS_SUCCESS;
-		}
-	} else if (object && !gb_host_lookup_object_name(object, resolved, sizeof(resolved))) {
-		resolved[0] = '\0';
+		st = gb_ob_query_name(object, &name, wide, GB_OB_MAX_QUERIED);
 	}
-	if (!resolved[0])
-		strscpy(resolved, "\\Device\\Glassbone", sizeof(resolved));
-
-	nchars = gb_name_to_wide(resolved, strlen(resolved), NULL, 0);
-	needed = (ULONG)(sizeof(UNICODE_STRING) + (nchars + 1) * sizeof(WCHAR));
+	if (!NT_SUCCESS(st))
+		goto out;
 	if (unlikely(gb_trace_nt))
-		pr_info("glassbone[trace]: ObQueryNameString(obj=%px) -> '%s'\n", object, resolved);
+		pr_info("glassbone[trace]: ObQueryNameString(obj=%px) -> '%*pEp'\n", object, name.Length, name.Buffer);
+
+	needed = sizeof(UNICODE_STRING) + (name.Length ? name.Length + sizeof(WCHAR) : 0);
 	if (ret_len)
 		*ret_len = needed;
-	if (!name_info || len < needed)
-		return STATUS_INFO_LENGTH_MISMATCH;
-	wbuf = (WCHAR *)(ustr + 1);
-	gb_name_to_wide(resolved, strlen(resolved), wbuf, nchars);
-	wbuf[nchars] = 0;
-	ustr->Length = (USHORT)(nchars * sizeof(WCHAR));
-	ustr->MaximumLength = (USHORT)((nchars + 1) * sizeof(WCHAR));
-	ustr->Buffer = wbuf;
-	return STATUS_SUCCESS;
+	if (!answer || len < needed) {
+		st = STATUS_INFO_LENGTH_MISMATCH;
+		goto out;
+	}
+	answer->Length = name.Length;
+	answer->MaximumLength = (USHORT)(needed - sizeof(UNICODE_STRING));
+	answer->Buffer = name.Length ? (WCHAR *)(answer + 1) : NULL;
+	if (name.Length) {
+		memcpy(answer->Buffer, name.Buffer, name.Length);
+		answer->Buffer[name.Length / sizeof(WCHAR)] = 0;
+	}
+out:
+	kfree(wide);
+	return st;
 }
 
 static ULONG gb_generic_object_type = 0x54595045U;

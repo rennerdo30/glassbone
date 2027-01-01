@@ -331,7 +331,7 @@ static void describe_device(PDEVICE_OBJECT device)
 	set_property(device, &of_driver, 2, IS_FILETIME, driver_date, sizeof(driver_date));
 	set_property(device, &of_driver, 14, IS_UINT32, &rank, sizeof(rank));
 	set_property(device, &of_install, 9, IS_BOOLEAN, &no, sizeof(no)); /* its installation is over */
-	gb_devnode_started(device, 0, 0);
+	gb_devnode_started(device, 0, 0, 0);
 }
 
 /* @second: the drivers for WDDM 2.0 are on the drive */

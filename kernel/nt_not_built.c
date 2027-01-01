@@ -16,13 +16,11 @@
 	X(CmUnRegisterCallback) \
 	X(CmCallbackGetKeyObjectID) \
 	X(CmCallbackGetKeyObjectIDEx) \
-	X(DbgkWerCaptureLiveKernelDump) \
 	X(FsRtlIsExtentDangling)         /* files whose memory is the disk itself */ \
 	X(IoGetSymlinkSupportInformation) \
 	X(IoVolumeDeviceToGuid) \
 	X(IoWMISetNotificationCallback) \
 	X(MmRotatePhysicalView) \
-	X(PoRequestPowerIrp)             /* the driver's routine would have to be called at the end */ \
 	X(PsGetContextThread) \
 	X(PsSetContextThread) \
 	X(SeGetLinkedToken) \

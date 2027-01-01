@@ -112,6 +112,7 @@ typedef union _LARGE_INTEGER {
 #define STATUS_OBJECT_PATH_NOT_FOUND    ((NTSTATUS)0xC000003AL)
 #define STATUS_SHARING_VIOLATION        ((NTSTATUS)0xC0000043L)
 #define STATUS_DELETE_PENDING           ((NTSTATUS)0xC0000056L)
+#define STATUS_PLUGPLAY_QUERY_VETOED    ((NTSTATUS)0x80000028L)
 #define STATUS_REVISION_MISMATCH        ((NTSTATUS)0xC0000059L)
 #define STATUS_INVALID_ACL              ((NTSTATUS)0xC0000077L)
 #define STATUS_INVALID_SID              ((NTSTATUS)0xC0000078L)
@@ -248,7 +249,10 @@ typedef union _LARGE_INTEGER {
 #define IRP_MN_START_DEVICE                  0x00
 #define IRP_MN_QUERY_REMOVE_DEVICE           0x01
 #define IRP_MN_REMOVE_DEVICE                 0x02
+#define IRP_MN_CANCEL_REMOVE_DEVICE          0x03
 #define IRP_MN_STOP_DEVICE                   0x04
+#define IRP_MN_QUERY_STOP_DEVICE             0x05
+#define IRP_MN_CANCEL_STOP_DEVICE            0x06
 #define IRP_MN_QUERY_DEVICE_RELATIONS        0x07
 #define IRP_MN_QUERY_INTERFACE               0x08
 #define IRP_MN_QUERY_CAPABILITIES            0x09
@@ -256,6 +260,7 @@ typedef union _LARGE_INTEGER {
 #define IRP_MN_QUERY_RESOURCE_REQUIREMENTS   0x0B
 #define IRP_MN_QUERY_DEVICE_TEXT             0x0C
 #define IRP_MN_FILTER_RESOURCE_REQUIREMENTS  0x0D
+#define IRP_MN_EJECT                         0x11
 #define IRP_MN_QUERY_ID                      0x13
 #define IRP_MN_QUERY_PNP_DEVICE_STATE        0x14
 #define IRP_MN_QUERY_BUS_INFORMATION         0x15
@@ -270,6 +275,9 @@ typedef union _LARGE_INTEGER {
 #define IRP_MN_UNLOCK_SINGLE                 0x02
 #define IRP_MN_UNLOCK_ALL                    0x03
 #define IRP_MN_UNLOCK_ALL_BY_KEY             0x04
+#define IRP_MN_WAIT_WAKE                     0x00
+#define IRP_MN_SET_POWER                     0x02
+#define IRP_MN_QUERY_POWER                   0x03
 #define IRP_MN_KERNEL_CALL                   0x04 /* a control request of the kernel itself */
 
 /* What a request is about: IRP.Flags */
