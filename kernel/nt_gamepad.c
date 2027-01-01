@@ -18,9 +18,9 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
-#include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
+#include "linux_compat.h"
 #include "driver_host.h"
 #include "nt_devnode.h"
 #include "nt_exports.h"

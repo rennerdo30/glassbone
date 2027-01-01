@@ -924,7 +924,7 @@ static NTSTATUS agrees_to_stop(const struct pnp_node *n, struct gb_pnp_veto *vet
 {
 	NTSTATUS st;
 
-	strscpy(veto->name, n->name);
+	strscpy(veto->name, n->name, sizeof(veto->name));
 	if (n->problem)
 		return STATUS_SUCCESS;
 	st = gb_cmnotify_target(n->pdo, GB_PNP_QUERY_REMOVE, veto);
@@ -946,7 +946,7 @@ static bool is_branch_open(const struct list_head *branch, struct gb_pnp_veto *v
 	list_for_each_entry_reverse(n, branch, branch)
 		if (!n->problem && is_open(n->pdo)) {
 			veto->by = GB_PNP_OBJECTION_OPEN;
-			strscpy(veto->name, n->name);
+			strscpy(veto->name, n->name, sizeof(veto->name));
 			return true;
 		}
 	return false;
@@ -1063,7 +1063,7 @@ static NTSTATUS stop_node(struct pnp_node *n, enum gb_pnp_order order, struct gb
 
 	if (order == GB_PNP_DISABLE && n->traits & GB_DEVNODE_STAYS_ON) {
 		veto->by = GB_PNP_OBJECTION_STAYS_ON;
-		strscpy(veto->name, n->name);
+		strscpy(veto->name, n->name, sizeof(veto->name));
 		return STATUS_PLUGPLAY_QUERY_VETOED;
 	}
 	st = stop_branch(n, veto);
@@ -1156,7 +1156,7 @@ NTSTATUS gb_pnp_order(const char *instance, enum gb_pnp_order order, struct gb_p
 	INIT_WORK(&w->work, order_runs);
 	init_completion(&w->done);
 	refcount_set(&w->users, 2);
-	strscpy(w->name, instance);
+	strscpy(w->name, instance, sizeof(w->name));
 	w->order = order;
 	queue(&w->work);
 	if (veto && READ_ONCE(worker) != current) {

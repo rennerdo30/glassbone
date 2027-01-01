@@ -20,8 +20,8 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/workqueue.h>
-#include <linux/unaligned.h>
 
+#include "linux_compat.h"
 #include "nt_cmnotify.h"
 #include "nt_devnode.h"
 #include "driver_host.h"
@@ -251,7 +251,7 @@ static void answer_locked(struct entry *e, u32 who, const char *program)
 	if (who && !q->refused) {
 		q->refused = true;
 		q->veto->by = who;
-		strscpy(q->veto->name, program);
+		strscpy(q->veto->name, program, sizeof(q->veto->name));
 	}
 	if (!--q->open)
 		complete(&q->answered);

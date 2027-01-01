@@ -179,8 +179,8 @@ static void consider(void *context, const char *inf, const struct gb_driver_matc
 	if (!s->package[0])
 		return;
 	*best = (struct gb_driver_choice){ .rank = rank };
-	strscpy(best->inf, inf);
-	strscpy(best->id, s->id);
+	strscpy(best->inf, inf, sizeof(best->inf));
+	strscpy(best->id, s->id, sizeof(best->id));
 	snprintf(best->package, sizeof(best->package), "%s\\DriverPackages\\%s", m->database, s->package);
 	snprintf(s->path, sizeof(s->path), "%s\\Descriptors\\%s", best->package, s->id);
 	read_text(s->path, "Configuration", best->section, sizeof(best->section));
